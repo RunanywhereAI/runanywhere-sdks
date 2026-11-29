@@ -9,7 +9,6 @@
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <thread>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -57,36 +56,24 @@ struct TempDir {
     }
 };
 
-// Holds the write end of a FIFO open so fopen() on the read end can proceed.
-// A FIFO is not seekable: fseek returns ESPIPE.
+// A FIFO is not seekable: fseek returns ESPIPE. Opening it O_RDWR does not block
+// on Linux or macOS, and keeps a writer attached so the adapter's fopen() on the
+// read end returns at once.
 struct Fifo {
     fs::path path;
-    int write_fd = -1;
-    std::thread opener;
+    int fd = -1;
 
     explicit Fifo(const fs::path& p) : path(p) {
         ::unlink(path.c_str());
-        if (::mkfifo(path.c_str(), 0600) != 0) {
-            path.clear();
-            return;
-        }
-        opener = std::thread([this] { write_fd = ::open(path.c_str(), O_WRONLY); });
+        if (::mkfifo(path.c_str(), 0600) == 0) fd = ::open(path.c_str(), O_RDWR);
     }
 
     ~Fifo() {
-        if (!path.empty() && opener.joinable()) {
-            // Unblock open() if the reader never arrived.
-            int rd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
-            opener.join();
-            if (rd >= 0) ::close(rd);
-        } else if (opener.joinable()) {
-            opener.join();
-        }
-        if (write_fd >= 0) ::close(write_fd);
-        if (!path.empty()) ::unlink(path.c_str());
+        if (fd >= 0) ::close(fd);
+        ::unlink(path.c_str());
     }
 
-    bool ok() const { return !path.empty(); }
+    bool ok() const { return fd >= 0; }
 };
 
 void test_empty_file(rac_platform_adapter_t* adapter, const fs::path& dir) {
@@ -118,13 +105,14 @@ void test_payload(rac_platform_adapter_t* adapter, const fs::path& dir) {
 }
 
 void test_missing(rac_platform_adapter_t* adapter, const fs::path& dir) {
-    void* data = reinterpret_cast<void*>(1);
+    char sentinel = 0;
+    void* data = &sentinel;
     size_t size = 7;
     const rac_result_t rc =
         adapter->file_read((dir / "no-such.bin").c_str(), &data, &size, nullptr);
     check(rc == RAC_ERROR_FILE_NOT_FOUND && data == nullptr && size == 0, "missing",
           rc_text(rc));
-    rac_free(data);
+    if (data != &sentinel) rac_free(data);
 }
 
 void test_fifo_read(rac_platform_adapter_t* adapter, const fs::path& dir) {
@@ -157,10 +145,11 @@ void test_fifo_secure(rac_platform_adapter_t* adapter, const fs::path& dir) {
         check(false, "fifo-secure", "mkfifo failed");
         return;
     }
-    char* value = reinterpret_cast<char*>(1);
+    char sentinel = 0;
+    char* value = &sentinel;
     const rac_result_t rc = adapter->secure_get("seek-key", &value, nullptr);
     check(rc == RAC_ERROR_SECURE_STORAGE_FAILED && value == nullptr, "fifo-secure", rc_text(rc));
-    rac_free(value);
+    if (value != &sentinel) rac_free(value);
 }
 
 }  // namespace
