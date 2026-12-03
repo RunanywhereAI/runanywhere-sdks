@@ -12,8 +12,8 @@ Requires the core SDK. Add both to your app module's `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.37")
-    implementation("io.github.sanchitmonga22:runanywhere-qhexrt-android:0.20.37")
+    implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.27")
+    implementation("io.github.sanchitmonga22:runanywhere-qhexrt-android:0.20.19")
 }
 ```
 
@@ -21,7 +21,10 @@ The examples below target this source tree (SDK `0.20.37`). For changes not yet
 released, use local SDK packages and Commons native libraries built from the same
 checkout. The private QHexRT native payload is not in this repository: supply it
 separately from a compatible authorized build. A matching version number alone
-does not include unreleased changes.
+does not include unreleased changes. `QHexRT.register()` logs a failure rather
+than throwing. This source tree also has a public `QHexRT.isRegistered` to check
+the result; it is private in the published `runanywhere-qhexrt-android:0.20.19`,
+so the example below does not use it.
 
 For local Kotlin builds, stage the private engine payload under
 `engines/qhexrt/prebuilt/`, preserving its `versions/` layout and `current`
@@ -68,17 +71,15 @@ lifecycleScope.launch {
     val npu = QHexRT.probeNpu() // safe on any device
     if (npu.supported) {
         QHexRT.register() // also installs DSP skels from AAR assets
-        if (QHexRT.isRegistered) {
-            RunAnywhere.models.register(
-                ModelRegistration.url(
-                    id = "my-qhexrt-model",
-                    name = "My QHexRT Model",
-                    url = "https://huggingface.co/organization/dedicated-qhexrt-model/model.json",
-                    framework = InferenceFramework.INFERENCE_FRAMEWORK_QHEXRT,
-                ),
-            )
-            // Download, load, and infer via core APIs.
-        }
+        RunAnywhere.models.register(
+            ModelRegistration.url(
+                id = "my-qhexrt-model",
+                name = "My QHexRT Model",
+                url = "https://huggingface.co/organization/dedicated-qhexrt-model/model.json",
+                framework = InferenceFramework.INFERENCE_FRAMEWORK_QHEXRT,
+            ),
+        )
+        // Download, load, and infer via core APIs.
     }
 }
 ```
@@ -121,7 +122,8 @@ QHexRT does not seed or select models. Register the exact model URL intended for
 - Android `arm64-v8a` only (no `armeabi-v7a` / `x86_64` package)
 - Qualcomm Snapdragon device with Hexagon **V75**, **V79**, or **V81** NPU
 - Matching model manifests for the device Hexagon arch (a V81-only bundle will not run on V75)
-- Core artifact `runanywhere-sdk:0.20.37`
+- Core artifact `runanywhere-sdk` 0.20.19 to 0.20.31 for QHexRT 0.20.19. That
+  release uses plugin ABI 9, and cores from 0.20.32 on reject it at registration.
 
 ---
 
