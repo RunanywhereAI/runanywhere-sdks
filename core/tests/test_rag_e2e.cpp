@@ -7,8 +7,8 @@
  * (all-MiniLM-L6-v2) and a real GGUF LLM. Ingests a sample document and asserts
  * a grounded, non-empty answer with retrieved chunks.
  *
- * Model paths are env-overridable and the test SKIPs (exit 0) when the models
- * are not present, so it is safe to register unconditionally in CMake.
+ * Model paths are env-overridable. Absent models SKIP by default, but fail when
+ * RAC_TEST_REQUIRE_MODELS=1. The model-free chunker check always runs first.
  *
  *   RAG_TEST_EMBED_MODEL  path to all-MiniLM-L6-v2 model.onnx
  *   RAG_TEST_EMBED_VOCAB  path to vocab.txt
@@ -19,6 +19,7 @@
  */
 
 #include "rag.pb.h"
+#include "test_config.h"
 
 #include <chrono>
 #include <cstdio>
@@ -147,7 +148,10 @@ std::string env_or(const char* key, const char* fallback) {
 
 bool file_present(const std::string& p) {
     std::error_code ec;
-    return std::filesystem::exists(p, ec);
+    if (!std::filesystem::is_regular_file(p, ec))
+        return false;
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    return f && f.tellg() > 0;
 }
 
 std::string read_file(const std::string& p) {
@@ -158,7 +162,7 @@ std::string read_file(const std::string& p) {
 }
 
 // Register a model id -> local path in the global registry so the RAG ABI can
-// resolve it. Only id, local_path, category, format and framework matter here.
+// resolve it. Include fixture capabilities so reasoning controls are honored.
 void register_model(const std::string& id, const std::string& path, rac_model_category_t category,
                     rac_model_format_t format, rac_inference_framework_t framework) {
     rac_model_info_t info = {};
@@ -168,6 +172,11 @@ void register_model(const std::string& id, const std::string& path, rac_model_ca
     info.format = format;
     info.framework = framework;
     info.local_path = const_cast<char*>(path.c_str());
+    const char* thinking = std::getenv("RAG_TEST_LLM_SUPPORTS_THINKING");
+    info.supports_thinking =
+        category == RAC_MODEL_CATEGORY_LANGUAGE && thinking && std::string(thinking) == "1"
+            ? RAC_TRUE
+            : RAC_FALSE;
     rac_register_model(&info);
 }
 
@@ -215,8 +224,13 @@ std::string run_rag_case(const std::string& embed_id, const std::string& llm_id,
 
     runanywhere::v1::RAGQueryOptions q;
     q.set_query(question);
-    q.mutable_generation()->set_max_output_tokens(160);
-    q.mutable_generation()->set_temperature(0.0f);
+    // The baseline exercises omitted generation options. Retrieval variants use
+    // a bounded, non-reasoning answer rather than spending that budget on thought.
+    if (rerank || multi_query) {
+        q.mutable_generation()->set_max_output_tokens(160);
+        q.mutable_generation()->set_temperature(0.0f);
+        q.mutable_generation()->mutable_reasoning()->set_mode(runanywhere::v1::REASONING_MODE_OFF);
+    }
     if (multi_query)
         q.mutable_retrieval()->set_enable_multi_query(true);
     const std::string q_bytes = q.SerializeAsString();
@@ -509,9 +523,12 @@ int main() {
     const std::string sample_doc = env_or("RAG_TEST_SAMPLE_DOC", RAG_SAMPLE_DOC_PATH);
 
     if (!file_present(embed_model) || !file_present(embed_vocab) || !file_present(llm_model)) {
-        std::fprintf(stdout, "SKIP: models not found\n  embed=%s\n  vocab=%s\n  llm=%s\n",
-                     embed_model.c_str(), embed_vocab.c_str(), llm_model.c_str());
-        return 0;
+        const bool required = test_config::require_real_artifacts();
+        std::fprintf(required ? stderr : stdout,
+                     "%s: models not found\n  embed=%s\n  vocab=%s\n  llm=%s\n",
+                     required ? "FAIL" : "SKIP", embed_model.c_str(), embed_vocab.c_str(),
+                     llm_model.c_str());
+        return required ? 1 : 0;
     }
 
     const rac_platform_adapter_t adapter = make_adapter();
@@ -527,7 +544,7 @@ int main() {
     rac_backend_onnx_register();
 
     const std::string embed_id = "test-embed-minilm";
-    const std::string llm_id = "test-llm-lfm2";
+    const std::string llm_id = "test-llm";
     register_model(embed_id, embed_model, RAC_MODEL_CATEGORY_EMBEDDING, RAC_MODEL_FORMAT_ONNX,
                    RAC_FRAMEWORK_ONNX);
     register_model(llm_id, llm_model, RAC_MODEL_CATEGORY_LANGUAGE, RAC_MODEL_FORMAT_GGUF,

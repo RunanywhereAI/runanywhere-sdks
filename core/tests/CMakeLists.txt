@@ -883,25 +883,6 @@ if(TARGET rac_backend_rag)
     add_test(NAME rag_fusion_tests COMMAND test_rag_fusion)
 endif()
 
-# End-to-end RAG test with real models (ONNX embeddings + GGUF LLM). SKIPs
-# gracefully when the models are absent, so it is safe to register whenever the
-# RAG, llamacpp and onnx backends are all built.
-if(TARGET rac_backend_rag AND RAC_BACKEND_LLAMACPP AND RAC_BACKEND_ONNX)
-    add_executable(test_rag_e2e test_rag_e2e.cpp)
-    target_include_directories(test_rag_e2e PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/core/src
-    )
-    target_link_libraries(test_rag_e2e PRIVATE rac_commons rac_backend_llamacpp rac_backend_onnx)
-    rac_link_archive_deps(test_rag_e2e)
-    target_compile_features(test_rag_e2e PRIVATE cxx_std_17)
-    rac_test_define_have_protobuf(test_rag_e2e)
-    target_compile_definitions(test_rag_e2e PRIVATE
-        RAG_SAMPLE_DOC_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/rag_sample.md")
-    add_test(NAME rag_e2e_tests COMMAND test_rag_e2e)
-endif()
-
 # --- Per-framework "is this file a model file?" parity tests -----------------
 # Exercises rac_model_format_for_framework() — the canonical commons helper
 # that replaced the per-SDK rac_discovery_callbacks_t.is_model_file callback
@@ -1447,122 +1428,8 @@ target_compile_features(test_download_orchestrator PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_download_orchestrator)
 add_test(NAME download_orchestrator_tests COMMAND test_download_orchestrator --run-all)
 
-# --- Sherpa-ONNX speech tests (VAD, STT, TTS) ---
-# Engine-independence refactor: tests link rac_backend_sherpa
-# (which owns the speech ops) and rac_backend_onnx because the test setup
-# registers both shipped plugins. The engines/sherpa/ include path exposes
-# the private engine declarations exercised by these native backend tests.
-if(RAC_BACKEND_ONNX AND RAC_BACKEND_SHERPA AND RAC_SHERPA_ONNX_AVAILABLE)
-    # VAD test
-    add_executable(test_vad test_vad.cpp)
-    target_include_directories(test_vad PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/engines/sherpa
-    )
-    target_link_libraries(test_vad PRIVATE rac_commons rac_backend_onnx rac_backend_sherpa)
-    target_compile_features(test_vad PRIVATE cxx_std_20)
-    add_test(NAME vad_tests COMMAND test_vad --run-all)
-
-    # STT test
-    add_executable(test_stt test_stt.cpp)
-    target_include_directories(test_stt PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/engines/sherpa
-    )
-    target_link_libraries(test_stt PRIVATE rac_commons rac_backend_onnx rac_backend_sherpa)
-    target_compile_features(test_stt PRIVATE cxx_std_20)
-    add_test(NAME stt_tests COMMAND test_stt --run-all)
-
-    # TTS test
-    add_executable(test_tts test_tts.cpp)
-    target_include_directories(test_tts PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/engines/sherpa
-    )
-    target_link_libraries(test_tts PRIVATE rac_commons rac_backend_onnx rac_backend_sherpa)
-    target_compile_features(test_tts PRIVATE cxx_std_20)
-    add_test(NAME tts_tests COMMAND test_tts --run-all)
-
-endif()
-
-# --- LLM test: Requires LlamaCPP backend ---
-if(RAC_BACKEND_LLAMACPP)
-    add_executable(test_llm test_llm.cpp)
-    target_include_directories(test_llm PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/include
-    )
-    target_link_libraries(test_llm PRIVATE rac_commons rac_backend_llamacpp)
-    target_compile_features(test_llm PRIVATE cxx_std_20)
-    add_test(NAME llm_tests COMMAND test_llm --run-all)
-endif()
-
-# --- Voice Agent real-inference test: Requires LlamaCPP + Sherpa/ONNX backends ---
-if(RAC_BACKEND_LLAMACPP AND RAC_BACKEND_ONNX AND RAC_BACKEND_SHERPA AND RAC_SHERPA_ONNX_AVAILABLE)
-    add_executable(test_voice_agent test_voice_agent.cpp)
-    target_include_directories(test_voice_agent PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/engines/sherpa
-    )
-    target_link_libraries(test_voice_agent PRIVATE
-        rac_commons
-        rac_backend_llamacpp
-        rac_backend_onnx
-        rac_backend_sherpa
-    )
-    target_compile_features(test_voice_agent PRIVATE cxx_std_20)
-    rac_test_define_have_protobuf(test_voice_agent)
-    add_test(NAME voice_agent_real_inference_tests COMMAND test_voice_agent --run-all)
-endif()
-
-# --- macOS RPATH for ONNX Runtime dylib ---
-if(APPLE)
-    set(ONNX_MACOS_LIB_DIR "${RAC_COMMONS_THIRD_PARTY_DIR}/onnxruntime-macos/lib")
-    foreach(test_target test_vad test_stt test_tts test_voice_agent)
-        if(TARGET ${test_target})
-            set_target_properties(${test_target} PROPERTIES
-                BUILD_RPATH "${ONNX_MACOS_LIB_DIR}"
-                INSTALL_RPATH "${ONNX_MACOS_LIB_DIR}"
-            )
-        endif()
-    endforeach()
-endif()
-
-# --- Linux RPATH for Sherpa-ONNX shared libs ---
-if(UNIX AND NOT APPLE)
-    set(SHERPA_LINUX_LIB_DIR "${RAC_COMMONS_THIRD_PARTY_DIR}/sherpa-onnx-linux/lib")
-    foreach(test_target test_vad test_stt test_tts test_voice_agent)
-        if(TARGET ${test_target})
-            set_target_properties(${test_target} PROPERTIES
-                BUILD_RPATH "$ORIGIN;${SHERPA_LINUX_LIB_DIR}"
-                INSTALL_RPATH "$ORIGIN;${SHERPA_LINUX_LIB_DIR}"
-            )
-        endif()
-    endforeach()
-endif()
-
-# --- Windows: Copy DLLs to test output directory ---
-# Only attempt DLL staging when the ONNX FetchContent variable is actually
-# populated in this scope (set by FetchONNXRuntime.cmake when RAC_BACKEND_ONNX
-# is ON). If it's unset the EXISTS check silently evaluates against
-# "/lib/onnxruntime.dll" which is never what we want.
-if(WIN32 AND DEFINED onnxruntime_SOURCE_DIR AND NOT "${onnxruntime_SOURCE_DIR}" STREQUAL "")
-    foreach(test_target test_vad test_stt test_tts)
-        if(TARGET ${test_target})
-            if(EXISTS "${onnxruntime_SOURCE_DIR}/lib/onnxruntime.dll")
-                add_custom_command(TARGET ${test_target} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${onnxruntime_SOURCE_DIR}/lib/onnxruntime.dll"
-                        $<TARGET_FILE_DIR:${test_target}>
-                )
-            endif()
-        endif()
-    endforeach()
-endif()
+# Backend inference suites are registered after engines by the root project
+# through backend_inference.cmake. A standalone core build has no engines.
 
 # =============================================================================
 # --- Hugging Face folder-bundle resolver (offline) ---------------------

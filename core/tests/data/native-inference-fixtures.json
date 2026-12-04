@@ -1,0 +1,135 @@
+{
+  "llm_supports_thinking": true,
+  "provenance": [
+    {
+      "model": "Qwen/Qwen3-0.6B-GGUF",
+      "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
+      "license": "Apache-2.0"
+    },
+    {
+      "model": "Xenova/all-MiniLM-L6-v2",
+      "revision": "751bff37182d3f1213fa05d7196b954e230abad9",
+      "license": "Apache-2.0"
+    },
+    {
+      "model": "sherpa-onnx-whisper-tiny.en",
+      "release_asset_id": 179374011,
+      "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models"
+    },
+    {
+      "model": "vits-piper-en_US-lessac-medium",
+      "release_asset_id": 323261600,
+      "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+      "model_card": "vits-piper-en_US-lessac-medium/MODEL_CARD"
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "qwen.gguf",
+      "url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf",
+      "size": 639446688,
+      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+      "format": "file",
+      "required": [
+        "qwen.gguf"
+      ],
+      "environment": {
+        "RAC_TEST_LLM_MODEL": "qwen.gguf",
+        "RAG_TEST_LLM_MODEL": "qwen.gguf"
+      }
+    },
+    {
+      "name": "minilm.onnx",
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/onnx/model.onnx",
+      "size": 90387606,
+      "sha256": "759c3cd2b7fe7e93933ad23c4c9181b7396442a2ed746ec7c1d46192c469c46e",
+      "format": "file",
+      "required": [
+        "minilm.onnx"
+      ],
+      "environment": {
+        "RAG_TEST_EMBED_MODEL": "minilm.onnx"
+      }
+    },
+    {
+      "name": "vocab.txt",
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/vocab.txt",
+      "size": 231508,
+      "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+      "format": "file",
+      "required": [
+        "vocab.txt"
+      ],
+      "environment": {
+        "RAG_TEST_EMBED_VOCAB": "vocab.txt"
+      }
+    },
+    {
+      "name": "whisper.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2",
+      "size": 118071777,
+      "sha256": "2bd6cf965c8bb3e068ef9fa2191387ee63a9dfa2a4e37582a8109641c20005dd",
+      "format": "tar.bz2",
+      "required": [
+        "sherpa-onnx-whisper-tiny.en/tiny.en-encoder.onnx",
+        "sherpa-onnx-whisper-tiny.en/tiny.en-decoder.onnx",
+        "sherpa-onnx-whisper-tiny.en/tiny.en-tokens.txt"
+      ],
+      "environment": {
+        "RAC_TEST_STT_MODEL": "sherpa-onnx-whisper-tiny.en"
+      }
+    },
+    {
+      "name": "piper.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2",
+      "size": 67230653,
+      "sha256": "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+      "format": "tar.bz2",
+      "required": [
+        "vits-piper-en_US-lessac-medium/en_US-lessac-medium.onnx",
+        "vits-piper-en_US-lessac-medium/tokens.txt",
+        "vits-piper-en_US-lessac-medium/MODEL_CARD",
+        "vits-piper-en_US-lessac-medium/espeak-ng-data/phontab",
+        "vits-piper-en_US-lessac-medium/espeak-ng-data/phonindex",
+        "vits-piper-en_US-lessac-medium/espeak-ng-data/phondata",
+        "vits-piper-en_US-lessac-medium/espeak-ng-data/en_dict"
+      ],
+      "environment": {
+        "RAC_TEST_TTS_MODEL": "vits-piper-en_US-lessac-medium"
+      }
+    },
+    {
+      "name": "qwen-MODEL_CARD.md",
+      "url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/README.md",
+      "size": 6236,
+      "sha256": "44adabae2153c3a7bb741b86fbffd48736bc95118831935fdfc4d3cc1854f2f5",
+      "format": "file",
+      "required": [
+        "qwen-MODEL_CARD.md"
+      ],
+      "environment": {}
+    },
+    {
+      "name": "minilm-MODEL_CARD.md",
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/README.md",
+      "size": 1767,
+      "sha256": "63ea99bf681a2e9eda4f6a537d5ed8fda95d1677111656da37e9cfd080c3af02",
+      "format": "file",
+      "required": [
+        "minilm-MODEL_CARD.md"
+      ],
+      "environment": {}
+    },
+    {
+      "name": "whisper-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/openai/whisper/v20250625/LICENSE",
+      "size": 1063,
+      "sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d",
+      "format": "file",
+      "required": [
+        "whisper-LICENSE.txt"
+      ],
+      "environment": {}
+    }
+  ]
+}

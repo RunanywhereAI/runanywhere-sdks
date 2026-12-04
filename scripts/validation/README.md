@@ -29,6 +29,8 @@ inventory and cleanup policy.
 | `gates/check_agents_claude_sync.sh` | Every first-party `AGENTS.md` must have a committed sibling `CLAUDE.md` symlink → `AGENTS.md` (edit either, the same file changes). `--fix` (re)creates the symlinks and is run by `scripts/setup/setup.sh` + the post-checkout/post-merge hooks; check mode is the pre-commit + CI gate. | N/A |
 | `commons/check_rac_api_exports.sh` | RAC_API decls vs `core/exports/*.exports` (pairs with `sync_rac_api_exports.sh`). | N/A |
 | `commons/check_no_pii_logging.sh` | Blocks signed-URL / per-user paths in commons INFO logs. | N/A |
+| `commons/check_backend_test_inventory.py` | Checks CTest JSON discovery against configured backends (`--build-dir`); does not prove model-backed execution. | Existing configured build |
+| `commons/run_backend_inference.py` | Verifies pinned public fixtures and requires real LLM/RAG/voice CTest execution with no skips. | Existing build plus an explicit fixture cache |
 | `commons/run_commons_proto_checks.sh` | Configures, builds, and runs the commons proto/core CMake tests. | `build/validation/commons-proto/` |
 | `e2e/run_global_source_checks.sh` | Repo source checks: short status, whitespace diff, and IDL drift. | `build/validation/` |
 | `e2e/run_seven_lane_validation.sh` | Creates the seven-lane evidence folder, optional preflight, and v2 self-check. | `build/validation/` |
@@ -68,3 +70,42 @@ scripts/validation/e2e/run_seven_lane_validation.sh --with-preflight
 scripts/validation/e2e/run_seven_lane_validation.sh --dry-run
 scripts/validation/e2e/run_seven_lane_validation.sh --check-only test_workflows/logs/<run-dir>
 ```
+
+## Required native inference
+
+The macOS and Linux debug jobs provision real Sherpa runtimes before configuring
+CMake. Their ordinary CTest pass excludes only `llm_tests`, `rag_e2e_tests`, and
+`voice_agent_real_inference_tests`; a separate required step runs those three
+serially with verified model fixtures. ASan retains discovery/no-model coverage.
+
+The fixture manifest is `core/tests/data/native-inference-fixtures.json`. A cold
+cache downloads about 873 MiB: Qwen3 0.6B Q8, MiniLM and its vocabulary, Whisper
+Tiny EN, and Piper Lessac, with model cards/notices. Weights are never committed.
+Every download/cache hit is checked against its size and SHA-256. Each run
+extracts a fresh temporary model tree from verified archives and checks required
+sidecars; cached extracted models are never trusted. A corrupt cache fails;
+remove the affected download explicitly before preparing it again.
+
+```bash
+python3 scripts/validation/commons/run_backend_inference.py prepare \
+  --cache-dir build/validation/native-fixtures
+python3 scripts/validation/commons/run_backend_inference.py run \
+  --build-dir build/linux-debug --cache-dir build/validation/native-fixtures
+```
+
+Use a build with LlamaCPP, ONNX, protobuf, and real Sherpa enabled. The runner
+requires all three CTest entries exactly once, sets both fixture environment
+families with `RAC_TEST_REQUIRE_MODELS=1`, and rejects failures, skipped entries,
+and internal missing-fixture skip markers. It allows 600 seconds per suite and
+writes `fixtures.json`, `ctest.log`, `ctest.xml`, and a successful `result.json`
+under `<build>/backend-inference/` (`--output-dir` overrides this). Debug CI uploads
+that evidence even on failure and caps the inference step at 35 minutes.
+
+Discovery and an optional no-model CTest pass establish no model-backed coverage.
+Required RAG execution fails on missing fixtures; optional invocation still runs
+its model-free UTF-8 check before reporting a model skip. Existing integration
+cases exercise default generation options, while extra RAG variants keep explicit
+token budgets and request reasoning-off. The manifest declares whether the pinned
+LLM supports thinking; the runner passes that capability to RAG's model registry
+via `RAG_TEST_LLM_SUPPORTS_THINKING`. Optional RAG invocations using a reasoning
+model can set the same flag to `1`. No other model suites are activated by this runner.

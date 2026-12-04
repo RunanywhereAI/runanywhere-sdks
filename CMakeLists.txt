@@ -227,6 +227,11 @@ endif()
 # Subdirectories
 # =============================================================================
 
+# Enable CTest before core and engines register tests in their subdirectories.
+if(RAC_BUILD_TESTS)
+    enable_testing()
+endif()
+
 # Commons — always built. Owns its own backend-toggle option block.
 add_subdirectory(core)
 
@@ -271,11 +276,6 @@ if(RAC_BUILD_PLUGIN_SMOKE
     add_subdirectory(tools/plugin-loader-smoke)
 endif()
 
-# Enable CTest before SDK subdirectories that register their own tests.
-if(RAC_BUILD_TESTS)
-    enable_testing()
-endif()
-
 # In-tree rcli is retired. The product lives in RunanywhereAI/RCLI and
 # consumes the C++ desktop kit (find_package(RunAnywhere)).
 if(RAC_BUILD_CLI)
@@ -303,7 +303,7 @@ endif()
 # Tests — wired through commons/tests for now. RAC_BUILD_TESTS is forwarded
 # from this root option to the commons cache slot of the same name.
 if(RAC_BUILD_TESTS)
-    enable_testing()
+    include(core/tests/backend_inference.cmake)
     if(TARGET test_mlx_cancellation)
         add_test(NAME mlx_cancellation_tests COMMAND test_mlx_cancellation)
     endif()
@@ -611,8 +611,7 @@ if(RAC_BUILD_TESTS)
     endif()
     # Sherpa STT language policy: the unset-language fallback (Canary) and the
     # refusal of an override a build-time-pinned recognizer cannot honor. Wired
-    # here rather than in engines/sherpa/CMakeLists.txt because enable_testing()
-    # runs after add_subdirectory(engines), so add_test() there is a no-op.
+    # here alongside the other post-engine contract tests.
     # Header-only policy — needs neither Sherpa-ONNX nor sherpa_backend.cpp.
     if(RAC_BACKEND_SHERPA AND NOT TARGET test_sherpa_language_policy)
         add_executable(test_sherpa_language_policy
@@ -628,28 +627,6 @@ if(RAC_BUILD_TESTS)
         set_tests_properties(sherpa_language_policy_tests PROPERTIES
             LABELS "native;sherpa;stt")
     endif()
-    # The speech backend and its availability flag are configured after
-    # commons/tests. Wire the real Sherpa STT test here so optional NVIDIA
-    # transducer/Canary fixtures can exercise the shipped backend instead of
-    # being silently omitted by configuration order.
-    if(RAC_BACKEND_ONNX AND RAC_BACKEND_SHERPA AND RAC_SHERPA_ONNX_AVAILABLE AND
-       TARGET rac_backend_onnx AND TARGET rac_backend_sherpa AND NOT TARGET test_stt)
-        add_executable(test_stt core/tests/test_stt.cpp)
-        target_include_directories(test_stt PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/core/tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/core/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/engines/sherpa
-        )
-        target_link_libraries(test_stt PRIVATE
-            rac_commons
-            rac_backend_onnx
-            rac_backend_sherpa
-        )
-        target_compile_features(test_stt PRIVATE cxx_std_20)
-        add_test(NAME stt_tests COMMAND test_stt --run-all)
-        set_tests_properties(stt_tests PROPERTIES LABELS "native;sherpa;stt")
-    endif()
-
     # RAC_NEURT_ENGINE_AVAILABLE, not just the target: without a prebuilt slice the engine
     # builds as a non-routable shell, so the target exists but rac_diffusion_coreml.h is on no
     # include path and this test cannot compile.
