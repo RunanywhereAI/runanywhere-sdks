@@ -292,6 +292,7 @@ bool try_reconcile_model_local_path_locked(rac_model_registry_handle_t handle,
         RAC_LOG_WARNING("ModelRegistry", "Reconcile miss '%s': out of memory", model->id);
         return false;
     }
+    invalidate_observations_locked(handle);
     free(model->local_path);
     model->local_path = reconciled_path;
     // Proto ModelInfo.updated_at_unix_ms — milliseconds, not seconds.
