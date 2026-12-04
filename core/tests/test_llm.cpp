@@ -213,17 +213,23 @@ static TestResult test_generate_simple() {
     ASSERT_EQ(rc, RAC_SUCCESS, "rac_llm_llamacpp_create should succeed");
 
     rac_llm_options_t opts = RAC_LLM_OPTIONS_DEFAULT;
-    opts.max_tokens = 50;
-
     rac_llm_result_t gen_result = {};
     {
         ScopedTimer timer("llm_generate");
-        rc = rac_llm_llamacpp_generate(handle, "What is 2+2? Answer briefly.", &opts, &gen_result);
+        // Exercise canonical generation defaults without overriding the budget.
+        rc = rac_llm_llamacpp_generate(
+            handle, "/no_think\nWhat is 2+2? Reply with only the answer.", &opts, &gen_result);
     }
     ASSERT_EQ(rc, RAC_SUCCESS, "rac_llm_llamacpp_generate should succeed");
     ASSERT_TRUE(gen_result.text != nullptr, "result text should not be NULL");
     ASSERT_TRUE(std::strlen(gen_result.text) > 0, "result text should not be empty");
     ASSERT_TRUE(gen_result.completion_tokens > 0, "completion_tokens should be > 0");
+    ASSERT_TRUE(std::strstr(gen_result.text, "4") != nullptr,
+                "default generation should answer the arithmetic question");
+    if (RAC_LLM_OPTIONS_DEFAULT.max_tokens > 0) {
+        ASSERT_TRUE(gen_result.completion_tokens <= RAC_LLM_OPTIONS_DEFAULT.max_tokens,
+                    "default generation should respect its token budget");
+    }
 
     std::cout << "  Generated: " << gen_result.text << "\n";
     std::cout << "  Tokens: prompt=" << gen_result.prompt_tokens

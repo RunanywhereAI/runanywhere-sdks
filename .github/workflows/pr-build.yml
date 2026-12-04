@@ -117,6 +117,7 @@ jobs:
     # These CPU-only presets disable GGML_METAL, so validate the native core
     # with the same exact Xcode/Clang pin used by the shipping Apple SDK.
     runs-on: macos-26
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-toolchain
@@ -124,12 +125,42 @@ jobs:
           platform: macos
       - name: Install ninja + protobuf
         run: brew install ninja protobuf
+      - name: Cache pinned Sherpa static runtime
+        uses: actions/cache@v5
+        with:
+          path: core/third_party/sherpa-onnx-macos
+          key: sherpa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/VERSIONS', 'core/scripts/macos/download-sherpa-onnx.sh', 'core/scripts/load-versions.sh') }}
+      - name: Provision real Sherpa runtime
+        run: RAC_BUILD_JOBS="$(sysctl -n hw.logicalcpu)" bash core/scripts/macos/download-sherpa-onnx.sh
       - name: Configure
         run: cmake --preset macos-debug -DRAC_BUILD_SERVER=ON
       - name: Build
         run: cmake --build --preset macos-debug
-      - name: Test
-        run: ctest --preset macos-debug
+      - name: Check backend test inventory (discovery, not model coverage)
+        run: >-
+          python3 scripts/validation/commons/check_backend_test_inventory.py
+          --build-dir build/macos-debug
+          --require llm_tests --require rag_e2e_tests --require voice_agent_real_inference_tests
+      - name: Test contracts and optional model paths
+        run: ctest --preset macos-debug --no-tests=error -E '^(llm_tests|rag_e2e_tests|voice_agent_real_inference_tests)$'
+      - name: Cache pinned inference downloads
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/native-inference-cache
+          key: native-inference-${{ runner.os }}-${{ hashFiles('core/tests/data/native-inference-fixtures.json') }}
+      - name: Verify and provision pinned model fixtures
+        timeout-minutes: 15
+        run: python3 scripts/validation/commons/run_backend_inference.py prepare --cache-dir "$RUNNER_TEMP/native-inference-cache"
+      - name: Required model-backed inference
+        timeout-minutes: 35
+        run: python3 scripts/validation/commons/run_backend_inference.py run --build-dir build/macos-debug --cache-dir "$RUNNER_TEMP/native-inference-cache"
+      - name: Upload inference evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-inference-macos
+          path: build/macos-debug/backend-inference/
+          retention-days: 7
       - name: MLX raw text stop regressions (no model required)
         run: |
           swiftc bindings/swift/Sources/MLXRuntime/MLXTextStopFilter.swift \
@@ -160,13 +191,40 @@ jobs:
     # "add_library cannot create ALIAS target ... already exists". Skipping
     # the apt install forces the vendored FetchContent path cleanly.
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Install ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Provision real Sherpa runtime
+        run: bash core/scripts/linux/download-sherpa-onnx.sh
       - run: cmake --preset linux-debug -DRAC_BUILD_SERVER=ON
       - run: cmake --build --preset linux-debug
-      - run: ctest --preset linux-debug
+      - name: Check backend test inventory (discovery, not model coverage)
+        run: >-
+          python3 scripts/validation/commons/check_backend_test_inventory.py
+          --build-dir build/linux-debug
+          --require llm_tests --require rag_e2e_tests --require voice_agent_real_inference_tests
+      - name: Test contracts and optional model paths
+        run: ctest --preset linux-debug --no-tests=error -E '^(llm_tests|rag_e2e_tests|voice_agent_real_inference_tests)$'
+      - name: Cache pinned inference downloads
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/native-inference-cache
+          key: native-inference-${{ runner.os }}-${{ hashFiles('core/tests/data/native-inference-fixtures.json') }}
+      - name: Verify and provision pinned model fixtures
+        timeout-minutes: 15
+        run: python3 scripts/validation/commons/run_backend_inference.py prepare --cache-dir "$RUNNER_TEMP/native-inference-cache"
+      - name: Required model-backed inference
+        timeout-minutes: 35
+        run: python3 scripts/validation/commons/run_backend_inference.py run --build-dir build/linux-debug --cache-dir "$RUNNER_TEMP/native-inference-cache"
+      - name: Upload inference evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-inference-linux
+          path: build/linux-debug/backend-inference/
+          retention-days: 7
 
   linux-asan:
     runs-on: ubuntu-24.04
@@ -175,6 +233,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - run: cmake --preset linux-asan -DRAC_BUILD_SERVER=ON
       - run: cmake --build --preset linux-asan
+      - name: Check backend test inventory (discovery, not model coverage)
+        run: >-
+          python3 scripts/validation/commons/check_backend_test_inventory.py
+          --build-dir build/linux-asan
+          --require llm_tests --require rag_e2e_tests
       - run: ctest --preset linux-asan
 
   windows-commons-release:
