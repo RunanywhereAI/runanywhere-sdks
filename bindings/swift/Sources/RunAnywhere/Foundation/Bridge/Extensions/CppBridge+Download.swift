@@ -140,6 +140,25 @@ private func downloadProtoProgressCallback(
 
 extension CppBridge {
 
+    /// Announces platform-owned artifact I/O to commons orphan reconciliation.
+    /// The native lease owns no mutex or registry pointer across the closure.
+    enum ArtifactWrite {
+        static func withWrite<Result>(_ body: () throws -> Result) throws -> Result {
+            // Direct C references retain these symbols in Apple's static archive.
+            // Build this bridge with the matching commons native artifacts.
+            var lease: OpaquePointer?
+            guard rac_model_artifact_write_begin(&lease) == RAC_SUCCESS, let lease else {
+                throw SDKException(
+                    code: .processingFailed,
+                    message: "Could not coordinate artifact write",
+                    category: .internal
+                )
+            }
+            defer { rac_model_artifact_write_end(lease) }
+            return try body()
+        }
+    }
+
     /// Download manager bridge
     /// Wraps C++ rac_download.h functions for download orchestration
     public actor Download {
