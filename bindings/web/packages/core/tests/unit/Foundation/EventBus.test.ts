@@ -21,7 +21,7 @@
  *     cd bindings/web && npx vitest run -t EventBus
  */
 
-import { describe, test, expect, beforeEach } from 'vitest';
+import { describe, test, expect, beforeEach, vi } from 'vitest';
 
 import { EventCategory } from '@runanywhere/proto-ts/component_types';
 import {
@@ -457,6 +457,25 @@ describe('EventBus (proto-backed)', () => {
       expect(await iterator.return?.()).toEqual({ done: true, value: undefined });
       expect(await iterator.next()).toEqual({ done: true, value: undefined });
     });
+
+    test('return() during subscription setup settles the read and releases the listener', async () => {
+      const category = EventCategory.EVENT_CATEGORY_MODEL;
+      const onCategory = bus.onCategory.bind(bus);
+      const iterator = bus.eventsFor(category)[Symbol.asyncIterator]();
+      const cleanup = vi.fn();
+      vi.spyOn(bus, 'onCategory').mockImplementationOnce((eventCategory, listener) => {
+        const unsubscribe = onCategory(eventCategory, listener);
+        void iterator.return?.();
+        return () => {
+          cleanup();
+          unsubscribe();
+        };
+      });
+
+      expect(await iterator.next()).toEqual({ done: true, value: undefined });
+      await iterator.return?.();
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    }, 1000);
 
     test('return() while a waiter is pending resolves the waiter with done=true', async () => {
       // Mid-stream cancel: simulate `for await … of` breaking out before
