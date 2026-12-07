@@ -446,6 +446,18 @@ describe('EventBus (proto-backed)', () => {
       expect(after.value).toBeUndefined();
     });
 
+    test('return() discards undelivered events buffered by an active subscription', async () => {
+      const iterator = bus.eventsFor(EventCategory.EVENT_CATEGORY_MODEL)[Symbol.asyncIterator]();
+
+      const first = iterator.next();
+      transport.trigger(modelLoadCompletedEvent('delivered'));
+      expect((await first).value?.model?.modelId).toBe('delivered');
+
+      transport.trigger(modelLoadCompletedEvent('buffered'));
+      expect(await iterator.return?.()).toEqual({ done: true, value: undefined });
+      expect(await iterator.next()).toEqual({ done: true, value: undefined });
+    });
+
     test('return() while a waiter is pending resolves the waiter with done=true', async () => {
       // Mid-stream cancel: simulate `for await … of` breaking out before
       // any event arrives. The pending resolver must be settled with
