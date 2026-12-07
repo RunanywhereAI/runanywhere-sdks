@@ -163,7 +163,8 @@ export const bridgeStream = pushStream;
  * Build an AsyncIterable over a push subscription (EventBus pattern).
  *
  * The subscription is created on the first `next()` and released via
- * `return()`. Multiple concurrent `next()` waiters resolve in FIFO order.
+ * `return()`, which also discards buffered values. Multiple concurrent
+ * `next()` waiters resolve in FIFO order.
  */
 export function iterableFromSubscription<T>(
   subscribe: (listener: (value: T) => void) => () => void,
@@ -176,6 +177,7 @@ export function iterableFromSubscription<T>(
   const ensureSubscribed = (): void => {
     if (unsubscribe !== null || closed) return;
     unsubscribe = subscribe((value) => {
+      if (closed) return;
       if (waiters.length > 0) {
         waiters.shift()!({ value, done: false });
       } else {
@@ -186,17 +188,18 @@ export function iterableFromSubscription<T>(
 
   return bridgeIterator<T>(
     (): Promise<IteratorResult<T>> => {
+      if (closed) return Promise.resolve(doneResult<T>());
       ensureSubscribed();
       if (queue.length > 0) {
         return Promise.resolve({ value: queue.shift() as T, done: false });
       }
-      if (closed) return Promise.resolve(doneResult<T>());
       return new Promise((resolve) => {
         waiters.push(resolve);
       });
     },
     (): Promise<IteratorResult<T>> => {
       closed = true;
+      queue.length = 0;
       if (unsubscribe !== null) {
         unsubscribe();
         unsubscribe = null;
