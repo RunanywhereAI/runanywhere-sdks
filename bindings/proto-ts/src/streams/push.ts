@@ -176,7 +176,7 @@ export function iterableFromSubscription<T>(
 
   const ensureSubscribed = (): void => {
     if (unsubscribe !== null || closed) return;
-    unsubscribe = subscribe((value) => {
+    const dispose = subscribe((value) => {
       if (closed) return;
       if (waiters.length > 0) {
         waiters.shift()!({ value, done: false });
@@ -184,12 +184,19 @@ export function iterableFromSubscription<T>(
         queue.push(value);
       }
     });
+    // Subscription setup can synchronously close the iterator, before the
+    // disposer is available to return().
+    if (closed) {
+      dispose();
+    } else {
+      unsubscribe = dispose;
+    }
   };
 
   return bridgeIterator<T>(
     (): Promise<IteratorResult<T>> => {
-      if (closed) return Promise.resolve(doneResult<T>());
       ensureSubscribed();
+      if (closed) return Promise.resolve(doneResult<T>());
       if (queue.length > 0) {
         return Promise.resolve({ value: queue.shift() as T, done: false });
       }
