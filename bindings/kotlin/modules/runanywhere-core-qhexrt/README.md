@@ -71,6 +71,8 @@ lifecycleScope.launch {
     val npu = QHexRT.probeNpu() // safe on any device
     if (npu.supported) {
         QHexRT.register() // also installs DSP skels from AAR assets
+        // register() logs a failure instead of throwing: see the note below
+        // before registering the model.
         RunAnywhere.models.register(
             ModelRegistration.url(
                 id = "my-qhexrt-model",
@@ -81,6 +83,21 @@ lifecycleScope.launch {
         )
         // Download, load, and infer via core APIs.
     }
+}
+```
+
+`QHexRT.register()` can fail on a supported device without throwing. With the
+published `0.20.19` artifact, which does not expose `isRegistered`, check the log
+from the `QHexRT` logger before registering the model: success logs
+`QHexRT backend registered successfully`, and a failure logs
+`QHexRT registration failed with code: <code>`. If you see the failure, stop
+there and do not register or run the model. In this source tree, guard on the
+result instead:
+
+```kotlin
+QHexRT.register()
+if (QHexRT.isRegistered) {
+    // RunAnywhere.models.register(...) as above
 }
 ```
 
