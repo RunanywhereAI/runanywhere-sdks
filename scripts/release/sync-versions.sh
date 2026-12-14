@@ -653,7 +653,13 @@ for readme in \
     "${REPO_ROOT}/core/docs/DEVELOPMENT.md"; do
     readme_pinned=0
     for readme_pin in "${README_PIN_SHAPES[@]}"; do
-        if grep -Eq "(${readme_pin})[0-9]+\.[0-9]+\.[0-9]+" "$readme"; then
+        # Take the whole pin value, as the gate reads it, so a pin that is not a
+        # plain x.y.z (`@latest`, `0.20.27+build.1`) is replaced in full too. A
+        # closing full stop stays outside the value. The prose shapes (ending in
+        # a backtick or bold marker) start at a digit, as in the gate.
+        readme_value="[^][:space:]\"'\`(),*]*[^][:space:]\"'\`(),*.]"
+        case "${readme_pin}" in *'`' | *'\*\*') readme_value="[0-9]([^][:space:]\"'\`(),*]*[^][:space:]\"'\`(),*.])?" ;; esac
+        if grep -Eq "(${readme_pin})${readme_value}" "$readme"; then
             readme_pinned=1
             if [ "$README_TEMP_PINNED" -eq 1 ] && [ "$readme_pin" != 'currently \*\*' ]; then
                 continue
@@ -662,7 +668,7 @@ for readme in \
             # (each on a line of its own) are left where they are, as the gate
             # leaves them out of its check.
             bump_all_on_line "$readme" \
-                "(${readme_pin})[0-9]+\.[0-9]+\.[0-9]+([.-]?[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?" \
+                "(${readme_pin})${readme_value}" \
                 "\1${NEW_VERSION}" \
                 'qhexrt'
         fi
