@@ -9,7 +9,7 @@
 #include <cctype>
 #include <numeric>
 
-#include "features/common/utf8_decode.h"
+#include "../common/utf8_decode.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/llm/rac_llm_service.h"
 
