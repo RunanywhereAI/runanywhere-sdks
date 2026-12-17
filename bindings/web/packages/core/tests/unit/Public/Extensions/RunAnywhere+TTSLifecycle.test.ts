@@ -23,7 +23,10 @@ import {
   registerWasmModule,
   type EmscriptenRunanywhereModule,
 } from '../../../../src/runtime/EmscriptenModule';
-import { installCurrentModelRegistryExports } from '../../helpers/CurrentModelRegistryModule.js';
+import {
+  installCurrentModelRegistryExports,
+  type CurrentRegistryExports,
+} from '../../helpers/CurrentModelRegistryModule.js';
 
 interface TTSCallCounters {
   lifecycleSyntheses: number;
@@ -243,7 +246,13 @@ function fakeTTSModule(): FakeTTSHarness {
     callbacks.get(callbackPointer)?.(eventPointer, bytes.byteLength, 0);
   };
 
-  const partial: Partial<FakeTTSModule> = {
+  // Solution exports are part of the module contract but outside these tests.
+  const unused = (name: string) => (): never => {
+    throw new Error(`${name} is not expected in TTS lifecycle tests`);
+  };
+
+  // Everything but the model-registry exports, which installCurrentModelRegistryExports adds.
+  const base: Omit<FakeTTSModule, keyof CurrentRegistryExports> = {
     HEAPU8: heapU8,
     HEAP32: heap32,
     HEAPU32: heapU32,
@@ -286,6 +295,14 @@ function fakeTTSModule(): FakeTTSHarness {
     _rac_wasm_offsetof_proto_buffer_error_message: () => 12,
     _rac_backend_onnx_register: () => 0,
     _rac_backend_sherpa_register: () => 0,
+    _rac_solution_create_from_proto: unused('_rac_solution_create_from_proto'),
+    _rac_solution_create_from_yaml: unused('_rac_solution_create_from_yaml'),
+    _rac_solution_start: unused('_rac_solution_start'),
+    _rac_solution_stop: unused('_rac_solution_stop'),
+    _rac_solution_cancel: unused('_rac_solution_cancel'),
+    _rac_solution_feed: unused('_rac_solution_feed'),
+    _rac_solution_close_input: unused('_rac_solution_close_input'),
+    _rac_solution_destroy: unused('_rac_solution_destroy'),
     _rac_tts_synthesize_lifecycle_proto(requestPointer, requestSize, outResult): number {
       counters.lifecycleSyntheses += 1;
       lifecycleRequests.push(TTSSynthesisRequest.decode(
@@ -382,7 +399,7 @@ function fakeTTSModule(): FakeTTSHarness {
     },
   };
 
-  const module = installCurrentModelRegistryExports(partial) as unknown as FakeTTSModule;
+  const module: FakeTTSModule = installCurrentModelRegistryExports(base);
 
   return {
     module,
