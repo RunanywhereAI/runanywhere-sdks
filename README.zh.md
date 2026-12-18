@@ -36,7 +36,7 @@
 
 ## 核心构建能力
 
-以下所有能力均可在八大 SDK 的同一套语义化 API 后完全于端侧本地运行。
+以下所有能力均可通过八大 SDK 统一的语义化 API 完全在端侧运行。
 可通过调用 `RunAnywhere.capabilities()`（v4）探测当前安装包与设备实际可执行的能力——仅在枚举中存在并不代表对应推理引擎已安装。
 
 - **LLM 对话生成**：支持 Llama、Qwen、Gemma、Phi、LFM、SmolLM、DeepSeek 等主流模型，提供 Token 流式输出、多轮对话历史与 LoRA 适配器支持
@@ -150,7 +150,7 @@ print(result.text) // "Paris is the capital of France."
 通过 Swift Package Manager 安装：
 
 ```
-https://github.com/RunanywhereAI/runanywhere-sdks
+https://github.com/RunanywhereAI/runanywhere-swift.git
 ```
 
 [官方文档](https://docs.runanywhere.ai/swift/introduction) · [源码目录](bindings/swift/)
@@ -451,14 +451,14 @@ irm https://raw.githubusercontent.com/RunanywhereAI/wally/main/install.ps1 | iex
 | 说话人分离（独立模式） | Yes | Yes | 门控受限 | Yes | Yes | n/a | 占位 (Stub) | n/a |
 | 音频分段 (Segmentation) | Yes | Yes | 门控受限 | Yes | Yes | n/a | 占位 (Stub) | n/a |
 | `capabilities()` 能力探测 | Yes | Yes | Yes | Yes | Yes | 部分支持 | Yes | n/a |
-
-\* Web 端 RAG 每进程可能仅限一个会话——请检查 `capabilities().rag.multiSession`。
-`占位 (Stub)` / `门控受限 (Gated)` / `部分支持 (Partial)` 表示对应方法尚未实现、预检会拦截失败，或仅接入了部分能力；请针对已安装版本调用 `capabilities()` 获取准确状态。
 | Hexagon NPU (QHexRT) | n/a | Yes | Yes | Yes | n/a | n/a | n/a | n/a |
 | MLX (Apple Silicon) | Yes | n/a | Yes | Yes | n/a | n/a | n/a | Yes |
 | OpenAI 兼容服务器 | n/a | n/a | n/a | n/a | n/a | n/a | Yes | Yes |
 | 模型下载与进度回调 | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Connect (局域网主机/客户端)** | Host (macOS) / Client (iOS, iPadOS) | Client | — | — | — | — | — | — |
+
+\* Web 端 RAG 每进程可能仅限一个会话——请检查 `capabilities().rag.multiSession`。
+`占位 (Stub)` / `门控受限 (Gated)` / `部分支持 (Partial)` 表示对应方法尚未实现、预检会拦截失败，或仅接入了部分能力；请针对已安装版本调用 `capabilities()` 获取准确状态。
 
 ### Connect（受信任局域网共享）
 
