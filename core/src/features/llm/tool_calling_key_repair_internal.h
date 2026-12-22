@@ -138,7 +138,7 @@ inline bool read_hex4(const std::string& token, size_t pos, unsigned int* out) {
  * Decode one quoted JSON string token into the bytes the parser's JSON layer
  * sees. `\uXXXX` escapes are decoded (including surrogate pairs) because the
  * default-format envelope is re-serialized by nlohmann before extraction:
- * `{` reaches the parser as `{`, so it has to reach the scan as `{` too or
+ * `\u007B` reaches the parser as `{`, so it has to reach the scan as `{` too or
  * the encoded object stays invisible. Malformed raw bytes are carried through
  * untouched, which is what keeps their repair provenance observable.
  *
