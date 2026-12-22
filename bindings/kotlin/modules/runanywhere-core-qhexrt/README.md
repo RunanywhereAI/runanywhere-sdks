@@ -88,7 +88,22 @@ lifecycleScope.launch {
 `QHexRT.register()` can fail on a supported device without throwing. The
 published `0.20.19` artifact does not expose `isRegistered`, so app code can't
 check the result at runtime: check the `QHexRT` logger output on each target
-device during bring-up. On the first call, only
+device during bring-up. Keyless `RunAnywhere.initialize(context)`, as above, runs
+in the development environment, which prints that output. With an API key or base
+URL, the default is the production environment, which logs only warnings and above
+and turns console logging off, so none of these lines reach the console. In that
+case, turn both on after `RunAnywhere.initialize` and before `QHexRT.register()`:
+
+```kotlin
+import ai.runanywhere.proto.v1.LogLevel
+import com.runanywhere.sdk.public.extensions.setLocalLoggingEnabled
+import com.runanywhere.sdk.public.extensions.setLogLevel
+
+RunAnywhere.setLocalLoggingEnabled(true)
+RunAnywhere.setLogLevel(LogLevel.LOG_LEVEL_INFO)
+```
+
+On the first call, only
 `QHexRT backend registered successfully …` means the backend is registered.
 Anything else (`QHexRT not registered: …`,
 `QHexRT native library unavailable; skipping backend registration` or
