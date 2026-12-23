@@ -316,9 +316,15 @@ class YamlParser {
 
             std::string after = trimmed.size() > 1 ? strip(trimmed.substr(1)) : std::string();
             const size_t dash_pos = lines_[idx].find('-');
-            const size_t key_pos = lines_[idx].find_first_not_of(' ', dash_pos + 1);
-            const int key_indent =
-                key_pos != std::string::npos ? static_cast<int>(key_pos) : indent;
+            int key_indent = indent + 1;
+            for (size_t pos = dash_pos + 1; pos < lines_[idx].size(); ++pos) {
+                if (lines_[idx][pos] == ' ')
+                    ++key_indent;
+                else if (lines_[idx][pos] == '\t')
+                    key_indent += 2;
+                else
+                    break;
+            }
             ++idx;
 
             // Three flavours: "- scalar", "- key: value" (inline map
