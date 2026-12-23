@@ -1369,6 +1369,63 @@ TEST(yaml_allows_comments_and_blank_lines_before_nested_settings) {
                                                   "  llm_model_id: demo\n",
                                                   &with_blank) == RAC_SUCCESS);
     CHECK(with_blank.voice_agent().llm_model_id() == "demo");
+
+    runanywhere::v1::PipelineSpec empty_first_key;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: empty-first-key\n"
+                                                  "operators:\n"
+                                                  "  - params:\n"
+                                                  "\n"
+                                                  "    name: src\n"
+                                                  "    type: source\n",
+                                                  &empty_first_key) == RAC_SUCCESS);
+    CHECK(empty_first_key.operators_size() == 1);
+    CHECK(empty_first_key.operators(0).name() == "src");
+    CHECK(empty_first_key.operators(0).type() == "source");
+
+    runanywhere::v1::PipelineSpec first_key_nested;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: first-key-nested\n"
+                                                  "operators:\n"
+                                                  "  - params:\n"
+                                                  "      # Nested parameter comment.\n"
+                                                  "\n"
+                                                  "      mode: fast\n"
+                                                  "    name: src\n"
+                                                  "    type: source\n",
+                                                  &first_key_nested) == RAC_SUCCESS);
+    CHECK(first_key_nested.operators_size() == 1);
+    CHECK(first_key_nested.operators(0).name() == "src");
+    CHECK(first_key_nested.operators(0).type() == "source");
+    CHECK(first_key_nested.operators(0).params().count("mode") == 1 &&
+          first_key_nested.operators(0).params().at("mode") == "fast");
+
+    runanywhere::v1::PipelineSpec subsequent_key_nested;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: subsequent-key-nested\n"
+                                                  "operators:\n"
+                                                  "  - name: src\n"
+                                                  "    params:\n"
+                                                  "      # Nested parameter comment.\n"
+                                                  "\n"
+                                                  "      mode: accurate\n"
+                                                  "    type: source\n",
+                                                  &subsequent_key_nested) == RAC_SUCCESS);
+    CHECK(subsequent_key_nested.operators_size() == 1);
+    CHECK(subsequent_key_nested.operators(0).name() == "src");
+    CHECK(subsequent_key_nested.operators(0).type() == "source");
+    CHECK(subsequent_key_nested.operators(0).params().count("mode") == 1 &&
+          subsequent_key_nested.operators(0).params().at("mode") == "accurate");
+
+    runanywhere::v1::PipelineSpec bare_dash;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: bare-dash\n"
+                                                  "operators:\n"
+                                                  "  -\n"
+                                                  "    # Sequence element comment.\n"
+                                                  "\n"
+                                                  "    name: src\n"
+                                                  "    type: source\n",
+                                                  &bare_dash) == RAC_SUCCESS);
+    CHECK(bare_dash.operators_size() == 1);
+    CHECK(bare_dash.operators(0).name() == "src");
+    CHECK(bare_dash.operators(0).type() == "source");
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,6 +1544,7 @@ int main() {
     run_test_c_abi_yaml_pipeline_lifecycle();
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_yaml_quoted_scalars_decode_escapes();
+    run_test_yaml_allows_comments_and_blank_lines_before_nested_settings();
     run_test_null_handle_paths();
 
     std::fprintf(stderr, "\n%d passed / %d failed\n", g_passed, g_failed);

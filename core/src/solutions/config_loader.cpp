@@ -315,6 +315,10 @@ class YamlParser {
                 break;
 
             std::string after = trimmed.size() > 1 ? strip(trimmed.substr(1)) : std::string();
+            const size_t dash_pos = lines_[idx].find('-');
+            const size_t key_pos = lines_[idx].find_first_not_of(' ', dash_pos + 1);
+            const int key_indent =
+                key_pos != std::string::npos ? static_cast<int>(key_pos) : indent;
             ++idx;
 
             // Three flavours: "- scalar", "- key: value" (inline map
@@ -331,7 +335,7 @@ class YamlParser {
                         // Nested block: child lines belong to this key.
                         YamlNodePtr child;
                         const size_t next = next_non_blank(idx);
-                        if (next < lines_.size() && leading_spaces(lines_[next]) > indent) {
+                        if (next < lines_.size() && leading_spaces(lines_[next]) > key_indent) {
                             idx = next;
                             child = parse_block(idx, leading_spaces(lines_[idx]), err);
                         } else {
