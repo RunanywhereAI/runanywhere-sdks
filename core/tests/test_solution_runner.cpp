@@ -1355,6 +1355,22 @@ TEST(yaml_quoted_scalars_decode_escapes) {
     CHECK(dbl.voice_agent().generation().system_prompt() == "say \"hi\"\nthen caf\xc3\xa9 \\ \\q");
 }
 
+TEST(yaml_allows_comments_and_blank_lines_before_nested_settings) {
+    runanywhere::v1::SolutionConfig with_comment;
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
+                                                  "  # Select the language model.\n"
+                                                  "  llm_model_id: demo\n",
+                                                  &with_comment) == RAC_SUCCESS);
+    CHECK(with_comment.voice_agent().llm_model_id() == "demo");
+
+    runanywhere::v1::SolutionConfig with_blank;
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
+                                                  "\n"
+                                                  "  llm_model_id: demo\n",
+                                                  &with_blank) == RAC_SUCCESS);
+    CHECK(with_blank.voice_agent().llm_model_id() == "demo");
+}
+
 // ---------------------------------------------------------------------------
 // 13.5. Engine-backed retrieve operator: verifies the schema contract
 //       (text.utf8 in → text.utf8 out on port "results") and the
