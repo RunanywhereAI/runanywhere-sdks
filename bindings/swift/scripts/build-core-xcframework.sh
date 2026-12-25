@@ -435,25 +435,6 @@ print(f"  ✓ {label} host-path audit ({replacement_total} replacement(s))")
 PY
 }
 
-# download-onnx.sh stages the iOS ONNX Runtime from the pod archive or, when that
-# host is down, from the NuGet package. Both carry the same strings, but each was
-# built under a different checkout root. Pick the root that is present; the exact
-# counts and the leftover-path check still apply to whichever one is used.
-sanitize_ios_onnx_archive_host_paths() {
-    local archive="$1"
-    local label="$2"
-
-    if [ "${DRY_RUN}" != "1" ] && LC_ALL=C grep -aqF "/Users/cloudtest/vss/_work/1/" "${archive}"; then
-        sanitize_and_validate_archive_host_paths "${archive}" "${label}" \
-            "/Users/cloudtest/vss/_work/1/s" "/runanywhere/vendor/ort-source" 552 \
-            "/Users/cloudtest/vss/_work/1/b" "/runanywhere/build/onnxruntime" 108
-    else
-        sanitize_and_validate_archive_host_paths "${archive}" "${label}" \
-            "/Users/runner/work/1/s" "/runanywhere/vendor/rt" 552 \
-            "/Users/runner/work/1/b" "/runanywhere/build/ort" 108
-    fi
-}
-
 RAC_PROTO_STATIC_DEPS=()
 
 collect_protobuf_static_deps() {
@@ -1842,8 +1823,14 @@ if [ "${RAC_BACKEND_ONNX}" = "ON" ]; then
     run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${ONNX_DEV_LIB}"
     run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${ONNX_SIM_LIB}"
     run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${ONNX_MAC_LIB}"
-    sanitize_ios_onnx_archive_host_paths "${ONNX_DEV_LIB}" "ios-device RABackendONNX"
-    sanitize_ios_onnx_archive_host_paths "${ONNX_SIM_LIB}" "ios-simulator RABackendONNX"
+    sanitize_and_validate_archive_host_paths \
+        "${ONNX_DEV_LIB}" "ios-device RABackendONNX" \
+        "/Users/cloudtest/vss/_work/1/s" "/runanywhere/vendor/ort-source" 552 \
+        "/Users/cloudtest/vss/_work/1/b" "/runanywhere/build/onnxruntime" 108
+    sanitize_and_validate_archive_host_paths \
+        "${ONNX_SIM_LIB}" "ios-simulator RABackendONNX" \
+        "/Users/cloudtest/vss/_work/1/s" "/runanywhere/vendor/ort-source" 552 \
+        "/Users/cloudtest/vss/_work/1/b" "/runanywhere/build/onnxruntime" 108
     sanitize_and_validate_archive_host_paths \
         "${ONNX_MAC_LIB}" "macos RABackendONNX" \
         "/Users/runner/work/onnxruntime-build/onnxruntime-build" \
