@@ -44,6 +44,7 @@ let _accelerationMode: 'cpu' | 'webgpu' = 'cpu';
 let _threads = 1;
 let _lastFallbackReason: string | null = null;
 let _lastWorkerDiagnostics: string[] = [];
+let _registerEpoch = 0;
 
 export type ONNXAccelerationMode = 'auto' | 'cpu' | 'webgpu';
 
@@ -137,6 +138,7 @@ export const ONNX = {
   async register(options: ONNXRegisterOptions = {}): Promise<void> {
     const bridge = SherpaONNXBridge.shared;
     if (options.wasmUrl) bridge.wasmUrl = options.wasmUrl;
+    const epoch = ++_registerEpoch;
     _registrationState = 'registering';
     try {
       // Main bridge stays on CPU when a worker is preferred (mirrors llama:
@@ -150,6 +152,8 @@ export const ONNX = {
           + `${_backendWorkerHost ? ', executionContext=worker' : ', executionContext=main'})`,
       );
     } catch (error) {
+      // A newer register() call owns the shared state; do not clobber it.
+      if (epoch !== _registerEpoch) throw error;
       if (_installedBackendWorkerFactory && getBackendWorkerFactory() === _backendWorkerFactory) {
         setBackendWorkerFactory(null);
       }
@@ -162,6 +166,7 @@ export const ONNX = {
 
   /** Unregister the proto-byte plugins and release the WASM module. */
   unregister(): void {
+    _registerEpoch++;
     clearONNXBackendWorker();
     SherpaONNXBridge.shared.unregister();
     setOnnxBackendWorkerRequired(false);
@@ -232,7 +237,15 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
     backendId: 'onnx',
     initTimeoutMs: workerDefaults.backendInitTimeoutMs,
   });
+  const previousHost = _backendWorkerHost;
   _backendWorkerHost = host;
+  if (previousHost) {
+    try {
+      previousHost.dispose();
+    } catch {
+      /* best effort */
+    }
+  }
   try {
     await host.init({
       acceleration: options.acceleration ?? 'auto',
@@ -277,8 +290,11 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     host.dispose();
-    _backendWorkerHost = null;
-    clearONNXBackendWorker();
+    // An overlapping register() may have replaced this host while init was in
+    // flight; only tear down shared state if we still own it.
+    if (_backendWorkerHost === host) {
+      clearONNXBackendWorker();
+    }
     const reason = `ONNX BackendWorker handshake failed: ${message}`;
     setRuntimeDegradedReason(reason);
     if (requireWorker) {
