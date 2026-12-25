@@ -680,6 +680,39 @@ describe('WebModelLifecycle multi-WASM routing', () => {
       }
     });
 
+    it('rejects the load when the worker host is unregistered during the release wait', async () => {
+      const unloads = gatedUnloads();
+      const { events, load, waitForEvent } = setup(unloads.unload);
+      let back: Promise<unknown> | undefined;
+      try {
+        await load('onnx');
+        await load('llamacpp'); // onnx unload now suspended
+        await waitForEvent('unload-start:onnx');
+        const onnxHost = vi.mocked(getActiveBackendWorkerHost)('onnx');
+
+        const encode = ModelInfo.encode;
+        let reachGate!: () => void;
+        const atGate = new Promise<void>((resolve) => { reachGate = resolve; });
+        vi.spyOn(ModelInfo, 'encode').mockImplementation((...args) => {
+          reachGate();
+          return encode(...args);
+        });
+        back = load('onnx');
+        const settled = expect(back).rejects.toThrow(/changed or was unregistered/);
+        await atGate;
+        // ONNX.unregister() runs while the load waits for the release.
+        vi.mocked(getActiveBackendWorkerHost).mockImplementation((id = 'llamacpp') => (
+          id === 'onnx' ? null : onnxHost
+        ));
+        unloads.releaseNext();
+        await settled;
+        expect(events.filter((e) => e === 'load:onnx')).toHaveLength(1); // initial only
+      } finally {
+        unloads.releaseAll();
+        await Promise.allSettled([back]);
+      }
+    });
+
     it('queues consecutive releases on the same owner and waits for the whole queue', async () => {
       const unloads = gatedUnloads();
       const { events, load, waitForEvent } = setup(unloads.unload, ['moving', 'other']);

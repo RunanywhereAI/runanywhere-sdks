@@ -503,6 +503,9 @@ function releasePreviousModelOwner(
   });
 }
 
+/** Load errors caused by a worker host replaced mid-wait; recovery must not retry them. */
+const staleWorkerHostErrors = new WeakSet<object>();
+
 async function loadModelViaBackendWorker(
   request: ModelLoadRequest,
   model: ModelInfo | null,
@@ -531,6 +534,19 @@ async function loadModelViaBackendWorker(
   const requestBytes = ModelLoadRequestCodec.encode(request).finish();
   const modelInfoBytes = ModelInfoCodec.encode(resolved).finish();
   await awaitPendingRelease({ backendId });
+  // The wait yields, so the worker registration chosen above may have been
+  // replaced or removed (e.g. `ONNX.unregister()`). Never call a stale host and
+  // never fall back silently to main-thread loading: reject so the caller
+  // re-routes against the current backend.
+  if (getActiveBackendWorkerHost(backendId) !== host) {
+    const stale = SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+      `BackendWorker '${backendId}' changed or was unregistered while waiting for a previous model release`,
+      'loadModel',
+    );
+    staleWorkerHostErrors.add(stale);
+    throw stale;
+  }
   const response = await host.loadModel(
     modality,
     {
@@ -964,6 +980,7 @@ export const WebModelLifecycle = {
       }
       return result;
     } catch (error) {
+      if (typeof error === 'object' && error !== null && staleWorkerHostErrors.has(error)) throw error;
       const recovered = await recoverModelLoadFailure({
         request,
         model: modelSnapshot,
