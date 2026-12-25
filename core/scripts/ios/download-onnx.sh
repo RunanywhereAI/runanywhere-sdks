@@ -48,12 +48,12 @@ verify_sha256() {
 # Prefer the Apple pod archive; fall back to the NuGet package when it cannot be
 # downloaded. A checksum mismatch is always fatal and never triggers the fallback.
 echo "Downloading from ${DOWNLOAD_URL}..."
-if curl -fSL --retry 3 --connect-timeout 30 --progress-bar -o "${TEMP_ZIP}" "${DOWNLOAD_URL}"; then
+if curl -fSL --retry 3 --connect-timeout 30 --max-time 600 --progress-bar -o "${TEMP_ZIP}" "${DOWNLOAD_URL}"; then
     verify_sha256 "${TEMP_ZIP}" "${ONNX_IOS_SHA256}" "ONNX Runtime iOS archive"
 else
     echo "Pod archive unavailable; downloading from ${NUGET_URL}..."
     TEMP_NUPKG="${TEMP_DIR}/onnxruntime.nupkg"
-    curl -fSL --retry 3 --connect-timeout 30 --progress-bar -o "${TEMP_NUPKG}" "${NUGET_URL}"
+    curl -fSL --retry 3 --connect-timeout 30 --max-time 600 --progress-bar -o "${TEMP_NUPKG}" "${NUGET_URL}"
     verify_sha256 "${TEMP_NUPKG}" "${ONNX_NUGET_SHA256}" "ONNX Runtime NuGet package"
     unzip -p "${TEMP_NUPKG}" runtimes/ios/native/onnxruntime.xcframework.zip > "${TEMP_ZIP}"
     verify_sha256 "${TEMP_ZIP}" "${ONNX_NUGET_IOS_SHA256}" "ONNX Runtime NuGet XCFramework"
