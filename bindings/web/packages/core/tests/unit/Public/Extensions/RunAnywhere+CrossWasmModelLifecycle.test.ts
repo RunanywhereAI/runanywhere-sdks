@@ -741,7 +741,56 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     expect(llama.resetCalls()).toBe(1);
     expect(onnx.resetCalls()).toBe(1);
   });
+
+  it('reaches a module demoted by a later registration of the same backend', () => {
+    const demoted = fakeLifecycleRuntime([
+      { id: 'demoted-chat', category: ModelCategory.MODEL_CATEGORY_LANGUAGE },
+    ]);
+    const owner = fakeLifecycleRuntime([]);
+    // Last-writer-wins: the second registration takes every capability slot,
+    // but the first module stays registered and keeps its loaded model.
+    registerDuplicateLlamaBackends(demoted.module, owner.module);
+    vi.spyOn(ModelRegistry, 'getModel').mockReturnValue(null);
+
+    expect(WebModelLifecycle.currentModel({
+      category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      includeModelMetadata: false,
+    })?.modelId).toBe('demoted-chat');
+
+    WebModelLifecycle.unloadModel({ modelId: 'not-registered', unloadAll: false });
+    expect(demoted.unloadRequests).toHaveLength(1);
+    expect(owner.unloadRequests).toHaveLength(1);
+
+    expect(WebModelLifecycle.reset()).toBe(true);
+    expect(demoted.resetCalls()).toBe(1);
+    expect(owner.resetCalls()).toBe(1);
+    expect(demoted.loadedModelIds()).toEqual([]);
+  });
+
+  it('prefers the capability owner when a demoted module also reports a current model', () => {
+    const demoted = fakeLifecycleRuntime([
+      { id: 'demoted-chat', category: ModelCategory.MODEL_CATEGORY_LANGUAGE },
+    ]);
+    const owner = fakeLifecycleRuntime([
+      { id: 'owner-chat', category: ModelCategory.MODEL_CATEGORY_LANGUAGE },
+    ]);
+    registerDuplicateLlamaBackends(demoted.module, owner.module);
+
+    expect(WebModelLifecycle.currentModel({
+      category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      includeModelMetadata: false,
+    })?.modelId).toBe('owner-chat');
+  });
 });
+
+function registerDuplicateLlamaBackends(
+  first: EmscriptenRunanywhereModule,
+  second: EmscriptenRunanywhereModule,
+): void {
+  const capabilities = ['llm', 'vlm', 'embedding', 'tool-calling'] as const;
+  registerWasmModule(capabilities, first, ['llamacpp']);
+  registerWasmModule(capabilities, second, ['llamacpp']);
+}
 
 function registerBackends(
   llama: EmscriptenRunanywhereModule,

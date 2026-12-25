@@ -7,6 +7,7 @@ import { ModelLifecycleAdapter } from '../../../src/Adapters/ModelLifecycleAdapt
 import { SolutionAdapter } from '../../../src/Adapters/SolutionAdapter';
 import {
   clearRunanywhereModule,
+  getAllRegisteredModules,
   getModuleForCapability,
   getWasmModuleRecordForCapability,
   registerWasmModule,
@@ -271,5 +272,25 @@ describe('Emscripten module capability wiring', () => {
     expect(getModuleForCapability('llm')).toBe(llamaWebGpu);
     expect(getModuleForCapability('embedding')).toBe(onnx);
     expect(getWasmModuleRecordForCapability('embedding')?.generation).toBeGreaterThan(0);
+  });
+
+  it('lists a module demoted by later registrations after the capability owners', () => {
+    const demoted = fakeModule();
+    const onnx = fakeModule();
+    const llama = fakeModule();
+    registerWasmModule(['llm', 'embedding'], demoted);
+    registerWasmModule(['stt', 'embedding'], onnx);
+    registerWasmModule(['llm'], llama);
+
+    expect(getModuleForCapability('llm')).toBe(llama);
+    expect(getModuleForCapability('embedding')).toBe(onnx);
+    const modules = getAllRegisteredModules();
+    expect(modules).toHaveLength(3);
+    expect(modules.slice(0, 2)).toEqual(expect.arrayContaining([llama, onnx]));
+    expect(modules[2]).toBe(demoted);
+
+    unregisterWasmModule(demoted);
+    expect(getAllRegisteredModules()).toHaveLength(2);
+    expect(getAllRegisteredModules()).not.toContain(demoted);
   });
 });
