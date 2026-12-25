@@ -96,8 +96,7 @@ elseif(IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     # Verify the xcframework exists
     if(NOT EXISTS "${ONNX_LOCAL_PATH}/onnxruntime.xcframework")
         message(FATAL_ERROR "ONNX Runtime xcframework not found at ${ONNX_LOCAL_PATH}/onnxruntime.xcframework. "
-                           "Please download it from https://download.onnxruntime.ai/pod-archive-onnxruntime-c-${ONNX_IOS_VERSION}.zip "
-                           "and extract to ${ONNX_LOCAL_PATH}/")
+                           "Run core/scripts/ios/download-onnx.sh to download and verify it.")
     endif()
 
     # Set onnxruntime_SOURCE_DIR to point to our local copy
