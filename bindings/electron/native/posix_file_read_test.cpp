@@ -11,6 +11,7 @@
 #include <string>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -152,6 +153,33 @@ void test_fifo_secure(rac_platform_adapter_t* adapter, const fs::path& dir) {
     if (value != &sentinel) rac_free(value);
 }
 
+void test_missing_secure(rac_platform_adapter_t* adapter) {
+    char* value = nullptr;
+    const rac_result_t rc = adapter->secure_get("no-such-key", &value, nullptr);
+    check(rc == RAC_ERROR_FILE_NOT_FOUND && value == nullptr, "missing-secure", rc_text(rc));
+    rac_free(value);
+}
+
+// With no descriptors left, fopen fails on a key that exists. Unlike a chmod 000
+// file, this also fails when the test runs as root.
+void test_unopenable_secure(rac_platform_adapter_t* adapter) {
+    const rac_result_t set_rc = adapter->secure_set("locked-key", "value", nullptr);
+    struct rlimit saved{};
+    if (set_rc != RAC_SUCCESS || ::getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+        check(false, "unopenable-secure", "setup failed, set=" + rc_text(set_rc));
+        return;
+    }
+    struct rlimit none = saved;
+    none.rlim_cur = 0;
+    ::setrlimit(RLIMIT_NOFILE, &none);
+    char* value = nullptr;
+    const rac_result_t rc = adapter->secure_get("locked-key", &value, nullptr);
+    ::setrlimit(RLIMIT_NOFILE, &saved);
+    check(rc == RAC_ERROR_SECURE_STORAGE_FAILED && value == nullptr, "unopenable-secure",
+          rc_text(rc));
+    rac_free(value);
+}
+
 }  // namespace
 
 int main() {
@@ -169,6 +197,8 @@ int main() {
     test_fifo_read(&adapter, tmp.path);
     test_empty_secure(&adapter);
     test_fifo_secure(&adapter, tmp.path / "secure");
+    test_missing_secure(&adapter);
+    test_unopenable_secure(&adapter);
 
     std::cout << "passed=" << g_passed << " failed=" << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;
