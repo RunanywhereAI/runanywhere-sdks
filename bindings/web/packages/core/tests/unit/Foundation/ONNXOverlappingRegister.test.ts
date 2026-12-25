@@ -4,6 +4,14 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+let healthGate: { promise: Promise<void>; release: () => void } | null = null;
+let loadGate: { promise: Promise<void>; release: () => void } | null = null;
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((r) => { release = r; });
+  return { promise, release };
+}
+
 const hosts: Array<{
   disposed: boolean;
   reject: (e: Error) => void;
@@ -27,6 +35,7 @@ vi.mock('@runanywhere/web/backend', () => {
       });
     }
     health(): Promise<{ details: object }> {
+      if (healthGate) return healthGate.promise.then(() => ({ details: {} }));
       return Promise.resolve({ details: {} });
     }
     dispose(): void {
@@ -58,7 +67,7 @@ vi.mock('../../../../onnx/src/Foundation/SherpaONNXBridge.js', () => ({
     shared: {
       wasmUrl: '',
       isBackendRegistered: true,
-      ensureLoaded: vi.fn(async () => undefined),
+      ensureLoaded: vi.fn(async () => { if (loadGate) await loadGate.promise; }),
       unregister: vi.fn(),
     },
   },
@@ -67,6 +76,9 @@ vi.mock('../../../../onnx/src/Foundation/SherpaONNXBridge.js', () => ({
 describe('ONNX overlapping register()', () => {
   beforeEach(() => {
     hosts.length = 0;
+    healthGate = null;
+    loadGate = null;
+    vi.clearAllMocks();
     vi.stubGlobal('Worker', class {});
   });
 
@@ -89,5 +101,83 @@ describe('ONNX overlapping register()', () => {
 
     ONNX.unregister();
     expect(hosts[1].disposed).toBe(true);
+  });
+
+  const opts = { backendWorkerFactory: () => ({}) as Worker, requireBackendWorker: true };
+
+  async function load() {
+    const { ONNX } = await import('../../../../onnx/src/ONNX.js');
+    const backend = await import('@runanywhere/web/backend');
+    ONNX.unregister();
+    vi.clearAllMocks();
+    return { ONNX, backend };
+  }
+
+  it('unregister() during ensureLoaded: stale register rejects and does not publish', async () => {
+    const { ONNX, backend } = await load();
+    loadGate = gate();
+    const stale = ONNX.register(opts).catch((e: Error) => e);
+    ONNX.unregister();
+    vi.mocked(backend.setSpeechAccelerationMode).mockClear();
+    loadGate.release();
+    expect(await stale).toBeInstanceOf(Error);
+    expect(ONNX.registrationState).toBe('unregistered');
+    expect(hosts.length).toBe(0);
+    expect(backend.getBackendWorkerFactory()).toBeNull();
+    expect(backend.setSpeechAccelerationMode).not.toHaveBeenCalled();
+  });
+
+  it('unregister() during host.init: stale register rejects and does not touch shared state', async () => {
+    const { ONNX, backend } = await load();
+    const stale = ONNX.register(opts).catch((e: Error) => e);
+    await vi.waitFor(() => expect(hosts.length).toBe(1));
+    ONNX.unregister();
+    vi.mocked(backend.setSpeechAccelerationMode).mockClear();
+    vi.mocked(backend.setRuntimeDegradedReason).mockClear();
+    hosts[0].resolve();
+    expect(await stale).toBeInstanceOf(Error);
+    expect(hosts[0].disposed).toBe(true);
+    expect(ONNX.registrationState).toBe('unregistered');
+    expect(backend.setRuntimeDegradedReason).not.toHaveBeenCalled();
+    expect(backend.setSpeechAccelerationMode).not.toHaveBeenCalled();
+  });
+
+  it('unregister() during host.health: stale register rejects and does not write diagnostics', async () => {
+    const { ONNX, backend } = await load();
+    healthGate = gate();
+    const stale = ONNX.register(opts).catch((e: Error) => e);
+    await vi.waitFor(() => expect(hosts.length).toBe(1));
+    hosts[0].resolve();
+    await vi.waitFor(() => expect(backend.clearOnnxBackendWorkerDead).toHaveBeenCalled());
+    ONNX.unregister();
+    vi.mocked(backend.setSpeechAccelerationMode).mockClear();
+    healthGate.release();
+    expect(await stale).toBeInstanceOf(Error);
+    expect(hosts[0].disposed).toBe(true);
+    expect(ONNX.registrationState).toBe('unregistered');
+    expect(backend.setSpeechAccelerationMode).not.toHaveBeenCalled();
+  });
+
+  it('a newer register() supersedes an older one without clobbering it', async () => {
+    const { ONNX, backend } = await load();
+    healthGate = gate();
+    const older = ONNX.register(opts).catch((e: Error) => e);
+    await vi.waitFor(() => expect(hosts.length).toBe(1));
+    hosts[0].resolve();
+    await vi.waitFor(() => expect(backend.clearOnnxBackendWorkerDead).toHaveBeenCalled());
+
+    const newer = ONNX.register(opts);
+    await vi.waitFor(() => expect(hosts.length).toBe(2));
+    const factory = backend.getBackendWorkerFactory();
+    hosts[1].resolve();
+    healthGate.release();
+
+    expect(await older).toBeInstanceOf(Error);
+    await newer;
+    expect(ONNX.registrationState).toBe('registered');
+    expect(hosts[0].disposed).toBe(true);
+    expect(hosts[1].disposed).toBe(false);
+    expect(backend.getBackendWorkerFactory()).toBe(factory);
+    ONNX.unregister();
   });
 });

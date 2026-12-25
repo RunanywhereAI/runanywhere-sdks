@@ -46,6 +46,22 @@ let _lastFallbackReason: string | null = null;
 let _lastWorkerDiagnostics: string[] = [];
 let _registerEpoch = 0;
 
+/**
+ * Thrown by a register() call that was superseded by unregister() or a newer
+ * register() while it was awaiting. Stale calls reject with this error and
+ * never touch shared state (the current owner's state is left intact).
+ */
+class RegistrationSupersededError extends Error {
+  constructor() {
+    super('ONNX.register() was superseded by unregister() or a newer register() call');
+    this.name = 'RegistrationSupersededError';
+  }
+}
+
+function assertCurrentEpoch(epoch: number): void {
+  if (epoch !== _registerEpoch) throw new RegistrationSupersededError();
+}
+
 export type ONNXAccelerationMode = 'auto' | 'cpu' | 'webgpu';
 
 export interface ONNXRegisterOptions {
@@ -144,7 +160,9 @@ export const ONNX = {
       // Main bridge stays on CPU when a worker is preferred (mirrors llama:
       // avoid dual-heap GPU contention; worker owns accelerated inference).
       await bridge.ensureLoaded(options);
-      await installONNXBackendWorker(options);
+      assertCurrentEpoch(epoch);
+      await installONNXBackendWorker(options, epoch);
+      assertCurrentEpoch(epoch);
       publishSpeechDiagnostics();
       _registrationState = 'registered';
       logger.info(
@@ -195,7 +213,11 @@ function clampThreads(value: number | undefined): number {
   return Math.max(1, Math.min(8, Math.floor(value)));
 }
 
-async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<void> {
+async function installONNXBackendWorker(
+  options: ONNXRegisterOptions,
+  epoch: number,
+): Promise<void> {
+  assertCurrentEpoch(epoch);
   const workerAvailable = typeof Worker !== 'undefined' && typeof URL !== 'undefined';
   const prefer = options.preferBackendWorker !== false && workerAvailable;
   if (!prefer) {
@@ -253,12 +275,14 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
       webgpuWasmUrl: options.webgpuWasmUrl,
       wasmUrl: options.wasmUrl,
     });
+    assertCurrentEpochOrDispose(epoch, host);
     clearOnnxBackendWorkerDead();
     setRuntimeDegradedReason(null);
 
     let publishedAccel: 'cpu' | 'webgpu' = 'cpu';
     let publishedThreads = requestedThreads;
     let fallbackReason: string | null = null;
+    let diagnostics: string[] | null = null;
     try {
       const health = await host.health();
       const details = (health.details ?? {}) as {
@@ -275,11 +299,14 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
       }
       if (details.fallbackReason) fallbackReason = details.fallbackReason;
       if (Array.isArray(details.diagnostics)) {
-        _lastWorkerDiagnostics = details.diagnostics.slice(-40);
+        diagnostics = details.diagnostics.slice(-40);
       }
-    } catch {
+    } catch (healthError) {
+      if (healthError instanceof RegistrationSupersededError) throw healthError;
       /* health is best-effort */
     }
+    assertCurrentEpochOrDispose(epoch, host);
+    if (diagnostics) _lastWorkerDiagnostics = diagnostics;
     _accelerationMode = publishedAccel;
     _threads = publishedThreads;
     _lastFallbackReason = publishedAccel === 'webgpu' ? null : fallbackReason;
@@ -290,6 +317,11 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     host.dispose();
+    // Superseded while awaiting: shared state belongs to the successor (or to
+    // unregister()), so neither record a degraded reason nor tear anything down.
+    if (epoch !== _registerEpoch) {
+      throw error instanceof RegistrationSupersededError ? error : new RegistrationSupersededError();
+    }
     // An overlapping register() may have replaced this host while init was in
     // flight; only tear down shared state if we still own it.
     if (_backendWorkerHost === host) {
@@ -306,6 +338,16 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
     _threads = requestedThreads;
     logger.warning(`${reason}; continuing without BackendWorker (requireBackendWorker=false)`);
   }
+}
+
+function assertCurrentEpochOrDispose(epoch: number, host: BackendWorkerHost): void {
+  if (epoch === _registerEpoch) return;
+  try {
+    host.dispose();
+  } catch {
+    /* best effort */
+  }
+  throw new RegistrationSupersededError();
 }
 
 function clearONNXBackendWorker(): void {
