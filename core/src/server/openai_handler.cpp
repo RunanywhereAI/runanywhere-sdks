@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -422,7 +423,11 @@ void OpenAIHandler::handleHealth(const httplib::Request&, httplib::Response& res
 
 void OpenAIHandler::handleChatCompletions(const httplib::Request& req, httplib::Response& res) {
     try {
-        const auto request = Json::parse(req.body);
+        auto request = Json::parse(req.body);
+        if (request.is_object()) {
+            for (auto it = request.begin(); it != request.end();)
+                it = it->is_null() ? request.erase(it) : std::next(it);
+        }
         validateRequest(request);
         if (request.contains("model") && request["model"] != modelId_) {
             sendError(res, 404,
@@ -484,7 +489,8 @@ void OpenAIHandler::processNonStreaming(const httplib::Request& req, httplib::Re
         {"model", modelId_},
         {"choices", Json::array({{{"index", 0}, {"message", message}, {"finish_reason", finish}}})},
         {"usage", usageObject(generation)}};
-    res.set_content(response.dump(), "application/json");
+    res.set_content(response.dump(-1, ' ', false, Json::error_handler_t::replace),
+                    "application/json");
 }
 
 void OpenAIHandler::processStreaming(const httplib::Request&, httplib::Response& res,
