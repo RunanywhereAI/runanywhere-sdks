@@ -1220,22 +1220,32 @@ export function getModuleForCapability(
  *
  * This includes a module that lost every capability slot to a later
  * registration: it is still registered, keeps its own MEMFS and lifecycle
- * state, and can still hold a loaded model.
+ * state, and can still hold a loaded model, so cleanup must reach it. To ask
+ * which module can serve a request, use `getCapabilityOwnerModules()`.
  *
- * Modules that own at least one capability come first, then modules that
- * own none, so callers that take the first match (e.g.
- * `WebModelLifecycle.currentModel`) prefer a current capability owner.
- * Returns an empty array when no backend has registered.
+ * Returns an empty array when no backend has registered. Order is
+ * first-registration order.
  */
 export function getAllRegisteredModules(): EmscriptenRunanywhereModule[] {
-  const ordered = new Set<EmscriptenRunanywhereModule>();
+  return Array.from(_recordByModule.keys());
+}
+
+/**
+ * Enumerate every distinct WASM module that owns at least one capability
+ * slot. Inference is routed by capability, so a module that lost every slot
+ * to a later registration cannot serve a request even if it still holds a
+ * loaded model. State queries that decide whether a load is needed
+ * (`WebModelLifecycle.currentModel`, `componentLifecycleSnapshot`) use this
+ * list, so a model resident only in such a module does not make them skip
+ * loading it into the module that will run it. Order follows the first claim
+ * of each capability slot.
+ */
+export function getCapabilityOwnerModules(): EmscriptenRunanywhereModule[] {
+  const unique = new Set<EmscriptenRunanywhereModule>();
   for (const record of _recordByCapability.values()) {
-    ordered.add(record.module);
+    unique.add(record.module);
   }
-  for (const mod of _recordByModule.keys()) {
-    ordered.add(mod);
-  }
-  return Array.from(ordered);
+  return Array.from(unique);
 }
 
 let _currentCommonsMinLogLevel = 2; // Default to INFO (2)

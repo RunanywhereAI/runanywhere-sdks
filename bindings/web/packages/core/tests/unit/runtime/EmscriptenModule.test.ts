@@ -8,6 +8,7 @@ import { SolutionAdapter } from '../../../src/Adapters/SolutionAdapter';
 import {
   clearRunanywhereModule,
   getAllRegisteredModules,
+  getCapabilityOwnerModules,
   getModuleForCapability,
   getWasmModuleRecordForCapability,
   registerWasmModule,
@@ -274,7 +275,7 @@ describe('Emscripten module capability wiring', () => {
     expect(getWasmModuleRecordForCapability('embedding')?.generation).toBeGreaterThan(0);
   });
 
-  it('lists a module demoted by later registrations after the capability owners', () => {
+  it('lists a module demoted by later registrations, but not as a capability owner', () => {
     const demoted = fakeModule();
     const onnx = fakeModule();
     const llama = fakeModule();
@@ -284,13 +285,12 @@ describe('Emscripten module capability wiring', () => {
 
     expect(getModuleForCapability('llm')).toBe(llama);
     expect(getModuleForCapability('embedding')).toBe(onnx);
-    const modules = getAllRegisteredModules();
-    expect(modules).toHaveLength(3);
-    expect(modules.slice(0, 2)).toEqual(expect.arrayContaining([llama, onnx]));
-    expect(modules[2]).toBe(demoted);
+    expect(getAllRegisteredModules()).toEqual([demoted, onnx, llama]);
+    const owners = getCapabilityOwnerModules();
+    expect(owners).toHaveLength(2);
+    expect(owners).toEqual(expect.arrayContaining([llama, onnx]));
 
     unregisterWasmModule(demoted);
-    expect(getAllRegisteredModules()).toHaveLength(2);
-    expect(getAllRegisteredModules()).not.toContain(demoted);
+    expect(getAllRegisteredModules()).toEqual([onnx, llama]);
   });
 });

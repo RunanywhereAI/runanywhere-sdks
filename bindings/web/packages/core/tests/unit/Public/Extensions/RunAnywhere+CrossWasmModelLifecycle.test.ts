@@ -742,7 +742,7 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     expect(onnx.resetCalls()).toBe(1);
   });
 
-  it('reaches a module demoted by a later registration of the same backend', () => {
+  it('cleans up a demoted module but does not report its model as current', () => {
     const demoted = fakeLifecycleRuntime([
       { id: 'demoted-chat', category: ModelCategory.MODEL_CATEGORY_LANGUAGE },
     ]);
@@ -752,10 +752,12 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     registerDuplicateLlamaBackends(demoted.module, owner.module);
     vi.spyOn(ModelRegistry, 'getModel').mockReturnValue(null);
 
+    // Generation runs in the capability owner, which does not hold the model,
+    // so reporting it would make the load prerequisite skip the load.
     expect(WebModelLifecycle.currentModel({
       category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
       includeModelMetadata: false,
-    })?.modelId).toBe('demoted-chat');
+    })?.found).toBeFalsy();
 
     WebModelLifecycle.unloadModel({ modelId: 'not-registered', unloadAll: false });
     expect(demoted.unloadRequests).toHaveLength(1);
