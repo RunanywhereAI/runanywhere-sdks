@@ -37,9 +37,15 @@ option(
     "Compile the ignored local development_config.cpp (may contain credentials; local development only)"
     OFF
 )
-# Consumed by the root CMakeLists + engines/ (per-engine compilation); this file
-# does not branch on it — RAG is folded into rac_commons independently (see below).
 option(RAC_BUILD_BACKENDS "Build ML backends (LlamaCPP, ONNX, RAG)" OFF)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND RAC_BUILD_BACKENDS)
+    message(WARNING
+        "RAC_BUILD_BACKENDS=ON builds no engines here: engines/ is added by the "
+        "repo-root CMakeLists.txt, not by core/, so this configure only gains the "
+        "RAG test suites. To build llamacpp/onnx/sherpa, configure the repo root "
+        "(from core/: cmake -S .. -B ../build/backends).")
+endif()
 
 # Ensure EMSCRIPTEN is always defined so
 # generator-expression references like $<BOOL:${EMSCRIPTEN}> below do not trip
@@ -330,12 +336,13 @@ endif()
 
 if(NOT BZIP2_FOUND)
     message(STATUS "System BZip2 not found — bundling from source for cross-compilation...")
-    # sourceware.org is frequently unreachable from CI/dev networks; use a
-    # byte-identical GitHub-release mirror (SHA256 still validates it). Prefetch
-    # over HTTP/1.1 — FetchContent's HTTP/2 path REFUSED_STREAMs on CI.
+    # sourceware.org is frequently unreachable from CI/dev networks; use the
+    # kernel.org mirror of it, which serves the byte-identical archive (SHA256
+    # still validates it). Prefetch over HTTP/1.1 — FetchContent's HTTP/2 path
+    # REFUSED_STREAMs on CI.
     rac_fetchcontent_archive(
         bzip2_src
-        https://github.com/Siddhesh2377/runanywhere-build-mirrors/releases/download/bzip2-1.0.8/bzip2-1.0.8.tar.gz
+        https://mirrors.kernel.org/sourceware/bzip2/bzip2-1.0.8.tar.gz
         URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
     )
 
@@ -801,6 +808,7 @@ set(RAC_INFRASTRUCTURE_SOURCES
     src/infrastructure/storage/storage_analyzer.cpp
     src/infrastructure/storage/storage_event_publisher.cpp
     src/infrastructure/file_management/file_manager.cpp
+    src/infrastructure/file_management/directory_probe.cpp
     src/infrastructure/network/environment.cpp
     src/infrastructure/network/rac_dev_config_usability.cpp
     src/infrastructure/network/endpoints.cpp
