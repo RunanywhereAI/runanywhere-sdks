@@ -697,6 +697,26 @@ describe('splitRAGText', () => {
     );
   });
 
+  it('keeps a word with non-ASCII letters intact beside a space-free script', () => {
+    // The accented word costs one unit, like 'Paris'; each CJK code point costs one.
+    expect(__testing__.splitRAGText('Ünïcödé東京', 2, 0).map((c) => c.text)).toEqual(['Ünïcödé', '東京']);
+    expect(__testing__.splitRAGText('Pokémonカード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ード']);
+    expect(__testing__.boundedRAGContext([ragChunk('Pokémon人工智能', 1)], 2)).toBe(
+      '[Source 1: Document]\nPokémon人',
+    );
+    expect(__testing__.boundedRAGContext([ragChunk('Müller东京', 1)], 1)).toBe(
+      '[Source 1: Document]\nMüller',
+    );
+    expect(__testing__.splitRAGText('Москва東京', 2, 0).map((c) => c.text)).toEqual(['Москва', '東京']);
+  });
+
+  it('keeps CJK punctuation in the script run, charged per code point', () => {
+    expect(__testing__.splitRAGText('東京」。大阪', 5, 0).map((c) => c.text)).toEqual(['東京」。大', '阪']);
+    expect(
+      __testing__.splitRAGText('あいうえおかきくけこ。さしすせそたちつてと。なにぬねの', 10, 4).map((c) => c.text),
+    ).toEqual(['あいうえおかきくけこ', 'きくけこ。さしすせそ', 'しすせそたちつてと。', 'つてと。なにぬねの']);
+  });
+
   it('charges a long CJK run inside a multi-word chunk against the context budget (#922)', () => {
     const context = __testing__.boundedRAGContext([ragChunk(`hello ${'中'.repeat(200)}`, 1)], 2);
     expect(context).toBe('[Source 1: Document]\nhello 中');

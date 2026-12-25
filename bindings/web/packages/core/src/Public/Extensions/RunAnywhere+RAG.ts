@@ -1300,8 +1300,18 @@ interface RAGTokenSpan {
 }
 
 /** Scripts written without inter-word spaces, so one whitespace run can hold many words. */
-const SCRIPT_FREE_SPACE_REGEX =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Myanmar}\p{Script=Khmer}\p{Script=Tibetan}]/u;
+const SCRIPT_FREE_SPACE_CHARS =
+  '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Myanmar}\\p{Script=Khmer}\\p{Script=Tibetan}';
+const SCRIPT_FREE_SPACE_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_CHARS}]`, 'u');
+// Splits a whitespace-free word into runs of letters, marks and digits outside
+// the space-free scripts, and runs of space-free script text with any
+// punctuation. A word beside CJK stays one piece even with letters outside
+// ASCII ("Pokémon", "Müller", "Москва"), while CJK punctuation stays in the
+// script run, which is charged per code point.
+const SCRIPT_FREE_SPACE_PIECES_REGEX = new RegExp(
+  `(?:(?![${SCRIPT_FREE_SPACE_CHARS}])[\\p{L}\\p{M}\\p{N}])+|(?:[${SCRIPT_FREE_SPACE_CHARS}]|[^\\p{L}\\p{M}\\p{N}])+`,
+  'gu',
+);
 
 /**
  * Counts the number of Unicode code points in a string, correctly counting surrogate pairs as one code point.
@@ -1339,10 +1349,10 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
   const tokens: RAGTokenSpan[] = [];
   for (const match of matches) {
     const matchStart = match.index ?? 0;
-    // A whitespace-free word that mixes Latin text with a space-free script is cut into Latin
-    // and non-Latin pieces first, so an English word beside CJK text is never clipped (#922).
+    // A whitespace-free word that mixes a space-free script with other words is cut into word
+    // pieces and script pieces first, so a word beside CJK text is never clipped (#922).
     const pieces = SCRIPT_FREE_SPACE_REGEX.test(match[0])
-      ? [...match[0].matchAll(/[A-Za-z0-9]+|[^A-Za-z0-9]+/g)].map((m) => ({
+      ? [...match[0].matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => ({
           text: m[0],
           offset: m.index ?? 0,
         }))
@@ -1422,10 +1432,10 @@ function boundedRAGContext(chunks: RAGSearchResult[], requestedMaxTokens: number
     // multi-word chunk cannot bypass the budget (#922); ordinary words cost one unit each.
     for (const word of words) {
       if (available <= 0) break;
-      // Same piece split as the chunker: a word mixing Latin with a script-free run is costed
-      // piece by piece, so the English part is kept whole and the CJK part is charged per code point.
+      // Same piece split as the chunker: a word mixing other text with a script-free run is costed
+      // piece by piece, so the word part is kept whole and the CJK part is charged per code point.
       const pieces = SCRIPT_FREE_SPACE_REGEX.test(word)
-        ? [...word.matchAll(/[A-Za-z0-9]+|[^A-Za-z0-9]+/g)].map((m) => m[0])
+        ? [...word.matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => m[0])
         : [word];
       let keptWord = '';
       for (const piece of pieces) {
