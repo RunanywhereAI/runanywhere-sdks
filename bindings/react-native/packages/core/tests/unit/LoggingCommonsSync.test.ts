@@ -251,6 +251,32 @@ describe('Commons log level sync (React Native)', () => {
     expect(native.state.commonsLevel).toBe(LogLevel.LOG_LEVEL_ERROR);
   });
 
+  test('whenCommonsLogLevelSynced does not wait for changes made after the queued one was sent', async () => {
+    const native = await registerFake();
+
+    LoggingManager.shared.setMinLogLevel(LogLevel.LOG_LEVEL_DEBUG);
+    LoggingManager.shared.setMinLogLevel(LogLevel.LOG_LEVEL_ERROR);
+
+    let settled = false;
+    const done = whenCommonsLogLevelSynced().then(() => {
+      settled = true;
+    });
+
+    native.calls[0].resolve();
+    await flush();
+    // The queued change is now in flight; queue another one behind it.
+    LoggingManager.shared.setMinLogLevel(LogLevel.LOG_LEVEL_WARNING);
+    native.calls[1].resolve();
+    await flush();
+    const settledBeforeThirdCall = settled;
+
+    // The later change is still sent, just not waited for.
+    native.calls[2].resolve();
+    await done;
+    expect(settledBeforeThirdCall).toBe(true);
+    expect(native.state.commonsLevel).toBe(LogLevel.LOG_LEVEL_WARNING);
+  });
+
   test('removing the sink drops a change still waiting to be sent', async () => {
     const native = await registerFake();
 

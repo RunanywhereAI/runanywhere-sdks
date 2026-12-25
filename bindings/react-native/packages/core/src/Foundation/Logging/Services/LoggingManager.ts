@@ -113,13 +113,17 @@ export function setCommonsLogLevelSink(sink: CommonsLogLevelSink | null): void {
 }
 
 /**
- * Resolves once every pending commons log level update has been applied
- * (including one queued behind an in-flight call). Never rejects.
+ * Resolves once the commons log level updates pending at the time of the call
+ * have settled: the in-flight call, then the one queued behind it. Settled
+ * does not mean applied: a failed update is logged as a warning and not
+ * retried. Never rejects.
+ *
+ * Bounded to those two calls so an app that keeps changing the level cannot
+ * hold up SDK startup or teardown.
  */
 export async function whenCommonsLogLevelSynced(): Promise<void> {
-  while (_inFlightCommonsSync) {
-    await _inFlightCommonsSync;
-  }
+  await _inFlightCommonsSync;
+  await _inFlightCommonsSync;
 }
 
 export interface LogEntry {
