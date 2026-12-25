@@ -18,19 +18,20 @@ if [ -z "${ONNX_VERSION_MACOS:-}" ] || \
     exit 1
 fi
 
+case "$(uname -m)" in
+    arm64|aarch64) ONNX_ARCH="arm64" ;;
+    x86_64) ONNX_ARCH="x86_64" ;;
+    *) echo "ERROR: unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
 if [ -f "${ONNX_DIR}/lib/libonnxruntime.dylib" ] && \
+   lipo "${ONNX_DIR}/lib/libonnxruntime.dylib" -verify_arch "${ONNX_ARCH}" && \
    [ -e "${ONNX_DIR}/lib/libonnxruntime.1.dylib" ] && \
    [ -f "${ONNX_DIR}/include/onnxruntime_c_api.h" ] && \
    [ -f "${ONNX_DIR}/include/coreml_provider_factory.h" ]; then
     echo "ONNX Runtime macOS already exists at ${ONNX_DIR}"
     exit 0
 fi
-
-case "$(uname -m)" in
-    arm64|aarch64) ONNX_ARCH="arm64" ;;
-    x86_64) ONNX_ARCH="x86_64" ;;
-    *) echo "ERROR: unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
-esac
 
 TEMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TEMP_DIR}"' EXIT

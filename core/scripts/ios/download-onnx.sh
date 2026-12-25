@@ -1,5 +1,5 @@
 #!/bin/bash
-# Download the pinned ONNX Runtime iOS XCFramework, falling back to NuGet.
+# Download the pinned ONNX Runtime iOS xcframework from Microsoft's NuGet package.
 
 set -euo pipefail
 
@@ -15,59 +15,45 @@ if [ -z "${ONNX_VERSION_IOS:-}" ]; then
     echo "ERROR: ONNX_VERSION_IOS not loaded from VERSIONS file" >&2
     exit 1
 fi
-if [ -z "${ONNX_IOS_SHA256:-}" ]; then
-    echo "ERROR: ONNX_IOS_SHA256 not loaded from VERSIONS file" >&2
-    exit 1
-fi
 if [ -z "${ONNX_NUGET_SHA256:-}" ] || [ -z "${ONNX_NUGET_IOS_SHA256:-}" ]; then
     echo "ERROR: ONNX Runtime NuGet checksums not loaded from VERSIONS file" >&2
     exit 1
 fi
 ONNX_VERSION="${ONNX_VERSION_IOS}"
-DOWNLOAD_URL="https://download.onnxruntime.ai/pod-archive-onnxruntime-c-${ONNX_VERSION}.zip"
-NUGET_URL="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNX_VERSION}/microsoft.ml.onnxruntime.${ONNX_VERSION}.nupkg"
+DOWNLOAD_URL="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNX_VERSION}/microsoft.ml.onnxruntime.${ONNX_VERSION}.nupkg"
 
 echo "Downloading ONNX Runtime iOS xcframework v${ONNX_VERSION}..."
 
 # Create temp directory for download
 TEMP_DIR=$(mktemp -d)
-TEMP_ZIP="${TEMP_DIR}/onnxruntime.zip"
 trap 'rm -rf "${TEMP_DIR}"' EXIT
+TEMP_NUPKG="${TEMP_DIR}/onnxruntime.nupkg"
+TEMP_ZIP="${TEMP_DIR}/onnxruntime.zip"
 
-# Prefer the existing Apple pod archive when available.
+verify_sha256() {
+    local file="$1" expected="$2" label="$3" actual
+    actual="$(shasum -a 256 "${file}" | awk '{print $1}')"
+    if [ "${actual}" != "${expected}" ]; then
+        echo "ERROR: ${label} checksum mismatch" >&2
+        echo "  expected: ${expected}" >&2
+        echo "  actual:   ${actual}" >&2
+        exit 1
+    fi
+}
+
 echo "Downloading from ${DOWNLOAD_URL}..."
-if curl --fail --location --show-error --silent --connect-timeout 20 \
-    --max-time 180 --output "${TEMP_ZIP}" "${DOWNLOAD_URL}"; then
-    ACTUAL_SHA256="$(shasum -a 256 "${TEMP_ZIP}" | awk '{print $1}')"
-    if [ "${ACTUAL_SHA256}" != "${ONNX_IOS_SHA256}" ]; then
-        echo "ERROR: ONNX Runtime iOS archive checksum mismatch" >&2
-        echo "  expected: ${ONNX_IOS_SHA256}" >&2
-        echo "  actual:   ${ACTUAL_SHA256}" >&2
-        exit 1
-    fi
-else
-    echo "Apple pod archive unavailable; downloading verified NuGet fallback..."
-    NUGET_FILE="${TEMP_DIR}/onnxruntime.nupkg"
-    curl --fail --location --show-error --silent --retry 3 --connect-timeout 20 \
-        --output "${NUGET_FILE}" "${NUGET_URL}"
-    ACTUAL_SHA256="$(shasum -a 256 "${NUGET_FILE}" | awk '{print $1}')"
-    if [ "${ACTUAL_SHA256}" != "${ONNX_NUGET_SHA256}" ]; then
-        echo "ERROR: ONNX Runtime NuGet archive checksum mismatch" >&2
-        exit 1
-    fi
-    unzip -p "${NUGET_FILE}" \
-        runtimes/ios/native/onnxruntime.xcframework.zip > "${TEMP_ZIP}"
-    ACTUAL_SHA256="$(shasum -a 256 "${TEMP_ZIP}" | awk '{print $1}')"
-    if [ "${ACTUAL_SHA256}" != "${ONNX_NUGET_IOS_SHA256}" ]; then
-        echo "ERROR: ONNX Runtime NuGet XCFramework checksum mismatch" >&2
-        exit 1
-    fi
-fi
+curl -fSL --retry 3 --connect-timeout 30 --max-time 600 --retry-max-time 900 --progress-bar \
+    -o "${TEMP_NUPKG}" "${DOWNLOAD_URL}"
+verify_sha256 "${TEMP_NUPKG}" "${ONNX_NUGET_SHA256}" "ONNX Runtime NuGet package"
+unzip -p "${TEMP_NUPKG}" runtimes/ios/native/onnxruntime.xcframework.zip > "${TEMP_ZIP}"
+verify_sha256 "${TEMP_ZIP}" "${ONNX_NUGET_IOS_SHA256}" "ONNX Runtime NuGet XCFramework"
 
 echo "Download complete. Size: $(du -h "${TEMP_ZIP}" | cut -f1)"
 
-# Extract and validate before replacing an existing inventory.
+# Extract and validate before replacing an existing copy.
 echo "Extracting xcframework..."
+
+# Unzip to temp directory first
 unzip -q "${TEMP_ZIP}" -d "${TEMP_DIR}/extracted"
 
 # Find and copy the xcframework
@@ -89,12 +75,9 @@ STAGED_DIR="${TEMP_DIR}/staged"
 mkdir -p "${STAGED_DIR}"
 cp -R "${XCFRAMEWORK}" "${STAGED_DIR}/"
 
-# Also copy headers if they exist at the top level
-if [ -d "${TEMP_DIR}/extracted/Headers" ]; then
-    cp -R "${TEMP_DIR}/extracted/Headers" "${STAGED_DIR}/"
-else
-    cp -R "${XCFRAMEWORK}/ios-arm64/onnxruntime.framework/Headers" "${STAGED_DIR}/"
-fi
+# FetchONNXRuntime.cmake reads headers from ${ONNX_DIR}/Headers; this package only
+# has them inside the framework.
+cp -R "${XCFRAMEWORK}/ios-arm64/onnxruntime.framework/Headers" "${STAGED_DIR}/"
 
 mkdir -p "$(dirname "${ONNX_DIR}")"
 rm -rf "${ONNX_DIR}"

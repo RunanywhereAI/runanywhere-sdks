@@ -125,7 +125,7 @@ Exact version pins live in the `VERSIONS` file and the repo-root `VERSION` file 
 
 ONNX Runtime desktop configure first tries the existing GitHub release asset, then
 uses the SHA-256-pinned NuGet package if that download fails. The iOS downloader
-uses the same package's XCFramework if the Apple pod archive is unavailable.
+always uses the XCFramework inside that same package.
 Android and the macOS static builder obtain matching public headers from the
 pinned Maven AAR. NuGet 1.28.0 provides Linux x64/arm64, Windows x64/arm64, and
 macOS arm64 binaries; Intel macOS and 32-bit Windows still require their GitHub

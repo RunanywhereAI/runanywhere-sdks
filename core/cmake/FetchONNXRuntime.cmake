@@ -97,8 +97,7 @@ elseif(IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     # Verify the xcframework exists
     if(NOT EXISTS "${ONNX_LOCAL_PATH}/onnxruntime.xcframework")
         message(FATAL_ERROR "ONNX Runtime xcframework not found at ${ONNX_LOCAL_PATH}/onnxruntime.xcframework. "
-                           "Run bash core/scripts/ios/download-onnx.sh from the repository root "
-                           "to stage the pinned iOS archive or verified NuGet fallback.")
+                           "Run core/scripts/ios/download-onnx.sh to download and verify it.")
     endif()
 
     # Set onnxruntime_SOURCE_DIR to point to our local copy
@@ -294,13 +293,15 @@ elseif(UNIX)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         set(ONNX_URL "https://github.com/microsoft/onnxruntime/releases/download/v${RAC_ONNX_VERSION_LINUX}/onnxruntime-linux-aarch64-${RAC_ONNX_VERSION_LINUX}.tgz")
         set(ONNX_NUGET_RID "linux-arm64")
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
         set(ONNX_URL "https://github.com/microsoft/onnxruntime/releases/download/v${RAC_ONNX_VERSION_LINUX}/onnxruntime-linux-x64-${RAC_ONNX_VERSION_LINUX}.tgz")
         set(ONNX_NUGET_RID "linux-x64")
-    else()
+    elseif(NOT FETCHCONTENT_SOURCE_DIR_ONNXRUNTIME)
         message(FATAL_ERROR "Unsupported Linux architecture for ONNX Runtime: ${CMAKE_SYSTEM_PROCESSOR}")
     endif()
 
+    # Other architectures reach this only with their own source tree, so the URL
+    # and package id stay empty and unused.
     rac_onnx_fetch_release_or_nuget(onnxruntime_SOURCE_DIR "${ONNX_URL}"
         "${ONNX_NUGET_RID}" "${RAC_ONNX_VERSION_LINUX}" "${RAC_ONNX_NUGET_SHA256}")
 
@@ -322,7 +323,17 @@ elseif(WIN32)
         message(FATAL_ERROR "RAC_ONNX_VERSION_WINDOWS not defined by LoadVersions")
     endif()
 
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+    # Pick the package from the build target. CMAKE_SYSTEM_PROCESSOR reports the
+    # ARM64 host even for an x64 build on an ARM64 machine, so it comes last.
+    # CMAKE_VS_PLATFORM_NAME is -A without any ",version=" suffix.
+    if(CMAKE_VS_PLATFORM_NAME)
+        set(_onnx_win_arch "${CMAKE_VS_PLATFORM_NAME}")
+    elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+        set(_onnx_win_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+    else()
+        set(_onnx_win_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    if(_onnx_win_arch MATCHES "^([Aa][Rr][Mm]64|aarch64|AARCH64)$")
         set(ONNX_URL "https://github.com/microsoft/onnxruntime/releases/download/v${RAC_ONNX_VERSION_WINDOWS}/onnxruntime-win-arm64-${RAC_ONNX_VERSION_WINDOWS}.zip")
         set(ONNX_NUGET_RID "win-arm64")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)

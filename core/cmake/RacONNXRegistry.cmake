@@ -1,6 +1,6 @@
 # Stage the pinned Microsoft ONNX Runtime packages when GitHub release assets
-# are unavailable. All downloads are verified against core/VERSIONS before any
-# package member is used.
+# are unavailable. Every registry download is verified against core/VERSIONS
+# before any package member is used.
 include_guard(GLOBAL)
 include(FetchContent)
 
@@ -12,7 +12,18 @@ function(rac_onnx_download_registry_archive output url filename sha256)
     endif()
     file(MAKE_DIRECTORY "${cache_dir}")
     set(archive "${cache_dir}/${filename}")
-    file(DOWNLOAD "${url}" "${archive}"
+    if(EXISTS "${archive}")
+        file(SHA256 "${archive}" cached_sha256)
+        if(cached_sha256 STREQUAL sha256)
+            set(${output} "${archive}" PARENT_SCOPE)
+            return()
+        endif()
+    endif()
+    # Builds can share this cache, so download to a private name and publish the
+    # verified file with an atomic rename.
+    string(RANDOM LENGTH 12 suffix)
+    set(partial "${archive}.${suffix}.partial")
+    file(DOWNLOAD "${url}" "${partial}"
         EXPECTED_HASH "SHA256=${sha256}"
         TLS_VERIFY ON
         STATUS download_status
@@ -21,8 +32,10 @@ function(rac_onnx_download_registry_archive output url filename sha256)
     )
     list(GET download_status 0 download_code)
     if(NOT download_code EQUAL 0)
+        file(REMOVE "${partial}")
         message(FATAL_ERROR "Could not fetch verified ONNX Runtime artifact ${url}: ${download_status}")
     endif()
+    file(RENAME "${partial}" "${archive}")
     set(${output} "${archive}" PARENT_SCOPE)
 endfunction()
 
@@ -170,6 +183,18 @@ function(rac_onnx_stage_android_headers output version sha256)
 endfunction()
 
 function(rac_onnx_fetch_release_or_nuget output release_url rid version sha256)
+    # A local source tree, or a disconnected build that already populated one,
+    # wins over every download. FetchContent then ignores the URL.
+    if(FETCHCONTENT_SOURCE_DIR_ONNXRUNTIME OR
+       (FETCHCONTENT_FULLY_DISCONNECTED AND
+        EXISTS "${FETCHCONTENT_BASE_DIR}/onnxruntime-src/include" AND
+        NOT EXISTS "${FETCHCONTENT_BASE_DIR}/onnxruntime-src/.artifact-identity"))
+        FetchContent_Declare(onnxruntime URL "${release_url}"
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        FetchContent_MakeAvailable(onnxruntime)
+        set(${output} "${onnxruntime_SOURCE_DIR}" PARENT_SCOPE)
+        return()
+    endif()
     # FetchContent and the registry stage share _deps/onnxruntime-src so
     # existing packagers keep working. Reuse a registry-marked tree before
     # asking FetchContent to populate the same source directory.
@@ -180,13 +205,28 @@ function(rac_onnx_fetch_release_or_nuget output release_url rid version sha256)
     endif()
     if(NOT RAC_ONNX_FORCE_REGISTRY)
         get_filename_component(filename "${release_url}" NAME)
-        set(archive "${CMAKE_BINARY_DIR}/_deps/onnxruntime-release-archives/${filename}")
+        set(archive "${CMAKE_BINARY_DIR}/_deps/onnxruntime-archive/${filename}")
         get_filename_component(archive_dir "${archive}" DIRECTORY)
         file(MAKE_DIRECTORY "${archive_dir}")
         if(NOT EXISTS "${archive}")
-            file(DOWNLOAD "${release_url}" "${archive}" TLS_VERIFY ON
-                STATUS release_status INACTIVITY_TIMEOUT 30 TIMEOUT 600)
-            list(GET release_status 0 release_code)
+            # Prefer curl over HTTP/1.1 for the reason given in RacFetchArchive:
+            # GitHub's HTTP/2 downloads often fail on CI. --retry covers
+            # transient errors only, so a 404 falls back at once.
+            find_program(RAC_ONNX_CURL NAMES curl curl.exe)
+            mark_as_advanced(RAC_ONNX_CURL)
+            if(RAC_ONNX_CURL)
+                execute_process(
+                    COMMAND "${RAC_ONNX_CURL}" -fsSL --http1.1 --retry 3 --retry-delay 3
+                            --connect-timeout 30 --max-time 600
+                            -o "${archive}" "${release_url}"
+                    RESULT_VARIABLE release_code
+                    ERROR_VARIABLE release_status
+                    ERROR_STRIP_TRAILING_WHITESPACE)
+            else()
+                file(DOWNLOAD "${release_url}" "${archive}" TLS_VERIFY ON
+                    STATUS release_status INACTIVITY_TIMEOUT 30 TIMEOUT 600)
+                list(GET release_status 0 release_code)
+            endif()
             if(NOT release_code EQUAL 0)
                 file(REMOVE "${archive}")
                 message(STATUS "ONNX Runtime release unavailable (${release_status}); using verified NuGet package")
