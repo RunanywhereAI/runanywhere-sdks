@@ -16,7 +16,6 @@
 #include <vector>
 
 #if defined(RAC_HAVE_PROTOBUF)
-#define RAC_TEST_INTERPOSE_RAC_MEMORY 1
 #include "lora_options.pb.h"
 #include "model_types.pb.h"
 
