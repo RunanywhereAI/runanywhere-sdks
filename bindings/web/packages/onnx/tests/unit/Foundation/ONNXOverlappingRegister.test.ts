@@ -62,7 +62,7 @@ vi.mock('@runanywhere/web/backend', () => {
   };
 });
 
-vi.mock('../../../../onnx/src/Foundation/SherpaONNXBridge.js', () => ({
+vi.mock('../../../src/Foundation/SherpaONNXBridge.js', () => ({
   SherpaONNXBridge: {
     shared: {
       wasmUrl: '',
@@ -83,7 +83,7 @@ describe('ONNX overlapping register()', () => {
   });
 
   it('keeps the successor host so unregister() disposes it', async () => {
-    const { ONNX } = await import('../../../../onnx/src/ONNX.js');
+    const { ONNX } = await import('../../../src/ONNX.js');
     const opts = { backendWorkerFactory: () => ({}) as Worker, requireBackendWorker: true };
 
     const first = ONNX.register(opts).catch((e: Error) => e);
@@ -106,7 +106,7 @@ describe('ONNX overlapping register()', () => {
   const opts = { backendWorkerFactory: () => ({}) as Worker, requireBackendWorker: true };
 
   async function load() {
-    const { ONNX } = await import('../../../../onnx/src/ONNX.js');
+    const { ONNX } = await import('../../../src/ONNX.js');
     const backend = await import('@runanywhere/web/backend');
     ONNX.unregister();
     vi.clearAllMocks();
