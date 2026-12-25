@@ -485,13 +485,18 @@ function releasePreviousModelOwner(
     ? { backendId: workerOwner }
     : previousModule ? { module: previousModule as object } : null;
   if (!owner) return Promise.resolve();
+  // Pin the host that owned the old copy now: resolving by backend id when the
+  // queued release runs could hit a successor host registered in the meantime.
+  const ownerHost = workerOwner ? getActiveBackendWorkerHost(workerOwner) : null;
   return trackRelease(owner, async (previous) => {
     // Queue behind an earlier unload on the same owner.
     await previous;
     // Best effort: the new load already succeeded, so a failed release must not fail it.
     try {
       if (workerOwner) {
-        const host = getActiveBackendWorkerHost(workerOwner);
+        // The old host was replaced or removed while queued: its copy is gone
+        // with it, and a successor's independently loaded model must stay.
+        const host = getActiveBackendWorkerHost(workerOwner) === ownerHost ? ownerHost : null;
         const requestBytes = ModelUnloadRequestCodec.encode(request).finish();
         await host?.unloadModel(workerOwner === 'onnx' ? 'stt' : 'llm', { requestBytes });
       } else if (previousModule) {
