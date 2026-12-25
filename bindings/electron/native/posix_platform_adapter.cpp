@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <limits>
 #include <string>
 #include <system_error>
 
@@ -98,15 +97,12 @@ rac_result_t posix_file_read(const char* path, void** out_data, size_t* out_size
     *out_size = 0;
     FILE* f = fopen(path, "rb");
     if (!f) return RAC_ERROR_FILE_NOT_FOUND;
-    // Both seek results are checked, and the measured position is validated as a
-    // nonnegative value representable in size_t, before any allocation or read.
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
         return RAC_ERROR_FILE_READ_FAILED;
     }
     long n = ftell(f);
-    if (n < 0 || static_cast<unsigned long long>(n) >
-                     static_cast<unsigned long long>(std::numeric_limits<size_t>::max())) {
+    if (n < 0) {
         fclose(f);
         return RAC_ERROR_FILE_READ_FAILED;
     }
@@ -114,22 +110,20 @@ rac_result_t posix_file_read(const char* path, void** out_data, size_t* out_size
         fclose(f);
         return RAC_ERROR_FILE_READ_FAILED;
     }
-    const size_t size = static_cast<size_t>(n);
-    // rac_alloc(0) returns null: allocate one owned byte for an empty file so a
-    // valid zero-byte read reports success (logical size stays 0), not OOM.
-    void* buf = rac_alloc(size > 0 ? size : 1);
+    // Allocate at least 1 byte so empty files don't fail on rac_alloc(0).
+    void* buf = rac_alloc(std::max(static_cast<size_t>(n), static_cast<size_t>(1)));
     if (!buf) {
         fclose(f);
         return RAC_ERROR_OUT_OF_MEMORY;
     }
-    size_t got = fread(buf, 1, size, f);
+    size_t got = n > 0 ? fread(buf, 1, static_cast<size_t>(n), f) : 0;
     fclose(f);
-    if (got != size) {
+    if (got != static_cast<size_t>(n)) {
         rac_free(buf);
         return RAC_ERROR_FILE_READ_FAILED;
     }
     *out_data = buf;
-    *out_size = size;
+    *out_size = static_cast<size_t>(n);
     return RAC_SUCCESS;
 }
 
@@ -185,14 +179,12 @@ rac_result_t posix_secure_get(const char* key, char** out_value, void*) {
     // Only an absent key is a clean miss: callers replace a missing device id, so a
     // key that exists but cannot be opened must report a storage failure.
     if (!f) return errno == ENOENT ? RAC_ERROR_FILE_NOT_FOUND : RAC_ERROR_SECURE_STORAGE_FAILED;
-    // Same seek contract as posix_file_read. The +1 NUL byte must not wrap size_t.
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
         return RAC_ERROR_SECURE_STORAGE_FAILED;
     }
     long n = ftell(f);
-    if (n < 0 || static_cast<unsigned long long>(n) >=
-                     static_cast<unsigned long long>(std::numeric_limits<size_t>::max())) {
+    if (n < 0) {
         fclose(f);
         return RAC_ERROR_SECURE_STORAGE_FAILED;
     }
@@ -245,7 +237,24 @@ rac_result_t posix_secure_set(const char* key, const char* value, void*) {
         }
         off += static_cast<size_t>(w);
     }
-    ::close(fd);
+    // fsync so the value reaches stable storage before success is reported;
+    // close() can also report a deferred write error (e.g. on NFS).
+    if (ok && ::fsync(fd) != 0) ok = false;
+    int close_rc = ::close(fd);
+    ok = ok && close_rc == 0;
+    // A newly created file is only durable once its directory entry is too.
+    // Filesystems that can't fsync a directory (EINVAL/ENOTSUP) aren't a
+    // failure. The file is left in place on failure: removing it here could
+    // delete a newer value a concurrent secure_set for the same key just wrote.
+    if (ok) {
+        int dfd = ::open(g_secure_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) {
+            ok = false;
+        } else {
+            if (::fsync(dfd) != 0 && errno != EINVAL && errno != ENOTSUP) ok = false;
+            ::close(dfd);
+        }
+    }
     return ok ? RAC_SUCCESS : RAC_ERROR_SECURE_STORAGE_FAILED;
 }
 

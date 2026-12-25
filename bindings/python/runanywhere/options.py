@@ -205,7 +205,7 @@ class EmbedOptions:
     """Embedding controls."""
 
     normalize: bool = True
-    pooling: PoolingMode = PoolingMode.MEAN
+    pooling: Optional[PoolingMode] = None
     model: Optional[str] = None
 
 
