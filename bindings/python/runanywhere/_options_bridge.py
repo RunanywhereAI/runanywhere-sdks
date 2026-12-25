@@ -165,7 +165,7 @@ def check_embed_options(options: Optional[EmbedOptions]) -> None:
     """
     if options is None:
         return
-    if options.pooling != PoolingMode.MEAN:
+    if options.pooling is not None and options.pooling != PoolingMode.MEAN:
         raise SDKException.not_implemented(
             "EmbedOptions.pooling: only PoolingMode.MEAN is currently supported"
         )

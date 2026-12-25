@@ -258,6 +258,12 @@ def test_embed_normalize_false_returns_unnormalized_vector(sdk, sherpa_dir) -> N
     assert abs(raw_mag - float(np.sqrt(14))) < 1e-4
     np.testing.assert_array_equal(raw_vectors[0].vector, np.arange(4, dtype=np.float32))
 
+    # Recorded embed_batch calls forward normalize and leave pooling=None when unset
+    batch_calls = [args for name, args in sdk.calls if name == "embed_batch"]
+    assert len(batch_calls) == 2
+    assert batch_calls[0][2] is True and batch_calls[0][3] is None
+    assert batch_calls[1][2] is False and batch_calls[1][3] is None
+
 
 # --------------------------------------------------------------------------- vlm
 def test_vlm_generate_passes_the_image_path(sdk, monkeypatch, tmp_path) -> None:
