@@ -36,6 +36,7 @@
 
 #include "features/common/rac_component_lifecycle_internal.h"
 #include "features/common/special_token_filter.h"
+#include "features/common/utf8_stream_boundary.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
 // BUG-STREAMING-001: the canonical 13-field LLM stream emitter shared with the
@@ -717,6 +718,7 @@ struct llm_stream_context {
     // `<|im_end|>` across two callbacks, and neither half is recognisable on
     // its own.
     rac::tokens::StreamFilter filter;
+    rac::tokens::Utf8Assembler utf8;
 
     // Analytics event data
     std::string generation_id;
@@ -781,6 +783,8 @@ static rac_bool_t llm_stream_token_callback(const char* token, rac_bool_t is_fin
     if (is_final) {
         cleaned += ctx->filter.flush();
     }
+    const bool filtered_empty = cleaned.empty();
+    cleaned = rac::llm::sanitize_utf8(ctx->utf8.feed(cleaned));
     const bool cleaned_empty = cleaned.empty();
 
     // Track first token time and emit first token event only for the first
@@ -805,11 +809,11 @@ static rac_bool_t llm_stream_token_callback(const char* token, rac_bool_t is_fin
     // Accumulate text and engine-reported delta counts. Only cleaned text
     // reaches ctx->full_text. tokens_in_delta may be >1 when the backend
     // coalesces; 0 means the engine could not count this callback.
+    if (!filtered_empty && tokens_in_delta > 0) {
+        ctx->token_count += tokens_in_delta;
+    }
     if (!cleaned_empty) {
         ctx->full_text += cleaned;
-        if (tokens_in_delta > 0) {
-            ctx->token_count += tokens_in_delta;
-        }
 
         // Emit streaming update event (every 10 tokens to avoid spam)
         if (ctx->token_count > 0 && ctx->token_count % 10 == 0) {
@@ -1613,19 +1617,27 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     // Thread the remaining sampling knobs the proto exposes
     // (idl/llm_options.proto) into the C ABI so they reach the engine vtable.
     // repetition_penalty was renamed repeat_penalty (same tag, mechanical
-    // rename). For every field except repeat_penalty the proto3 zero IS the
-    // documented "disabled" sentinel, so passing it through is identical to the
-    // struct default. repeat_penalty uses 1.0 = "no penalty"; proto3 zero
-    // means unset, so only override when positive (mirrors Swift's
-    // RALLMTypes+CppBridge defaults, which carry repeatPenalty=1.0).
-    options.top_k = has_options ? opts.top_k() : 0;
+    // rename). For every field except repeat_penalty, top_k and min_p the
+    // proto3 zero IS the documented "disabled" sentinel, so passing it through
+    // is identical to the struct default. repeat_penalty uses 1.0 = "no
+    // penalty"; proto3 zero means unset, so only override when positive
+    // (mirrors Swift's RALLMTypes+CppBridge defaults, which carry
+    // repeatPenalty=1.0).
+    // top_k and min_p are `optional` with IDL defaults (40 / 0.05) that are ON,
+    // so an absent field keeps RAC_LLM_OPTIONS_DEFAULT while an explicit 0 still
+    // disables the sampler (matches the RAG and VLM adapters).
+    if (has_options && opts.has_top_k()) {
+        options.top_k = opts.top_k();
+    }
     const float repeat_penalty = has_options ? opts.repeat_penalty() : 0.0f;
     if (repeat_penalty > 0.0f) {
         options.repetition_penalty = repeat_penalty;
     }
     options.frequency_penalty = has_options ? opts.frequency_penalty() : 0.0f;
     options.presence_penalty = has_options ? opts.presence_penalty() : 0.0f;
-    options.min_p = has_options ? opts.min_p() : 0.0f;
+    if (has_options && opts.has_min_p()) {
+        options.min_p = opts.min_p();
+    }
     options.seed = has_options ? opts.seed() : 0;
     // n_threads was deleted from LLMGenerationOptions (idl/llm_options.proto):
     // thread count is now a load-time-only decision the engine makes when it
@@ -1828,6 +1840,7 @@ struct ProtoStreamContext {
     // Flutter FFI, React Native) — so without it `<|im_end|>` reached chat
     // bubbles and TTS on four platforms while iOS was clean.
     rac::tokens::StreamFilter filter;
+    rac::tokens::Utf8Assembler utf8;
     uint64_t seq = 0;
     bool terminal_sent = false;
     bool first_token_sent = false;
@@ -2236,6 +2249,11 @@ rac_bool_t stream_token_callback(const char* token, rac_bool_t is_final, const c
     if (tokens_in_delta > 0) {
         ctx->timing.total_tokens += tokens_in_delta;
         ctx->token_count = ctx->timing.total_tokens;
+    }
+
+    cleaned = sanitize_utf8(ctx->utf8.feed(cleaned));
+    if (cleaned.empty()) {
+        return RAC_TRUE;
     }
 
     consume_thinking_aware_text(ctx, cleaned.c_str(), produced_ms);
