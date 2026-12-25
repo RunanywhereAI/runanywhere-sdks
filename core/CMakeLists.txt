@@ -336,12 +336,13 @@ endif()
 
 if(NOT BZIP2_FOUND)
     message(STATUS "System BZip2 not found — bundling from source for cross-compilation...")
-    # sourceware.org is frequently unreachable from CI/dev networks; use a
-    # byte-identical GitHub-release mirror (SHA256 still validates it). Prefetch
-    # over HTTP/1.1 — FetchContent's HTTP/2 path REFUSED_STREAMs on CI.
+    # sourceware.org is frequently unreachable from CI/dev networks; use the
+    # kernel.org mirror of it, which serves the byte-identical archive (SHA256
+    # still validates it). Prefetch over HTTP/1.1 — FetchContent's HTTP/2 path
+    # REFUSED_STREAMs on CI.
     rac_fetchcontent_archive(
         bzip2_src
-        https://github.com/Siddhesh2377/runanywhere-build-mirrors/releases/download/bzip2-1.0.8/bzip2-1.0.8.tar.gz
+        https://mirrors.kernel.org/sourceware/bzip2/bzip2-1.0.8.tar.gz
         URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
     )
 
