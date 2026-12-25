@@ -290,6 +290,13 @@ class YamlParser {
         return parse_mapping(idx, indent, err);
     }
 
+    size_t next_non_blank(size_t idx) const {
+        while (idx < lines_.size() && is_blank(lines_[idx])) {
+            ++idx;
+        }
+        return idx;
+    }
+
     YamlNodePtr parse_sequence(size_t& idx, int indent, std::string* err) {
         auto node = YamlNode::make_sequence();
         while (idx < lines_.size()) {
@@ -308,6 +315,16 @@ class YamlParser {
                 break;
 
             std::string after = trimmed.size() > 1 ? strip(trimmed.substr(1)) : std::string();
+            const size_t dash_pos = lines_[idx].find('-');
+            int key_indent = indent + 1;
+            for (size_t pos = dash_pos + 1; pos < lines_[idx].size(); ++pos) {
+                if (lines_[idx][pos] == ' ')
+                    ++key_indent;
+                else if (lines_[idx][pos] == '\t')
+                    key_indent += 2;
+                else
+                    break;
+            }
             ++idx;
 
             // Three flavours: "- scalar", "- key: value" (inline map
@@ -323,8 +340,9 @@ class YamlParser {
                     if (val.empty()) {
                         // Nested block: child lines belong to this key.
                         YamlNodePtr child;
-                        if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                            leading_spaces(lines_[idx]) > indent) {
+                        const size_t next = next_non_blank(idx);
+                        if (next < lines_.size() && leading_spaces(lines_[next]) > key_indent) {
+                            idx = next;
                             child = parse_block(idx, leading_spaces(lines_[idx]), err);
                         } else {
                             child = YamlNode::make_mapping();
@@ -357,8 +375,9 @@ class YamlParser {
                         ++idx;
                         if (v2.empty()) {
                             YamlNodePtr child;
-                            if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                                leading_spaces(lines_[idx]) > ii) {
+                            const size_t next = next_non_blank(idx);
+                            if (next < lines_.size() && leading_spaces(lines_[next]) > ii) {
+                                idx = next;
                                 child = parse_block(idx, leading_spaces(lines_[idx]), err);
                             } else {
                                 child = YamlNode::make_mapping();
@@ -375,8 +394,9 @@ class YamlParser {
                 }
             } else {
                 // Bare "-"; child block below.
-                if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                    leading_spaces(lines_[idx]) > indent) {
+                const size_t next = next_non_blank(idx);
+                if (next < lines_.size() && leading_spaces(lines_[next]) > indent) {
+                    idx = next;
                     node->sequence.push_back(parse_block(idx, leading_spaces(lines_[idx]), err));
                 } else {
                     node->sequence.push_back(YamlNode::make_scalar(""));
@@ -418,8 +438,9 @@ class YamlParser {
             } else {
                 // Child block.
                 YamlNodePtr child;
-                if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                    leading_spaces(lines_[idx]) > indent) {
+                const size_t next = next_non_blank(idx);
+                if (next < lines_.size() && leading_spaces(lines_[next]) > indent) {
+                    idx = next;
                     child = parse_block(idx, leading_spaces(lines_[idx]), err);
                 } else {
                     child = YamlNode::make_mapping();

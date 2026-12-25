@@ -1365,6 +1365,79 @@ TEST(yaml_quoted_scalars_decode_escapes) {
     CHECK(dbl.voice_agent().generation().system_prompt() == "say \"hi\"\nthen caf\xc3\xa9 \\ \\q");
 }
 
+TEST(yaml_allows_comments_and_blank_lines_before_nested_settings) {
+    runanywhere::v1::SolutionConfig with_comment;
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
+                                                  "  # Select the language model.\n"
+                                                  "  llm_model_id: demo\n",
+                                                  &with_comment) == RAC_SUCCESS);
+    CHECK(with_comment.voice_agent().llm_model_id() == "demo");
+
+    runanywhere::v1::SolutionConfig with_blank;
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
+                                                  "\n"
+                                                  "  llm_model_id: demo\n",
+                                                  &with_blank) == RAC_SUCCESS);
+    CHECK(with_blank.voice_agent().llm_model_id() == "demo");
+
+    runanywhere::v1::PipelineSpec empty_first_key;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: empty-first-key\n"
+                                                  "operators:\n"
+                                                  "  - params:\n"
+                                                  "\n"
+                                                  "    name: src\n"
+                                                  "    type: source\n",
+                                                  &empty_first_key) == RAC_SUCCESS);
+    CHECK(empty_first_key.operators_size() == 1);
+    CHECK(empty_first_key.operators(0).name() == "src");
+    CHECK(empty_first_key.operators(0).type() == "source");
+
+    runanywhere::v1::PipelineSpec first_key_nested;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: first-key-nested\n"
+                                                  "operators:\n"
+                                                  "  - params:\n"
+                                                  "      # Nested parameter comment.\n"
+                                                  "\n"
+                                                  "      mode: fast\n"
+                                                  "    name: src\n"
+                                                  "    type: source\n",
+                                                  &first_key_nested) == RAC_SUCCESS);
+    CHECK(first_key_nested.operators_size() == 1);
+    CHECK(first_key_nested.operators(0).name() == "src");
+    CHECK(first_key_nested.operators(0).type() == "source");
+    CHECK(first_key_nested.operators(0).params().count("mode") == 1 &&
+          first_key_nested.operators(0).params().at("mode") == "fast");
+
+    runanywhere::v1::PipelineSpec subsequent_key_nested;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: subsequent-key-nested\n"
+                                                  "operators:\n"
+                                                  "  - name: src\n"
+                                                  "    params:\n"
+                                                  "      # Nested parameter comment.\n"
+                                                  "\n"
+                                                  "      mode: accurate\n"
+                                                  "    type: source\n",
+                                                  &subsequent_key_nested) == RAC_SUCCESS);
+    CHECK(subsequent_key_nested.operators_size() == 1);
+    CHECK(subsequent_key_nested.operators(0).name() == "src");
+    CHECK(subsequent_key_nested.operators(0).type() == "source");
+    CHECK(subsequent_key_nested.operators(0).params().count("mode") == 1 &&
+          subsequent_key_nested.operators(0).params().at("mode") == "accurate");
+
+    runanywhere::v1::PipelineSpec bare_dash;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: bare-dash\n"
+                                                  "operators:\n"
+                                                  "  -\n"
+                                                  "    # Sequence element comment.\n"
+                                                  "\n"
+                                                  "    name: src\n"
+                                                  "    type: source\n",
+                                                  &bare_dash) == RAC_SUCCESS);
+    CHECK(bare_dash.operators_size() == 1);
+    CHECK(bare_dash.operators(0).name() == "src");
+    CHECK(bare_dash.operators(0).type() == "source");
+}
+
 // ---------------------------------------------------------------------------
 // 13.5. Engine-backed retrieve operator: verifies the schema contract
 //       (text.utf8 in → text.utf8 out on port "results") and the
@@ -1587,6 +1660,7 @@ int main() {
     run_test_retrieve_pgvector_is_rejected();
     run_test_retrieve_rejects_malformed_params();
     run_test_yaml_quoted_scalars_decode_escapes();
+    run_test_yaml_allows_comments_and_blank_lines_before_nested_settings();
     run_test_null_handle_paths();
 
     std::fprintf(stderr, "\n%d passed / %d failed\n", g_passed, g_failed);
