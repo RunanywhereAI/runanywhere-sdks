@@ -434,9 +434,9 @@ for p in proto-ts web web-llamacpp web-onnx core llamacpp mlx onnx; do
   npm pack @runanywhere/$p@$VERSION --dry-run 2>&1 | tail -5
 done
 
-# Maven — check module metadata / POM sizes are non-trivial, not near-empty
+# Maven — each line must start with 200; check sizes are non-trivial, not near-empty
 for a in runanywhere-sdk runanywhere-llamacpp runanywhere-onnx; do
-  curl -s -o /dev/null -w "%{size_download} bytes  $a\n" \
+  curl -s -o /dev/null -w "%{http_code}  %{size_download} bytes  $a\n" \
     "https://repo1.maven.org/maven2/io/github/sanchitmonga22/$a/$VERSION/$a-$VERSION.aar"
 done
 
@@ -454,7 +454,7 @@ While `README.md` has a `TEMP: install pins stay on X until vY is on the package
 
 **Only once §7 shows `$VERSION` on npm, Maven Central and pub.dev:** (`runanywhere` isn't on PyPI yet, so there is nothing to wait for there. If that changes, wait for it too.)
 
-1. Run `grep -n "TEMP: install pins" README.md`. It must say `until v$VERSION`. If it names another version, stop and find out why. If there is no marker, the pins already follow `core/VERSION`; skip to the gate in step 3.
+1. Go back to the root of the repository checkout (the publish steps above change directory). Run `grep -n "TEMP: install pins" README.md`. It must say `until v$VERSION`. If it names another version, stop and find out why. If there is no marker, the pins already follow `core/VERSION`; skip to the gate in step 3.
 2. Delete that one marker line from `README.md`.
 3. Move the pins and check them:
 
