@@ -447,3 +447,21 @@ done
 ```
 
 Only after this pass — every registry shows `$VERSION`, every artifact's contents check out, and nothing regressed in size/file-count versus the previous release — is the release fully published. Do not skip this step just because each individual publish call reported success; a successful upload is not the same claim as "the right bytes are now live."
+
+## 8. Release the root README install pins
+
+While `README.md` has a `TEMP: install pins stay on X until vY is on the package registries.` marker, `sync-versions.sh` leaves the install commands on `X`, and `check_release_version_coherence.sh` stays green while `vY` matches `core/VERSION`. Nothing removes the marker for you, so do this after every release.
+
+**Only once §7 shows `$VERSION` on npm, Maven Central and pub.dev:** (`runanywhere` isn't on PyPI yet, so there is nothing to wait for there. If that changes, wait for it too.)
+
+1. Run `grep -n "TEMP: install pins" README.md`. It must say `until v$VERSION`. If it names another version, stop and find out why. If there is no marker, the pins already follow `core/VERSION`; skip to the gate in step 3.
+2. Delete that one marker line from `README.md`.
+3. Move the pins and check them:
+
+```bash
+./scripts/release/sync-versions.sh "$VERSION"
+bash scripts/validation/gates/check_release_version_coherence.sh
+git diff --stat   # expect README.md only; if anything else changed, stop and find out why
+```
+
+Open a normal PR with the result.
