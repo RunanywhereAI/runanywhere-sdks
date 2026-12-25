@@ -1061,7 +1061,9 @@ rac_link_archive_deps(test_lora_proto_abi)
 target_compile_features(test_lora_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_lora_proto_abi)
 get_target_property(_rac_commons_type rac_commons TYPE)
-if(_rac_commons_type STREQUAL "STATIC_LIBRARY" OR (UNIX AND NOT APPLE))
+
+if(_RAC_COMMONS_TESTS_HAVE_PROTOBUF AND
+   _rac_commons_type STREQUAL "STATIC_LIBRARY")
     target_compile_definitions(test_lora_proto_abi PRIVATE
         RAC_TEST_INTERPOSE_RAC_MEMORY=1)
 endif()
