@@ -122,6 +122,7 @@ export function setCommonsLogLevelSink(sink: CommonsLogLevelSink | null): void {
  * hold up SDK startup or teardown.
  */
 export async function whenCommonsLogLevelSynced(): Promise<void> {
+  if (!_inFlightCommonsSync) return;
   await _inFlightCommonsSync;
   await _inFlightCommonsSync;
 }

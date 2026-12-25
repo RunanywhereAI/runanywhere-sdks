@@ -277,6 +277,22 @@ describe('Commons log level sync (React Native)', () => {
     expect(native.state.commonsLevel).toBe(LogLevel.LOG_LEVEL_WARNING);
   });
 
+  test('whenCommonsLogLevelSynced ignores a change made right after a call with nothing pending', async () => {
+    const native = await registerFake();
+
+    let settled = false;
+    const done = whenCommonsLogLevelSynced().then(() => {
+      settled = true;
+    });
+    LoggingManager.shared.setMinLogLevel(LogLevel.LOG_LEVEL_ERROR);
+    await flush();
+    const settledBeforeCall = settled;
+
+    native.calls[0].resolve();
+    await done;
+    expect(settledBeforeCall).toBe(true);
+  });
+
   test('removing the sink drops a change still waiting to be sent', async () => {
     const native = await registerFake();
 
