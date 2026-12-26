@@ -124,6 +124,10 @@ float g_dummy_llm_generate_last_frequency_penalty = -1.0f;
 float g_dummy_llm_generate_last_presence_penalty = -1.0f;
 float g_dummy_llm_generate_last_min_p = -1.0f;
 int64_t g_dummy_llm_generate_last_seed = -1;
+std::atomic<bool> g_dummy_capture_rag_text{false};
+std::string g_dummy_llm_generate_last_prompt;
+std::string g_dummy_llm_stream_last_prompt;
+std::vector<std::string> g_dummy_embeddings_last_texts;
 std::string g_dummy_llm_stream_response;
 
 bool serialize(const google::protobuf::MessageLite& message, std::vector<uint8_t>* out) {
@@ -427,6 +431,9 @@ rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embe
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    if (text && g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        g_dummy_embeddings_last_texts.emplace_back(text);
+    }
     const char* texts[] = {text};
     return fill_embeddings(texts, 1, embeddings->output_dimension, out_result);
 }
@@ -436,6 +443,13 @@ rac_result_t dummy_embeddings_embed_batch(void* impl, const char* const* texts, 
                                           rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
     embeddings->embed_count += static_cast<int>(count);
+    if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        for (size_t i = 0; i < count; ++i) {
+            if (texts && texts[i]) {
+                g_dummy_embeddings_last_texts.emplace_back(texts[i]);
+            }
+        }
+    }
     return fill_embeddings(texts, count, embeddings->output_dimension, out_result);
 }
 
@@ -504,9 +518,12 @@ rac_result_t dummy_llm_initialize(void*, const char*) {
     return RAC_SUCCESS;
 }
 
-rac_result_t dummy_llm_generate(void*, const char*, const rac_llm_options_t* options,
+rac_result_t dummy_llm_generate(void*, const char* prompt, const rac_llm_options_t* options,
                                 rac_llm_result_t* out_result) {
     ++g_dummy_llm_generate_calls;
+    if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        g_dummy_llm_generate_last_prompt = prompt ? prompt : "";
+    }
     if (options) {
         g_dummy_llm_generate_last_num_stop_sequences = options->num_stop_sequences;
         g_dummy_llm_generate_last_repetition_penalty = options->repetition_penalty;
@@ -521,10 +538,13 @@ rac_result_t dummy_llm_generate(void*, const char*, const rac_llm_options_t* opt
     return out_result->text ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
 }
 
-rac_result_t dummy_llm_stream(void* impl, const char*, const rac_llm_options_t* options,
+rac_result_t dummy_llm_stream(void* impl, const char* prompt, const rac_llm_options_t* options,
                               rac_llm_stream_callback_fn callback, void* user_data) {
     if (!callback)
         return RAC_ERROR_NULL_POINTER;
+    if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        g_dummy_llm_stream_last_prompt = prompt ? prompt : "";
+    }
     auto* llm = static_cast<DummyLlm*>(impl);
     llm->cancel_requested.store(false, std::memory_order_release);
     if (options) {
@@ -2008,6 +2028,189 @@ int test_rag_missing_embedding_model_id_fails() {
 // Retrieval-only rag.search must return chunks without invoking the session LLM,
 // support embed-only sessions, honor top_k / threshold / scope, and surface
 // structured errors for empty indexes and multi-query without an LLM.
+int test_rag_nul_byte_sanitization() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_llm_service_ops_t llm_ops = make_llm_ops(/*supports_lora=*/true);
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    rac_engine_vtable_t llamacpp = make_vtable("llamacpp", &llm_ops, nullptr, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS, "RAG NUL test embeddings plugin registers");
+    CHECK(rac_plugin_register(&llamacpp) == RAC_SUCCESS, "RAG NUL test LLM plugin registers");
+
+    auto root = temp_root("rag-nul");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    auto llm_path = root / "mock-llm.gguf";
+    write_file(embedding_path, "ONNXembed");
+    write_file(llm_path, "GGUFllm");
+    std::string embedding_path_str = embedding_path.string();
+    std::string llm_path_str = llm_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.nul");
+    embedding_model.name = const_cast<char*>("RAG NUL Test Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "RAG NUL test embedding model registers");
+
+    rac_model_info_t llm_model{};
+    llm_model.id = const_cast<char*>("rag.llm.nul");
+    llm_model.name = const_cast<char*>("RAG NUL Test LLM");
+    llm_model.category = RAC_MODEL_CATEGORY_LANGUAGE;
+    llm_model.format = RAC_MODEL_FORMAT_GGUF;
+    llm_model.framework = RAC_FRAMEWORK_LLAMACPP;
+    llm_model.local_path = const_cast<char*>(llm_path_str.c_str());
+    CHECK(rac_register_model(&llm_model) == RAC_SUCCESS, "RAG NUL test LLM model registers");
+
+    runanywhere::v1::RAGConfiguration config;
+    config.set_embedding_model_id("rag.embedding.nul");
+    config.set_llm_model_id("rag.llm.nul");
+    config.set_embedding_dimension(3);
+    config.set_top_k(2);
+    config.set_score_threshold(0.0f);
+    config.set_chunk_size(256);
+    config.set_chunk_overlap(0);
+    config.set_rerank_results(true);
+    std::vector<uint8_t> config_bytes;
+    CHECK(serialize(config, &config_bytes), "RAG NUL test config serializes");
+
+    rac_handle_t session = nullptr;
+    CHECK(rac_rag_session_create_proto(config_bytes.data(), config_bytes.size(), &session) ==
+                  RAC_SUCCESS &&
+              session != nullptr,
+          "RAG NUL test session creates");
+
+    const std::string doc_with_nul = std::string("BeforeNulMarker") + '\0' + "AfterNulDocMarker";
+    const std::string expected_doc = "BeforeNulMarker AfterNulDocMarker";
+
+    g_dummy_embeddings_last_texts.clear();
+    g_dummy_capture_rag_text.store(true, std::memory_order_release);
+    rac_proto_buffer_t out;
+    auto ingest_doc = [&](const char* id, const std::string& text) {
+        runanywhere::v1::RAGDocument doc;
+        doc.set_id(id);
+        doc.set_text(text);
+        std::vector<uint8_t> doc_bytes;
+        if (!serialize(doc, &doc_bytes))
+            return RAC_ERROR_INVALID_ARGUMENT;
+        rac_proto_buffer_init(&out);
+        const rac_result_t status =
+            rac_rag_ingest_proto(session, doc_bytes.data(), doc_bytes.size(), &out);
+        rac_proto_buffer_free(&out);
+        return status;
+    };
+
+    CHECK(ingest_doc("nul-doc-1", doc_with_nul) == RAC_SUCCESS,
+          "RAG ingest succeeds with embedded NUL byte");
+    CHECK(ingest_doc("nul-doc-2", "Secondary passage for reranking.") == RAC_SUCCESS,
+          "RAG ingest succeeds for second rerank passage");
+    rac_sdk_event_clear_queue();
+
+    bool embedded_doc_has_sanitized_text = false;
+    for (const auto& text : g_dummy_embeddings_last_texts) {
+        if (text.find(expected_doc) != std::string::npos) {
+            embedded_doc_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(embedded_doc_has_sanitized_text,
+          "embedded document preserves text after NUL with space replacement");
+
+    const std::string query_with_nul = std::string("QueryBeforeNul") + '\0' + "QueryAfterNul";
+    const std::string expected_query = "QueryBeforeNul QueryAfterNul";
+
+    g_dummy_embeddings_last_texts.clear();
+    g_dummy_llm_generate_last_prompt.clear();
+    g_dummy_llm_stream_last_prompt.clear();
+    g_dummy_llm_generate_calls = 0;
+
+    runanywhere::v1::RAGQueryOptions query;
+    query.set_query(query_with_nul);
+    std::vector<uint8_t> query_bytes;
+    CHECK(serialize(query, &query_bytes), "RAG NUL query serializes");
+    rac_proto_buffer_init(&out);
+    rac_result_t rc = rac_rag_query_proto(session, query_bytes.data(), query_bytes.size(), &out);
+    runanywhere::v1::RAGResult result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result),
+          "RAG query succeeds with embedded NUL byte");
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+
+    bool embedded_query_has_sanitized_text = false;
+    for (const auto& text : g_dummy_embeddings_last_texts) {
+        if (text.find(expected_query) != std::string::npos) {
+            embedded_query_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(embedded_query_has_sanitized_text,
+          "embedded query preserves text after NUL with space replacement");
+    CHECK(g_dummy_llm_generate_calls >= 1, "reranker scorer runs for NUL test query");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_doc) != std::string::npos,
+          "rerank prompt preserves document text after NUL");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_query) != std::string::npos,
+          "rerank prompt preserves query text after NUL");
+    CHECK(g_dummy_llm_stream_last_prompt.find(expected_doc) != std::string::npos,
+          "answer prompt preserves document text after NUL");
+    CHECK(g_dummy_llm_stream_last_prompt.find(expected_query) != std::string::npos,
+          "answer prompt preserves query text after NUL");
+
+    bool chunk_has_sanitized_text = false;
+    for (int i = 0; i < result.retrieved_chunks_size(); ++i) {
+        const std::string& text = result.retrieved_chunks(i).text();
+        if (text.find(expected_doc) != std::string::npos && text.find('\0') == std::string::npos) {
+            chunk_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(chunk_has_sanitized_text,
+          "retrieved chunk preserves document text after NUL without NUL byte");
+
+    const std::string search_with_nul = std::string("SearchBeforeNul") + '\0' + "SearchAfterNul";
+    const std::string expected_search = "SearchBeforeNul SearchAfterNul";
+    g_dummy_embeddings_last_texts.clear();
+    g_dummy_llm_generate_last_prompt.clear();
+    g_dummy_llm_generate_calls = 0;
+
+    runanywhere::v1::RAGSearchRequest search_req;
+    search_req.set_query(search_with_nul);
+    std::vector<uint8_t> search_bytes;
+    CHECK(serialize(search_req, &search_bytes), "RAG NUL search request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(session, search_bytes.data(), search_bytes.size(), &out);
+    runanywhere::v1::RAGSearchResponse search_res;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &search_res),
+          "RAG search succeeds with embedded NUL byte");
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+
+    bool embedded_search_has_sanitized_text = false;
+    for (const auto& text : g_dummy_embeddings_last_texts) {
+        if (text.find(expected_search) != std::string::npos) {
+            embedded_search_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(embedded_search_has_sanitized_text,
+          "embedded search query preserves text after NUL with space replacement");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_doc) != std::string::npos,
+          "search rerank prompt preserves document text after NUL");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_search) != std::string::npos,
+          "search rerank prompt preserves query text after NUL");
+
+    g_dummy_capture_rag_text.store(false, std::memory_order_release);
+    rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+
 int test_rag_search_retrieval_only() {
     g_dummy_embedding_output_dimension = 3;
     g_dummy_embedding_reported_dimension = 0;
@@ -2547,6 +2750,7 @@ int main() {
         test_embeddings_vector_mapping();
         test_diffusion_progress_cancel_and_unsupported();
         test_rag_ingest_query_mocked_path();
+        test_rag_nul_byte_sanitization();
         test_rag_search_retrieval_only();
         test_rag_auto_embedding_dimension(384, 384, "384-reported");
         test_rag_auto_embedding_dimension(768, 0, "768-runtime");
