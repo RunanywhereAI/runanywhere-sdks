@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -98,6 +99,9 @@ struct ToolCallingSession {
     bool require_json_arguments = false;
     bool keep_tools_available = false;
     bool validate_calls = true;
+    // When true, one generation may yield several tool calls; they are issued
+    // to the host one at a time before a single follow-up prompt.
+    bool parallel_tool_calls = false;
     // Backend consumes rac_llm_options_t.grammar (QHexRT). Probed once at session
     // create; when true the tool prompt is built AND parsed in the bare-Pythonic
     // `[name(args)]` format the toolcall_opt grammar enforces (RUN-80).
@@ -127,6 +131,9 @@ struct ToolCallingSession {
 
     std::string pending_tool_call_id;
     std::string pending_tool_name;
+    // Remaining calls parsed from the same generation under parallel_tool_calls.
+    // Each is admitted once the previous pending call's result is collected.
+    std::vector<runanywhere::v1::ToolCall> pending_tool_calls;
 
     // Deferred-dispatch queue. emit_event runs
     // under session->mu (held by create_proto / step_with_result_proto while
@@ -440,6 +447,7 @@ runanywhere::v1::ToolCallingOptions build_options_snapshot(const ToolCallingSess
     options.set_auto_execute(session.auto_execute);
     options.set_replace_system_prompt(session.replace_system_prompt);
     options.set_require_json_arguments(session.require_json_arguments);
+    options.set_parallel_tool_calls(session.parallel_tool_calls);
     return options;
 }
 
@@ -519,7 +527,7 @@ std::string build_followup_prompt(const ToolCallingSession& session, bool keep_t
 
 bool parse_tool_call_from_output(const ToolCallingSession& session, const std::string& llm_output,
                                  std::string* out_clean_text,
-                                 runanywhere::v1::ToolCall* out_tool_call) {
+                                 std::vector<runanywhere::v1::ToolCall>* out_tool_calls) {
     // Strip a leading thinking block before the bare-Pythonic detector, which is
     // anchored at the first non-space character (deliberately, so prose and
     // markdown links can never look like a call). A reasoning model always emits
@@ -574,8 +582,15 @@ bool parse_tool_call_from_output(const ToolCallingSession& session, const std::s
                               : llm_output;
     }
     if (result.has_tool_call() && result.tool_calls_size() > 0) {
-        if (out_tool_call) {
-            *out_tool_call = result.tool_calls(0);
+        if (out_tool_calls) {
+            out_tool_calls->clear();
+            // The parse ABI emits one call unless parallel_tool_calls was set
+            // on the options snapshot; either way, forward everything.
+            const int limit = session.parallel_tool_calls ? result.tool_calls_size() : 1;
+            out_tool_calls->reserve(static_cast<size_t>(limit));
+            for (int i = 0; i < limit; ++i) {
+                out_tool_calls->push_back(result.tool_calls(i));
+            }
         }
         return true;
     }
@@ -615,6 +630,101 @@ validate_tool_call(const ToolCallingSession& session, const runanywhere::v1::Too
     return result;
 }
 
+// Records a call rejected by tool-choice policy or schema validation: the call
+// and a failed ToolResult stay in the transcript, the error is published, and
+// the session becomes terminal.
+void fail_tool_call(ToolCallingSession& session, const runanywhere::v1::ToolCall& tool_call,
+                    const std::string& message) {
+    runanywhere::v1::ToolResult failed;
+    failed.set_tool_call_id(tool_call.id());
+    failed.set_name(tool_call.name());
+    failed.set_error(message);
+    failed.set_is_error(true);
+    failed.set_started_at_ms(now_ms());
+    failed.set_completed_at_ms(now_ms());
+    session.all_tool_calls.push_back(tool_call);
+    session.all_tool_results.push_back(failed);
+
+    emit_error_event(session, RAC_ERROR_VALIDATION_FAILED, message);
+    session.pending_tool_calls.clear();
+    session.pending_tool_call_id.clear();
+    session.pending_tool_name.clear();
+    session.state = SessionState::kFailed;
+}
+
+bool check_tool_call_budget(ToolCallingSession& session) {
+    if (session.all_tool_calls.size() < session.max_tool_calls) {
+        return true;
+    }
+    emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
+                     "model requested another tool after max_tool_calls was reached");
+    session.pending_tool_calls.clear();
+    session.pending_tool_call_id.clear();
+    session.pending_tool_name.clear();
+    session.state = SessionState::kFailed;
+    return false;
+}
+
+bool validate_parsed_call(ToolCallingSession& session, runanywhere::v1::ToolCall& tool_call) {
+    if (!session.validate_calls) {
+        return true;
+    }
+    auto validation = validate_tool_call(session, tool_call);
+    if (!validation.is_valid()) {
+        std::string msg = validation.error_message();
+        if (msg.empty() && validation.validation_errors_size() > 0) {
+            msg = validation.validation_errors(0);
+        }
+        if (msg.empty()) {
+            msg = "tool call validation failed";
+        }
+        fail_tool_call(session, tool_call, msg);
+        return false;
+    }
+    if (!validation.normalized_arguments_json().empty()) {
+        tool_call.set_arguments_json(validation.normalized_arguments_json());
+    }
+    return true;
+}
+
+// Admits the next call queued from the current generation's parallel batch.
+// Budget, tool-choice policy and schema validation run per call, then the call
+// is published to the host and the session waits for its result. Caller holds
+// session.mu.
+void dispatch_queued_tool_call(ToolCallingSession& session) {
+    runanywhere::v1::ToolCall tool_call = std::move(session.pending_tool_calls.front());
+    session.pending_tool_calls.erase(session.pending_tool_calls.begin());
+
+    if (!check_tool_call_budget(session)) {
+        return;
+    }
+    // Tool-choice policy is an authorization constraint, not optional
+    // schema validation. It must run even when validate_calls=false.
+    const std::string policy_error = tool_choice_policy_error(session, tool_call);
+    if (!policy_error.empty()) {
+        fail_tool_call(session, tool_call, policy_error);
+        return;
+    }
+    if (!validate_parsed_call(session, tool_call)) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> admission_guard(session.side_effect_admission_mu);
+    if (session.cancel_requested.load(std::memory_order_acquire)) {
+        emit_error_event(session, RAC_ERROR_CANCELLED, "LLM generation cancelled");
+        session.pending_tool_calls.clear();
+        session.pending_tool_call_id.clear();
+        session.pending_tool_name.clear();
+        session.state = SessionState::kCancelled;
+        return;
+    }
+    session.all_tool_calls.push_back(tool_call);
+    session.pending_tool_call_id = tool_call.id();
+    session.pending_tool_name = tool_call.name();
+    emit_tool_call_event(session, tool_call);
+    session.state = SessionState::kWaitingForTool;
+}
+
 void run_generate_loop(ToolCallingSession& session) {
     // A session may suspend for host tool execution between generations. Keep
     // one aggregate across every step and publish only when the logical
@@ -647,7 +757,7 @@ void run_generate_loop(ToolCallingSession& session) {
         // so decoding can only emit that call (see the run-loop path).
         auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
             session.tool_options, session.has_tool_choice, session.tool_choice,
-            session.forced_tool_name, /*parallel=*/false);
+            session.forced_tool_name, session.parallel_tool_calls);
         step_generation.grammar_gbnf =
             session.grammar_backend ? std::string() : std::move(grammar.gbnf);
         step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
@@ -690,8 +800,9 @@ void run_generate_loop(ToolCallingSession& session) {
     }
 
     std::string clean_text;
-    runanywhere::v1::ToolCall parsed_call;
-    const bool has_call = parse_tool_call_from_output(session, response, &clean_text, &parsed_call);
+    std::vector<runanywhere::v1::ToolCall> parsed_calls;
+    const bool has_call =
+        parse_tool_call_from_output(session, response, &clean_text, &parsed_calls);
 
     rac::llm::tool_calling::split_display_text_and_thinking(
         clean_text, &session.final_text, &session.final_thinking_content, session.generation);
@@ -710,70 +821,33 @@ void run_generate_loop(ToolCallingSession& session) {
         return;
     }
 
-    if (session.all_tool_calls.size() >= session.max_tool_calls) {
-        emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
-                         "model requested another tool after max_tool_calls was reached");
-        session.state = SessionState::kFailed;
+    // The first call keeps the single-call ordering: budget and tool-choice
+    // policy are checked before the completed LLM chunk is published, schema
+    // validation after it. Further calls from the same parallel batch run the
+    // same checks one at a time in dispatch_queued_tool_call.
+    if (!check_tool_call_budget(session)) {
         return;
     }
-
-    // Tool-choice policy is an authorization constraint, not optional
-    // schema validation. It must run even when validate_calls=false.
-    const std::string policy_error = tool_choice_policy_error(session, parsed_call);
+    const std::string policy_error = tool_choice_policy_error(session, parsed_calls.front());
     if (!policy_error.empty()) {
-        runanywhere::v1::ToolResult failed;
-        failed.set_tool_call_id(parsed_call.id());
-        failed.set_name(parsed_call.name());
-        failed.set_error(policy_error);
-        failed.set_is_error(true);
-        failed.set_started_at_ms(now_ms());
-        failed.set_completed_at_ms(now_ms());
-        session.all_tool_calls.push_back(parsed_call);
-        session.all_tool_results.push_back(failed);
-
-        emit_error_event(session, RAC_ERROR_VALIDATION_FAILED, policy_error);
-        session.state = SessionState::kFailed;
+        fail_tool_call(session, parsed_calls.front(), policy_error);
         return;
     }
 
     emit_llm_chunk(session, session.final_text, true, "stop");
 
+    // Cross-turn constraint: every call parsed from this generation is one
+    // batch, so the check keys off the count recorded before the batch.
     if (!session.all_tool_calls.empty() && !session.keep_tools_available) {
         emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
                          "model requested another tool after tools were removed");
+        session.pending_tool_calls.clear();
         session.state = SessionState::kFailed;
         return;
     }
 
-    if (session.validate_calls) {
-        auto validation = validate_tool_call(session, parsed_call);
-        if (!validation.is_valid()) {
-            std::string msg = validation.error_message();
-            if (msg.empty() && validation.validation_errors_size() > 0) {
-                msg = validation.validation_errors(0);
-            }
-            if (msg.empty()) {
-                msg = "tool call validation failed";
-            }
-
-            runanywhere::v1::ToolResult failed;
-            failed.set_tool_call_id(parsed_call.id());
-            failed.set_name(parsed_call.name());
-            failed.set_error(msg);
-            failed.set_is_error(true);
-            failed.set_started_at_ms(now_ms());
-            failed.set_completed_at_ms(now_ms());
-            session.all_tool_calls.push_back(parsed_call);
-            session.all_tool_results.push_back(failed);
-
-            emit_error_event(session, RAC_ERROR_VALIDATION_FAILED, msg);
-            session.state = SessionState::kFailed;
-            return;
-        }
-
-        if (!validation.normalized_arguments_json().empty()) {
-            parsed_call.set_arguments_json(validation.normalized_arguments_json());
-        }
+    if (!validate_parsed_call(session, parsed_calls.front())) {
+        return;
     }
 
     if (!session.auto_execute) {
@@ -783,7 +857,23 @@ void run_generate_loop(ToolCallingSession& session) {
             session.state = SessionState::kCancelled;
             return;
         }
-        session.all_tool_calls.push_back(parsed_call);
+        session.all_tool_calls.push_back(parsed_calls.front());
+        // Hand back every call from the batch and execute none.
+        for (size_t i = 1; i < parsed_calls.size(); ++i) {
+            auto& call = parsed_calls[i];
+            if (!check_tool_call_budget(session)) {
+                return;
+            }
+            const std::string queued_policy_error = tool_choice_policy_error(session, call);
+            if (!queued_policy_error.empty()) {
+                fail_tool_call(session, call, queued_policy_error);
+                return;
+            }
+            if (!validate_parsed_call(session, call)) {
+                return;
+            }
+            session.all_tool_calls.push_back(call);
+        }
         emit_final_event(session, false);
         session.state = SessionState::kCompleted;
         return;
@@ -796,11 +886,15 @@ void run_generate_loop(ToolCallingSession& session) {
             session.state = SessionState::kCancelled;
             return;
         }
-        session.all_tool_calls.push_back(parsed_call);
-        session.pending_tool_call_id = parsed_call.id();
-        session.pending_tool_name = parsed_call.name();
-        emit_tool_call_event(session, parsed_call);
+        session.all_tool_calls.push_back(parsed_calls.front());
+        session.pending_tool_call_id = parsed_calls.front().id();
+        session.pending_tool_name = parsed_calls.front().name();
+        emit_tool_call_event(session, parsed_calls.front());
         session.state = SessionState::kWaitingForTool;
+        // The rest of a parallel batch is issued as each pending result comes
+        // back (see step_with_result_proto).
+        session.pending_tool_calls.assign(std::make_move_iterator(parsed_calls.begin() + 1),
+                                          std::make_move_iterator(parsed_calls.end()));
     }
     return;
 }
@@ -898,6 +992,7 @@ extern "C" rac_result_t rac_tool_calling_session_create_proto(
     // validation/authorization to their executor opt out by explicitly
     // setting validate_calls=false.
     session->validate_calls = req_options.has_validate_calls() ? req_options.validate_calls() : true;
+    session->parallel_tool_calls = req_options.parallel_tool_calls();
     // Pick up the OpenAI-style request-level tool_choice and forced_tool_name
     // knobs (now on ToolCallingOptions fields 13/14).
     if (req_options.tool_choice() != runanywhere::v1::TOOL_CHOICE_MODE_UNSPECIFIED) {
@@ -922,7 +1017,7 @@ extern "C" rac_result_t rac_tool_calling_session_create_proto(
         session->grammar_backend) {
         auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
             session->tool_options, session->has_tool_choice, session->tool_choice,
-            session->forced_tool_name, /*parallel=*/false);
+            session->forced_tool_name, session->parallel_tool_calls);
         session->generation.grammar_gbnf =
             session->grammar_backend ? std::string() : std::move(grammar.gbnf);
         session->generation.grammar_qhexrt = std::move(grammar.qhexrt);
@@ -1032,17 +1127,24 @@ rac_tool_calling_session_step_with_result_proto(const uint8_t* request_proto_byt
         tr.set_completed_at_ms(now_ms());
         session->all_tool_results.push_back(tr);
 
-        const bool can_call_more_tools = session->keep_tools_available &&
-                                         session->all_tool_calls.size() < session->max_tool_calls;
-        session->current_prompt = build_followup_prompt(*session, can_call_more_tools);
-        if (session->current_prompt.empty()) {
-            session->current_prompt = session->user_prompt;
-        }
+        if (!session->pending_tool_calls.empty()) {
+            // Same-turn parallel batch: issue the next queued call. The
+            // follow-up prompt waits until every call in the batch has a result.
+            dispatch_queued_tool_call(*session);
+        } else {
+            const bool can_call_more_tools =
+                session->keep_tools_available &&
+                session->all_tool_calls.size() < session->max_tool_calls;
+            session->current_prompt = build_followup_prompt(*session, can_call_more_tools);
+            if (session->current_prompt.empty()) {
+                session->current_prompt = session->user_prompt;
+            }
 
-        session->pending_tool_call_id.clear();
-        session->pending_tool_name.clear();
-        session->state = SessionState::kGenerating;
-        run_generate_loop(*session);
+            session->pending_tool_call_id.clear();
+            session->pending_tool_name.clear();
+            session->state = SessionState::kGenerating;
+            run_generate_loop(*session);
+        }
     }
     drain_and_dispatch(session);
 
