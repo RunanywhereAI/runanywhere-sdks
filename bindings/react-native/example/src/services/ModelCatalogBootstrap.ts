@@ -252,6 +252,23 @@ export async function registerAll(
         // 4,977,171,584 B of weights plus a 4K-context KV/runtime allowance.
         memoryRequirementBytes: 5_700_000_000,
       }),
+      // Nemotron (NVIDIA) chat models
+      registerModel({
+        id: 'nemotron-3-nano-4b-q4_k_m',
+        name: 'NVIDIA Nemotron 3 Nano 4B Q4_K_M',
+        url: 'https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF/resolve/ba223d14e45525f7fae81db77ea8cabeb2fc6c25/NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        // 2,837,072,864 B of weights plus a 4K-context KV/runtime allowance.
+        memoryRequirementBytes: 3_400_000_000,
+      }),
+      registerModel({
+        id: 'nemotron-3.5-bolt-e2b-q4_k_m',
+        name: 'NVIDIA Nemotron 3.5 Bolt E2B Q4_K_M',
+        url: 'https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB/resolve/2d9e14bfc11f514814d65fd3c1f7126ded6cc524/Nemotron-3.5-Bolt-E2B-Q4_K_M.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        // 4,094,252,352 B of weights plus a 4K-context KV/runtime allowance.
+        memoryRequirementBytes: 4_700_000_000,
+      }),
       // Granite (IBM)
       // Apache 2.0. Phone-scale row only (3B) — the 8B/30B Granite 4.1 rows are
       // desktop-scale and this app has no desktop RN target.

@@ -267,6 +267,26 @@ abstract final class ModelCatalogBootstrap {
       memoryRequirement: 5700000000,
     );
 
+    // Nemotron (NVIDIA) chat models
+    await _registerLLM(
+      id: 'nemotron-3-nano-4b-q4_k_m',
+      name: 'NVIDIA Nemotron 3 Nano 4B Q4_K_M',
+      url:
+          'https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF/resolve/ba223d14e45525f7fae81db77ea8cabeb2fc6c25/NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      // 2,837,072,864 B of weights plus a 4K-context KV/runtime allowance.
+      memoryRequirement: 3400000000,
+    );
+    await _registerLLM(
+      id: 'nemotron-3.5-bolt-e2b-q4_k_m',
+      name: 'NVIDIA Nemotron 3.5 Bolt E2B Q4_K_M',
+      url:
+          'https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB/resolve/2d9e14bfc11f514814d65fd3c1f7126ded6cc524/Nemotron-3.5-Bolt-E2B-Q4_K_M.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      // 4,094,252,352 B of weights plus a 4K-context KV/runtime allowance.
+      memoryRequirement: 4700000000,
+    );
+
     // Granite 4.1 (IBM) — only the 3B row is phone-scale; the 8B/30B
     // siblings are desktop-scale and skipped for the same reason as the
     // larger Gemma 4 rows above. Apache 2.0 licensed.
