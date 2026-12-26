@@ -1309,8 +1309,27 @@ interface RAGTokenSpan {
 }
 
 /** Scripts written without inter-word spaces, so one whitespace run can hold many words. */
-const SCRIPT_FREE_SPACE_REGEX =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Myanmar}\p{Script=Khmer}\p{Script=Tibetan}]/u;
+const SCRIPT_FREE_SPACE_CHARS =
+  '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Myanmar}\\p{Script=Khmer}\\p{Script=Tibetan}';
+const SCRIPT_FREE_SPACE_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_CHARS}]`, 'u');
+// Inside a word that holds one of these scripts, a run also takes the kana and
+// Han marks and letters that have no script of their own: ideographic tone marks,
+// combining (han)dakuten, 〆, kana repeat marks, 〼, ー, and the halfwidth ｰ ﾞ ﾟ.
+// Listed by hand because Script_Extensions would also pull in characters Latin
+// and Cyrillic words use (ʼ, combining tilde, dot below).
+const SCRIPT_FREE_SPACE_RUN_CHARS =
+  SCRIPT_FREE_SPACE_CHARS + '\\u302A-\\u302D\\u3099-\\u309A\\u3006\\u3031-\\u3035\\u303C\\u30FC\\uFF70\\uFF9E\\uFF9F';
+const SCRIPT_FREE_SPACE_RUN_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_RUN_CHARS}]`, 'u');
+// Splits a whitespace-free word into runs of letters, marks and digits outside
+// the run set above, and runs of space-free script text with any punctuation.
+// A word beside CJK stays one piece even with letters outside ASCII
+// ("Pokémon", "Müller", "Москва"), while CJK punctuation stays in the script
+// run, which is charged per code point. Marks after script text or punctuation
+// (variation selectors like U+FE0F) stay with it.
+const SCRIPT_FREE_SPACE_PIECES_REGEX = new RegExp(
+  `(?:(?![${SCRIPT_FREE_SPACE_RUN_CHARS}])[\\p{L}\\p{M}\\p{N}])+|(?:(?:[${SCRIPT_FREE_SPACE_RUN_CHARS}]|[^\\p{L}\\p{M}\\p{N}])\\p{M}*)+`,
+  'gu',
+);
 
 /**
  * Counts the number of Unicode code points in a string, correctly counting surrogate pairs as one code point.
@@ -1359,10 +1378,11 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
   };
   for (const match of matches) {
     const matchStart = match.index ?? 0;
-    // A whitespace-free word that mixes Latin text with a space-free script is cut into Latin
-    // and non-Latin pieces first, so an English word beside CJK text is never clipped (#922).
-    const pieces = SCRIPT_FREE_SPACE_REGEX.test(match[0])
-      ? [...match[0].matchAll(/[A-Za-z0-9]+|[^A-Za-z0-9]+/g)].map((m) => ({
+    // A whitespace-free word that mixes a space-free script with other words is cut into word
+    // pieces and script pieces first, so a word beside CJK text is never clipped (#922).
+    const holdsScript = SCRIPT_FREE_SPACE_REGEX.test(match[0]);
+    const pieces = holdsScript
+      ? [...match[0].matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => ({
           text: m[0],
           offset: m.index ?? 0,
         }))
@@ -1371,7 +1391,7 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
       const pieceText = piece.text;
       const pieceStart = matchStart + piece.offset;
       const cpCount = countCodePoints(pieceText);
-      const isScriptRun = SCRIPT_FREE_SPACE_REGEX.test(pieceText);
+      const isScriptRun = holdsScript && SCRIPT_FREE_SPACE_RUN_REGEX.test(pieceText);
       const isOversized = cpCount > size && (isScriptRun || cpCount > 40);
 
       if (!isOversized) {
@@ -1440,15 +1460,16 @@ function boundedRAGContext(chunks: RAGSearchResult[], requestedMaxTokens: number
     // multi-word chunk cannot bypass the budget (#922); ordinary words cost one unit each.
     for (const word of words) {
       if (available <= 0) break;
-      // Same piece split as the chunker: a word mixing Latin with a script-free run is costed
-      // piece by piece, so the English part is kept whole and the CJK part is charged per code point.
-      const pieces = SCRIPT_FREE_SPACE_REGEX.test(word)
-        ? [...word.matchAll(/[A-Za-z0-9]+|[^A-Za-z0-9]+/g)].map((m) => m[0])
+      // Same piece split as the chunker: a word mixing other text with a script-free run is costed
+      // piece by piece, so the word part is kept whole and the CJK part is charged per code point.
+      const holdsScript = SCRIPT_FREE_SPACE_REGEX.test(word);
+      const pieces = holdsScript
+        ? [...word.matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => m[0])
         : [word];
       let keptWord = '';
       for (const piece of pieces) {
         if (available <= 0) break;
-        if (SCRIPT_FREE_SPACE_REGEX.test(piece)) {
+        if (holdsScript && SCRIPT_FREE_SPACE_RUN_REGEX.test(piece)) {
           const slice = [...piece].slice(0, available);
           keptWord += slice.join('');
           available -= slice.length;

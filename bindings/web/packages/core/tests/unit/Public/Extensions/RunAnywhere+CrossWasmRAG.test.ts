@@ -697,6 +697,51 @@ describe('splitRAGText', () => {
     );
   });
 
+  it('keeps a word with non-ASCII letters intact beside a space-free script', () => {
+    // The accented word costs one unit, like 'Paris'; each CJK code point costs one.
+    expect(__testing__.splitRAGText('Ünïcödé東京', 2, 0).map((c) => c.text)).toEqual(['Ünïcödé', '東京']);
+    expect(__testing__.splitRAGText('Pokémonカード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ード']);
+    expect(__testing__.boundedRAGContext([ragChunk('Pokémon人工智能', 1)], 2)).toBe(
+      '[Source 1: Document]\nPokémon人',
+    );
+    expect(__testing__.boundedRAGContext([ragChunk('Müller东京', 1)], 1)).toBe(
+      '[Source 1: Document]\nMüller',
+    );
+    expect(__testing__.splitRAGText('Москва東京', 2, 0).map((c) => c.text)).toEqual(['Москва', '東京']);
+  });
+
+  it('keeps CJK punctuation in the script run, charged per code point', () => {
+    expect(__testing__.splitRAGText('東京」。大阪', 5, 0).map((c) => c.text)).toEqual(['東京」。大', '阪']);
+    expect(
+      __testing__.splitRAGText('あいうえおかきくけこ。さしすせそたちつてと。なにぬねの', 10, 4).map((c) => c.text),
+    ).toEqual(['あいうえおかきくけこ', 'きくけこ。さしすせそ', 'しすせそたちつてと。', 'つてと。なにぬねの']);
+  });
+
+  it('charges shared kana marks like ー and combining dakuten per code point', () => {
+    expect(__testing__.splitRAGText(`カ${'ー'.repeat(5)}`, 2, 0).map((c) => c.text)).toEqual(['カー', 'ーー', 'ーー']);
+    expect(__testing__.splitRAGText('Pokémonカーード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ーー', 'ド']);
+    expect(__testing__.splitRAGText(`ｶ${'ｰ'.repeat(3)}`, 2, 0).map((c) => c.text)).toEqual(['ｶｰ', 'ｰｰ']);
+    // "ガーデン" with ガ decomposed (カ + U+3099 combining dakuten).
+    const context = __testing__.boundedRAGContext([ragChunk('Müllerカ\u3099ーデン', 1)], 3);
+    expect(context).toBe('[Source 1: Document]\nMüllerカ\u3099');
+  });
+
+  it('keeps Latin and Cyrillic marks in the word, and words without CJK letters at one unit', () => {
+    const viet = 'Việt中'.normalize('NFD');
+    expect(__testing__.boundedRAGContext([ragChunk(viet, 1)], 2)).toBe(`[Source 1: Document]\n${viet}`);
+    expect(__testing__.splitRAGText(viet, 2, 0).map((c) => c.text)).toEqual([viet]);
+    expect(__testing__.boundedRAGContext([ragChunk('мʼясо中', 1)], 2)).toBe('[Source 1: Document]\nмʼясо中');
+    expect(__testing__.splitRAGText('foo、bar baz', 2, 0).map((c) => c.text)).toEqual(['foo、bar baz']);
+    expect(__testing__.boundedRAGContext([ragChunk('foo、bar baz', 1)], 2)).toBe('[Source 1: Document]\nfoo、bar baz');
+  });
+
+  it('keeps a variation selector with the character before it', () => {
+    expect(__testing__.splitRAGText('abc def ありがとう❤\uFE0F', 8, 0).map((c) => c.text)).toEqual([
+      'abc def',
+      'ありがとう❤\uFE0F',
+    ]);
+  });
+
   it('charges a long CJK run inside a multi-word chunk against the context budget (#922)', () => {
     const context = __testing__.boundedRAGContext([ragChunk(`hello ${'中'.repeat(200)}`, 1)], 2);
     expect(context).toBe('[Source 1: Document]\nhello 中');
