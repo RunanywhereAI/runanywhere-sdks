@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <ranges>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -56,8 +58,14 @@ struct AttachedManifest {
 
 thread_local rac_plugin_load_context_t* current_load_context = nullptr;
 
+struct PendingLoad {
+    size_t count = 0;
+    std::thread::id cleanup_owner{};
+};
+
 struct State {
     std::mutex mu;
+    std::condition_variable pending_load_cv;
     /** Primitive → descending-priority list of plugins. */
     std::unordered_map<rac_primitive_t, std::vector<Entry>> by_primitive;
     /** Name → vtable, used for dedup + unregister. */
@@ -72,8 +80,13 @@ struct State {
     std::unordered_map<std::string, const rac_engine_manifest_t*> manifests_by_name;
     std::unordered_map<const rac_engine_vtable_t*, size_t> model_leases;
     /** In-flight loader calls keyed by OS handle, so aliases of the same
-     *  mapped library share ownership of its pending manifest. */
-    std::unordered_map<void*, size_t> pending_loads;
+     *  mapped library share ownership of its pending manifest. A zero count is
+     *  a failed-load cleanup barrier owned by `cleanup_owner`: the last failed
+     *  load owns rollback and newer loads of the mapping wait until it
+     *  completes, so cleanup can never release a provider acquired by the
+     *  newer load. A same-thread reentrant load is refused instead of waiting
+     *  on its own cleanup. */
+    std::unordered_map<void*, PendingLoad> pending_loads;
 };
 
 State& state() {
@@ -220,8 +233,20 @@ rac_result_t rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) 
     }
     try {
         auto& s = state();
-        std::lock_guard<std::mutex> lock(s.mu);
-        ++s.pending_loads[context->handle];
+        std::unique_lock<std::mutex> lock(s.mu);
+        const std::thread::id self = std::this_thread::get_id();
+        s.pending_load_cv.wait(lock, [&s, handle = context->handle, self] {
+            const auto inflight = s.pending_loads.find(handle);
+            return inflight == s.pending_loads.end() || inflight->second.count != 0 ||
+                   inflight->second.cleanup_owner == self;
+        });
+        const auto inflight = s.pending_loads.find(context->handle);
+        if (inflight != s.pending_loads.end() && inflight->second.count == 0) {
+            /* on_unload re-entered the loader for its own mapping: waiting
+             * would deadlock on cleanup that cannot finish until it returns. */
+            return RAC_ERROR_PLUGIN_LOAD_FAILED;
+        }
+        ++s.pending_loads[context->handle].count;
         context->previous = current_load_context;
         current_load_context = context;
         return RAC_SUCCESS;
@@ -232,41 +257,89 @@ rac_result_t rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) 
     }
 }
 
-rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
-                                           const rac_engine_vtable_t* vtable) noexcept {
+namespace {
+
+rac_bool_t finish_load_impl(rac_plugin_load_context_t* context,
+                            const rac_engine_vtable_t* vtable,
+                            bool hold_failed_cleanup) noexcept {
     if (context == nullptr || current_load_context != context) {
         return RAC_FALSE;
     }
     current_load_context = context->previous;
     try {
         auto& s = state();
-        std::lock_guard<std::mutex> lock(s.mu);
+        {
+            std::lock_guard<std::mutex> lock(s.mu);
 
-        const auto inflight = s.pending_loads.find(context->handle);
-        if (inflight == s.pending_loads.end()) {
-            return RAC_FALSE;
-        }
-        if (inflight->second > 1) {
-            --inflight->second;
-            return RAC_FALSE;
-        }
-        s.pending_loads.erase(inflight);
-
-        /* Attachment records its owner before entry returns. Only compare
-         * host-owned keys here: a successful publication may already have
-         * transferred and closed the library through a concurrent unload. */
-        for (auto pending = s.manifests_by_vtable.begin();
-             pending != s.manifests_by_vtable.end();) {
-            if (pending->second.load_handle == context->handle &&
-                !published_or_leased_locked(s, pending->first)) {
-                pending = s.manifests_by_vtable.erase(pending);
-            } else {
-                ++pending;
+            const auto inflight = s.pending_loads.find(context->handle);
+            if (inflight == s.pending_loads.end() || inflight->second.count == 0) {
+                return RAC_FALSE;
             }
+            if (inflight->second.count > 1) {
+                --inflight->second.count;
+                return RAC_FALSE;
+            }
+
+            /* Attachment records its owner before entry returns. Only compare
+             * host-owned keys here: a successful publication may already have
+             * transferred and closed the library through a concurrent unload. */
+            for (auto pending = s.manifests_by_vtable.begin();
+                 pending != s.manifests_by_vtable.end();) {
+                if (pending->second.load_handle == context->handle &&
+                    !published_or_leased_locked(s, pending->first)) {
+                    pending = s.manifests_by_vtable.erase(pending);
+                } else {
+                    ++pending;
+                }
+            }
+            const bool unpublished =
+                vtable != nullptr && !published_or_leased_locked(s, vtable);
+            if (hold_failed_cleanup && unpublished) {
+                /* Keep a zero-count barrier until rollback cleanup finishes.
+                 * A newer load of this mapping waits in begin_load, so cleanup
+                 * cannot release a provider the newer load just acquired.
+                 * Track the owner so a same-thread reentrant load is refused
+                 * instead of waiting on its own cleanup. */
+                inflight->second.count = 0;
+                inflight->second.cleanup_owner = std::this_thread::get_id();
+                return RAC_TRUE;
+            }
+            s.pending_loads.erase(inflight);
+            return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE
+                                                                               : RAC_FALSE;
         }
-        return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE : RAC_FALSE;
     } catch (...) {
         return RAC_FALSE;
+    }
+}
+
+}  // namespace
+
+rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
+                                           const rac_engine_vtable_t* vtable) noexcept {
+    return finish_load_impl(context, vtable, false);
+}
+
+rac_bool_t rac_plugin_registry_finish_failed_load(rac_plugin_load_context_t* context,
+                                                  const rac_engine_vtable_t* vtable) noexcept {
+    return finish_load_impl(context, vtable, true);
+}
+
+void rac_plugin_registry_complete_failed_load(void* handle) noexcept {
+    if (handle == nullptr) {
+        return;
+    }
+    try {
+        auto& s = state();
+        {
+            std::lock_guard<std::mutex> lock(s.mu);
+            const auto inflight = s.pending_loads.find(handle);
+            if (inflight != s.pending_loads.end() && inflight->second.count == 0) {
+                s.pending_loads.erase(inflight);
+            }
+        }
+        s.pending_load_cv.notify_all();
+    } catch (...) {
     }
 }
 
@@ -653,10 +726,13 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
         // stop being reported as unavailable.
         rac_plugin_availability_forget(name.c_str());
 
-        // Tear down the evicted entry (only if we replaced one). The evicted
+        // Tear down the evicted entry (only if we replaced one). An accepted
+        // same-library reload reuses the same vtable pointer and module, so its
+        // shared provider must stay active until the final unload. The evicted
         // vtable is no longer reachable from the registry so on_unload races
         // with nothing.
-        if (evicted_vtable != nullptr && evicted_vtable->on_unload != nullptr) {
+        if (evicted_vtable != nullptr && evicted_vtable != vtable &&
+            evicted_vtable->on_unload != nullptr) {
             try {
                 evicted_vtable->on_unload();
             } catch (...) {

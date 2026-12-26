@@ -69,6 +69,11 @@ RAC_API uint32_t rac_plugin_api_version(void);
  * `rac_registry_load_plugin_named()` when the caller needs the SDK-facing
  * "already registered counts as success" policy and the exact registry key.
  *
+ * A synchronous same-library reload attempted from an engine's `on_unload`
+ * during failed-load cleanup is refused with `RAC_ERROR_PLUGIN_LOAD_FAILED`
+ * rather than waiting on its own cleanup; callers may retry after cleanup
+ * returns.
+ *
  * Thread-safe.
  */
 RAC_API rac_result_t rac_registry_load_plugin(const char* path);

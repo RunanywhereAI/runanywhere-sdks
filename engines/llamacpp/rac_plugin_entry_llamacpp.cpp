@@ -19,7 +19,6 @@
  * `rac_plugin_entry_llamacpp` symbol lookup.
  */
 
-#include <cstddef>
 #include <mutex>
 
 #include "rac/core/rac_error.h"
@@ -57,28 +56,29 @@ RAC_LLAMACPP_API void rac_llamacpp_cpu_runtime_unregister(void);
 namespace {
 
 std::mutex g_llamacpp_runtime_mutex;
-std::size_t g_llamacpp_runtime_refcount = 0;
+/* Provider registration is keyed by this module's single CPU provider, so
+ * repeated entry() calls are idempotent: the provider is registered on the
+ * inactive -> active transition and unregistered when the plugin is finally
+ * unloaded. Refused/failed repeat loads must not stack retains. */
+bool g_llamacpp_runtime_active = false;
 
 void retain_llamacpp_cpu_runtime() {
     std::lock_guard<std::mutex> lock(g_llamacpp_runtime_mutex);
-    if (g_llamacpp_runtime_refcount == 0) {
-        rac_result_t rc = rac_llamacpp_cpu_runtime_register();
-        if (rc != RAC_SUCCESS) {
-            return;
-        }
+    if (g_llamacpp_runtime_active) {
+        return;
     }
-    ++g_llamacpp_runtime_refcount;
+    if (rac_llamacpp_cpu_runtime_register() == RAC_SUCCESS) {
+        g_llamacpp_runtime_active = true;
+    }
 }
 
 void release_llamacpp_cpu_runtime() {
     std::lock_guard<std::mutex> lock(g_llamacpp_runtime_mutex);
-    if (g_llamacpp_runtime_refcount == 0) {
+    if (!g_llamacpp_runtime_active) {
         return;
     }
-    --g_llamacpp_runtime_refcount;
-    if (g_llamacpp_runtime_refcount == 0) {
-        rac_llamacpp_cpu_runtime_unregister();
-    }
+    g_llamacpp_runtime_active = false;
+    rac_llamacpp_cpu_runtime_unregister();
 }
 
 }  // namespace

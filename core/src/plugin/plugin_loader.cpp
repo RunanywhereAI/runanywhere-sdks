@@ -176,6 +176,65 @@ struct PendingLoadGuard {
         active = false;
         return rac_plugin_registry_finish_load(&context, vtable);
     }
+    rac_bool_t finish_failed() noexcept {
+        active = false;
+        return rac_plugin_registry_finish_failed_load(&context, vtable);
+    }
+};
+
+void run_failed_load_on_unload(const rac_engine_vtable_t* vtable) noexcept {
+    if (vtable == nullptr) {
+        return;
+    }
+    /* Never read or call lifecycle callbacks through a vtable whose ABI layout
+     * does not match this host. */
+    if (vtable->metadata.abi_version != RAC_PLUGIN_API_VERSION) {
+        return;
+    }
+    if (vtable->on_unload == nullptr) {
+        return;
+    }
+    auto on_unload = vtable->on_unload;
+    try {
+        on_unload();
+    } catch (...) {
+        RAC_LOG_ERROR(LOG_CAT, "failed-load on_unload threw");
+    }
+}
+
+/* Balances an entry() side effect (e.g. a runtime retain) when a load fails
+ * before publication. finish_failed_load reserves a cleanup barrier only when
+ * this is the last in-flight load for the mapping and the vtable was never
+ * published or leased, so an active plugin's on_unload is never called for a
+ * refused BUSY/DUPLICATE reload or a concurrent successful load. Newer loads
+ * of the mapping wait for callback cleanup so they cannot acquire the provider
+ * and then have this cleanup unregister it; a same-thread reentrant load is
+ * refused in begin_load instead of waiting on its own cleanup. */
+struct FailedLoadCleanup {
+    PendingLoadGuard& pending;
+    const rac_engine_vtable_t* vtable;
+    bool finished = false;
+
+    FailedLoadCleanup(PendingLoadGuard& guard, const rac_engine_vtable_t* vt) noexcept
+        : pending(guard), vtable(vt) {}
+    ~FailedLoadCleanup() {
+        if (!finished) {
+            (void)finish();
+        }
+    }
+    FailedLoadCleanup(const FailedLoadCleanup&) = delete;
+    FailedLoadCleanup& operator=(const FailedLoadCleanup&) = delete;
+
+    rac_bool_t finish() noexcept {
+        finished = true;
+        const rac_bool_t last_load = pending.finish_failed();
+        if (last_load == RAC_TRUE) {
+            run_failed_load_on_unload(vtable);
+            rac_plugin_registry_complete_failed_load(pending.context.handle);
+        }
+        return last_load;
+    }
+    void disarm() noexcept { finished = true; }
 };
 
 /**
@@ -287,14 +346,22 @@ static rac_result_t load_plugin_impl(const char* path, char** out_name) {
 
     auto entry = reinterpret_cast<rac_plugin_entry_fn>(entry_sym);
     const rac_engine_vtable_t* vt = entry();
-    if (vt == nullptr || vt->metadata.name == nullptr) {
+    if (vt == nullptr) {
         RAC_LOG_ERROR(LOG_CAT,
-                      "rac_registry_load_plugin('%s'): entry '%s' returned NULL or unnamed vtable",
-                      path, sym.c_str());
+                      "rac_registry_load_plugin('%s'): entry '%s' returned NULL vtable", path,
+                      sym.c_str());
         rac_registry_record_plugin_unavailable(blame.c_str(), path, RAC_ERROR_PLUGIN_LOAD_FAILED);
         return RAC_ERROR_PLUGIN_LOAD_FAILED;
     }
     load_guard.vtable = vt;
+    FailedLoadCleanup failed_cleanup(load_guard, vt);
+    if (vt->metadata.name == nullptr) {
+        RAC_LOG_ERROR(LOG_CAT,
+                      "rac_registry_load_plugin('%s'): entry '%s' returned an unnamed vtable",
+                      path, sym.c_str());
+        rac_registry_record_plugin_unavailable(blame.c_str(), path, RAC_ERROR_PLUGIN_LOAD_FAILED);
+        return RAC_ERROR_PLUGIN_LOAD_FAILED;
+    }
 
     // Copy before publishing: a concurrent unload may unmap vt on success.
     const std::string name(vt->metadata.name);
@@ -311,8 +378,9 @@ static rac_result_t load_plugin_impl(const char* path, char** out_name) {
             /* A repeat load returns the already-registered vtable. Do not
              * detach its manifest or put the serving backend on the
              * unavailability ledger just because the caller's name copy could
-             * not be allocated. */
-            if (load_guard.finish() == RAC_TRUE) {
+             * not be allocated. A fresh unpublished load still balances its
+             * entry side effect via the pending-load cleanup. */
+            if (failed_cleanup.finish() == RAC_TRUE) {
                 rac_registry_record_plugin_unavailable(name.c_str(), path, RAC_ERROR_OUT_OF_MEMORY);
             }
             return RAC_ERROR_OUT_OF_MEMORY;
@@ -331,8 +399,9 @@ static rac_result_t load_plugin_impl(const char* path, char** out_name) {
                           vt->metadata.name, static_cast<int>(rc));
         }
         /* Only the last in-flight load for this handle may discard a pending
-         * manifest, and only if the vtable was never published. */
-        const rac_bool_t last_load = load_guard.finish();
+         * manifest and balance the entry side effect, and only if the vtable
+         * was never published or leased. */
+        const rac_bool_t last_load = failed_cleanup.finish();
         /* The registry recorded the reason under the vtable's own name; add
          * the path, which only the loader knows and which is what makes a
          * "wrong/stale library staged" diagnosis possible. */
@@ -354,6 +423,7 @@ static rac_result_t load_plugin_impl(const char* path, char** out_name) {
     // Registration already transferred ownership under the registry lock.
     // Do not touch vt again: unload may have removed and unmapped it meanwhile.
     (void)guard.release();
+    failed_cleanup.disarm();
     // The replaced mapping stayed alive through its final on_unload callback.
     // Same-path dlopen returns the same handle with an extra reference, which
     // still needs this balancing close.
