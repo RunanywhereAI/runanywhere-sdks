@@ -46,11 +46,15 @@ overwrites it. The 7 tracked files above are the *only* ones safe to hand-edit.
 ```bash
 npm run build       # tsc -> dist/ (the only thing the published npm package ships)
 npm run typecheck   # tsc --noEmit
+npm run test        # node --experimental-strip-types --test tests/*.test.mjs
 npm run clean       # rm -rf dist + remove stray .js/.d.ts that ended up under src/
 ```
 
-There is no test script and no lint script in this package; verification is
-`typecheck` plus whatever consumes the types downstream (Web/RN/Electron `typecheck`).
+There is no lint script in this package. `npm run test` runs `tests/push.test.mjs`,
+the package's own coverage for the hand-written `src/streams/push.ts`, on Node's
+built-in test runner; the `web-typecheck` CI job runs it. The rest of verification
+is `typecheck` plus whatever consumes the types downstream (Web/RN/Electron
+`typecheck`).
 
 ## Why `tsconfig.json` uses `node16`/`node16`, not `node`
 
