@@ -45,10 +45,13 @@ common_chat_msg to_common(const ChatMessage& message) {
     return out;
 }
 
-/** Reasoning that quotes a thinking tag must not close the block it is wrapped in.
- *  `</think>` becomes `</think >`: what was already streamed stays a prefix. */
-std::string without_thinking_tags(std::string reasoning) {
-    for (const std::string_view tag : {"<think>", "</think>", "<thinking>", "</thinking>"}) {
+/** Commons finds thinking and tool calls by their tags in the reply text. Reasoning that
+ *  quotes one must not close its own block or run a call it only drafted, as Muse Glimmer
+ *  does. `</think>` becomes `</think >`: what was already streamed stays a prefix. */
+std::string without_reply_tags(std::string reasoning) {
+    for (const std::string_view tag :
+         {"<think>", "</think>", "<thinking>", "</thinking>", "<tool_call>", "</tool_call>",
+          "<|tool_call_start|>", "<|tool_call_end|>"}) {
         for (size_t at = reasoning.find(tag); at != std::string::npos;
              at = reasoning.find(tag, at + tag.size())) {
             reasoning.insert(at + tag.size() - 1, 1, ' ');
@@ -85,7 +88,7 @@ std::vector<llama_token> ChatExchange::tokenize(const llama_vocab* vocab,
 
 std::string ChatExchange::new_text(const common_chat_msg& message) {
     std::string out;
-    const std::string reasoning = without_thinking_tags(message.reasoning_content);
+    const std::string reasoning = without_reply_tags(message.reasoning_content);
     if (reasoning.size() > reasoning_sent_) {
         if (!thinking_open_) {
             out += "<think>";

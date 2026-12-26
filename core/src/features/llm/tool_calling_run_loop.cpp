@@ -310,9 +310,12 @@ bool parse_tool_call_from_output(const LoopContext& ctx, const std::string& llm_
     // AS THE ANSWER and the tool never ran. Parse the post-thinking body instead.
     // Use the same extractor the display split uses, because the tag pair is
     // usually unresolved here and it falls back to the default set.
-    // Other backends need the same for a different reason: see tool_call_text().
-    const std::string body = rac::llm::tool_calling::tool_call_text(
-        llm_output, ctx.grammar_backend, ctx.generation);
+    std::string body = llm_output;
+    if (ctx.grammar_backend) {
+        std::string thinking;
+        rac::llm::tool_calling::split_display_text_and_thinking(llm_output, &body, &thinking,
+                                                                ctx.generation);
+    }
 
     runanywhere::v1::ToolParseRequest request;
     request.set_text(body);
@@ -686,7 +689,6 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         ctx.generation.thinking_tags_resolved = step_generation.thinking_tags_resolved;
         ctx.generation.thinking_open_tag = std::move(step_generation.thinking_open_tag);
         ctx.generation.thinking_close_tag = std::move(step_generation.thinking_close_tag);
-        ctx.generation.starts_in_reasoning = step_generation.starts_in_reasoning;
 
         if (cancel_state->cancel_requested.load(std::memory_order_acquire)) {
             return finish_cancelled();

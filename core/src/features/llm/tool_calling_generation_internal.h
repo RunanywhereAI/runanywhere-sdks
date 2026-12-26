@@ -9,7 +9,6 @@
 #include "features/llm/llm_thinking_directive_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
-#include "features/llm/tool_call_text_internal.h"
 #include "features/llm/tool_calling_key_repair_internal.h"
 #include "features/llm/utf8_internal.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -37,8 +36,6 @@ struct GenerationState {
     bool thinking_tags_resolved = false;
     std::string thinking_open_tag;
     std::string thinking_close_tag;
-    // The chat template already opened the reasoning in the prompt.
-    bool starts_in_reasoning = false;
     // Prior conversation turns as a flat alternating list [user0, asst0, ...],
     // EXCLUDING the current turn. Owned here (not borrowed) so it survives the
     // GenerationState copies the loop makes per step / for follow-ups; each
@@ -91,23 +88,6 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
         *out_thinking =
             (thinking && thinking_len > 0) ? std::string(thinking, thinking_len) : std::string();
     }
-}
-
-/** The part of a reply that may hold a tool call. Grammar backends write a bare call
- *  without a `<tool_call>` block and keep the display split. */
-inline std::string tool_call_text(const std::string& raw_text, bool grammar_backend,
-                                  const GenerationState& generation) {
-    if (grammar_backend) {
-        std::string body;
-        std::string thinking;
-        split_display_text_and_thinking(raw_text, &body, &thinking, generation);
-        return body;
-    }
-    std::vector<ThinkingTagPair> tags = default_thinking_tag_pairs();
-    if (!generation.thinking_open_tag.empty() && !generation.thinking_close_tag.empty()) {
-        tags.push_back({generation.thinking_open_tag, generation.thinking_close_tag});
-    }
-    return tool_call_text(raw_text, tags, generation.starts_in_reasoning);
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -442,9 +422,6 @@ inline bool run_generate_once(GenerationState& generation,
                                                 &generation.thinking_close_tag);
         generation.thinking_tags_resolved = true;
     }
-    // A grammar allows nothing but the call, so there is no reasoning to skip.
-    generation.starts_in_reasoning = ref.template_prefills_open_tag &&
-                                     !generation.disable_thinking && options.grammar == nullptr;
 
     if (cancel_binding.active_ref_mu && cancel_binding.active_ref &&
         cancel_binding.cancel_requested && cancel_binding.generation_started) {
@@ -503,10 +480,19 @@ inline bool run_generate_once(GenerationState& generation,
     }
 
     if (raw.text) {
-        // Check exactly the text the tool loops parse. A collision that only exists
-        // inside a think block can never reach a parser or an executor.
-        if (default_call_has_repaired_key_collision(
-                tool_call_text(raw.text, ref.supports_grammar, generation))) {
+        // Grammar backends strip closed thinking blocks before parsing, so a
+        // collision that only exists inside a think block can never reach a
+        // parser or an executor. Every other backend parses the whole raw
+        // output, so it keeps the full check.
+        std::string body;
+        const std::string full(raw.text);
+        const std::string* check_text = &full;
+        if (ref.supports_grammar) {
+            std::string thinking;
+            split_display_text_and_thinking(full, &body, &thinking, generation);
+            check_text = &body;
+        }
+        if (default_call_has_repaired_key_collision(*check_text)) {
             rac_llm_result_free(&raw);
             release_lifecycle_llm(&ref);
             if (out_rc) {

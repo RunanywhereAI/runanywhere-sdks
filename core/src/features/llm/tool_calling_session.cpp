@@ -525,9 +525,13 @@ bool parse_tool_call_from_output(const ToolCallingSession& session, const std::s
     // markdown links can never look like a call). A reasoning model always emits
     // its thinking first, so without this its perfectly-formed call is invisible
     // and is returned to the user as the answer instead of being executed. Same
-    // reasoning, same fix, as the run-loop path, for every backend.
-    const std::string body = rac::llm::tool_calling::tool_call_text(
-        llm_output, session.grammar_backend, session.generation);
+    // reasoning, same fix, as the run-loop path.
+    std::string body = llm_output;
+    if (session.grammar_backend) {
+        std::string thinking;
+        rac::llm::tool_calling::split_display_text_and_thinking(llm_output, &body, &thinking,
+                                                                session.generation);
+    }
 
     runanywhere::v1::ToolParseRequest request;
     request.set_text(body);
@@ -678,7 +682,6 @@ void run_generate_loop(ToolCallingSession& session) {
     session.generation.thinking_tags_resolved = step_generation.thinking_tags_resolved;
     session.generation.thinking_open_tag = std::move(step_generation.thinking_open_tag);
     session.generation.thinking_close_tag = std::move(step_generation.thinking_close_tag);
-    session.generation.starts_in_reasoning = step_generation.starts_in_reasoning;
 
     if (session.cancel_requested.load(std::memory_order_acquire)) {
         emit_error_event(session, RAC_ERROR_CANCELLED, "LLM generation cancelled");

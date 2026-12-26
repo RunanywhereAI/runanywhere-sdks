@@ -291,8 +291,7 @@ void cleanup_environment() {
 
 bool load_mock_llm(runanywhere::v1::InferenceFramework framework =
                        runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP,
-                   bool supports_thinking = true,
-                   bool prompt_opens_reasoning = false) {
+                   bool supports_thinking = true) {
     cleanup_environment();
     // Register the mock engine under the id that actually matches the
     // requested framework so rac_model_lifecycle_load_proto's engine pin
@@ -311,12 +310,6 @@ bool load_mock_llm(runanywhere::v1::InferenceFramework framework =
 
     std::vector<uint8_t> model_bytes;
     auto model = build_llm_model(framework, supports_thinking);
-    if (supports_thinking) {
-        // Always declared: the registry keeps an earlier test's value for an unset field.
-        model.mutable_thinking_pattern()->set_open_tag("<think>");
-        model.mutable_thinking_pattern()->set_close_tag("</think>");
-        model.mutable_thinking_pattern()->set_template_prefills_open_tag(prompt_opens_reasoning);
-    }
     if (!serialize(model, &model_bytes) ||
         rac_model_registry_register_proto(g_registry, model_bytes.data(), model_bytes.size()) !=
             RAC_SUCCESS) {
@@ -591,111 +584,6 @@ int test_one_tool_call_then_final_text() {
 
     rac_proto_buffer_free(&out);
     cleanup_environment();
-    return 0;
-}
-
-/** @brief Muse Glimmer 1.5 repeats the call format while it thinks; only the real call runs. */
-int test_call_drafted_while_thinking_never_executes() {
-    // The opening tag is missing when the chat template already put it in the prompt.
-    for (const char* opening : {"<think>", ""}) {
-        if (!load_mock_llm())
-            return 1;
-        set_responses({
-            std::string(opening) + R"(When you need a tool, output ONLY this:
-<tool_call>{"tool": "<tool_name>", "arguments": {"<param>": "<value>"}}</tool_call>
-So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_weather", "arguments": {"location": "Paris"}}</tool_call>)",
-            "It is sunny in Paris.",
-        });
-        auto request = make_request("What is the weather in Paris?");
-        std::vector<uint8_t> bytes;
-        CHECK(serialize(request, &bytes), "drafted call request serializes");
-        ExecutorState exec;
-        rac_proto_buffer_t out{};
-        rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
-        CHECK(rc == RAC_SUCCESS, "a drafted call does not fail the turn");
-        CHECK(exec.invocation_count == 1, "only the real call executes");
-        if (!exec.received_calls.empty()) {
-            CHECK(exec.received_calls[0].name() == "get_weather", "the real tool executes");
-            CHECK(exec.received_calls[0].arguments_json().find("Paris") != std::string::npos,
-                  "the real arguments are used");
-        }
-        rac_proto_buffer_free(&out);
-        cleanup_environment();
-    }
-    return 0;
-}
-
-/** @brief The reply ran out of tokens in reasoning that the prompt opened: nothing runs. */
-int test_call_drafted_in_cut_off_reasoning_never_executes() {
-    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP, true, true))
-        return 1;
-    set_responses({
-        R"(I could call <tool_call>{"tool":"get_weather","arguments":{"location":"Rome"}}</tool_call>)",
-    });
-    auto request = make_request("What is the weather?");
-    std::vector<uint8_t> bytes;
-    CHECK(serialize(request, &bytes), "cut-off reasoning request serializes");
-    ExecutorState exec;
-    rac_proto_buffer_t out{};
-    rac_proto_buffer_init(&out);
-    (void)run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
-    CHECK(generate_calls() == 1, "the cut-off reply was generated");
-    CHECK(exec.invocation_count == 0, "a call in cut-off reasoning never executes");
-    rac_proto_buffer_free(&out);
-    cleanup_environment();
-    return 0;
-}
-
-/** @brief A required call is grammar-constrained, so it comes without any reasoning. */
-int test_required_call_runs_when_prompt_opens_reasoning() {
-    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP, true, true))
-        return 1;
-    set_responses({
-        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Paris"}}</tool_call>)",
-        "</think>Sunny.",
-    });
-    auto request = make_request("What is the weather in Paris?");
-    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED);
-    std::vector<uint8_t> bytes;
-    CHECK(serialize(request, &bytes), "required call request serializes");
-    ExecutorState exec;
-    rac_proto_buffer_t out{};
-    rac_proto_buffer_init(&out);
-    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
-    CHECK(rc == RAC_SUCCESS, "the required call turn succeeds");
-    CHECK(exec.invocation_count == 1, "the required call executes");
-    rac_proto_buffer_free(&out);
-    cleanup_environment();
-    return 0;
-}
-
-/** @brief A thinking tag inside a call's own arguments reaches the tool unchanged. */
-int test_thinking_tag_in_arguments_is_preserved() {
-    for (const char* opening : {"<think>One call.</think>", ""}) {
-        if (!load_mock_llm())
-            return 1;
-        set_responses({
-            std::string(opening) + R"(<tool_call>{"tool": "get_weather", "arguments": {"location": "</think>Paris<think>"}}</tool_call>)",
-            "Done.",
-        });
-        auto request = make_request("What is the weather in </think>Paris<think>?");
-        std::vector<uint8_t> bytes;
-        CHECK(serialize(request, &bytes), "tagged argument request serializes");
-        ExecutorState exec;
-        rac_proto_buffer_t out{};
-        rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
-        CHECK(rc == RAC_SUCCESS, "a tagged argument does not fail the turn");
-        CHECK(exec.received_calls.size() == 1 &&
-                  exec.received_calls[0].arguments_json().find("</think>Paris<think>") !=
-                      std::string::npos,
-              "the tagged argument is unchanged");
-        rac_proto_buffer_free(&out);
-        cleanup_environment();
-    }
     return 0;
 }
 
@@ -1902,8 +1790,7 @@ int test_grammar_attached_only_for_grammar_backend() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "grammar backend turn succeeds");
         const auto captures = generation_captures();
         CHECK(captures.size() == 1, "grammar backend generates once");
@@ -1926,8 +1813,7 @@ int test_grammar_attached_only_for_grammar_backend() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "non-grammar backend turn succeeds");
         const auto captures = generation_captures();
         CHECK(captures.size() == 1, "non-grammar backend generates once");
@@ -2175,8 +2061,7 @@ int test_tool_decision_hint_gated_on_auto_path() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "AUTO turn succeeds");
         const auto captures = generation_captures();
         CHECK(captures.size() == 1, "AUTO generates once");
@@ -2200,8 +2085,7 @@ int test_tool_decision_hint_gated_on_auto_path() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "AUTO+sys turn succeeds");
         const auto captures = generation_captures();
         CHECK(captures.size() == 1, "AUTO+sys generates once");
@@ -2227,8 +2111,7 @@ int test_tool_decision_hint_gated_on_auto_path() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "NONE turn succeeds");
         const auto captures = generation_captures();
         CHECK(captures.size() == 1, "NONE generates once");
@@ -2251,8 +2134,7 @@ int test_tool_decision_hint_gated_on_auto_path() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "REQUIRED turn returns a result");
         const auto captures = generation_captures();
         CHECK(captures.size() >= 1, "REQUIRED generates at least once");
@@ -2349,8 +2231,7 @@ int test_grammar_backend_bare_pythonic_end_to_end() {
         }
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "grammar backend turn succeeds");
         const auto captures = generation_captures();
         CHECK(!captures.empty(), "grammar backend generated at least once");
@@ -2389,8 +2270,7 @@ int test_grammar_backend_bare_pythonic_end_to_end() {
         }
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "non-grammar backend turn succeeds");
         const auto captures = generation_captures();
         CHECK(!captures.empty(), "non-grammar backend generated at least once");
@@ -2419,8 +2299,7 @@ int test_grammar_backend_bare_pythonic_end_to_end() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "grammar backend abstain turn succeeds");
         runanywhere::v1::ToolCallingResult result;
         if (out.data && out.size > 0) {
@@ -2513,8 +2392,7 @@ int test_required_on_grammar_backend() {
         }
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "REQUIRED grammar turn succeeds");
         const auto captures = generation_captures();
         CHECK(!captures.empty(), "REQUIRED grammar backend generated");
@@ -2553,8 +2431,7 @@ int test_grammar_backend_rejects_unknown_bare_call() {
         ExecutorState exec;
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
-        const rac_result_t rc =
-            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
         CHECK(rc == RAC_SUCCESS, "run_loop returns success (failed result inside)");
         runanywhere::v1::ToolCallingResult result;
         if (out.data && out.size > 0) {
@@ -2580,10 +2457,6 @@ int main() {
         test_no_tool_call_completes_immediately();
         test_one_tool_call_then_final_text();
         test_default_invalid_utf8_reaches_executor();
-        test_call_drafted_while_thinking_never_executes();
-        test_call_drafted_in_cut_off_reasoning_never_executes();
-        test_required_call_runs_when_prompt_opens_reasoning();
-        test_thinking_tag_in_arguments_is_preserved();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();
         test_envelope_string_arguments_collision_never_executes();

@@ -101,6 +101,15 @@ void test_family(const Family& family) {
     expect_equal("a thinking tag quoted in the reasoning does not end it", run(*quoted, quoting),
                  "<think>a </think > b</think>51 \xC3\xA9");
 
+    // Muse Glimmer 1.5 repeats the tool call format before it makes the real call.
+    const std::string call = "<tool_call>{\"tool\":\"t\"}</tool_call>";
+    std::string drafting = family.reply;
+    drafting.replace(drafting.find("17*3=51"), 7, "Use " + call);
+    drafting.replace(drafting.find("51 \xC3\xA9"), 5, call);
+    const auto drafted = format->start({{"user", "What is 17*3?", {}}}, false);
+    expect_equal("only the call after the reasoning keeps its tags", run(*drafted, drafting),
+                 "<think>Use <tool_call >{\"tool\":\"t\"}</tool_call ></think>" + call);
+
     const auto direct = format->start({{"user", "What is 17*3?", {}}}, true);
     expect("direct answer renders", direct != nullptr);
     if (direct) {
