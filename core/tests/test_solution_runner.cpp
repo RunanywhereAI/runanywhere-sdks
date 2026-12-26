@@ -1431,6 +1431,7 @@ TEST(yaml_pipeline_lists_require_block_sequences) {
         for (const auto* value : {" [{name: src, type: source}]", " scalar", "\n  name: src", ""}) {
             const std::string yaml = std::string(key) + ":" + value + "\n";
             rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
             CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
             CHECK(last_error_detail_contains(key));
             CHECK(handle == nullptr);
@@ -1445,10 +1446,12 @@ TEST(yaml_pipeline_lists_require_block_sequences) {
 TEST(yaml_pipeline_list_items_must_be_mappings) {
     PipelineSpec spec;
     const std::string pipeline = "name: demo\noperators:\n- name: src\n  type: source\n";
+    rac_error_clear_details();
     CHECK(rac::solutions::load_pipeline_from_yaml(pipeline + "- invalid\n", &spec) ==
           RAC_ERROR_INVALID_FORMAT);
     CHECK(last_error_detail_contains("operators[1]"));
     CHECK(spec.operators_size() == 0);
+    rac_error_clear_details();
     CHECK(rac::solutions::load_pipeline_from_yaml(pipeline + "edges:\n- invalid\n", &spec) ==
           RAC_ERROR_INVALID_FORMAT);
     CHECK(last_error_detail_contains("edges[0]"));
@@ -1462,6 +1465,7 @@ TEST(yaml_pipeline_rejects_quoted_scalars_with_colons) {
         for (const auto* key : {"operators", "edges"}) {
             const std::string yaml = std::string(key) + ":\n  - " + item + "\n";
             rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
             CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
             CHECK(last_error_detail_contains(std::string(key) + "[0]"));
             CHECK(handle == nullptr);
