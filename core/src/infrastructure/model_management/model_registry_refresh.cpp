@@ -424,13 +424,24 @@ static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const Mo
     }
 }
 
+// Outcome of one orphan-prune attempt. kDeferred distinguishes an inconclusive
+// observation (active artifact writes or a concurrent revision change) from a
+// model that is simply not an orphan, so refresh can report the deferral
+// instead of silently treating it as nothing to prune.
+enum class PruneOutcome {
+    kNotOrphan,
+    kDeferred,
+    kPruned,
+    kFailed,
+};
+
 // An observation is valid only while both registry metadata and artifact
 // writers remain unchanged. The expensive probe never owns either mutex.
-static bool prune_model_if_unchanged(rac_model_registry_handle_t handle,
-                                     const std::string& model_id,
-                                     const rac_platform_adapter_t* adapter) {
+static PruneOutcome prune_model_if_unchanged(rac_model_registry_handle_t handle,
+                                             const std::string& model_id,
+                                             const rac_platform_adapter_t* adapter) {
     if (model_id.empty()) {
-        return false;
+        return PruneOutcome::kFailed;
     }
     try {
         ModelInfo snapshot;
@@ -441,9 +452,11 @@ static bool prune_model_if_unchanged(rac_model_registry_handle_t handle,
             std::lock_guard<std::mutex> lock(handle->mutex);
             std::lock_guard<std::mutex> activity_lock(writes.mutex);
             auto it = handle->models.find(model_id);
-            if (it == handle->models.end() || !writes.quiet() ||
-                handle->revision == std::numeric_limits<uint64_t>::max()) {
-                return false;
+            if (it == handle->models.end()) {
+                return PruneOutcome::kNotOrphan;
+            }
+            if (!writes.quiet() || handle->revision == std::numeric_limits<uint64_t>::max()) {
+                return PruneOutcome::kDeferred;
             }
             snapshot = model_snapshot_locked(handle, model_id, it->second);
             registry_revision = handle->revision;
@@ -451,7 +464,7 @@ static bool prune_model_if_unchanged(rac_model_registry_handle_t handle,
         }
 
         if (!model_path_is_orphan(adapter, snapshot)) {
-            return false;
+            return PruneOutcome::kNotOrphan;
         }
         const std::string missing_path = snapshot.local_path();
         // The clock is a platform callback too. Read it before reacquiring locks.
@@ -480,10 +493,12 @@ static bool prune_model_if_unchanged(rac_model_registry_handle_t handle,
             std::lock_guard<std::mutex> lock(handle->mutex);
             std::lock_guard<std::mutex> activity_lock(writes.mutex);
             auto it = handle->models.find(model_id);
-            if (it == handle->models.end() || !it->second->local_path ||
-                missing_path != it->second->local_path || handle->revision != registry_revision ||
+            if (it == handle->models.end() || !it->second->local_path) {
+                return PruneOutcome::kNotOrphan;
+            }
+            if (missing_path != it->second->local_path || handle->revision != registry_revision ||
                 !writes.quiet() || writes.revision != filesystem_revision) {
-                return false;
+                return PruneOutcome::kDeferred;
             }
             committed =
                 commit_pruned_download_locked(handle, model_id, it->second, updated_at, snapshot,
@@ -495,23 +510,30 @@ static bool prune_model_if_unchanged(rac_model_registry_handle_t handle,
             RAC_LOG_WARNING("ModelRegistry",
                             "Failed to persist orphan prune for '%s'; state preserved",
                             model_id.c_str());
+            return PruneOutcome::kFailed;
         }
-        return committed;
+        return PruneOutcome::kPruned;
     } catch (const std::bad_alloc&) {
-        return false;
+        return PruneOutcome::kFailed;
     }
 }
+
+struct OrphanPruneOutcome {
+    int32_t pruned = 0;
+    int32_t deferred = 0;
+};
 
 // Clear registry state for downloaded models whose recorded artifact path no
 // longer exists. This intentionally never removes files; it only reconciles
 // the registry with the platform filesystem.
-int32_t prune_orphans_via_platform_adapter(rac_model_registry_handle_t handle) {
+OrphanPruneOutcome prune_orphans_via_platform_adapter(rac_model_registry_handle_t handle) {
+    OrphanPruneOutcome outcome;
     if (!handle) {
-        return 0;
+        return outcome;
     }
     const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
     if (!adapter || !adapter->file_exists) {
-        return 0;
+        return outcome;
     }
 
     std::vector<std::string> model_ids;
@@ -525,17 +547,26 @@ int32_t prune_orphans_via_platform_adapter(rac_model_registry_handle_t handle) {
         }
     }
 
-    int32_t pruned = 0;
     for (const std::string& model_id : model_ids) {
-        if (prune_model_if_unchanged(handle, model_id, adapter)) {
-            ++pruned;
-            RAC_LOG_INFO("ModelRegistry", "Pruned vanished download for '%s'", model_id.c_str());
-        } else {
-            RAC_LOG_DEBUG("ModelRegistry", "Orphan prune skipped or not committed for '%s'",
-                          model_id.c_str());
+        switch (prune_model_if_unchanged(handle, model_id, adapter)) {
+            case PruneOutcome::kPruned:
+                ++outcome.pruned;
+                RAC_LOG_INFO("ModelRegistry", "Pruned vanished download for '%s'",
+                             model_id.c_str());
+                break;
+            case PruneOutcome::kDeferred:
+                ++outcome.deferred;
+                RAC_LOG_DEBUG("ModelRegistry",
+                              "Orphan prune deferred for '%s': model artifacts or registry "
+                              "state changed concurrently",
+                              model_id.c_str());
+                break;
+            case PruneOutcome::kFailed:
+            case PruneOutcome::kNotOrphan:
+                break;
         }
     }
-    return pruned;
+    return outcome;
 }
 #endif  // RAC_HAVE_PROTOBUF
 
@@ -598,6 +629,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     int32_t adapter_rescan_linked = 0;
     int32_t manifest_restored = 0;
     bool adapter_rescan_ran = false;
+    bool orphan_prune_deferred = false;
     if (request.rescan_local()) {
         const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
         if (adapter && adapter->file_list_directory) {
@@ -619,8 +651,9 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     if (request.prune_orphans()) {
         const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
         if (adapter && adapter->file_exists) {
-            const int32_t pruned = prune_orphans_via_platform_adapter(handle);
-            RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads", pruned);
+            const OrphanPruneOutcome prune = prune_orphans_via_platform_adapter(handle);
+            RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads", prune.pruned);
+            orphan_prune_deferred = prune.deferred > 0;
         }
     }
 
@@ -660,6 +693,10 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
                 "prune_orphans requires the platform file_exists callback "
                 "in the C ABI refresh path");
         }
+    }
+    if (orphan_prune_deferred) {
+        result.add_warnings(
+            "orphan pruning was deferred: model artifacts or registry state changed concurrently");
     }
     if (!request.catalog_uri().empty()) {
         result.add_warnings(
