@@ -127,7 +127,7 @@ Layer 5: Pre-built C++ Libraries (runanywhere-commons)
 
 **NitroModules, not TurboModules**: All native bridging uses Nitrogen-generated `HybridObject` classes registered in `HybridObjectRegistry` at dylib load time (`+load` on iOS, `JNI_OnLoad` on Android). JavaScript calls `NitroModules.createHybridObject("RunAnywhereCore")` to get a JSI handle. There are no `RCT_EXPORT_MODULE`/`RCTBridgeModule` registrations in the SDK.
 
-**Swift source of truth, no consumer SPM setup**: The RN SDK directly links the same pre-built RACommons/backend binaries described by the Swift architecture doc. React Native consumers receive the complete MLX payload (plugin + runtime + Metal carrier + Hub/Crypto resource bundles) through CocoaPods rather than adding a separate Swift package dependency; RN does not duplicate MLX inference sources.
+**Swift source of truth, no consumer SPM setup**: The RN SDK directly links the same pre-built RACommons/backend binaries described by the Swift architecture doc. React Native consumers receive the complete MLX payload (plugin + runtime + Metal carrier + Audio/Crypto/Hub resource bundles) through CocoaPods rather than adding a separate Swift package dependency; RN does not duplicate MLX inference sources.
 
 **Backend registration is explicit**: apps call `LlamaCPP.register()`, `MLX.register()`, `ONNX.register()` (and, where licensed, `QHexRT.register()`) separately from `RunAnywhere.initialize()`. MLX and QHexRT both reuse the core Nitro object rather than adding a second HybridObject; MLX discovers the linked Swift runtime through exported C symbols.
 

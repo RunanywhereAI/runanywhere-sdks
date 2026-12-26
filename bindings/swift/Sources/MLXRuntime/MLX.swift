@@ -1952,7 +1952,7 @@ private enum MLXRuntimeError: LocalizedError {
             return "Unsupported MLX STT model. Supported local loaders: \(loaders). " +
                 "Hints: \(hints.joined(separator: ", "))"
         case .mlxAudioUnavailable:
-            return "MLX audio requires mlx-audio-swift, which currently needs Swift tools 6.2. This build was compiled without that optional bridge."
+            return "MLX audio requires mlx-audio-swift, which currently needs Swift tools 6.3. This build was compiled without that optional bridge."
         case .allocationFailed:
             return "MLX runtime failed to allocate output memory."
         }

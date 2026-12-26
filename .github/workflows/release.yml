@@ -1254,7 +1254,7 @@ jobs:
             echo "::error::Missing platform-selected MLX Metal resource XCFramework"
             exit 1
           fi
-          for bundle in swift-crypto_Crypto swift-transformers_Hub; do
+          for bundle in MLXAudio_MLXAudioTTS swift-crypto_Crypto swift-transformers_Hub; do
             if [ ! -d "$BINARIES/RunAnywhereMLXRuntimeResources/${bundle}.bundle" ]; then
               echo "::error::Missing staged MLX runtime resource bundle: ${bundle}.bundle"
               exit 1

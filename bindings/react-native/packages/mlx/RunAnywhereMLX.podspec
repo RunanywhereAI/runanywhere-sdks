@@ -34,6 +34,7 @@ Pod::Spec.new do |s|
   ]
   s.resources = [
     "ios/Resources/swift-crypto_Crypto.bundle",
+    "ios/Resources/MLXAudio_MLXAudioTTS.bundle",
     "ios/Resources/swift-transformers_Hub.bundle"
   ]
 

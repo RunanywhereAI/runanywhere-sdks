@@ -16,7 +16,7 @@
 #                        iOS uses the Swift-shaped binary names:
 #                        core=RACommons, llamacpp=RABackendLLAMACPP,
 #                        mlx=RABackendMLX+RunAnywhereMLXRuntime+
-#                            RunAnywhereMLXMetal, with Hub/Crypto resources in
+#                            RunAnywhereMLXMetal, with Audio/Crypto/Hub resources in
 #                            PATH/RunAnywhereMLXRuntimeResources,
 #                        onnx=RABackendONNX+RABackendSherpa.
 #                        Android uses only canonical ownership roots
@@ -115,7 +115,7 @@ if [ -n "$NATIVES_FROM" ]; then
             echo "ERROR: missing MLX runtime resources: $src" >&2
             exit 1
         }
-        for bundle in swift-crypto_Crypto swift-transformers_Hub; do
+        for bundle in MLXAudio_MLXAudioTTS swift-crypto_Crypto swift-transformers_Hub; do
             if [ ! -d "$src/${bundle}.bundle" ]; then
                 echo "ERROR: missing MLX runtime resource bundle: ${bundle}.bundle" >&2
                 exit 1
@@ -124,6 +124,8 @@ if [ -n "$NATIVES_FROM" ]; then
         for required in \
             "swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy" \
             "swift-transformers_Hub.bundle/gpt2_tokenizer_config.json" \
+            "MLXAudio_MLXAudioTTS.bundle/maya2_normalization_data.json" \
+            "MLXAudio_MLXAudioTTS.bundle/outetts_default_speaker.json" \
             "swift-transformers_Hub.bundle/t5_tokenizer_config.json"; do
             if [ ! -s "$src/$required" ]; then
                 echo "ERROR: missing or empty MLX runtime resource: $required" >&2
@@ -145,6 +147,7 @@ if [ -n "$NATIVES_FROM" ]; then
         rm -rf "$resources" "$notices"
         mkdir -p "$resources"
         cp -R "$src/swift-crypto_Crypto.bundle" "$resources/"
+        cp -R "$src/MLXAudio_MLXAudioTTS.bundle" "$resources/"
         cp -R "$src/swift-transformers_Hub.bundle" "$resources/"
         cp -R "$src/ThirdPartyNotices" "$notices"
     }
@@ -458,6 +461,8 @@ done
 for resource in \
     "swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy" \
     "swift-transformers_Hub.bundle/gpt2_tokenizer_config.json" \
+    "MLXAudio_MLXAudioTTS.bundle/maya2_normalization_data.json" \
+    "MLXAudio_MLXAudioTTS.bundle/outetts_default_speaker.json" \
     "swift-transformers_Hub.bundle/t5_tokenizer_config.json"; do
     if [ ! -s "$RN_ROOT/packages/mlx/ios/Resources/$resource" ]; then
         echo "ERROR: missing or empty required MLX iOS resource: $resource" >&2

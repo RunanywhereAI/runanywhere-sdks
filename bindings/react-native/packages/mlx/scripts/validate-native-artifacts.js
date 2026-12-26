@@ -43,9 +43,10 @@ const simulatorForbiddenUndefinedSymbols = [
 ];
 const generatedBundleNames = [
   'swift-crypto_Crypto.bundle',
+  'MLXAudio_MLXAudioTTS.bundle',
   'swift-transformers_Hub.bundle',
 ];
-const requiredRuntimeBundleLookups = ['swift-transformers_Hub.bundle'];
+const requiredRuntimeBundleLookups = ['MLXAudio_MLXAudioTTS.bundle', 'swift-transformers_Hub.bundle'];
 const hostPathMarkers = [
   Buffer.from('/Users/'),
   Buffer.from('/home/'),
@@ -401,6 +402,8 @@ assertEqual(
 );
 const requiredResources = [
   ['swift-transformers_Hub.bundle', 'gpt2_tokenizer_config.json'],
+  ['MLXAudio_MLXAudioTTS.bundle', 'maya2_normalization_data.json'],
+  ['MLXAudio_MLXAudioTTS.bundle', 'outetts_default_speaker.json'],
   ['swift-transformers_Hub.bundle', 't5_tokenizer_config.json'],
   ['swift-crypto_Crypto.bundle', 'PrivacyInfo.xcprivacy'],
 ];
@@ -432,6 +435,7 @@ const requiredPodspecMarkers = [
   'RunAnywhereMLXRuntime.xcframework',
   'RunAnywhereMLXMetal.xcframework',
   'ios/Resources/swift-crypto_Crypto.bundle',
+  'ios/Resources/MLXAudio_MLXAudioTTS.bundle',
   'ios/Resources/swift-transformers_Hub.bundle',
   's.homepage      = "https://runanywhere.ai"',
   's.license       = { type: "RunAnywhere License", file: "LICENSE" }',
