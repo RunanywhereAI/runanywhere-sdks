@@ -85,6 +85,15 @@ bool valid_bytes(const uint8_t* bytes, size_t size) {
     return size == 0 || bytes != nullptr;
 }
 
+// Replace embedded NUL bytes with spaces before chunking or forwarding to
+// C-string backend APIs (embeddings, rerank scorer prompt, answer prompt).
+// NUL is valid UTF-8, so proto parsing preserves it, but C strings truncate
+// at the first '\0' and silently drop trailing text.
+std::string sanitize_nul_bytes(std::string text) {
+    std::replace(text.begin(), text.end(), '\0', ' ');
+    return text;
+}
+
 rac_result_t copy_proto(const google::protobuf::MessageLite& message, rac_proto_buffer_t* out) {
     return rac::proto::copy_message(message, out, "failed to serialize proto result");
 }
@@ -470,7 +479,7 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     // (LLMGenerationOptions). `question` is now `query`; the old flat
     // retrieval_top_k/similarity_threshold/enable_multi_query/
     // multi_query_count/scope_prefix fields live on `retrieval`.
-    const std::string question = query_proto.query();
+    const std::string question = sanitize_nul_bytes(query_proto.query());
     const auto& retrieval = query_proto.retrieval();
     const auto& gen = query_proto.generation();
     const std::string system_prompt = gen.has_system_prompt() ? gen.system_prompt() : std::string();
@@ -729,7 +738,7 @@ rac_result_t execute_rag_search(const std::shared_ptr<Session>& s,
                                 runanywhere::v1::RAGSearchResponse* out_proto,
                                 std::string* out_error) {
     // RAGSearchRequest is now {query=1, retrieval=2 (RAGRetrievalOptions)}.
-    const std::string question = request_proto.query();
+    const std::string question = sanitize_nul_bytes(request_proto.query());
     const auto& retrieval = request_proto.retrieval();
 
     RAGBackend::QueryOverrides overrides;
@@ -1038,6 +1047,7 @@ rac_result_t rac_rag_ingest_proto(rac_handle_t session, const uint8_t* document_
         return rac_proto_buffer_set_error(out_stats, RAC_ERROR_INVALID_ARGUMENT,
                                           "RAGDocument.text is required for ingestion");
     }
+    const std::string document_text = sanitize_nul_bytes(document.text());
 
     nlohmann::json metadata = nlohmann::json::object();
     if (!document.id().empty()) {
@@ -1057,7 +1067,7 @@ rac_result_t rac_rag_ingest_proto(rac_handle_t session, const uint8_t* document_
     // whose embedding model produced no vector with nothing to do about it.
     std::string ingest_error;
     try {
-        added = s->backend->add_document(document.text(), metadata, &ingest_error);
+        added = s->backend->add_document(document_text, metadata, &ingest_error);
     } catch (const std::exception& e) {
         LOGE("rag.ingest exception: %s", e.what());
         publish_failure(RAC_ERROR_PROCESSING_FAILED, "rag.ingest", e.what());
