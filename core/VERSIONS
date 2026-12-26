@@ -272,17 +272,17 @@ NLOHMANN_JSON_VERSION=3.12.0
 # =============================================================================
 # USearch (vector search engine used by the RAG pipeline)
 # =============================================================================
-USEARCH_VERSION=v2.25.2
+USEARCH_VERSION=v2.26.6
 
 # =============================================================================
 # cpp-httplib (header-only HTTP server — RAC_BUILD_SERVER only)
 # =============================================================================
-CPPHTTPLIB_VERSION=v0.45.0
+CPPHTTPLIB_VERSION=v0.72.0
 
 # =============================================================================
 # zlib (bundled for Android/Emscripten where the platform SDK lacks it)
 # =============================================================================
-ZLIB_VERSION=v1.3.2
+ZLIB_VERSION=v1.4
 
 # =============================================================================
 # bzip2 (bundled for Android/Emscripten — sourceware tarball, NOT a `v` prefix)
@@ -310,12 +310,12 @@ ABSEIL_VERSION=20260817.0
 # =============================================================================
 # GoogleTest (test framework for commons + RAG unit tests)
 # =============================================================================
-GOOGLETEST_VERSION=v1.17.0
+GOOGLETEST_VERSION=v1.18.0
 
 # =============================================================================
 # libarchive (archive extraction - ZIP, TAR.GZ, TAR.BZ2, TAR.XZ)
 # =============================================================================
-LIBARCHIVE_VERSION=3.8.7
+LIBARCHIVE_VERSION=3.8.12
 
 # =============================================================================
 # RAC Commons Version (for remote builds/CI)
@@ -349,11 +349,11 @@ RAC_COMMONS_VERSION=0.1.1
 # Never compute these locally — a local build's bytes are never the published ones.
 NEURUN_REPO=RunanywhereAI/neurun
 
-NEURT_RELEASE_TAG=v0.20.40
+NEURT_RELEASE_TAG=v0.20.41
 NEURT_RAC_ABI_VERSION=14
-NEURT_MACOS_ARM64_SHA256=b73414d5d80955b5447639bdde06c3bd638e4e7077dc18928a5781861f637b65
-NEURT_IOS_ARM64_SHA256=536a5567b546726a0230b0447ce3c41b9e78fa504fdc6e17368750413910a0b4
-NEURT_IOS_ARM64_SIMULATOR_SHA256=4050e9b6fd8a1c670ddecfa3aeb4b4d8c8b951b1f5cd39bcf6f995c1d42f4c58
+NEURT_MACOS_ARM64_SHA256=4e277e0767ff1b248f21ae2c91ca587b4fd96270ecefb672bf6f7fdf2d623740
+NEURT_IOS_ARM64_SHA256=b7d84b45cd4e5bc8b2b4e8f25e481face01c1b2d03b0962d79fd8e7e17b4f904
+NEURT_IOS_ARM64_SIMULATOR_SHA256=507f7b465796b4b316b32a384429832fa2e428eba1e83d066d3cf979892cb17c
 
 QHEXRT_RELEASE_TAG=v0.20.31
 QHEXRT_ARM64_V8A_SHA256=1c49bfa5dd6546a34b63f79f6be90ff26a04da40832d3c0dbfe4ed35aef3fcd6

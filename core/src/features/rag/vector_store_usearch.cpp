@@ -3,31 +3,9 @@
  * @brief Vector Store Implementation using USearch
  */
 
-// Disable FP16 and SIMD before including USearch headers
-#define USEARCH_USE_FP16LIB 0
-#define USEARCH_USE_SIMSIMD 0
-
-// Define f16_native_t based on platform capabilities
-// USearch expects this type to be defined when FP16LIB and SIMSIMD are disabled
-#if defined(__ARM_ARCH) || defined(__aarch64__) || defined(_M_ARM64)
-// Try to use native ARM FP16 if available (device builds)
-#if __has_include(<arm_fp16.h>) && (!defined(__APPLE__) || (defined(__APPLE__) && !TARGET_OS_SIMULATOR))
-#include <arm_fp16.h>
-using f16_native_t = __fp16;
-#else
-// Fallback for ARM without native FP16 (e.g., iOS Simulator on Apple Silicon)
-#include <cstdint>
-using f16_native_t = uint16_t;  // Use binary16 representation
-#endif
-#else
-// Non-ARM platforms (x86, x86_64)
-#include <cstdint>
-using f16_native_t = uint16_t;  // Use binary16 representation
-#endif
-
 #include "vector_store_usearch.h"
 
-#include <fstream>
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <usearch/index_dense.hpp>
@@ -67,8 +45,9 @@ class VectorStoreUSearch::Impl {
 
         // Create index
         auto result = index_dense_t::make(metric, usearch_config);
-        if (!result) {
-            RAC_LOG_ERROR(LOG_TAG, "Failed to create USearch index: %s", result.error.what());
+        // USearch errors throw when destroyed unless released first.
+        if (const char* error = result.error.release()) {
+            RAC_LOG_ERROR(LOG_TAG, "Failed to create USearch index: %s", error);
             throw std::runtime_error("Failed to create USearch index");
         }
         index_ = std::move(result.index);
@@ -79,74 +58,25 @@ class VectorStoreUSearch::Impl {
              config.dimension, config.max_elements, config.connectivity);
     }
 
-    bool add_chunk(const DocumentChunk& chunk) {
-        std::lock_guard<std::mutex> lock(mutex_);
+    bool add_chunk(const DocumentChunk& chunk) { return add_chunks_batch({chunk}); }
 
-        if (chunk.embedding.size() != config_.dimension) {
-            RAC_LOG_ERROR(LOG_TAG, "Invalid embedding dimension: %zu (expected %zu)",
-                          chunk.embedding.size(), config_.dimension);
-            return false;
-        }
-
-        // Check for duplicate ID
-        if (id_to_key_.find(chunk.id) != id_to_key_.end()) {
-            RAC_LOG_ERROR(LOG_TAG, "Duplicate chunk ID: %s", chunk.id.c_str());
-            return false;
-        }
-
-        // Generate unique key using monotonically increasing counter (no collisions)
-        std::size_t key = next_key_++;
-
-        // Add to USearch index
-        auto add_result = index_.add(key, chunk.embedding.data());
-        if (!add_result) {
-            RAC_LOG_ERROR(LOG_TAG, "Failed to add chunk to index: %s", add_result.error.what());
-            return false;
-        }
-
-        // Store metadata
-        DocumentChunk metadata_copy = chunk;
-        metadata_copy.embedding.clear();
-        metadata_copy.embedding.shrink_to_fit();
-        chunks_[key] = std::move(metadata_copy);
-        id_to_key_[chunk.id] = key;
-
-        return true;
-    }
-
+    // Adds every valid chunk, or none: a document must not end up half indexed.
     bool add_chunks_batch(const std::vector<DocumentChunk>& chunks) {
         std::lock_guard<std::mutex> lock(mutex_);
-        bool any_added = false;
+        const std::size_t first_key = next_key_;
 
-        for (const auto& chunk : chunks) {
-            if (chunk.embedding.size() != config_.dimension) {
-                RAC_LOG_ERROR(LOG_TAG, "Invalid embedding dimension in batch");
-                continue;
-            }
-
-            // Check for duplicate ID
-            if (id_to_key_.find(chunk.id) != id_to_key_.end()) {
-                RAC_LOG_ERROR(LOG_TAG, "Duplicate chunk ID in batch: %s", chunk.id.c_str());
-                continue;
-            }
-
-            // Generate unique key using monotonically increasing counter (no collisions)
-            std::size_t key = next_key_++;
-            auto add_result = index_.add(key, chunk.embedding.data());
-            if (!add_result) {
-                RAC_LOG_ERROR(LOG_TAG, "Failed to add chunk to batch: %s", add_result.error.what());
-                continue;
-            }
-            // Store metadata
-            DocumentChunk metadata_copy = chunk;
-            metadata_copy.embedding.clear();
-            metadata_copy.embedding.shrink_to_fit();
-            chunks_[key] = std::move(metadata_copy);
-            id_to_key_[chunk.id] = key;
-            any_added = true;
+        bool stored = false;
+        try {
+            stored = reserve_for(chunks.size()) && insert_valid(chunks);
+        } catch (const std::exception& e) {
+            RAC_LOG_ERROR(LOG_TAG, "Failed to add chunks: %s", e.what());
         }
-
-        return any_added;
+        if (!stored) {
+            for (std::size_t key = first_key; key < next_key_; ++key) {
+                discard(key);
+            }
+        }
+        return stored && next_key_ > first_key;
     }
 
     std::vector<SearchResult> search(const std::vector<float>& query_embedding, size_t top_k,
@@ -158,15 +88,18 @@ class VectorStoreUSearch::Impl {
             return {};
         }
 
-        if (index_.size() == 0) {
+        if (chunks_.empty()) {
             return {};
         }
 
-        // Search for the closest K matches
-        auto matches = index_.search(query_embedding.data(), top_k);
+        // Search for the closest K matches among the chunks we still hold.
+        auto matches =
+            index_.filtered_search(query_embedding.data(), top_k, [this](std::size_t key) {
+                return chunks_.find(key) != chunks_.end();
+            });
 
         RAC_LOG_INFO(LOG_TAG, "USearch returned %zu matches from %zu total vectors", matches.size(),
-                     index_.size());
+                     chunks_.size());
 
         // Real-RAG retrieval: let top_k (+ downstream fusion/rerank) do the
         // selecting rather than an absolute cosine floor. all-MiniLM-class
@@ -197,17 +130,12 @@ class VectorStoreUSearch::Impl {
                 continue;
             }
 
-            auto it = chunks_.find(key);
-            if (it == chunks_.end()) {
-                RAC_LOG_ERROR(LOG_TAG, "Chunk key %zu not found in metadata map", key);
-                continue;
-            }
-
+            const DocumentChunk& chunk = chunks_.at(key);
             SearchResult result;
-            result.id = it->second.id;
-            result.text = it->second.text;
+            result.id = chunk.id;
+            result.text = chunk.text;
             result.score = similarity;
-            result.metadata = it->second.metadata;
+            result.metadata = chunk.metadata;
             results.push_back(std::move(result));
         }
 
@@ -232,33 +160,17 @@ class VectorStoreUSearch::Impl {
 
     bool remove_chunk(const std::string& chunk_id) {
         std::lock_guard<std::mutex> lock(mutex_);
-
         auto it = id_to_key_.find(chunk_id);
         if (it == id_to_key_.end()) {
             return false;
         }
-
-        std::size_t key = it->second;
-        auto remove_result = index_.remove(key);
-        if (!remove_result) {
-            RAC_LOG_ERROR(LOG_TAG, "Failed to remove chunk from index: %s",
-                          remove_result.error.what());
-            return false;
-        }
-        chunks_.erase(key);
-        id_to_key_.erase(it);
-
+        discard(it->second);
         return true;
     }
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         index_.clear();
-        // USearch clear() releases the internal capacity buffers (vectors_lookup_),
-        // so a subsequent add() would write past an unreserved slot and crash.
-        // Re-reserve the configured headroom to leave the store usable, matching
-        // the constructor.
-        index_.reserve(config_.max_elements);
         chunks_.clear();
         id_to_key_.clear();
         next_key_ = 0;  // Reset counter
@@ -267,7 +179,7 @@ class VectorStoreUSearch::Impl {
 
     size_t size() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return index_.size();
+        return chunks_.size();
     }
 
     size_t memory_usage() const {
@@ -279,7 +191,7 @@ class VectorStoreUSearch::Impl {
         std::lock_guard<std::mutex> lock(mutex_);
 
         nlohmann::json stats;
-        stats["num_chunks"] = index_.size();
+        stats["num_chunks"] = chunks_.size();
         stats["dimension"] = config_.dimension;
         stats["memory_bytes"] = index_.memory_usage();
         stats["connectivity"] = config_.connectivity;
@@ -300,6 +212,69 @@ class VectorStoreUSearch::Impl {
     }
 
    private:
+    // The helpers below expect the caller to hold mutex_.
+
+    bool accepts(const DocumentChunk& chunk) const {
+        if (chunk.embedding.size() != config_.dimension) {
+            RAC_LOG_ERROR(LOG_TAG, "Invalid embedding dimension: %zu (expected %zu)",
+                          chunk.embedding.size(), config_.dimension);
+            return false;
+        }
+        if (id_to_key_.find(chunk.id) != id_to_key_.end()) {
+            RAC_LOG_ERROR(LOG_TAG, "Duplicate chunk ID: %s", chunk.id.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // USearch never grows on its own: adding past the reserved capacity fails.
+    bool reserve_for(std::size_t additional) {
+        const std::size_t needed = index_.size() + additional;
+        if (needed <= index_.capacity()) {
+            return true;
+        }
+        if (index_.try_reserve(std::max(needed, index_.capacity() * 2))) {
+            return true;
+        }
+        RAC_LOG_ERROR(LOG_TAG, "Out of memory growing the index to %zu chunks", needed);
+        return false;
+    }
+
+    // Skips invalid chunks. Returns false when the index refuses one.
+    bool insert_valid(const std::vector<DocumentChunk>& chunks) {
+        for (const auto& chunk : chunks) {
+            if (!accepts(chunk)) {
+                continue;
+            }
+            const std::size_t key = next_key_++;
+            chunks_[key] = DocumentChunk{chunk.id, chunk.text, {}, chunk.metadata};
+            id_to_key_[chunk.id] = key;
+
+            auto result = index_.add(key, chunk.embedding.data());
+            if (const char* error = result.error.release()) {
+                RAC_LOG_ERROR(LOG_TAG, "Failed to add chunk to index: %s", error);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // chunks_ decides what exists: search() and size() ignore a vector without
+    // an entry there, so the chunk is gone even if USearch cannot free its slot.
+    void discard(std::size_t key) {
+        auto it = chunks_.find(key);
+        if (it == chunks_.end()) {
+            return;
+        }
+        id_to_key_.erase(it->second.id);
+        chunks_.erase(it);
+
+        auto result = index_.remove(key);
+        if (const char* error = result.error.release()) {
+            RAC_LOG_ERROR(LOG_TAG, "Failed to free the index slot of a chunk: %s", error);
+        }
+    }
+
     VectorStoreConfig config_;
     index_dense_t index_;
     std::unordered_map<std::size_t, DocumentChunk> chunks_;
