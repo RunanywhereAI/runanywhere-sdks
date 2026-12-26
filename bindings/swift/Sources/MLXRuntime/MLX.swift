@@ -79,7 +79,7 @@ public enum MLX {
     @MainActor private static var isRegistered = false
 
     public static let version = "1.0.0"
-    public static let mlxSwiftLMVersion = "3.33.100"
+    public static let mlxSwiftLMVersion = "3.33.101"
 
     @MainActor public static var isBackendRegistered: Bool {
         isRegistered

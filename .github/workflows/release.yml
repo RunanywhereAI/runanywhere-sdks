@@ -180,8 +180,8 @@ jobs:
 
   native_ios:
     needs: validate
-    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.2+.
-    # Use the macOS 26 runner line for Xcode 26 (mlx-audio-swift needs Swift 6.2+).
+    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.3+.
+    # Use the macOS 26 runner line for Xcode 26 (mlx-audio-swift needs Swift 6.3+).
     if: ${{ !inputs.publish_from_run_id }}
     runs-on: macos-26
     # The Apple build compiles all XCFramework slices + the heavy mlx-swift/MLX
@@ -1211,7 +1211,7 @@ jobs:
     # See pass3-syn-008.
     needs: [validate, native_ios]
     # Swift consumers now resolve the default RunAnywhereMLX graph, including
-    # mlx-audio-swift, so this validation also needs Swift 6.2+.
+    # mlx-audio-swift, so this validation also needs Swift 6.3+.
     runs-on: macos-26
     timeout-minutes: 60
     steps:

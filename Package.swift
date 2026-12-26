@@ -134,7 +134,7 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
 ]
 
 let mlxSwiftVersion: Version = "0.33.1"
-let runAnywhereMLXSwiftLMVersion: Version = "3.33.100"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.101"
 
 // Local development only: build against an mlx-swift-lm checkout instead of the
 // pinned tag, so a runtime change can be tested end to end before it is released.
