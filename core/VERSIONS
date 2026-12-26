@@ -280,7 +280,7 @@ CPPHTTPLIB_VERSION=v0.45.0
 # =============================================================================
 # zlib (bundled for Android/Emscripten where the platform SDK lacks it)
 # =============================================================================
-ZLIB_VERSION=v1.3.2
+ZLIB_VERSION=v1.4
 
 # =============================================================================
 # bzip2 (bundled for Android/Emscripten — sourceware tarball, NOT a `v` prefix)
