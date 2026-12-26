@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "rac/core/rac_error.h"
+#include "yaml_text.hpp"
 
 namespace rac::solutions {
 
@@ -102,6 +103,7 @@ class YamlParser {
     explicit YamlParser(const std::string& text) {
         // Split into raw lines, stripping comments and trailing WS.
         std::istringstream in(text);
+        in.ignore(yaml_content_offset(text));
         std::string line;
         while (std::getline(in, line)) {
             // Strip comments (outside of quotes). Tracking quote state

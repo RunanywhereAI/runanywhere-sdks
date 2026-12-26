@@ -19,6 +19,7 @@
 #include "rac/solutions/config_loader.hpp"
 #include "rac/solutions/operator_registry.hpp"
 #include "rac/solutions/solution_runner.hpp"
+#include "yaml_text.hpp"
 
 using rac::solutions::SolutionRunner;
 
@@ -83,7 +84,7 @@ rac_result_t validate_live_rag_session(rac_handle_t rag_session) {
 /// subset we accept keeps things predictable.
 bool yaml_looks_like_pipeline_spec(const std::string& yaml) {
     bool in_block = false;
-    size_t i = 0;
+    size_t i = rac::solutions::yaml_content_offset(yaml);
     while (i < yaml.size()) {
         // Skip leading whitespace on the line.
         size_t line_start = i;
