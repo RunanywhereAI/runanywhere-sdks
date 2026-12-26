@@ -800,6 +800,8 @@ private final class MLXSession: @unchecked Sendable {
         /// Routed by `joint_config.json`.
         var jointDeciderModel: Qwen35JointDecider?
         var d1Model: D1Model?
+        /// d1-2B, which runs on LFM3-VL and reads text only.
+        var lfm3D1Model: LFM3D1?
         var d1OmniModel: D1Omni?
         var d1OmniTokenizer: (any MLXLMCommon.Tokenizer)?
         var glinerModel: GLiNERClassifier?
@@ -906,6 +908,7 @@ private final class MLXSession: @unchecked Sendable {
             models.deciderModel = nil
             models.jointDeciderModel = nil
             models.d1Model = nil
+            models.lfm3D1Model = nil
             models.d1OmniModel = nil
             models.d1OmniTokenizer = nil
             models.glinerModel = nil
@@ -927,6 +930,9 @@ private final class MLXSession: @unchecked Sendable {
         case .d1:
             let model = try await D1Model.load(from: directory, using: tokenizerLoader)
             modelLock.withLockUnchecked { $0.d1Model = model }
+        case .lfm3D1:
+            let model = try await LFM3D1.load(from: directory, using: tokenizerLoader)
+            modelLock.withLockUnchecked { $0.lfm3D1Model = model }
         case .omni:
             let model = try await VLMModelFactory.shared.loadD1Omni(from: directory)
             let tokenizer = try await tokenizerLoader.load(from: directory)
@@ -1138,6 +1144,7 @@ private final class MLXSession: @unchecked Sendable {
             models.deciderModel = nil
             models.jointDeciderModel = nil
             models.d1Model = nil
+            models.lfm3D1Model = nil
             models.d1OmniModel = nil
             models.d1OmniTokenizer = nil
             models.glinerModel = nil
@@ -1574,6 +1581,10 @@ private final class MLXSession: @unchecked Sendable {
         }
         if let model = modelLock.withLockUnchecked({ $0.d1Model }) {
             let pass = try MLXTextDecisions.scoreD1(model, request: request)
+            return (pass, pass.inputTokens)
+        }
+        if let model = modelLock.withLockUnchecked({ $0.lfm3D1Model }) {
+            let pass = try MLXTextDecisions.scoreLFM3D1(model, request: request)
             return (pass, pass.inputTokens)
         }
         if let loaded = modelLock.withLockUnchecked({ state -> (D1Omni, any MLXLMCommon.Tokenizer)? in
