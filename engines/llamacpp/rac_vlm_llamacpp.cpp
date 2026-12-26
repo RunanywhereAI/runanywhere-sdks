@@ -681,7 +681,8 @@ void configure_sampler(LlamaCppVLMBackend* backend, const rac_vlm_options_t* opt
         if (options->temperature >= 0.0f) {
             temperature = options->temperature;
         }
-        if (options->top_p > 0.0f && options->top_p <= 1.0f) {
+        // 0 is a valid top_p: it keeps only the most likely token.
+        if (options->top_p >= 0.0f && options->top_p <= 1.0f) {
             top_p = options->top_p;
         }
         if (options->top_k > 0) {
