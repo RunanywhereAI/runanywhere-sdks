@@ -76,6 +76,8 @@ let _isRegistered = false;
 let _registeringPromise: Promise<void> | null = null;
 let _registrationState: BackendRegistrationState = 'unregistered';
 let _unregisterRequested = false;
+// Invalidates async hook publications after teardown or a new attempt.
+let _registrationGeneration = 0;
 const lifecycleVLMProvider = new LifecycleVLMProvider();
 
 function modelLoadCategory(
@@ -245,6 +247,12 @@ export const LlamaCPP = {
 
     _registeringPromise = (async () => {
       _registrationState = 'registering';
+      const generation = ++_registrationGeneration;
+      const publishIfCurrent = (mode: 'cpu' | 'webgpu' | null): void => {
+        if (generation === _registrationGeneration) {
+          setActiveAccelerationMode(mode);
+        }
+      };
       const bridge = LlamaCppBridge.shared;
       try {
         if (options.wasmUrl) bridge.wasmUrl = options.wasmUrl;
@@ -283,8 +291,10 @@ export const LlamaCPP = {
           await bridge.switchToAcceleration(mode);
           // Publish only the resolved result so `LlamaCPP.accelerationMode`
           // no longer retains its registration-time value after a direct
-          // switch (capability detection may resolve WebGPU → CPU).
-          setActiveAccelerationMode(bridge.accelerationMode);
+          // switch (capability detection may resolve WebGPU → CPU). Skip if
+          // unregister or a newer attempt invalidated this generation while
+          // the switch was awaited.
+          publishIfCurrent(bridge.accelerationMode);
         });
         setModelLoadPreparation(async ({ request, model }) => {
           // A worker-owned load must not mutate the idle CPU companion
@@ -295,7 +305,7 @@ export const LlamaCPP = {
             `WebGPU VLM load is not stable for ${request.modelId}; loading with the CPU WASM artifact.`,
           );
           await bridge.switchToAcceleration('cpu');
-          setActiveAccelerationMode(bridge.accelerationMode);
+          publishIfCurrent(bridge.accelerationMode);
         });
         setModelLoadFailureRecovery(async ({ request, error }) => {
           // Never retry a worker-owned load by pretending the companion
@@ -306,7 +316,7 @@ export const LlamaCPP = {
             `WebGPU model load failed for ${request.modelId}; retrying with the CPU WASM artifact.`,
           );
           await bridge.switchToAcceleration('cpu');
-          setActiveAccelerationMode(bridge.accelerationMode);
+          publishIfCurrent(bridge.accelerationMode);
           return true;
         });
 
@@ -340,20 +350,25 @@ export const LlamaCPP = {
         }
 
         // Prefer the worker's resolved acceleration for runtime.active so the
-        // UI badge matches where inference actually runs.
-        let publishedMode: 'cpu' | 'webgpu' = bridge.accelerationMode;
+        // UI badge matches where inference actually runs. A configured worker
+        // that does not confirm a healthy CPU/WebGPU device must publish
+        // unknown (null), never the companion main-thread bridge's CPU mode.
+        let publishedMode: 'cpu' | 'webgpu' | null = _backendWorkerHost
+          ? null
+          : bridge.accelerationMode;
         if (_backendWorkerHost) {
           try {
             const health = await _backendWorkerHost.health();
             const details = health.details as { acceleration?: string } | undefined;
-            if (details?.acceleration === 'webgpu' || details?.acceleration === 'cpu') {
+            if (health.healthy &&
+                (details?.acceleration === 'webgpu' || details?.acceleration === 'cpu')) {
               publishedMode = details.acceleration;
             }
           } catch {
-            /* keep bridge mode */
+            /* configured worker device is unknown */
           }
         }
-        setActiveAccelerationMode(publishedMode);
+        publishIfCurrent(publishedMode);
 
         // VLM is wired alongside LLM by the unified
         // `rac_backend_llamacpp_register()` call, so once `ensureLoaded()`
@@ -378,6 +393,7 @@ export const LlamaCPP = {
         // Registration installs core hooks before deferred service startup.
         // A late failure must not leave those hooks pointing at a backend that
         // reports `isRegistered === false` or retain a partially loaded module.
+        _registrationGeneration += 1;
         setAccelerationSwitcher(null);
         setActiveAccelerationMode(null);
         setModelLoadPreparation(null);
@@ -417,6 +433,7 @@ export const LlamaCPP = {
    * in progress, release the resources when it settles.
    */
   unregister(): void {
+    _registrationGeneration += 1;
     if (_registrationState === 'registering') {
       _unregisterRequested = true;
       return;

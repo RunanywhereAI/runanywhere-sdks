@@ -11,7 +11,7 @@ import {
   LLMStreamEventKind,
 } from '@runanywhere/proto-ts/llm_service';
 import { SDKError } from '@runanywhere/proto-ts/errors';
-import { type RAGStreamEvent } from '@runanywhere/proto-ts/rag';
+import { type RAGSearchResult, type RAGStreamEvent } from '@runanywhere/proto-ts/rag';
 import { FinishReason } from '@runanywhere/proto-ts/finish_reason';
 import { ReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
 import {
@@ -43,6 +43,18 @@ import {
   type EmscriptenRunanywhereModule,
 } from '../../../../src/runtime/EmscriptenModule';
 import { installCurrentModelRegistryExports } from '../../helpers/CurrentModelRegistryModule';
+
+/** Build a minimal RAGSearchResult with only text/score/sourceDocument populated. */
+const ragChunk = (text: string, score: number, sourceDocument?: string): RAGSearchResult => ({
+  chunkId: '',
+  text,
+  score,
+  sourceDocument,
+  metadata: {},
+  startOffset: 0,
+  endOffset: text.length,
+  tokenCount: 0,
+});
 
 afterEach(() => {
   __testing__.clearPersistentRAGStore();
@@ -477,7 +489,7 @@ describe('CrossWasmRAGProvider', () => {
 
       const events: RAGStreamEvent[] = [];
       const consume = async (): Promise<void> => {
-        for await (const event of provider.ragQueryStream('What is the Zephyr code?')) {
+        for await (const event of provider.ragQueryStream!('What is the Zephyr code?')) {
           events.push(event);
         }
       };
@@ -664,17 +676,11 @@ describe('splitRAGText', () => {
 
   it('bounds retrieved CJK context and preserves whole English words in boundedRAGContext (#922)', () => {
     // English context retains full words rather than slicing characters
-    const englishContext = __testing__.boundedRAGContext([{ text: 'Paris France', score: 1 }], 2);
+    const englishContext = __testing__.boundedRAGContext([ragChunk('Paris France', 1)], 2);
     expect(englishContext).toBe('[Source 1: Document]\nParis France');
 
     const cjkText = '人工智能机器学习深度学习自然语言处理计算机视觉强化学习';
-    const chunks = [
-      {
-        text: cjkText,
-        sourceDocument: 'CJKDoc',
-        score: 0.95,
-      },
-    ];
+    const chunks = [ragChunk(cjkText, 0.95, 'CJKDoc')];
     // Request only 10 tokens: should slice only the first 10 CJK code points
     const context = __testing__.boundedRAGContext(chunks, 10);
     expect(context).toContain('[Source 1: CJKDoc]');
@@ -686,13 +692,58 @@ describe('splitRAGText', () => {
     const chunks = __testing__.splitRAGText('Paris人工智能', 4, 0);
     // Latin and CJK are separate budget units now, so the English word is whole in its own chunk.
     expect(chunks.map((c) => c.text)).toEqual(['Paris', '人工智能']);
-    expect(__testing__.boundedRAGContext([{ text: 'Paris人工智能', score: 1 }], 2)).toBe(
+    expect(__testing__.boundedRAGContext([ragChunk('Paris人工智能', 1)], 2)).toBe(
       '[Source 1: Document]\nParis人',
     );
   });
 
+  it('keeps a word with non-ASCII letters intact beside a space-free script', () => {
+    // The accented word costs one unit, like 'Paris'; each CJK code point costs one.
+    expect(__testing__.splitRAGText('Ünïcödé東京', 2, 0).map((c) => c.text)).toEqual(['Ünïcödé', '東京']);
+    expect(__testing__.splitRAGText('Pokémonカード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ード']);
+    expect(__testing__.boundedRAGContext([ragChunk('Pokémon人工智能', 1)], 2)).toBe(
+      '[Source 1: Document]\nPokémon人',
+    );
+    expect(__testing__.boundedRAGContext([ragChunk('Müller东京', 1)], 1)).toBe(
+      '[Source 1: Document]\nMüller',
+    );
+    expect(__testing__.splitRAGText('Москва東京', 2, 0).map((c) => c.text)).toEqual(['Москва', '東京']);
+  });
+
+  it('keeps CJK punctuation in the script run, charged per code point', () => {
+    expect(__testing__.splitRAGText('東京」。大阪', 5, 0).map((c) => c.text)).toEqual(['東京」。大', '阪']);
+    expect(
+      __testing__.splitRAGText('あいうえおかきくけこ。さしすせそたちつてと。なにぬねの', 10, 4).map((c) => c.text),
+    ).toEqual(['あいうえおかきくけこ', 'きくけこ。さしすせそ', 'しすせそたちつてと。', 'つてと。なにぬねの']);
+  });
+
+  it('charges shared kana marks like ー and combining dakuten per code point', () => {
+    expect(__testing__.splitRAGText(`カ${'ー'.repeat(5)}`, 2, 0).map((c) => c.text)).toEqual(['カー', 'ーー', 'ーー']);
+    expect(__testing__.splitRAGText('Pokémonカーード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ーー', 'ド']);
+    expect(__testing__.splitRAGText(`ｶ${'ｰ'.repeat(3)}`, 2, 0).map((c) => c.text)).toEqual(['ｶｰ', 'ｰｰ']);
+    // "ガーデン" with ガ decomposed (カ + U+3099 combining dakuten).
+    const context = __testing__.boundedRAGContext([ragChunk('Müllerカ\u3099ーデン', 1)], 3);
+    expect(context).toBe('[Source 1: Document]\nMüllerカ\u3099');
+  });
+
+  it('keeps Latin and Cyrillic marks in the word, and words without CJK letters at one unit', () => {
+    const viet = 'Việt中'.normalize('NFD');
+    expect(__testing__.boundedRAGContext([ragChunk(viet, 1)], 2)).toBe(`[Source 1: Document]\n${viet}`);
+    expect(__testing__.splitRAGText(viet, 2, 0).map((c) => c.text)).toEqual([viet]);
+    expect(__testing__.boundedRAGContext([ragChunk('мʼясо中', 1)], 2)).toBe('[Source 1: Document]\nмʼясо中');
+    expect(__testing__.splitRAGText('foo、bar baz', 2, 0).map((c) => c.text)).toEqual(['foo、bar baz']);
+    expect(__testing__.boundedRAGContext([ragChunk('foo、bar baz', 1)], 2)).toBe('[Source 1: Document]\nfoo、bar baz');
+  });
+
+  it('keeps a variation selector with the character before it', () => {
+    expect(__testing__.splitRAGText('abc def ありがとう❤\uFE0F', 8, 0).map((c) => c.text)).toEqual([
+      'abc def',
+      'ありがとう❤\uFE0F',
+    ]);
+  });
+
   it('charges a long CJK run inside a multi-word chunk against the context budget (#922)', () => {
-    const context = __testing__.boundedRAGContext([{ text: `hello ${'中'.repeat(200)}`, score: 1 }], 2);
+    const context = __testing__.boundedRAGContext([ragChunk(`hello ${'中'.repeat(200)}`, 1)], 2);
     expect(context).toBe('[Source 1: Document]\nhello 中');
   });
 });
@@ -817,8 +868,82 @@ ${'中'.repeat(20)}`;
     const chunks = __testing__.splitRAGText(doc, 20, 0);
     expect(chunks.length).toBe(2);
     for (const chunk of chunks) {
-      expect([...chunk.text.replace(/\s/g, '')].length).toBeLessThanOrEqual(20);
+      expect([...chunk.text].length).toBeLessThanOrEqual(20);
     }
+  });
+});
+
+describe('splitRAGText separator accounting (#1130)', () => {
+  // Every chunk's raw text, separators included, must stay within the code-point budget.
+  function expectRawChunksWithin(doc: string, size: number, overlap: number) {
+    const chunks = __testing__.splitRAGText(doc, size, overlap);
+    expect(chunks.length).toBeGreaterThan(0);
+    for (const chunk of chunks) {
+      expect([...chunk.text].length).toBeLessThanOrEqual(size);
+      expect(doc.slice(chunk.startOffset, chunk.endOffset)).toBe(chunk.text);
+    }
+    // Together the chunks still cover every non-whitespace character of the document.
+    expect(chunks[0]!.startOffset).toBe(doc.search(/\S/));
+    expect(chunks[chunks.length - 1]!.endOffset).toBe(doc.trimEnd().length);
+    return chunks;
+  }
+
+  it('counts newlines between short CJK lines toward the budget', () => {
+    const doc = Array(10).fill('机器学习模').join('\n');
+    const chunks = expectRawChunksWithin(doc, 20, 0);
+    // Three 5-code-point lines plus two newlines is 17; a fourth line would need 23.
+    expect(chunks.map((c) => c.text)).toEqual([
+      '机器学习模\n机器学习模\n机器学习模',
+      '机器学习模\n机器学习模\n机器学习模',
+      '机器学习模\n机器学习模\n机器学习模',
+      '机器学习模',
+    ]);
+  });
+
+  it('keeps a long run of short CJK lines within a large budget', () => {
+    expectRawChunksWithin(Array(200).fill('机器学习模').join('\n'), 512, 0);
+  });
+
+  it('counts blank-line separators between single-character CJK lines', () => {
+    const doc = Array(20).fill('中').join('\n\n\n');
+    const chunks = expectRawChunksWithin(doc, 20, 0);
+    // Each character after the first costs 1 plus its 3-newline separator.
+    expect(chunks[0]!.text).toBe(Array(5).fill('中').join('\n\n\n'));
+  });
+
+  // The raw text shared by each pair of adjacent chunks.
+  function overlapsOf(doc: string, chunks: ReturnType<typeof __testing__.splitRAGText>) {
+    return chunks.slice(1).map((chunk, i) => doc.slice(chunk.startOffset, chunks[i]!.endOffset));
+  }
+
+  it('counts separators inside the overlap tail too', () => {
+    const doc = Array(10).fill('机器学习模').join('\n');
+    const chunks = expectRawChunksWithin(doc, 20, 11);
+    // Two lines plus their newline (11 code points) fit the overlap; three (17) would not.
+    const overlaps = overlapsOf(doc, chunks);
+    expect(overlaps.length).toBeGreaterThan(0);
+    for (const overlapText of overlaps) {
+      expect(overlapText).toBe('机器学习模\n机器学习模');
+    }
+  });
+
+  it('drops a tail line once its separator pushes the overlap past the budget', () => {
+    const doc = Array(10).fill('机器学习模').join('\n');
+    const chunks = expectRawChunksWithin(doc, 20, 10);
+    // Two lines cost 10 without their newline but 11 with it, so only one line fits.
+    // Token-only accounting would keep both and overrun the overlap by the newline.
+    const overlaps = overlapsOf(doc, chunks);
+    expect(overlaps.length).toBeGreaterThan(0);
+    for (const overlapText of overlaps) {
+      expect(overlapText).toBe('机器学习模');
+    }
+  });
+
+  it('still counts ordinary spaced words as one unit each, ignoring their separators', () => {
+    expect(__testing__.splitRAGText('The big red dog', 3, 0).map((c) => c.text)).toEqual([
+      'The big red',
+      'dog',
+    ]);
   });
 });
 
@@ -1006,7 +1131,7 @@ function makeFakeLLMStreamModule(
     HEAP32: heap32,
     _malloc: malloc,
     _free: () => undefined,
-    addFunction(fn: (...args: number[]) => unknown, _signature: string): number {
+    addFunction(fn: (...args: never[]) => number | bigint | void, _signature: string): number {
       const id = nextCallbackId;
       nextCallbackId += 1;
       callbackTable.set(id, fn as (bytesPtr: number, size: number) => unknown);

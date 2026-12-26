@@ -566,7 +566,7 @@ bool SherpaSTT::build_offline_recognizer_locked() {
 
     // Initialize all config fields explicitly to avoid any uninitialized pointer
     // issues. The struct layout MUST match the prebuilt libsherpa-onnx-c-api.so
-    // version (v1.13.2).
+    // version (SHERPA_ONNX_VERSION_* in core/VERSIONS).
     SherpaOnnxOfflineRecognizerConfig recognizer_config;
     memset(&recognizer_config, 0, sizeof(recognizer_config));
 
@@ -649,7 +649,7 @@ bool SherpaSTT::build_offline_recognizer_locked() {
     recognizer_config.model_config.wenet_ctc.model = "";
     recognizer_config.model_config.omnilingual.model = "";
 
-    // Any newer model slots (e.g. medasr, funasr_nano in 1.13.2) are already
+    // Any newer model slots (e.g. medasr, funasr_nano) are already
     // zero-initialized by the memset above; explicit assignments here are
     // limited to the slots we actively populate.
 
@@ -2258,9 +2258,8 @@ TTSResult SherpaTTS::synthesize(const TTSRequest& request) {
 
     const SherpaOnnxGeneratedAudio* audio = nullptr;
     try {
-        // Prefer GenerationConfig when the vendor header exposes it (newer
-        // macOS/WASM trees). Pinned Android/iOS 1.13.2 headers fall back to
-        // OfflineTtsGenerateWithProgressCallbackWithArg.
+        // Prefer GenerationConfig when the vendor header exposes it. Older header
+        // trees fall back to OfflineTtsGenerateWithProgressCallbackWithArg.
 #if defined(SHERPA_HEADER_HAS_GENERATION_CONFIG) && SHERPA_HEADER_HAS_GENERATION_CONFIG
         SherpaOnnxGenerationConfig generation_config{};
         generation_config.sid = speaker_id;

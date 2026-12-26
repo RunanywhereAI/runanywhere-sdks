@@ -111,6 +111,8 @@ let _preferred: RuntimeAccelerationMode = 'auto';
 let _activeMode: 'cpu' | 'webgpu' | null = null;
 let _streamingMode: StreamingMode = 'auto';
 let _switcher: RuntimeAccelerationSwitcher | null = null;
+/** Every switch still running; overlapping calls can settle in any order. */
+const _inFlightSwitches = new Set<Promise<void>>();
 let _modelLoadPreparation: RuntimeModelLoadPreparation | null = null;
 let _modelLoadFailureRecovery: RuntimeModelLoadFailureRecovery | null = null;
 let _degradedReason: string | null = null;
@@ -201,7 +203,13 @@ export const Runtime = {
       logger.debug(`runtime.setAcceleration(${mode}): no switcher registered yet — recorded preference only`);
       return;
     }
-    await _switcher(mode);
+    const thisSwitch = _switcher(mode);
+    _inFlightSwitches.add(thisSwitch);
+    try {
+      await thisSwitch;
+    } finally {
+      _inFlightSwitches.delete(thisSwitch);
+    }
     // The requested mode is only a preference. A backend may resolve WebGPU
     // to CPU after capability detection or fallback, and the switcher reports
     // that actual result via setActiveAccelerationMode(). Never overwrite it
@@ -455,6 +463,29 @@ export function setSpeechAccelerationMode(diagnostics: {
 
 export function setModelLoadPreparation(fn: RuntimeModelLoadPreparation | null): void {
   _modelLoadPreparation = fn;
+}
+
+/**
+ * Await every in-flight acceleration switch before route resolution, including
+ * ones that start during the wait, so a model load does not observe a torn-down
+ * WASM module mid-switch and fail with `backendNotAvailable`. Resolves
+ * immediately when no switch is in flight.
+ *
+ * A failed switch does not reject here: the load resolves its own route and
+ * fails on its own terms if the backend is genuinely gone.
+ *
+ * A switch can start between this resolving and the caller resuming. Callers
+ * that need none running recheck `hasInFlightAccelerationSwitch()`.
+ */
+export async function awaitInFlightAccelerationSwitch(): Promise<void> {
+  while (_inFlightSwitches.size > 0) {
+    await Promise.allSettled(_inFlightSwitches);
+  }
+}
+
+/** Whether a switch is running now; synchronous so callers can act on it without yielding. */
+export function hasInFlightAccelerationSwitch(): boolean {
+  return _inFlightSwitches.size > 0;
 }
 
 export async function prepareModelLoad(context: RuntimeModelLoadContext): Promise<void> {

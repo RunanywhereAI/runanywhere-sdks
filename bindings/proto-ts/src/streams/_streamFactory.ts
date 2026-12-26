@@ -14,46 +14,36 @@ export function streamFactory<TReq, TRsp>(
     return {
         [Symbol.asyncIterator](): AsyncIterator<TRsp> {
             const queue: TRsp[] = [];
-            let resolve: ((v: IteratorResult<TRsp>) => void) | null = null;
-            let reject: ((reason: Error) => void) | null = null;
+            const readers: {
+                resolve: (v: IteratorResult<TRsp>) => void;
+                reject: (err: Error) => void;
+            }[] = [];
             let error: Error | null = null;
             let done = false;
+            let cancelled = false;
+
+            const finish = () => {
+                done = true;
+                for (const reader of readers.splice(0)) {
+                    reader.resolve({ value: undefined, done: true });
+                }
+            };
 
             const cancel = transport.subscribe(
                 req,
                 (msg) => {
-                    if (resolve) {
-                        const r = resolve;
-                        resolve = null;
-                        reject = null;
-                        r({ value: msg, done: false });
-                    } else {
-                        queue.push(msg);
-                    }
+                    if (done) return;
+                    const reader = readers.shift();
+                    if (reader) reader.resolve({ value: msg, done: false });
+                    else queue.push(msg);
                 },
                 (err) => {
-                    // idl-007: surface the error to the current and any subsequent
-                    // `next()` waiters by rejecting the pending promise (not resolving
-                    // with done:true, which silently ends the iteration before the
-                    // consumer ever sees the failure). `error` is sticky and the
-                    // `next()` body re-checks it on every subsequent call.
+                    if (done) return;
+                    // Keep the failure visible to both current and future readers.
                     error = err;
-                    if (reject) {
-                        const rej = reject;
-                        resolve = null;
-                        reject = null;
-                        rej(err);
-                    }
+                    for (const reader of readers.splice(0)) reader.reject(err);
                 },
-                () => {
-                    done = true;
-                    if (resolve) {
-                        const r = resolve;
-                        resolve = null;
-                        reject = null;
-                        r({ value: undefined as any, done: true });
-                    }
-                },
+                finish,
             );
 
             return {
@@ -62,15 +52,21 @@ export function streamFactory<TReq, TRsp>(
                         return Promise.resolve({ value: queue.shift()!, done: false });
                     }
                     if (error) return Promise.reject(error);
-                    if (done) return Promise.resolve({ value: undefined as any, done: true });
-                    return new Promise((res, rej) => {
-                        resolve = res;
-                        reject = rej;
+                    if (done) return Promise.resolve({ value: undefined, done: true });
+                    return new Promise((resolve, reject) => {
+                        readers.push({ resolve, reject });
                     });
                 },
                 return(): Promise<IteratorResult<TRsp>> {
-                    cancel();
-                    return Promise.resolve({ value: undefined as any, done: true });
+                    if (!cancelled) {
+                        cancelled = true;
+                        queue.length = 0;
+                        error = null;
+                        // Detach may synchronously deliver a callback, or never signal done.
+                        finish();
+                        cancel();
+                    }
+                    return Promise.resolve({ value: undefined, done: true });
                 },
             };
         },

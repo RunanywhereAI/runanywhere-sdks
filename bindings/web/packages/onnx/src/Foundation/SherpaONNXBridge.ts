@@ -229,7 +229,15 @@ export class SherpaONNXBridge {
       this._platformAdapter = null;
     }
 
-    if (module) unregisterWasmModule(module);
+    if (module) {
+      try {
+        unregisterWasmModule(module);
+      } catch (err) {
+        logger.warning(
+          `unregisterWasmModule threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     this._module = null;
     this._onnxBackendRegistered = false;
