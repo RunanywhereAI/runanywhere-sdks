@@ -12,6 +12,7 @@ import 'dart:ffi';
 import 'package:ffi/ffi.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
+import 'package:runanywhere/native/types/memory_platform_types.dart';
 
 /// Cached native function pointers for the RACommons library.
 ///
@@ -151,6 +152,15 @@ abstract class NativeFunctions {
   static final void Function(Pointer<Void>) racFree = _lib.lookupFunction<
       Void Function(Pointer<Void>),
       void Function(Pointer<Void>)>('rac_free');
+
+  // ---------------------------------------------------------------------------
+  // Platform adapter directory probe (rac_directory_probe.h)
+  // ---------------------------------------------------------------------------
+
+  static final int Function(Pointer<Utf8>) classifyNullDirectoryListing = _lib
+      .lookupFunction<RacClassifyNullDirectoryListingNative,
+          RacClassifyNullDirectoryListingDart>(
+      'rac_classify_null_directory_listing');
 
   // ---------------------------------------------------------------------------
   // Logging (rac_logger.h)
