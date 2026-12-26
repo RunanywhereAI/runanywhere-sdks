@@ -21,10 +21,9 @@ include(FetchContent)
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE INTERNAL "")
 
-set(USEARCH_USE_FP16LIB OFF CACHE BOOL "" FORCE)
-set(USEARCH_USE_SIMSIMD OFF CACHE BOOL "" FORCE)
+set(USEARCH_USE_NUMKONG OFF CACHE BOOL "" FORCE)
 
-# Header-only dense index path does not need stringzilla/simsimd submodules.
+# Header-only dense index path does not need stringzilla/numkong submodules.
 # Skipping them avoids flaky CI DNS failures when GitHub cannot resolve the
 # nested ashvardanian/stringzilla clone during FetchContent.
 FetchContent_Declare(
@@ -36,11 +35,10 @@ FetchContent_Declare(
 )
 set(USEARCH_BUILD_TEST_C OFF CACHE BOOL "" FORCE)
 set(USEARCH_BUILD_TEST_CPP OFF CACHE BOOL "" FORCE)
-set(USEARCH_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
-set(USEARCH_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(USEARCH_BUILD_BENCH_CPP OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(usearch)
 
-add_compile_definitions(USEARCH_USE_FP16LIB=0 USEARCH_USE_SIMSIMD=0)
+add_compile_definitions(USEARCH_USE_NUMKONG=0)
 
 if(NOT TARGET nlohmann_json::nlohmann_json)
     FetchContent_Declare(
@@ -157,8 +155,7 @@ target_compile_options(rac_backend_rag PRIVATE
 )
 
 target_compile_definitions(rac_backend_rag PRIVATE
-    USEARCH_USE_FP16LIB=0
-    USEARCH_USE_SIMSIMD=0
+    USEARCH_USE_NUMKONG=0
 )
 
 # =============================================================================
