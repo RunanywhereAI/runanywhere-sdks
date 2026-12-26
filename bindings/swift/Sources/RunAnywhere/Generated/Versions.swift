@@ -30,7 +30,7 @@ public enum RAVersions {
     public static let swiftProtobuf = "1.44.0"
     // Unused: the SDK no longer depends on DeviceKit. Kept so apps that read it still compile.
     public static let deviceKit = "5.8.0"
-    public static let swiftCrypto = "3.15.1"
+    public static let swiftCrypto = "4.5.2"
     public static let files = "4.3.0"
     // Mirrors core/VERSIONS::ONNX_VERSION_IOS.
     public static let onnxRuntimeIOS = "1.28.0"
