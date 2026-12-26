@@ -1,7 +1,6 @@
 #include "chat_format.h"
 
 #include <exception>
-#include <nlohmann/json.hpp>
 #include <string_view>
 #include <utility>
 
@@ -44,12 +43,6 @@ common_chat_msg to_common(const ChatMessage& message) {
     text.text = message.content;
     out.content_parts = {std::move(media), std::move(text)};
     return out;
-}
-
-std::string tool_call_text(const common_chat_tool_call& call) {
-    const std::string arguments = call.arguments.empty() ? "{}" : call.arguments;
-    return "<tool_call>{\"tool\":" + nlohmann::json(call.name).dump() +
-           ",\"arguments\":" + arguments + "}</tool_call>";
 }
 
 }  // namespace
@@ -108,9 +101,6 @@ std::string ChatExchange::finish() {
     if (thinking_open_) {
         out += "</think>";
         thinking_open_ = false;
-    }
-    for (const auto& call : session_.msg().tool_calls) {
-        out += tool_call_text(call);
     }
     return out;
 }

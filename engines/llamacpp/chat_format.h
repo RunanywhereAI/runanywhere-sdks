@@ -10,7 +10,10 @@
  * `common` library does both; this unit turns its result into the text the rest
  * of the SDK already reads:
  *
- *   <think>reasoning</think>answer<tool_call>{"tool":...,"arguments":...}</tool_call>
+ *   <think>reasoning</think>answer
+ *
+ * Tools are not passed to llama.cpp. Commons describes them in the prompt, and the
+ * `<tool_call>` text the model writes is part of the answer.
  *
  * Nothing here needs a context or weights, so the tests run on template text.
  */
@@ -48,7 +51,7 @@ class ChatExchange {
     /** Add one raw token (special tokens rendered). Returns the new SDK text, often empty. */
     std::string feed(const std::string& piece, llama_token token);
 
-    /** End of generation. Returns whatever is left, including any tool calls. */
+    /** End of generation. Returns whatever is left. */
     std::string finish();
 
    private:
