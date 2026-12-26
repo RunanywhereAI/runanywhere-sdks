@@ -482,7 +482,8 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     const std::string question = sanitize_nul_bytes(query_proto.query());
     const auto& retrieval = query_proto.retrieval();
     const auto& gen = query_proto.generation();
-    const std::string system_prompt = gen.has_system_prompt() ? gen.system_prompt() : std::string();
+    const std::string system_prompt =
+        gen.has_system_prompt() ? sanitize_nul_bytes(gen.system_prompt()) : std::string();
 
     // std::clamp passes NaN straight through, so a non-finite top_p has to be
     // rejected before it reaches the clamp below rather than after.
