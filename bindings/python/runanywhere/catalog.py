@@ -343,6 +343,26 @@ CATALOG: dict[str, CatalogEntry] = {
         True,
         revision="f982a07559d4a2f6c8744d840bf6fccab30eea96",
     ),
+    "qwen3-vl-30b-a3b": _vlm(
+        "Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF",
+        "Qwen3VL-30B-A3B-Instruct-Q4_K_M.gguf",
+        "mmproj-Qwen3VL-30B-A3B-Instruct-F16.gguf",
+        "Qwen3-VL 30B-A3B (needs 22 GB of free memory)",
+        "30B",
+        18730,
+        True,
+        revision="f54435e6cc31258f04b0969105c3f6badb197931",
+    ),
+    "qwen3-vl-32b": _vlm(
+        "Qwen/Qwen3-VL-32B-Instruct-GGUF",
+        "Qwen3VL-32B-Instruct-Q4_K_M.gguf",
+        "mmproj-Qwen3VL-32B-Instruct-F16.gguf",
+        "Qwen3-VL 32B (needs 24 GB of free memory)",
+        "32B",
+        19988,
+        True,
+        revision="e3e1fe0c76de7ee58ea65db420c643adfe2e457c",
+    ),
     # Liquid AI, same license as the LFM2.5 text models above.
     "lfm2.5-vl-450m": _vlm(
         "LiquidAI/LFM2.5-VL-450M-GGUF",
