@@ -784,7 +784,7 @@ static rac_bool_t llm_stream_token_callback(const char* token, rac_bool_t is_fin
         cleaned += ctx->filter.flush();
     }
     const bool filtered_empty = cleaned.empty();
-    cleaned = rac::llm::sanitize_utf8(ctx->utf8.feed(cleaned));
+    cleaned = rac::tokens::feed_valid_utf8(ctx->utf8, cleaned);
     const bool cleaned_empty = cleaned.empty();
 
     // Track first token time and emit first token event only for the first
@@ -2253,7 +2253,7 @@ rac_bool_t stream_token_callback(const char* token, rac_bool_t is_final, const c
         ctx->token_count = ctx->timing.total_tokens;
     }
 
-    cleaned = sanitize_utf8(ctx->utf8.feed(cleaned));
+    cleaned = rac::tokens::feed_valid_utf8(ctx->utf8, cleaned);
     if (cleaned.empty()) {
         return RAC_TRUE;
     }
