@@ -150,12 +150,7 @@ export class SherpaONNXBridge {
 
   /** Acquire/load the commons module and register the ONNX backend vtable. */
   async ensureLoaded(options?: SherpaONNXBridgeLoadOptions): Promise<void> {
-    // Check per-backend flags rather than just _loaded: a partial teardown
-    // (one backend released via PLUGIN_BUSY, the other still leased) can
-    // leave _loaded true while one backend's vtable is gone. Re-registering
-    // only the missing backend restores full coverage without reloading the
-    // module.
-    if (this._onnxBackendRegistered && this._sherpaBackendRegistered) return;
+    if (this._loaded) return;
     if (this._loading) {
       await this._loading;
       return;

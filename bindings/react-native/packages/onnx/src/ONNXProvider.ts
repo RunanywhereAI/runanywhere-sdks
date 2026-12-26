@@ -32,15 +32,11 @@ export class ONNXProvider {
    * Register ONNX backend with the C++ service registry.
    * Calls rac_backend_onnx_register() to register all ONNX
    * service providers (STT, TTS, VAD) with the C++ commons layer.
-   * Safe to call multiple times - subsequent calls are no-ops.
+   * Safe to call multiple times: every call reaches native, which keeps
+   * backends that are registered and reinstalls any that were released.
    * @returns Promise<boolean> true if registered successfully
    */
   static async register(): Promise<boolean> {
-    if (this.registered) {
-      logger.debug('ONNX already registered, returning');
-      return true;
-    }
-
     if (!isNativeONNXModuleAvailable()) {
       logger.warning('ONNX native module not available');
       return false;
@@ -83,17 +79,10 @@ export class ONNXProvider {
       if (success) {
         this.registered = false;
         logger.info('ONNX backend unregistered');
-      } else {
-        // Native reported failure (e.g. PLUGIN_BUSY): the backend may still be
-        // registered natively. Invalidate JS state so the next register() calls
-        // native registration, which will reconcile per-backend state.
-        this.registered = false;
       }
       return success;
     } catch (error) {
-      // Native threw (e.g. PLUGIN_BUSY): invalidate JS state so the next
-      // register() calls native registration to reconcile per-backend state.
-      this.registered = false;
+      // Refused (e.g. PLUGIN_BUSY): still registered, so a retry must reach native.
       return false;
     }
   }
