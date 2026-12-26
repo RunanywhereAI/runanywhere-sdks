@@ -18,6 +18,7 @@
 
 #include "features/llm/llm_thinking_stream_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
+#include "features/llm/utf8_internal.h"
 #include "rac/features/llm/rac_tool_calling.h"
 
 namespace rac::server {
@@ -195,12 +196,16 @@ struct GenerationOptions {
 };
 
 Json responseMessage(const std::string& raw, const Json& request) {
+    // ToolParseRequest.text is a proto3 string, so the parser rejects invalid
+    // UTF-8 before it can read the output as ordinary text. Repair the model
+    // bytes once, before the thinking splitter and the parser both see them.
+    const std::string text = rac::llm::sanitize_utf8(raw);
     // The same SDK splitter is used for buffered SSE tool responses and unary
     // output, so tags, split delimiters, and prefilled reasoning have one policy.
     rac::llm::ThinkingStreamSplitter splitter;
     splitter.set_hold_ambiguous_prefix(true);
     std::vector<rac::llm::ThinkingStreamSegment> parts;
-    splitter.push(raw, &parts);
+    splitter.push(text, &parts);
     splitter.flush(&parts);
     std::string content, reasoning;
     for (const auto& part : parts) {
