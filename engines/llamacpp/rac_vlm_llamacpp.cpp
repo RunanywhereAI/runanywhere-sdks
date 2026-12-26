@@ -24,6 +24,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -33,6 +34,7 @@
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
+#include "chat_format.h"
 #include "llamacpp_logging.h"
 #include "llamacpp_stop_helpers.h"
 
@@ -153,6 +155,12 @@ struct LlamaCppVLMBackend {
 
     // Detected model type for chat template
     VLMModelType model_type = VLMModelType::Unknown;
+
+    // Set at load for models whose chat template llama_chat_apply_template does
+    // not know. chat_exchange belongs to the most recent prepare and is null
+    // when its prompt came from anywhere else.
+    std::unique_ptr<runanywhere::llamacpp_internal::ChatFormat> chat_format;
+    std::unique_ptr<runanywhere::llamacpp_internal::ChatExchange> chat_exchange;
 
     // Cached sampler parameters to avoid unnecessary rebuilds.
     // Extended to cover the full rac_vlm_options_t sampling
@@ -556,6 +564,43 @@ manual_fallback:
 }
 
 /**
+ * Build the prompt for one request, through the model's own chat format when it
+ * has one. The vision API has no field for reasoning, so those models are asked
+ * for the answer directly instead of putting their reasoning in the caption.
+ */
+std::string build_vlm_prompt(LlamaCppVLMBackend* backend, const std::string& user_prompt,
+                             const char* image_marker, bool has_image, const char* system_prompt,
+                             VLMModelType model_type,
+                             const rac_vlm_chat_template_t* custom_template) {
+    backend->chat_exchange.reset();
+    if (backend->chat_format && custom_template == nullptr) {
+        std::vector<runanywhere::llamacpp_internal::ChatMessage> messages;
+        if (system_prompt != nullptr && system_prompt[0] != '\0') {
+            messages.push_back({"system", system_prompt, {}});
+        }
+        messages.push_back({"user", user_prompt, has_image ? image_marker : ""});
+        backend->chat_exchange = backend->chat_format->start(messages, /*direct_answer=*/true);
+        if (backend->chat_exchange) {
+            return backend->chat_exchange->prompt();
+        }
+    }
+    return format_vlm_prompt_with_template(backend->model, user_prompt, image_marker, has_image,
+                                           system_prompt, model_type, custom_template);
+}
+
+/**
+ * Text the caller should see for one generated token. Special tokens stay
+ * hidden: spelled out, SmolVLM's <end_of_utterance> was shown and read aloud at
+ * the end of every answer. A chat format does need them, to parse the reply.
+ */
+std::string reply_text(LlamaCppVLMBackend* backend, const llama_vocab* vocab, llama_token token) {
+    if (backend->chat_exchange) {
+        return backend->chat_exchange->feed(common_token_to_piece(vocab, token, true), token);
+    }
+    return common_token_to_piece(vocab, token, false);
+}
+
+/**
  * Get the image marker string. Uses the default marker from mtmd.
  */
 const char* get_image_marker() {
@@ -807,9 +852,8 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
         (options && options->custom_chat_template) ? options->custom_chat_template : nullptr;
 
     RAC_LOG_INFO(LOG_CAT, "[v3-prep] formatting prompt");
-    full_prompt =
-        format_vlm_prompt_with_template(backend->model, prompt, image_marker, has_image,
-                                        system_prompt, effective_model_type, custom_chat_template);
+    full_prompt = build_vlm_prompt(backend, prompt, image_marker, has_image, system_prompt,
+                                   effective_model_type, custom_chat_template);
 
     RAC_LOG_INFO(LOG_CAT, "[v3-prep] Prompt ready (chars=%d, img=%d, type=%d)",
                  (int)full_prompt.length(), has_image ? 1 : 0, (int)effective_model_type);
@@ -870,9 +914,8 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
         backend->n_past = new_n_past;
     } else {
         // Text-only mode - still apply chat template for consistent formatting
-        full_prompt = format_vlm_prompt_with_template(backend->model, prompt, image_marker, false,
-                                                      system_prompt, effective_model_type,
-                                                      custom_chat_template);
+        full_prompt = build_vlm_prompt(backend, prompt, image_marker, false, system_prompt,
+                                       effective_model_type, custom_chat_template);
 
         const llama_vocab* vocab = llama_model_get_vocab(backend->model);
         constexpr int32_t kMaxPromptLength =
@@ -1178,6 +1221,10 @@ rac_result_t rac_vlm_llamacpp_load_model(rac_handle_t handle, const char* model_
     backend->mmproj_path = mmproj_path;
 
     backend->model_path = model_path;
+#ifndef __EMSCRIPTEN__
+    // Web keeps the deterministic formatter; see format_vlm_prompt_with_template.
+    backend->chat_format = runanywhere::llamacpp_internal::ChatFormat::for_model(backend->model);
+#endif
     backend->model_loaded = true;
     backend->n_past = 0;
 
@@ -1208,6 +1255,9 @@ void unload_model_locked(LlamaCppVLMBackend* backend) {
         llama_free(backend->ctx);
         backend->ctx = nullptr;
     }
+
+    backend->chat_exchange.reset();
+    backend->chat_format.reset();
 
     if (backend->model) {
         llama_model_free(backend->model);
@@ -1410,15 +1460,7 @@ rac_result_t rac_vlm_llamacpp_process(rac_handle_t handle, const rac_vlm_image_t
         if (tokens_generated == 0) {
             t_first_token = std::chrono::steady_clock::now();
         }
-        char buf[256];
-        // `special = false`: control/special tokens render as nothing instead of
-        // as their literal spelling. With `true`, a token like SmolVLM's
-        // <end_of_utterance> reached the caller as visible text. Matches the LLM
-        // decode loop (engines/llamacpp/llamacpp_backend.cpp run_decode_loop).
-        int len = llama_token_to_piece(vocab, token, buf, sizeof(buf) - 1, 0, false);
-        if (len > 0) {
-            response.append(buf, len);
-        }
+        response += reply_text(backend, vocab, token);
         tokens_generated++;
 
         // Stop-sequence detection: scan only the tail of the accumulated response
@@ -1434,6 +1476,7 @@ rac_result_t rac_vlm_llamacpp_process(rac_handle_t handle, const rac_vlm_image_t
                 // Trim the response at the first match (preserves text before stop).
                 const size_t cut = scan_start + local_pos;
                 response.resize(cut);
+                backend->chat_exchange.reset();  // nothing after the stop is wanted
                 RAC_LOG_INFO(LOG_CAT, "Caller stop sequence matched at offset %zu, halting", cut);
                 break;
             }
@@ -1459,6 +1502,9 @@ rac_result_t rac_vlm_llamacpp_process(rac_handle_t handle, const rac_vlm_image_t
 
     if (decode_failed) {
         return RAC_ERROR_INFERENCE_FAILED;
+    }
+    if (backend->chat_exchange) {
+        response += backend->chat_exchange->finish();
     }
 
     // Fill result
@@ -1581,22 +1627,16 @@ rac_result_t rac_vlm_llamacpp_process_stream(rac_handle_t handle, const rac_vlm_
             prev_token = token;
         }
 
-        char buf[256];
-        // `special = false`: an EOG/control token must not be spelled out to the
-        // caller. With `true`, SmolVLM's <end_of_utterance> was emitted as the
-        // final chunk and rendered verbatim at the end of every answer — and read
-        // aloud when the answer was spoken. A special token now yields len == 0,
-        // so the block is skipped and the `!terminal_emitted` guard below is what
-        // closes the stream. Matches the LLM decode loop.
-        int len = llama_token_to_piece(vocab, token, buf, sizeof(buf) - 1, 0, false);
-        if (len > 0) {
-            buf[len] = '\0';
+        // An EOG token has no visible text, so the `!terminal_emitted` guard
+        // below is what closes the stream.
+        const std::string piece = is_eog ? std::string() : reply_text(backend, vocab, token);
+        if (!piece.empty()) {
             const rac_bool_t final_flag = is_eog ? RAC_TRUE : RAC_FALSE;
 
             if (user_stops.empty()) {
                 // No caller stops -> emit immediately; saves a copy per token in the
                 // common case (no caller-supplied stop sequence).
-                const rac_bool_t cb_rc = callback(buf, final_flag, user_data);
+                const rac_bool_t cb_rc = callback(piece.c_str(), final_flag, user_data);
                 if (final_flag == RAC_TRUE) {
                     terminal_emitted = true;
                 }
@@ -1610,7 +1650,7 @@ rac_result_t rac_vlm_llamacpp_process_stream(rac_handle_t handle, const rac_vlm_
                 // bytes BEFORE the match — never leaking the stop prefix to the
                 // callback. Mirrors the LLM backend's stop_window pattern in
                 // run_decode_loop (engines/llamacpp/llamacpp_backend.cpp).
-                stop_window.append(buf, len);
+                stop_window.append(piece);
 
                 const size_t found_pos = find_first_stop_sequence(stop_window, user_stops);
                 if (found_pos != std::string::npos) {
@@ -1679,11 +1719,14 @@ rac_result_t rac_vlm_llamacpp_process_stream(rac_handle_t handle, const rac_vlm_
     // caller stops were active and no stop hit, flush whatever's left in the
     // stop_window so the user sees the full response.
     if (!terminal_emitted) {
-        if (!user_stops.empty() && !stop_window.empty() && !decode_failed) {
-            callback(stop_window.c_str(), RAC_TRUE, user_data);
-        } else {
-            callback("", RAC_TRUE, user_data);
+        std::string tail;
+        if (!decode_failed) {
+            tail = std::move(stop_window);
+            if (backend->chat_exchange) {
+                tail += backend->chat_exchange->finish();
+            }
         }
+        callback(tail.c_str(), RAC_TRUE, user_data);
         terminal_emitted = true;
     }
 

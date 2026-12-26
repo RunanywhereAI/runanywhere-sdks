@@ -9,11 +9,14 @@
  * (rac_llm_llamacpp.cpp).
  */
 
+#include "chat_format.h"
+
 #include <llama.h>
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -46,6 +49,7 @@ struct TextGenerationRequest {
     int64_t seed = 0;     // 0 = LLAMA_DEFAULT_SEED
     int n_threads = 0;    // 0 = backend default (model-load thread count)
     std::string grammar;  // GBNF rule text; empty = unconstrained
+    bool disable_thinking = false;
     std::vector<std::string> stop_sequences;
 };
 
@@ -216,6 +220,10 @@ class LlamaCppTextGeneration {
     std::string
     apply_chat_template(const std::vector<std::pair<std::string, std::string>>& messages,
                         const std::string& system_prompt, bool add_assistant_token);
+    // Prompt from chat_format_; empty when the template rejects the messages.
+    std::string
+    start_chat_exchange(const std::vector<std::pair<std::string, std::string>>& messages,
+                        const TextGenerationRequest& request);
     // Plain "role: content" prompt used when llama.cpp cannot apply the GGUF's
     // chat template. Sets prompt_used_fallback_format_ — see the definition.
     std::string plain_text_fallback_prompt(const std::vector<llama_chat_message>& chat_messages,
@@ -247,6 +255,12 @@ class LlamaCppTextGeneration {
     // by build_prompt (clear) / plain_text_fallback_prompt (set) and read by
     // run_decode_loop, all under mutex_ within one generate call.
     bool prompt_used_fallback_format_ = false;
+
+    // Set at load for models whose chat template llama_chat_apply_template does
+    // not know. chat_exchange_ belongs to the prompt build_prompt last made and
+    // is null when that prompt did not come from chat_format_.
+    std::unique_ptr<llamacpp_internal::ChatFormat> chat_format_;
+    std::unique_ptr<llamacpp_internal::ChatExchange> chat_exchange_;
 
     // Cached sampler parameters — skip rebuild when unchanged
     float cached_temperature_ = -1.0f;

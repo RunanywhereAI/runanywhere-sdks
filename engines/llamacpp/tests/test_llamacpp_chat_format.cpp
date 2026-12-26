@@ -1,0 +1,172 @@
+/**
+ * @file test_llamacpp_chat_format.cpp
+ * @brief Prompt rendering and reply parsing for models whose chat template
+ *        llama_chat_apply_template does not know (Muse Glimmer, Inkling 2, Gemma 4).
+ *
+ * Runs on the template files in the pinned llama.cpp source, so it needs no
+ * weights. Replies are fed one byte at a time, which is harsher than real
+ * tokens and proves the streamed text never depends on where a token ends.
+ */
+
+#include "chat_format.h"
+
+#include <cstdio>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+
+namespace {
+
+using runanywhere::llamacpp_internal::ChatExchange;
+using runanywhere::llamacpp_internal::ChatFormat;
+
+int failures = 0;
+
+void expect_equal(const char* what, const std::string& actual, const std::string& expected) {
+    if (actual != expected) {
+        std::fprintf(stderr, "FAIL %s\n  expected: %s\n  actual:   %s\n", what, expected.c_str(),
+                     actual.c_str());
+        ++failures;
+    }
+}
+
+void expect(const char* what, bool ok) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL %s\n", what);
+        ++failures;
+    }
+}
+
+bool ends_with(const std::string& text, const std::string& tail) {
+    return text.size() >= tail.size() &&
+           text.compare(text.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+std::string read_template(const std::string& name) {
+    std::ifstream file(std::string(RAC_LLAMACPP_MODELS_DIR "/templates/") + name);
+    std::stringstream text;
+    text << file.rdbuf();
+    expect(("template file " + name).c_str(), !text.str().empty());
+    return text.str();
+}
+
+std::string run(ChatExchange& exchange, const std::string& reply) {
+    std::string out;
+    for (const char byte : reply) {
+        out += exchange.feed(std::string(1, byte), LLAMA_TOKEN_NULL);
+    }
+    return out + exchange.finish();
+}
+
+struct Family {
+    const char* template_file;
+    const char* reply;          // reasoning "17*3=51", then the answer "51 é"
+    const char* cut_reply;      // stopped by max_tokens inside the reasoning
+    const char* answer_opener;  // what a direct answer's prompt must end with
+};
+
+void test_family(const Family& family) {
+    std::printf("%s\n", family.template_file);
+    const auto format = ChatFormat::for_template(read_template(family.template_file));
+    expect("format is available", format != nullptr);
+    if (!format) {
+        return;
+    }
+
+    const auto exchange = format->start({{"system", "Be brief.", {}},
+                                         {"user", "Hi", {}},
+                                         {"assistant", "Hello", {}},
+                                         {"user", "What is 17*3?", {}}},
+                                        false);
+    expect("messages render", exchange != nullptr);
+    if (!exchange) {
+        return;
+    }
+    const std::string prompt = exchange->prompt();
+    for (const char* part : {"Be brief.", "Hi", "Hello", "What is 17*3?"}) {
+        expect(part, prompt.find(part) != std::string::npos);
+    }
+    expect("not the plain-text fallback", prompt.find("user: ") == std::string::npos);
+    expect_equal("reasoning and answer", run(*exchange, family.reply),
+                 "<think>17*3=51</think>51 \xC3\xA9");
+
+    const auto cut = format->start({{"user", "What is 17*3?", {}}}, false);
+    expect_equal("cut inside reasoning", run(*cut, family.cut_reply), "<think>17*3</think>");
+
+    const auto direct = format->start({{"user", "What is 17*3?", {}}}, true);
+    expect("direct answer renders", direct != nullptr);
+    if (direct) {
+        expect("direct answer starts in the answer",
+               ends_with(direct->prompt(), family.answer_opener));
+        expect_equal("direct answer", run(*direct, "<tool_call>{\"tool\":\"t\"}</tool_call>"),
+                     "<tool_call>{\"tool\":\"t\"}</tool_call>");
+    }
+
+    const auto image = format->start({{"user", "Describe it", "<__media__>"}}, false);
+    expect("image message renders", image != nullptr);
+    if (image) {
+        const std::string text = image->prompt();
+        const size_t marker = text.find("<__media__>");
+        expect("image marker comes before the text",
+               marker != std::string::npos && marker < text.find("Describe it"));
+        expect("image marker appears once",
+               text.find("<__media__>", marker + 1) == std::string::npos);
+    }
+}
+
+/** Gemma 4 has its own thinking switch, and it is off unless the caller asks for it. */
+void test_template_with_thinking_switch() {
+    const auto format = ChatFormat::for_template(read_template("google-gemma-4-31B-it.jinja"));
+    expect("Gemma 4 format is available", format != nullptr);
+    if (!format) {
+        return;
+    }
+    for (const bool direct_answer : {false, true}) {
+        const auto exchange = format->start({{"user", "My name is Priya.", {}},
+                                             {"assistant", "Hello Priya.", {}},
+                                             {"user", "What is my name?", {}}},
+                                            direct_answer);
+        expect("Gemma 4 messages render", exchange != nullptr);
+        if (!exchange) {
+            continue;
+        }
+        const std::string prompt = exchange->prompt();
+        expect("Gemma 4 keeps the history", prompt.find("Hello Priya.") != std::string::npos);
+        expect("Gemma 4 is not told to think", prompt.find("<|think|>") == std::string::npos);
+        expect_equal("Gemma 4 answer", run(*exchange, "Priya."), "Priya.");
+    }
+}
+
+void test_known_templates_keep_their_path() {
+    for (const char* name : {"Qwen-Qwen3-0.6B.jinja", "LFM2.5-Instruct.jinja"}) {
+        expect(name, ChatFormat::for_template(read_template(name)) == nullptr);
+    }
+    expect("no template", ChatFormat::for_template("") == nullptr);
+}
+
+}  // namespace
+
+int main() {
+    test_family(
+        {"muse-glimmer.jinja",
+         " to=self<|message|>17*3=51<|eom|><|start|>assistant to=user<|message|>51 \xC3\xA9",
+         " to=self<|message|>17*3", " to=user<|message|>"});
+    test_family(
+        {"muse-spark.jinja",
+         " to=self<|message|>17*3=51<|eom|><|start|>assistant to=user<|message|>51 \xC3\xA9",
+         " to=self<|message|>17*3", " to=user<|message|>"});
+    test_family({"thinkingmachines-Inkling-2-Small.jinja",
+                 "<|message_model|><|content_thinking|>17*3=51<|end_message|>"
+                 "<|message_model|><|content_text|>51 \xC3\xA9<|end_message|>",
+                 "<|message_model|><|content_thinking|>17*3", "<|content_text|>"});
+    test_template_with_thinking_switch();
+    test_known_templates_keep_their_path();
+
+    if (failures > 0) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("all chat format tests passed\n");
+    return 0;
+}

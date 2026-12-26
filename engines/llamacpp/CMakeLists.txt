@@ -283,9 +283,11 @@ set(LLAMACPP_BACKEND_SOURCES
     # See decision_prompt.h for the span construction.
     rac_decision_llamacpp.cpp
     d1_decision.cpp
+    chat_format.cpp
 )
 
 set(LLAMACPP_BACKEND_HEADERS
+    chat_format.h
     llamacpp_backend.h
     llamacpp_logging.h
     llamacpp_stop_helpers.h
