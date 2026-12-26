@@ -489,19 +489,21 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     //
     // Every sampling knob below is `optional` in llm_options.proto, so presence
     // is what "unset" means: reading the value instead yields 0, which is a
-    // legal explicit setting for most of them (zero tokens, greedy, top-k or
-    // top-p disabled) and therefore cannot double as a sentinel. has_generation()
-    // is not a substitute -- a caller that sets any one generation knob makes
-    // the submessage present while leaving the others absent.
+    // legal explicit setting for most of them (greedy, top-k or min-p disabled,
+    // top-p keeping only the most likely token) and therefore cannot double as
+    // a sentinel. max_output_tokens and repeat_penalty are the exceptions: they
+    // have no usable zero, so 0 keeps the default there. has_generation() is
+    // not a substitute -- a caller that sets any one generation knob makes the
+    // submessage present while leaving the others absent.
     rac_llm_options_t opts = RAC_LLM_OPTIONS_DEFAULT;
-    opts.max_tokens = gen.has_max_output_tokens() ? gen.max_output_tokens() : 512;
+    opts.max_tokens = gen.max_output_tokens() > 0 ? gen.max_output_tokens() : 512;
     opts.temperature = gen.has_temperature() ? gen.temperature() : opts.temperature;
     // top_p is a probability mass, so an out-of-range caller value is kept
     // inside [0, 1], as the generate path does for temperature.
     opts.top_p = gen.has_top_p() ? std::clamp(gen.top_p(), 0.0f, 1.0f) : 0.9f;
     opts.top_k = gen.has_top_k() ? gen.top_k() : opts.top_k;
     opts.repetition_penalty =
-        gen.has_repeat_penalty() ? gen.repeat_penalty() : opts.repetition_penalty;
+        gen.repeat_penalty() > 0.0f ? gen.repeat_penalty() : opts.repetition_penalty;
     opts.frequency_penalty =
         gen.has_frequency_penalty() ? gen.frequency_penalty() : opts.frequency_penalty;
     opts.presence_penalty =

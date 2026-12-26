@@ -886,11 +886,10 @@ class RetrieveNode final : public OperatorNode {
         if (!vector_store_.empty()) {
             request.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_USEARCH);
         }
-        // Per the RAG service contract, retrieve does not generate. Setting
-        // max_tokens to 0 still produces a RAGResult with retrieved_chunks
-        // populated; downstream context_build operators consume those
-        // chunks. (The current `rac_rag_query_proto` runs the full query
-        // pipeline; the chunks remain authoritative.)
+        // `rac_rag_query_proto` runs the full query pipeline, generation
+        // included (default 512-token budget). This operator ignores the
+        // answer and emits only the retrieval context: `context_used`, or the
+        // retrieved_chunks joined when that is empty.
 
         std::vector<uint8_t> bytes(request.ByteSizeLong());
         if (!bytes.empty() &&
