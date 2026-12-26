@@ -87,11 +87,11 @@ class DownloaderPinsTest(unittest.TestCase):
         )
         self.assertEqual(
             values["SHERPA_ONNX_COMMIT_ANDROID"],
-            "12f7112dc8f8161bdb611b31837bd47d70e4603f",
+            "66128689dbede4f0430e520a08108a634727bf33",
         )
         self.assertEqual(
             values["SHERPA_ONNX_ANDROID_SHA256"],
-            "f7e774d99f03bf51f11ee0b9c155f2737b98c5f299b0575c18821285a338edd5",
+            "009b46f2e728fe0e3e6cf426ffd802658d5c22ae6141abbdf7b5232284a1fa11",
         )
         self.assertEqual(
             values["SHERPA_ONNX_HEADER_COMMIT_ANDROID"],
