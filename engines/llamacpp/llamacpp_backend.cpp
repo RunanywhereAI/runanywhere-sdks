@@ -1524,9 +1524,11 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     const std::string prompt = build_prompt(request);
 
-    // No BOS, because the context already has one. Special tokens must be parsed: the
-    // template's turn markers are control tokens and mean nothing to the model as text.
-    const auto tokens = common_tokenize(context_, prompt, false, true);
+    // Formats rendered by ChatFormat need their turn markers read as control tokens. Other
+    // templates still get them as plain text: append_context() adds its text outside any
+    // turn, and Qwen2.5 ignores that text once the markers are real.
+    const bool parse_special = chat_exchange_ != nullptr;
+    const auto tokens = common_tokenize(context_, prompt, false, parse_special);
     const int n_prompt = static_cast<int>(tokens.size());
 
     if (n_prompt <= 0) {

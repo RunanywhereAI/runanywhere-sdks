@@ -108,8 +108,9 @@ void test_family(const Family& family) {
     if (image) {
         const std::string text = image->prompt();
         const size_t marker = text.find("<__media__>");
+        const size_t words = text.find("Describe it");
         expect("image marker comes before the text",
-               marker != std::string::npos && marker < text.find("Describe it"));
+               marker != std::string::npos && words != std::string::npos && marker < words);
         expect("image marker appears once",
                text.find("<__media__>", marker + 1) == std::string::npos);
     }
