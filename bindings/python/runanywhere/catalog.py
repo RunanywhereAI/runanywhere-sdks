@@ -275,7 +275,7 @@ CATALOG: dict[str, CatalogEntry] = {
     "muse-glimmer-1.5-30b": _llm(
         "meta-models/Muse-Glimmer-1.5-30B-GGUF",
         "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-        "Muse Glimmer 1.5 30B (needs 16 GB of free memory)",
+        "Muse Glimmer 1.5 30B (needs 17 GB of free memory)",
         "30B",
         14959,
         True,
