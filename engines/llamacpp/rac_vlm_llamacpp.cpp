@@ -30,7 +30,6 @@
 #include <vector>
 
 // llama.cpp multimodal support (mtmd)
-#include "clip.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
