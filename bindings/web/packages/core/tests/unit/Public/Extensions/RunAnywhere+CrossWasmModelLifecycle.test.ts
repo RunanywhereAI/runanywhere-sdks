@@ -17,6 +17,7 @@ import {
 import { SDKError } from '@runanywhere/proto-ts/errors';
 import { EmbeddingsResult } from '@runanywhere/proto-ts/embeddings_options';
 import { ModelRegistry } from '../../../../src/Public/Extensions/RunAnywhere+ModelRegistry';
+import { RunAnywhere } from '../../../../src/Public/API/RunAnywhere';
 import { WebModelLifecycle } from '../../../../src/Public/Extensions/RunAnywhere+ModelLifecycle';
 import { Embeddings } from '../../../../src/Public/Extensions/RunAnywhere+Embeddings';
 import {
@@ -286,6 +287,54 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     await expect(load).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
     expect(modules.map(({ loadRequests }) => loadRequests.length)).toEqual([0, 0, 1]);
   });
+
+  it.each(['first route', 'retry route'])(
+    'does not pick the %s while back-to-back public switches are running',
+    async (stage) => {
+      const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+      const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+      const retry = stage === 'retry route';
+      let current = fakeLifecycleRuntime([], {
+        framework: llamaFramework,
+        failLoadAttempts: retry ? 1 : 0,
+      }).module;
+      registerWasmModule(['llm'], current, ['llamacpp']);
+      installRegistrySnapshots([modelSnapshot('model', category, llamaFramework)]);
+      vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+
+      // Like an idle LlamaCppBridge: tears the module down synchronously.
+      setAccelerationSwitcher(async () => {
+        unregisterWasmModule(current);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        current = fakeLifecycleRuntime([], { framework: llamaFramework }).module;
+        registerWasmModule(['llm'], current, ['llamacpp']);
+      });
+
+      // The second switch starts as soon as the first one resolves, in the same
+      // microtask window in which the load stops waiting for the first.
+      let switches: Promise<void> | undefined;
+      const switchTwice = async () => {
+        await RunAnywhere.runtime.setAcceleration('webgpu');
+        await RunAnywhere.runtime.setAcceleration('cpu');
+      };
+      if (retry) {
+        setModelLoadFailureRecovery(async () => {
+          switches = switchTwice();
+          return true;
+        });
+      } else {
+        setModelLoadPreparation(async () => {
+          switches = switchTwice();
+        });
+      }
+
+      await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+        modelId: 'model', category, framework: llamaFramework,
+      }))).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+      expect(switches).toBeDefined();
+      await switches;
+    },
+  );
 
   it('keeps a llama.cpp embedding load on the llama BackendWorker', async () => {
     const llama = fakeLifecycleRuntime([], {

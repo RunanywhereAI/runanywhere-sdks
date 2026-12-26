@@ -460,11 +460,19 @@ export function setModelLoadPreparation(fn: RuntimeModelLoadPreparation | null):
  *
  * A failed switch does not reject here: the load resolves its own route and
  * fails on its own terms if the backend is genuinely gone.
+ *
+ * A switch can start between this resolving and the caller resuming. Callers
+ * that need none running recheck `hasInFlightAccelerationSwitch()`.
  */
 export async function awaitInFlightAccelerationSwitch(): Promise<void> {
   while (_inFlightSwitches.size > 0) {
     await Promise.allSettled(_inFlightSwitches);
   }
+}
+
+/** Whether a switch is running now; synchronous so callers can act on it without yielding. */
+export function hasInFlightAccelerationSwitch(): boolean {
+  return _inFlightSwitches.size > 0;
 }
 
 export async function prepareModelLoad(context: RuntimeModelLoadContext): Promise<void> {
