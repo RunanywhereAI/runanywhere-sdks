@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "features/llm/utf8_internal.h"
 #include "features/rag/rag_rerank.h"
 #include "features/rag/vector_store_usearch.h"
 
@@ -173,6 +174,50 @@ int main() {
         std::string truncated = flatten_and_truncate(single_cjk, 2);
         CHECK(truncated.empty(), "sub-character budget returns empty without partial code units");
         CHECK(is_valid_utf8(truncated), "sub-character result is valid UTF-8");
+    }
+
+    // --- flatten_and_truncate: a sequence cut short is dropped like any other bad byte ---
+    {
+        // 0xE4 starts a 3-byte sequence, but "Z" follows; only the 0xE4 goes,
+        // at the end of the text as in the middle (#1193).
+        std::string cut_mid = "xy\xE4Zzz";
+        CHECK(flatten_and_truncate(cut_mid, kMaxChunkChars) == "xyZzz",
+              "cut-short sequence mid-text drops only its lead byte");
+        std::string cut_end = "xy\xE4Z";
+        CHECK(flatten_and_truncate(cut_end, kMaxChunkChars) == "xyZ",
+              "cut-short sequence at the end drops only its lead byte");
+        std::string cut_tail = "xy\xE6\x9C";
+        CHECK(flatten_and_truncate(cut_tail, kMaxChunkChars) == "xy",
+              "a code point cut off at the end of the text is dropped");
+    }
+
+    // --- one set of UTF-8 rules: rerank keeps exactly what the LLM sanitizer keeps (#1193) ---
+    {
+        const std::string fffd = "\xEF\xBF\xBD";
+        const std::vector<std::string> corpus = {
+            "plain ascii",
+            "caf\xC3\xA9 \xE6\x9C\xBA\xE5\x99\xA8 \xF0\x9F\x98\x80",
+            "lone\x80 continuation",
+            "overlong\xC0\xAF two\xC1\xBF bytes",
+            "overlong\xE0\x80\xAF three\xE0\x9F\xBF bytes",
+            "overlong\xF0\x80\x80\xAF four",
+            "surrogate\xED\xA0\x80 high\xED\xBF\xBF low",
+            "max\xED\x9F\xBF below",
+            "above\xF4\x90\x80\x80 max\xF5\x80\x80\x80 lead",
+            "edge\xF4\x8F\xBF\xBF max",
+            "cut\xE4Z short\xF0\x9F\x98Z",
+            "\xFF\xFE\xC2",
+            "end\xF0\x9F",
+        };
+        for (const auto& text : corpus) {
+            std::string kept = rac::llm::sanitize_utf8(text);
+            for (size_t pos = kept.find(fffd); pos != std::string::npos;
+                 pos = kept.find(fffd, pos)) {
+                kept.erase(pos, fffd.size());
+            }
+            CHECK(flatten_and_truncate(text, text.size()) == kept,
+                  "rerank truncation and LLM sanitizer agree on which bytes are valid");
+        }
     }
 
     // --- flatten_and_truncate: reject malformed UTF-8 sequences ---

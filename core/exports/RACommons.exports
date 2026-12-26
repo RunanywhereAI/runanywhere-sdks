@@ -255,6 +255,8 @@ _rac_sdk_event_publish_failure
 _rac_sdk_event_clear_queue
 
 # Model registry and lifecycle proto ABI
+_rac_model_artifact_write_begin
+_rac_model_artifact_write_end
 _rac_model_registry_register_proto
 _rac_model_registry_update_proto
 _rac_model_registry_get_proto
@@ -427,6 +429,7 @@ _rac_registry_free_unavailable_plugins
 _rac_registry_list_plugins
 _rac_registry_list_unavailable_plugins
 _rac_registry_load_plugin
+_rac_registry_load_plugin_named
 _rac_registry_load_plugins
 _rac_registry_record_plugin_unavailable
 _rac_registry_plugin_count
