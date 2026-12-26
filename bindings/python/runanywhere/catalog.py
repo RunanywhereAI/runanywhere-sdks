@@ -271,6 +271,16 @@ CATALOG: dict[str, CatalogEntry] = {
         True,
         revision="e7caca5d835a3901a8e0d63e94009429bafafdfc",
     ),
+    # Text only: llama.cpp v1.2.0 cannot load this release's image projector.
+    "muse-glimmer-1.5-30b": _llm(
+        "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "Muse Glimmer 1.5 30B (needs 16 GB of free memory)",
+        "30B",
+        14959,
+        True,
+        revision="916bf4e6737f6e99751310a7d4c569f21da516aa",
+    ),
     # ---- VLMs (GGUF + mmproj, llama.cpp mtmd) ----
     "smolvlm-256m": _vlm(
         "ggml-org/SmolVLM-256M-Instruct-GGUF",
@@ -332,6 +342,16 @@ CATALOG: dict[str, CatalogEntry] = {
         "1.6B",
         1513,
         revision="36fc16bc95133424921bcc3da009e83b2f23ffb5",
+    ),
+    "muse-glimmer-30b": _vlm(
+        "meta-models/Muse-Glimmer-30B-GGUF",
+        "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+        "mmproj-Muse-Glimmer-30B-Q4_K_M.gguf",
+        "Muse Glimmer 30B (needs 20 GB of free memory)",
+        "30B",
+        17316,
+        True,
+        revision="b44f1072cf75e918a1b82a3a17b45c4389b076e7",
     ),
     # ---- Embeddings (ONNX) ----
     "minilm": CatalogEntry(
