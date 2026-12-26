@@ -1,5 +1,5 @@
 {
-  "originHash" : "6a1f2c7bfc0111facc4aa7e91a1758be3a4d256be60f8dd1fe968a397d4a8e41",
+  "originHash" : "e62ae699a50849667803db5c208481c565f7a72eff04210d5986e3da3b58ab80",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "19c59ee5fabcaf1cac31b6f0ce194827ec053ae3",
-        "version" : "3.33.102"
+        "revision" : "da63a696799b54d59b4526c6337da30b8f4f4069",
+        "version" : "3.33.103"
       }
     },
     {

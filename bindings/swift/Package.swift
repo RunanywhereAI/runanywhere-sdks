@@ -30,7 +30,7 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
 ]
 
 let mlxSwiftVersion: Version = "0.33.100"
-let runAnywhereMLXSwiftLMVersion: Version = "3.33.102"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.103"
 
 let package = Package(
     name: "RunAnywhere",
