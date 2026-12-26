@@ -275,7 +275,7 @@ USEARCH_VERSION=v2.25.2
 # =============================================================================
 # cpp-httplib (header-only HTTP server — RAC_BUILD_SERVER only)
 # =============================================================================
-CPPHTTPLIB_VERSION=v0.45.0
+CPPHTTPLIB_VERSION=v0.72.0
 
 # =============================================================================
 # zlib (bundled for Android/Emscripten where the platform SDK lacks it)
