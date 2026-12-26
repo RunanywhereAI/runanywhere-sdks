@@ -466,11 +466,6 @@ export async function registerAll(
         category: ModelCategory.MODEL_CATEGORY_SPEECH_RECOGNITION,
         memoryRequirementBytes: 75_000_000,
       }),
-      // NOTE: NVIDIA Nemotron-3.5-ASR-Streaming 0.6B is intentionally NOT registered
-      // here. It needs sherpa-onnx >=1.13.4/1.13.5; this app's vendored sherpa-onnx
-      // for both iOS and Android (core/VERSIONS: SHERPA_ONNX_VERSION_IOS /
-      // SHERPA_ONNX_VERSION_ANDROID) is still pinned to 1.13.2. Revisit once either
-      // platform's pin is bumped.
     ]);
   }
 
@@ -502,8 +497,7 @@ export async function registerAll(
       // plus a converted voice.bin/unicode_indexer.bin. This row points at
       // csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11, the pre-converted
       // export sherpa-onnx's own examples use, pinned to its exact commit. sherpa-onnx
-      // added Supertonic 3 support in v1.13.2; this app's vendored sherpa-onnx (both
-      // iOS and Android, core/VERSIONS) is pinned to exactly 1.13.2, which is enough.
+      // added Supertonic 3 support in v1.13.2, which the pins in core/VERSIONS satisfy.
       registerModel({
         id: 'sherpa-supertonic-3-tts-int8',
         name: 'Supertonic 3 TTS INT8 (Sherpa-ONNX)',

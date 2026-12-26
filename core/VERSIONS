@@ -153,7 +153,11 @@ MIN_CMAKE_VERSION=3.24
 # iOS version MUST match:
 #   1. What sherpa-onnx was built against
 #   2. What's in runanywhere-swift/Binaries/onnxruntime.xcframework
-# 1.28.0 is paired with Sherpa-ONNX 1.13.5 below. The static XCFramework comes
+# 1.28.0 is paired with Sherpa-ONNX 1.13.8 below. Upstream defaults to 1.28.2
+# (same C API version), which has no Microsoft NuGet package or Android AAR.
+# Before moving past 1.28.x: Microsoft's official Android, iOS, Linux and macOS
+# binaries from 1.29.0 on embed a telemetry uploader that is on by default.
+# The static XCFramework comes
 # from Microsoft's NuGet package, because download.onnxruntime.ai no longer
 # serves the Apple pod archive. The package and the XCFramework zip nested in it
 # are each checked before anything is extracted.
@@ -169,9 +173,8 @@ ONNX_ANDROID_AAR_SHA256=f351a0638696f54b35184290dbc001d66daae17281ad0b548d2c7034
 ONNX_VERSION_ANDROID=1.28.0
 ONNX_COMMIT_ANDROID=da9b5e364c465de65c49d91e696cd6485270757f
 
-# macOS release packaging needs a static archive. 1.28.0 is the newest
-# published macOS static build; 1.29.0 currently ships only Microsoft's shared
-# package. Keep this digest pinned to the exact csukuangfj build consumed by
+# macOS release packaging needs a static archive, which Microsoft does not
+# publish. Keep this digest pinned to the exact csukuangfj build consumed by
 # core/scripts/macos/download-sherpa-onnx.sh.
 ONNX_VERSION_MACOS=1.28.0
 ONNX_MACOS_STATIC_SHA256=e1b924acecf0cd42d1931e712bda1bc5fa0d111735dce265ea1bfdb024305318
@@ -187,8 +190,7 @@ ONNX_VERSION_LINUX=1.28.0
 # Windows uses the same ORT ABI baseline as Linux, Apple, Android, and Web.
 ONNX_VERSION_WINDOWS=1.28.0
 
-# Web/WASM source builds use the common ORT 1.28.0 baseline too. 1.29.0 is not
-# usable here because no matching static WASM/Apple release set is published.
+# Web/WASM source builds use the common ORT 1.28.0 baseline too.
 ONNX_VERSION_WEB=1.28.0
 ONNX_COMMIT_WEB=da9b5e364c465de65c49d91e696cd6485270757f
 
@@ -198,52 +200,52 @@ ONNX_COMMIT_WEB=da9b5e364c465de65c49d91e696cd6485270757f
 # iOS uses the static XCFramework published on upstream's rolling
 # `xcframework` release. The downloader normalizes its framework-bundle layout
 # back to the raw static-archive layout consumed by the CMake packager.
-SHERPA_ONNX_VERSION_IOS=1.13.5
-SHERPA_ONNX_IOS_SHA256=79214d00e275c864f0c4f7f9d1c252f8b621b185ceb54c13a43906da6f913080
+SHERPA_ONNX_VERSION_IOS=1.13.8
+SHERPA_ONNX_IOS_SHA256=6b8e769cb153343270fdccbe92e3b3db0d1c421d67fa0989ab01fdf5b2fcf2de
 
 # Android version (v1.12.20+ has 16KB alignment for Play Store)
 # The downloader invalidates its cache whenever the repository, version,
 # source/header commit, runtime commit, patch hash, or archive digest changes.
-SHERPA_ONNX_VERSION_ANDROID=1.13.5-rac.4
+SHERPA_ONNX_VERSION_ANDROID=1.13.8-rac.1
 # Android consumes the canonical-first RunAnywhere fork release. It retains
-# the existing Whisper confidence behavior on upstream Sherpa 1.13.5, builds
+# the existing Whisper confidence behavior on upstream Sherpa 1.13.8, builds
 # all four ABIs with NDK r27d against ORT 1.28.0, proves 16 KiB alignment, and
 # rejects host build paths before publishing.
 SHERPA_ONNX_REPO_ANDROID=RunanywhereAI/sherpa-onnx
-SHERPA_ONNX_COMMIT_ANDROID=12f7112dc8f8161bdb611b31837bd47d70e4603f
-SHERPA_ONNX_ANDROID_SHA256=f7e774d99f03bf51f11ee0b9c155f2737b98c5f299b0575c18821285a338edd5
+SHERPA_ONNX_COMMIT_ANDROID=66128689dbede4f0430e520a08108a634727bf33
+SHERPA_ONNX_ANDROID_SHA256=009b46f2e728fe0e3e6cf426ffd802658d5c22ae6141abbdf7b5232284a1fa11
 # The fork commit is one behavior-only patch over this signed upstream commit.
 # The SHA-256 is for the exact three-file git diff, not the release archive.
-SHERPA_ONNX_UPSTREAM_COMMIT_ANDROID=3dc7c569f31ca2cd4a20ed6f7db780327e6714c5
+SHERPA_ONNX_UPSTREAM_COMMIT_ANDROID=11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf
 SHERPA_ONNX_PATCH_SHA256_ANDROID=1348660905c79512a571fb11d5fb436485b8cb3e44de5fc3453dcc8ec8e0fcf7
 # Public C/C++ headers are unchanged by the patch; fetch them from the signed
 # upstream source commit instead of the fork's mutable release tag.
 SHERPA_ONNX_HEADER_REPO_ANDROID=k2-fsa/sherpa-onnx
-SHERPA_ONNX_HEADER_COMMIT_ANDROID=3dc7c569f31ca2cd4a20ed6f7db780327e6714c5
+SHERPA_ONNX_HEADER_COMMIT_ANDROID=11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf
 
-# Sherpa 1.13.5 contains the corrected NeMo streaming-transducer decode path
+# Sherpa 1.13.5 and newer contain the corrected NeMo streaming-transducer decode path
 # required by Nemotron 3.5 Streaming ASR. The macOS builder links it against
 # the exact ORT 1.28.0 static archive pinned above.
-SHERPA_ONNX_VERSION_MACOS=1.13.5
-SHERPA_ONNX_COMMIT_MACOS=3dc7c569f31ca2cd4a20ed6f7db780327e6714c5
+SHERPA_ONNX_VERSION_MACOS=1.13.8
+SHERPA_ONNX_COMMIT_MACOS=11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf
 
-# Linux and Windows consume fork-owned artifacts built from upstream 1.13.5
+# Linux and Windows consume fork-owned artifacts built from upstream 1.13.8
 # against ORT 1.28.0. The release workflow builds all three artifacts before
 # publishing, and the downloaders verify both archive checksums and embedded
 # provenance before making them available to CMake.
 SHERPA_ONNX_REPO_DESKTOP=RunanywhereAI/sherpa-onnx
-SHERPA_ONNX_RELEASE_TAG_DESKTOP=v1.13.5-rac-desktop.5
-SHERPA_ONNX_COMMIT_DESKTOP=0fedaeff7f06463f5e036e5737d4ac52b7b575fd
-SHERPA_ONNX_VERSION_LINUX=1.13.5
-SHERPA_ONNX_LINUX_X64_SHA256=b2d51f8c9afae542751d46c820d57aeba27caa165bf7359dd5013604b7879cc1
-SHERPA_ONNX_LINUX_AARCH64_SHA256=2324f7d939d66b006a76e8c2db6a2dfb49eb8c1ade39f2ce64b566813bc458da
-SHERPA_ONNX_VERSION_WINDOWS=1.13.5
-SHERPA_ONNX_WINDOWS_X64_SHA256=5d97fc2b9a340d7f2271bd296cd0db1550b224bbe6c1e4264651278cbe7dc596
+SHERPA_ONNX_RELEASE_TAG_DESKTOP=v1.13.8-rac-desktop.1
+SHERPA_ONNX_COMMIT_DESKTOP=66128689dbede4f0430e520a08108a634727bf33
+SHERPA_ONNX_VERSION_LINUX=1.13.8
+SHERPA_ONNX_LINUX_X64_SHA256=b56812f4ca9cb5de975f0a55e71a61f204a5a17742dc7bc5de086f5ca2dbbc43
+SHERPA_ONNX_LINUX_AARCH64_SHA256=8a9614ca4a093f45ddc6fe070298a009046a803a0a268339dd1d188fb435fb2d
+SHERPA_ONNX_VERSION_WINDOWS=1.13.8
+SHERPA_ONNX_WINDOWS_X64_SHA256=d6681ef8d15a13b32e1bd95174a8511db7925017b06d1c926d773d5500224454
 
 # Web/WASM matched set with ONNX_VERSION_WEB. Do not reuse Android/iOS
 # prebuilts for this target; the Web vendor scripts validate provenance.
-SHERPA_ONNX_VERSION_WEB=1.13.5
-SHERPA_ONNX_COMMIT_WEB=3dc7c569f31ca2cd4a20ed6f7db780327e6714c5
+SHERPA_ONNX_VERSION_WEB=1.13.8
+SHERPA_ONNX_COMMIT_WEB=11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf
 
 # =============================================================================
 # llama.cpp (LLM inference)
