@@ -588,6 +588,52 @@ std::string build_vlm_prompt(LlamaCppVLMBackend* backend, const std::string& use
                                            system_prompt, model_type, custom_template);
 }
 
+/** Tokens of a prompt without an image, from the prompt build_vlm_prompt() just returned. */
+rac_result_t tokenize_text_prompt(const LlamaCppVLMBackend* backend, const std::string& prompt,
+                                  std::vector<llama_token>* out_tokens) {
+    const llama_vocab* vocab = llama_model_get_vocab(backend->model);
+    if (backend->chat_exchange) {
+        *out_tokens = backend->chat_exchange->tokenize(vocab, true);
+        return RAC_SUCCESS;
+    }
+
+    constexpr int32_t kMaxPromptLength =
+        std::numeric_limits<int32_t>::max() - kTokenCapacityPadding;
+    if (prompt.size() > static_cast<size_t>(kMaxPromptLength)) {
+        RAC_LOG_ERROR(LOG_CAT, "VLM prompt is too large to tokenize: %zu bytes",
+                      prompt.size());
+        rac_error_set_details("VLM prepare failed: prompt exceeds llama.cpp's int32 limit");
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+
+    const int32_t prompt_length = static_cast<int32_t>(prompt.size());
+    int32_t token_capacity = prompt_length + kTokenCapacityPadding;
+    std::vector<llama_token>& tokens = *out_tokens;
+    tokens.resize(static_cast<size_t>(token_capacity));
+    int32_t n_tokens = llama_tokenize(vocab, prompt.c_str(), prompt_length, tokens.data(),
+                                      token_capacity, true, true);
+    if (n_tokens < 0) {
+        if (n_tokens == std::numeric_limits<int32_t>::min()) {
+            RAC_LOG_ERROR(LOG_CAT, "Tokenization returned an invalid required capacity");
+            rac_error_set_details(
+                "VLM prepare failed: tokenizer returned an invalid required capacity");
+            return RAC_ERROR_PROCESSING_FAILED;
+        }
+        token_capacity = -n_tokens;
+        tokens.resize(static_cast<size_t>(token_capacity));
+        n_tokens = llama_tokenize(vocab, prompt.c_str(), prompt_length, tokens.data(),
+                                  token_capacity, true, true);
+    }
+    if (n_tokens < 0) {
+        RAC_LOG_ERROR(LOG_CAT, "Tokenization buffer retry failed: result=%d", n_tokens);
+        rac_error_set_details(
+            "VLM prepare failed: tokenizer rejected its requested buffer capacity");
+        return RAC_ERROR_PROCESSING_FAILED;
+    }
+    tokens.resize(static_cast<size_t>(n_tokens));
+    return RAC_SUCCESS;
+}
+
 /**
  * Text the caller should see for one generated token. Special tokens stay
  * hidden: spelled out, SmolVLM's <end_of_utterance> was shown and read aloud at
@@ -917,40 +963,12 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
         full_prompt = build_vlm_prompt(backend, prompt, image_marker, false, system_prompt,
                                        effective_model_type, custom_chat_template);
 
-        const llama_vocab* vocab = llama_model_get_vocab(backend->model);
-        constexpr int32_t kMaxPromptLength =
-            std::numeric_limits<int32_t>::max() - kTokenCapacityPadding;
-        if (full_prompt.size() > static_cast<size_t>(kMaxPromptLength)) {
-            RAC_LOG_ERROR(LOG_CAT, "VLM prompt is too large to tokenize: %zu bytes",
-                          full_prompt.size());
-            rac_error_set_details("VLM prepare failed: prompt exceeds llama.cpp's int32 limit");
-            return RAC_ERROR_INVALID_ARGUMENT;
+        std::vector<llama_token> tokens;
+        const rac_result_t tokenized = tokenize_text_prompt(backend, full_prompt, &tokens);
+        if (tokenized != RAC_SUCCESS) {
+            return tokenized;
         }
-
-        const int32_t prompt_length = static_cast<int32_t>(full_prompt.size());
-        int32_t token_capacity = prompt_length + kTokenCapacityPadding;
-        std::vector<llama_token> tokens(static_cast<size_t>(token_capacity));
-        int32_t n_tokens = llama_tokenize(vocab, full_prompt.c_str(), prompt_length, tokens.data(),
-                                          token_capacity, true, true);
-        if (n_tokens < 0) {
-            if (n_tokens == std::numeric_limits<int32_t>::min()) {
-                RAC_LOG_ERROR(LOG_CAT, "Tokenization returned an invalid required capacity");
-                rac_error_set_details(
-                    "VLM prepare failed: tokenizer returned an invalid required capacity");
-                return RAC_ERROR_PROCESSING_FAILED;
-            }
-            token_capacity = -n_tokens;
-            tokens.resize(static_cast<size_t>(token_capacity));
-            n_tokens = llama_tokenize(vocab, full_prompt.c_str(), prompt_length, tokens.data(),
-                                      token_capacity, true, true);
-        }
-        if (n_tokens < 0) {
-            RAC_LOG_ERROR(LOG_CAT, "Tokenization buffer retry failed: result=%d", n_tokens);
-            rac_error_set_details(
-                "VLM prepare failed: tokenizer rejected its requested buffer capacity");
-            return RAC_ERROR_PROCESSING_FAILED;
-        }
-        tokens.resize(static_cast<size_t>(n_tokens));
+        const int32_t n_tokens = static_cast<int32_t>(tokens.size());
 
         LlamaBatchGuard batch_guard(llama_batch_init(n_tokens, 0, 1));
         llama_batch& batch = batch_guard.batch;

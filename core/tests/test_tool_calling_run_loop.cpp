@@ -587,6 +587,35 @@ int test_one_tool_call_then_final_text() {
     return 0;
 }
 
+/** @brief Muse Glimmer 1.5 repeats the call format while it thinks; only the real call runs. */
+int test_call_drafted_while_thinking_never_executes() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<think>When you need a tool, output ONLY this:
+<tool_call>{"tool": "<tool_name>", "arguments": {"<param>": "<value>"}}</tool_call>
+So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_weather", "arguments": {"location": "Paris"}}</tool_call>)",
+        "It is sunny in Paris.",
+    });
+    auto request = make_request("What is the weather in Paris?");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "drafted call request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS, "a drafted call does not fail the turn");
+    CHECK(exec.invocation_count == 1, "only the real call executes");
+    if (!exec.received_calls.empty()) {
+        CHECK(exec.received_calls[0].name() == "get_weather", "the real tool executes");
+        CHECK(exec.received_calls[0].arguments_json().find("Paris") != std::string::npos,
+              "the real arguments are used");
+    }
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
 int test_default_repaired_key_collision_never_executes() {
     if (!load_mock_llm())
         return 1;
@@ -2457,6 +2486,7 @@ int main() {
         test_no_tool_call_completes_immediately();
         test_one_tool_call_then_final_text();
         test_default_invalid_utf8_reaches_executor();
+        test_call_drafted_while_thinking_never_executes();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();
         test_envelope_string_arguments_collision_never_executes();
