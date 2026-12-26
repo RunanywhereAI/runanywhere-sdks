@@ -528,22 +528,32 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
         rac_error_set_details("YAML root must be a mapping");
         return RAC_ERROR_INVALID_FORMAT;
     }
-    if (auto n = root.find("name"))
-        spec->set_name(n->scalar);
-    if (auto operators = root.find("operators");
-        operators && operators->kind == YamlNode::Kind::Sequence) {
-        for (const auto& item : operators->sequence) {
-            if (!item || item->kind != YamlNode::Kind::Mapping)
-                continue;
-            populate_operator(*item, spec->add_operators());
+    // Validate both lists before writing any part of the pipeline. Omitted lists are empty.
+    for (const auto& [key, list] : root.mapping) {
+        if (key != "operators" && key != "edges")
+            continue;
+        if (list->kind != YamlNode::Kind::Sequence) {
+            rac_error_set_details((key + " must be a block sequence of mappings").c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+        for (size_t i = 0; i < list->sequence.size(); ++i) {
+            const auto& item = list->sequence[i];
+            if (!item || item->kind != YamlNode::Kind::Mapping) {
+                rac_error_set_details(
+                    (key + "[" + std::to_string(i) + "] must be a mapping").c_str());
+                return RAC_ERROR_INVALID_FORMAT;
+            }
         }
     }
-    if (auto edges = root.find("edges"); edges && edges->kind == YamlNode::Kind::Sequence) {
-        for (const auto& item : edges->sequence) {
-            if (!item || item->kind != YamlNode::Kind::Mapping)
-                continue;
+    if (auto n = root.find("name"))
+        spec->set_name(n->scalar);
+    if (auto operators = root.find("operators")) {
+        for (const auto& item : operators->sequence)
+            populate_operator(*item, spec->add_operators());
+    }
+    if (auto edges = root.find("edges")) {
+        for (const auto& item : edges->sequence)
             populate_edge(*item, spec->add_edges());
-        }
     }
     if (auto opts = root.find("options"); opts && opts->kind == YamlNode::Kind::Mapping) {
         populate_options(*opts, spec->mutable_options());
