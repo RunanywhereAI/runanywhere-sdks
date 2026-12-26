@@ -123,7 +123,7 @@ provenance_matches() {
     provenance_has "${PROVENANCE_FILE}" "script_sha256=${SCRIPT_SHA256}" &&
     provenance_has "${PROVENANCE_FILE}" "patch_sha256=${PATCH_SHA256}" &&
     provenance_has "${PROVENANCE_FILE}" "source_revision=${SHERPA_ONNX_COMMIT_WEB}" &&
-    provenance_has_pattern "${PROVENANCE_FILE}" '^patch_state=(applied|skipped|absent)$'
+    provenance_has_pattern "${PROVENANCE_FILE}" '^patch_state=(applied|absent)$'
 }
 
 ort_provenance_matches() {
@@ -153,7 +153,7 @@ build_provenance_matches() {
     provenance_has "${BUILD_PROVENANCE_FILE}" "script_sha256=${SCRIPT_SHA256}" &&
     provenance_has "${BUILD_PROVENANCE_FILE}" "patch_sha256=${PATCH_SHA256}" &&
     provenance_has "${BUILD_PROVENANCE_FILE}" "source_revision=${SHERPA_ONNX_COMMIT_WEB}" &&
-    provenance_has_pattern "${BUILD_PROVENANCE_FILE}" '^patch_state=(applied|skipped|absent)$'
+    provenance_has_pattern "${BUILD_PROVENANCE_FILE}" '^patch_state=(applied|absent)$'
 }
 
 write_provenance() {
@@ -316,16 +316,9 @@ if [ -f "${SHERPA_PATCH}" ]; then
     git -C "${SRC_DIR}" apply "${SHERPA_PATCH}"
     PATCH_STATE="applied"
   else
-    # Sherpa 1.13.2+ reorganized c-api.cc + session.cc
-    # so the old line offsets in this patch no longer match. The session.cc
-    # WASM inter-op fix is already in upstream 1.13.2 (see csrc/session.cc
-    # `#if SHERPA_ONNX_ENABLE_WASM` block); the c-api.cc try/catch hardening
-    # remains uncovered but is robustness-only (existing builds without it
-    # still work; bad input just surfaces a CppException instead of a logged
-    # nullptr). Skip the patch with a warning rather than fail the vendor.
-    echo "WARNING: Sherpa patch ${SHERPA_PATCH} does not apply cleanly to v${SHERPA_ONNX_VERSION}; continuing without it." >&2
-    echo "         Upstream 1.13.2+ already includes the session.cc WASM inter-op fix; the c-api.cc try/catch hardening is robustness-only." >&2
-    PATCH_STATE="skipped"
+    echo "ERROR: Sherpa patch ${SHERPA_PATCH} does not apply to v${SHERPA_ONNX_VERSION}." >&2
+    echo "       Refresh it against the pinned source before building." >&2
+    exit 1
   fi
 else
   PATCH_STATE="absent"

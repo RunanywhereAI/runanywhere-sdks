@@ -424,54 +424,82 @@ static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const Mo
     }
 }
 
-bool clear_download_status_if_path_matches(rac_model_registry_handle_t handle,
-                                           const std::string& model_id,
-                                           const std::string& missing_path,
-                                           const rac_platform_adapter_t* adapter) {
-    std::lock_guard<std::mutex> lock(handle->mutex);
-    auto it = handle->models.find(model_id);
-    if (it == handle->models.end() || !it->second->local_path ||
-        missing_path != it->second->local_path) {
+// An observation is valid only while both registry metadata and artifact
+// writers remain unchanged. The expensive probe never owns either mutex.
+static bool prune_model_if_unchanged(rac_model_registry_handle_t handle,
+                                     const std::string& model_id,
+                                     const rac_platform_adapter_t* adapter) {
+    if (model_id.empty()) {
         return false;
     }
-
-    ModelInfo snapshot = model_snapshot_locked(handle, model_id, it->second);
-    // The first probe ran without the registry mutex. A download may have
-    // completed at the same path since then, even within the same clock tick.
-    // Recheck current metadata and files while completion updates are excluded.
-    if (!model_path_is_orphan(adapter, snapshot)) {
-        return false;
-    }
-
-    rac_model_info_t cleared = *it->second;
-    cleared.local_path = nullptr;
-    cleared.updated_at = rac_get_current_time_ms();
-    overlay_struct_runtime_fields_to_proto(&cleared, &snapshot,
-                                           /*overwrite_registry_state=*/true);
-    auto* files =
-        snapshot.has_multi_file() ? snapshot.mutable_multi_file()->mutable_files() : nullptr;
-    if (snapshot.has_single_file() && snapshot.single_file().has_expected_files()) {
-        files = snapshot.mutable_single_file()->mutable_expected_files()->mutable_files();
-    } else if (snapshot.has_archive() && snapshot.archive().has_expected_files()) {
-        files = snapshot.mutable_archive()->mutable_expected_files()->mutable_files();
-    }
-    if (files) {
-        // These are runtime locations, not the destination paths/URLs needed
-        // for a retry. Keep every other descriptor field intact.
-        for (ModelFileDescriptor& file : *files) {
-            file.clear_local_path();
+    try {
+        ModelInfo snapshot;
+        uint64_t registry_revision;
+        uint64_t filesystem_revision;
+        auto& writes = rac::infra::model_registry::artifact_write_state();
+        {
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            std::lock_guard<std::mutex> activity_lock(writes.mutex);
+            auto it = handle->models.find(model_id);
+            if (it == handle->models.end() || !writes.quiet() ||
+                handle->revision == std::numeric_limits<uint64_t>::max()) {
+                return false;
+            }
+            snapshot = model_snapshot_locked(handle, model_id, it->second);
+            registry_revision = handle->revision;
+            filesystem_revision = writes.revision;
         }
+
+        if (!model_path_is_orphan(adapter, snapshot)) {
+            return false;
+        }
+        const std::string missing_path = snapshot.local_path();
+        // The clock is a platform callback too. Read it before reacquiring locks.
+        const int64_t updated_at = rac_get_current_time_ms();
+        snapshot.clear_local_path();
+        snapshot.set_updated_at_unix_ms(updated_at);
+        overwrite_download_state_from_local_path(&snapshot);
+        auto* files =
+            snapshot.has_multi_file() ? snapshot.mutable_multi_file()->mutable_files() : nullptr;
+        if (snapshot.has_single_file() && snapshot.single_file().has_expected_files()) {
+            files = snapshot.mutable_single_file()->mutable_expected_files()->mutable_files();
+        } else if (snapshot.has_archive() && snapshot.archive().has_expected_files()) {
+            files = snapshot.mutable_archive()->mutable_expected_files()->mutable_files();
+        }
+        if (files) {
+            for (ModelFileDescriptor& file : *files) {
+                file.clear_local_path();
+            }
+        }
+
+        // Single lock order: registry -> activity. Writers never hold the
+        // activity mutex while calling the registry or doing I/O. Holding it
+        // through commit prevents a writer starting after the final comparison.
+        bool committed;
+        {
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            std::lock_guard<std::mutex> activity_lock(writes.mutex);
+            auto it = handle->models.find(model_id);
+            if (it == handle->models.end() || !it->second->local_path ||
+                missing_path != it->second->local_path || handle->revision != registry_revision ||
+                !writes.quiet() || writes.revision != filesystem_revision) {
+                return false;
+            }
+            committed =
+                commit_pruned_download_locked(handle, model_id, it->second, updated_at, snapshot,
+                                              [](const ModelInfo& candidate, std::string* bytes) {
+                                                  return candidate.SerializeToString(bytes);
+                                              });
+        }
+        if (!committed) {
+            RAC_LOG_WARNING("ModelRegistry",
+                            "Failed to persist orphan prune for '%s'; state preserved",
+                            model_id.c_str());
+        }
+        return committed;
+    } catch (const std::bad_alloc&) {
+        return false;
     }
-    const bool committed =
-        commit_pruned_download_locked(handle, model_id, it->second, cleared.updated_at, snapshot,
-                                      [](const ModelInfo& candidate, std::string* bytes) {
-                                          return candidate.SerializeToString(bytes);
-                                      });
-    if (!committed) {
-        RAC_LOG_WARNING("ModelRegistry", "Failed to persist orphan prune for '%s'; state preserved",
-                        model_id.c_str());
-    }
-    return committed;
 }
 
 // Clear registry state for downloaded models whose recorded artifact path no
@@ -486,34 +514,25 @@ int32_t prune_orphans_via_platform_adapter(rac_model_registry_handle_t handle) {
         return 0;
     }
 
-    std::vector<ModelInfo> models;
+    std::vector<std::string> model_ids;
     {
         std::lock_guard<std::mutex> lock(handle->mutex);
-        // Pruning reconciles all registered paths, including platform-hidden models.
-        models.reserve(handle->models.size());
+        // Include platform-hidden models. Capture a fresh observation per ID,
+        // since our own commits also advance the handle-wide revision.
+        model_ids.reserve(handle->models.size());
         for (const auto& [model_id, model_info] : handle->models) {
-            models.push_back(model_snapshot_locked(handle, model_id, model_info));
+            model_ids.push_back(model_id);
         }
     }
 
     int32_t pruned = 0;
-    for (const ModelInfo& model : models) {
-        if (model.id().empty() || model.local_path().empty() || model_is_built_in(model) ||
-            model.local_path().rfind("builtin:", 0) == 0) {
-            continue;
-        }
-
-        if (!model_path_is_orphan(adapter, model)) {
-            continue;
-        }
-
-        if (clear_download_status_if_path_matches(handle, model.id(), model.local_path(),
-                                                  adapter)) {
+    for (const std::string& model_id : model_ids) {
+        if (prune_model_if_unchanged(handle, model_id, adapter)) {
             ++pruned;
-            RAC_LOG_INFO("ModelRegistry", "Pruned vanished download for '%s'", model.id().c_str());
+            RAC_LOG_INFO("ModelRegistry", "Pruned vanished download for '%s'", model_id.c_str());
         } else {
             RAC_LOG_DEBUG("ModelRegistry", "Orphan prune skipped or not committed for '%s'",
-                          model.id().c_str());
+                          model_id.c_str());
         }
     }
     return pruned;

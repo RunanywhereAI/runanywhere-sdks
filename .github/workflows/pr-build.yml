@@ -638,6 +638,9 @@ jobs:
       - name: ESLint (Web workspace)
         working-directory: bindings/web
         run: npm run lint
+      - name: Shared stream unit tests
+        working-directory: bindings/proto-ts
+        run: npm test
       - name: Web unit tests
         working-directory: bindings/web
         run: npm test

@@ -1,15 +1,6 @@
 {
-  "originHash" : "740ab38e0a1ea4f5702c014d28deddd1f99450c2294c85e30d5e6fa23bb47876",
+  "originHash" : "9a3adf3a73eb2de361dc68b9da9115d9712f876f63b9f553b9710d675191f051",
   "pins" : [
-    {
-      "identity" : "devicekit",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/devicekit/DeviceKit.git",
-      "state" : {
-        "revision" : "56b997e8a61707218f9af09f32b2a1d1806fd792",
-        "version" : "5.8.0"
-      }
-    },
     {
       "identity" : "eventsource",
       "kind" : "remoteSourceControl",
@@ -31,19 +22,19 @@
     {
       "identity" : "mlx-audio-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Neywa-Labs/mlx-audio-swift.git",
+      "location" : "https://github.com/RunanywhereAI/mlx-audio-swift.git",
       "state" : {
-        "revision" : "ea001a1087a813abd1d73d7267fb9f807bddb319",
-        "version" : "0.2.2"
+        "revision" : "ae61e716c162abccd7b6a91ba2939180899fad4c",
+        "version" : "0.2.100"
       }
     },
     {
       "identity" : "mlx-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/ml-explore/mlx-swift.git",
+      "location" : "https://github.com/RunanywhereAI/mlx-swift.git",
       "state" : {
-        "revision" : "4838dd67987ffb10bfa75005cdf5f8766171d3e8",
-        "version" : "0.33.1"
+        "revision" : "835e6148dc2edbbd203a4e70caee500f0d055fe2",
+        "version" : "0.33.100"
       }
     },
     {
@@ -51,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "1d1fa5c547923c65e015a1889d28064655895167",
-        "version" : "3.33.101"
+        "revision" : "19c59ee5fabcaf1cac31b6f0ce194827ec053ae3",
+        "version" : "3.33.102"
       }
     },
     {
@@ -132,8 +123,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-protobuf.git",
       "state" : {
-        "revision" : "f6506eaa86ed2e01cb0ae14a75035b7fdbf0918f",
-        "version" : "1.38.0"
+        "revision" : "d872f9c7082449ce9319f7c427afc411422be4de",
+        "version" : "1.44.0"
       }
     },
     {

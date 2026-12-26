@@ -9,8 +9,6 @@
 // token. GLiNER reads one score at each [L] marker. None of them use Clef spans.
 enum class rac_llamacpp_d1_kind { none, lfm2, omni, gliner };
 
-#if defined(RAC_LLAMACPP_HAS_D1)
-
 rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model);
 
 rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx,
@@ -18,13 +16,5 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx,
                                     const rac_decision_question_t* questions, size_t question_count,
                                     const rac_decision_options_t* options,
                                     rac_decision_result_t* output, const char* model_id);
-
-#else
-
-inline rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model*) {
-    return rac_llamacpp_d1_kind::none;
-}
-
-#endif
 
 #endif

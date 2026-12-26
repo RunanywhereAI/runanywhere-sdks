@@ -24,8 +24,8 @@ primitive slots (`llm_ops`/`stt_ops`/`tts_ops`/`vad_ops`/`embedding_ops`/
 `vlm_ops`/`diffusion_ops`/`diarization_ops`/`segmentation_ops`/`rerank_ops`/
 `image_embedding_ops`/`ocr_ops`/`decision_ops`);
 **NULL means "I do not serve that primitive."** Serving more than one modality
-just means filling more than one slot — today `llamacpp` fills four
-(`llm`/`embedding`/`vlm`/`rerank`), `sherpa` fills three (`stt`/`tts`/`vad`). It
+just means filling more than one slot — today `llamacpp` fills five
+(`llm`/`embedding`/`vlm`/`rerank`/`decision`), `sherpa` fills three (`stt`/`tts`/`vad`). It
 also attaches a declarative `rac_engine_manifest_t` (name, `primitives[]`,
 `runtimes[]`, `formats[]`, `availability`, `priority`, package ownership) and
 registers via `rac_plugin_register(vtable)`.
@@ -63,7 +63,7 @@ this tree — don't resurrect one from old docs/memory.
 
 | Engine | Modalities (filled slots) | Wraps | Pattern¹ | Default | Notes |
 |---|---|---|---|---|---|
-| **llamacpp** | LLM + EMBED + VLM + RERANK | llama.cpp/ggml (FetchContent); mtmd for VLM | 1 | ON | priority 100. Declares `RAC_RUNTIME_CPU` always + Metal/CUDA/Vulkan gated on `GGML_USE_*`. Also registers a CPU **provider** into `runtimes/cpu` for session dispatch. |
+| **llamacpp** | LLM + EMBED + VLM + RERANK + DECIDE | llama.cpp/ggml (FetchContent); mtmd for VLM | 1 | ON | priority 100. Declares `RAC_RUNTIME_CPU` always + Metal/CUDA/Vulkan gated on `GGML_USE_*`. Also registers a CPU **provider** into `runtimes/cpu` for session dispatch. |
 | **sherpa** | STT + TTS + VAD | Sherpa-ONNX C API (prebuilt, bundles its own ORT) | 3 (bundled-lib) | ON | priority 90. Declares `RAC_RUNTIME_CPU`. Offline recognizer; VAD is Silero-style. Routable only when `SHERPA_ONNX_AVAILABLE` + `RAC_SHERPA_SPEECH_OPS_AVAILABLE`. |
 | **onnx** | SEGMENT + DIARIZE (always) + EMBED (when `RAC_BACKEND_RAG`) | ONNX Runtime via `runtimes/onnxrt`'s `Session` class | 2 | ON | priority 50. Declares `RAC_RUNTIME_ONNXRT`. STT/TTS/VAD are sherpa's, not onnx's. |
 | **cloud** | STT | none — HTTP to a provider (Sarvam today) | 3 (no runtime) | ON | priority 50, modality-agnostic name. `runtimes = NULL` → never runtime-rejected. Provider chosen via `config_json["provider"]`. Multi-modality-ready. |
@@ -172,6 +172,20 @@ Include via the `engines/` dir on the include path, e.g.
 | `rac_engine_sibling_loader.h` | `rac_engine_register_sibling(solib_name, register_symbol)` — cross-registers a sibling engine living in a separate `.so`, working around Android's per-class-loader linker namespaces. |
 | `rac_engine_stt_types.h` | Shared internal STT request/result structs (one definition to avoid an ODR landmine across STT engines; sherpa is the sole consumer today). |
 | `rac_engine_device_type.h` | Shared `runanywhere::DeviceType` enum returned by an engine's `get_device_type()`. |
+
+---
+
+## Chat templates in `llamacpp`
+
+`llama_chat_apply_template` only recognises a fixed list of templates. Models with
+any other template (Muse Glimmer, Inkling 2, Gemma 4) go through
+`engines/llamacpp/chat_format.{h,cpp}`: llama.cpp's own chat code renders the
+prompt and parses the reply, and the engine returns the SDK's usual text, with
+thinking in `<think>`. Tools are not passed to llama.cpp: commons describes them in
+the prompt and reads the `<tool_call>` text the model writes. Templates the old
+function knows keep the old path. A template with its own `enable_thinking` switch keeps its
+own default unless the caller turns thinking off. To support a new template, add its file to
+`engines/llamacpp/tests/test_llamacpp_chat_format.cpp`; it needs no weights.
 
 ---
 

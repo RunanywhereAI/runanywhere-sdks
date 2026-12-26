@@ -268,8 +268,8 @@ export async function generateStructured(
  * Mirrors Swift `generateWithStructuredOutput(prompt:structuredOutput:options:)`
  * (RunAnywhere+StructuredOutput.swift:139-156): when
  * `includeSchemaInPrompt` is set, the prompt is prepared through the commons
- * structured-output primitive and any system prompt it produces overrides the
- * caller's; the structured-output options ride the generate request
+ * structured-output primitive. Its instructions follow the caller's system
+ * prompt. The structured-output options ride the generate request
  * (`LLMGenerationOptions.structuredOutput`).
  */
 export async function generateWithStructuredOutput(
@@ -285,8 +285,8 @@ export async function generateWithStructuredOutput(
       // Swift parity: RunAnywhere+StructuredOutput.swift:149.
       throw new SDKException(prep.error);
     }
-    if (prep.systemPrompt !== undefined) {
-      systemPrompt = prep.systemPrompt;
+    if (prep.systemPrompt) {
+      systemPrompt = systemPrompt ? `${systemPrompt}\n\n${prep.systemPrompt}` : prep.systemPrompt;
     }
   }
   return TextGeneration.generate({

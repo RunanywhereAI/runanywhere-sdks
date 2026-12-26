@@ -37,6 +37,7 @@ static void rac_batch_add(llama_batch& batch, llama_token id, llama_pos pos,
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 
@@ -449,12 +450,7 @@ bool LlamaCppTextGeneration::load_model(const std::string& model_path,
                  "Calling common_fit_params (margin=%zuMiB, n_ctx_min=%u, n_devices=%zu)",
                  margin_mib, n_ctx_min, n_devices);
 
-    // llama.cpp b9180 exposes the fit helper as `common_fit_params` (returning
-    // `enum common_params_fit_status`) under the `common/` umbrella, not the
-    // hypothetical `llama_params_fit*` names. Status constants are likewise
-    // prefixed `COMMON_PARAMS_FIT_STATUS_*` (see common/fit.h in the tree
-    // FetchContent pulls).
-    fit_status = common_fit_params(resolved_path.c_str(), &model_params, &ctx_params,
+    fit_status = common_fit_params({resolved_path}, &model_params, &ctx_params,
                                    tensor_split.data(), tensor_buft_overrides.data(),
                                    margins.data(), n_ctx_min, nullptr, GGML_LOG_LEVEL_INFO);
 
@@ -655,6 +651,7 @@ bool LlamaCppTextGeneration::load_model(const std::string& model_path,
     llama_sampler_chain_add(sampler_, llama_sampler_init_greedy());
 
     cached_prompt_tokens_.clear();
+    chat_format_ = llamacpp_internal::ChatFormat::for_model(model_);
     model_loaded_ = true;
     RAC_LOG_INFO("LLM.LlamaCpp", "Model loaded successfully: context_size=%d", context_size_);
 
@@ -693,6 +690,9 @@ bool LlamaCppTextGeneration::unload_model_internal() {
         context_ = nullptr;
     }
 
+    chat_exchange_.reset();
+    chat_format_.reset();
+
     if (model_) {
         llama_model_free(model_);
         model_ = nullptr;
@@ -717,6 +717,7 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
     // (both callers build the prompt immediately before run_decode_loop, under
     // the same mutex).
     prompt_used_fallback_format_ = false;
+    chat_exchange_.reset();
 
     if (!request.messages.empty()) {
         messages = request.messages;
@@ -729,10 +730,12 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
         // multi-turn Gemma prompt falls through to the single-user-message path
         // below, which collapses the whole conversation into one turn — the model
         // then answers as if it had no history.
-        if (request.prompt.find("<|im_start|>") != std::string::npos ||
-            request.prompt.find("<|begin_of_text|>") != std::string::npos ||
-            request.prompt.find("<start_of_turn>") != std::string::npos ||
-            request.prompt.find("[INST]") != std::string::npos) {
+        //
+        // None of these belong to a ChatFormat template, so there they are user text.
+        if (!chat_format_ && (request.prompt.find("<|im_start|>") != std::string::npos ||
+                              request.prompt.find("<|begin_of_text|>") != std::string::npos ||
+                              request.prompt.find("<start_of_turn>") != std::string::npos ||
+                              request.prompt.find("[INST]") != std::string::npos)) {
             RAC_LOG_INFO("LLM.LlamaCpp",
                          "Prompt already contains chat template tokens, using as-is (len=%zu)",
                          request.prompt.length());
@@ -745,8 +748,47 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
         return "";
     }
 
-    std::string formatted = apply_chat_template(messages, request.system_prompt, true);
-    return formatted;
+    if (chat_format_) {
+        std::string prompt = start_chat_exchange(messages, request);
+        if (!prompt.empty()) {
+            return prompt;
+        }
+    }
+    return apply_chat_template(messages, request.system_prompt, true);
+}
+
+std::vector<llama_token>
+LlamaCppTextGeneration::tokenize_prompt(const std::string& prompt) const {
+    return chat_exchange_ ? chat_exchange_->tokenize(llama_model_get_vocab(model_), true)
+                          : common_tokenize(context_, prompt, true, true);
+}
+
+std::string LlamaCppTextGeneration::start_chat_exchange(
+    const std::vector<std::pair<std::string, std::string>>& messages,
+    const TextGenerationRequest& request) {
+    std::vector<llamacpp_internal::ChatMessage> chat;
+    chat.reserve(messages.size() + 1);
+    if (!request.system_prompt.empty()) {
+        chat.push_back({"system", request.system_prompt, {}});
+    }
+    for (const auto& [role, content] : messages) {
+        std::string role_lower = role;
+        std::transform(role_lower.begin(), role_lower.end(), role_lower.begin(), ::tolower);
+        chat.push_back({std::move(role_lower), content, {}});
+    }
+    if (request.disable_thinking) {
+        // Commons prepends Qwen's control token for every thinking model. These
+        // formats turn thinking off in the prompt itself and would read it as text.
+        // Typed by a user, the line asks for the same thing.
+        constexpr std::string_view kNoThink = "/no_think\n";
+        std::string& last = chat.back().content;
+        if (last.starts_with(kNoThink)) {
+            last.erase(0, kNoThink.size());
+        }
+    }
+    chat_exchange_ =
+        chat_format_->start(chat, request.disable_thinking || !request.grammar.empty());
+    return chat_exchange_ ? chat_exchange_->prompt() : std::string();
 }
 
 /**
@@ -951,12 +993,16 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
     // only. Without them the model writes the next turn and it is rendered and
     // spoken as if it were the answer.
     const std::vector<std::string>* stops = &kBuiltinStopSequences;
-    std::vector<std::string> stops_with_fallback;
+    std::vector<std::string> request_stops;
     if (prompt_used_fallback_format_) {
-        stops_with_fallback = kBuiltinStopSequences;
-        stops_with_fallback.insert(stops_with_fallback.end(), kFallbackFormatStopSequences.begin(),
-                                   kFallbackFormatStopSequences.end());
-        stops = &stops_with_fallback;
+        request_stops = kBuiltinStopSequences;
+        request_stops.insert(request_stops.end(), kFallbackFormatStopSequences.begin(),
+                             kFallbackFormatStopSequences.end());
+        stops = &request_stops;
+    } else if (chat_exchange_) {
+        // The reply parser knows where the turn ends. The built-in list would cut
+        // a reply short whenever its reasoning quotes the chat ("\n\nUser: ...").
+        stops = &chat_exchange_->stops();
     }
     const size_t max_stop_length = max_stop_len(*stops);
 
@@ -983,7 +1029,12 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
             break;
         }
 
-        const std::string new_token_chars = common_token_to_piece(context_, new_token_id, false);
+        // The reply parser needs the model's own markup, so special tokens are
+        // rendered for it; everywhere else they stay hidden.
+        const std::string new_token_chars =
+            chat_exchange_ ? chat_exchange_->feed(
+                                 common_token_to_piece(context_, new_token_id, true), new_token_id)
+                           : common_token_to_piece(context_, new_token_id, false);
 
         partial_utf8_buffer.append(new_token_chars);
         const size_t valid_upto =
@@ -1047,6 +1098,10 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
     // end of generation)
     if (!cancel_requested_.load() && !stop_sequence_hit && !partial_utf8_buffer.empty()) {
         stop_window.append(partial_utf8_buffer);
+    }
+
+    if (chat_exchange_ && !cancel_requested_.load() && !stop_sequence_hit) {
+        stop_window.append(chat_exchange_->finish());
     }
 
     if (!cancel_requested_.load() && !stop_sequence_hit && !stop_window.empty()) {
@@ -1116,7 +1171,7 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
     std::string prompt = build_prompt(request);
     RAC_LOG_INFO("LLM.LlamaCpp", "Generating with prompt length: %zu", prompt.length());
 
-    auto tokens_list = common_tokenize(context_, prompt, true, true);
+    auto tokens_list = tokenize_prompt(prompt);
 
     const int n_ctx = llama_n_ctx(context_);
 
@@ -1143,7 +1198,7 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
                                       fitted.messages.begin() + static_cast<std::ptrdiff_t>(drop));
                 dropped += static_cast<int>(drop);
                 prompt = build_prompt(fitted);
-                tokens_list = common_tokenize(context_, prompt, true, true);
+                tokens_list = tokenize_prompt(prompt);
             }
             if (dropped > 0) {
                 RAC_LOG_INFO("LLM.LlamaCpp",
@@ -1478,7 +1533,12 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     const std::string prompt = build_prompt(request);
 
-    const auto tokens = common_tokenize(context_, prompt, false, false);
+    // Templates outside ChatFormat keep their turn markers as plain text here.
+    // append_context() adds its text outside any turn, and Qwen2.5 ignores that
+    // text once the markers are real.
+    const auto tokens =
+        chat_exchange_ ? chat_exchange_->tokenize(llama_model_get_vocab(model_), false)
+                       : common_tokenize(context_, prompt, false, false);
     const int n_prompt = static_cast<int>(tokens.size());
 
     if (n_prompt <= 0) {
