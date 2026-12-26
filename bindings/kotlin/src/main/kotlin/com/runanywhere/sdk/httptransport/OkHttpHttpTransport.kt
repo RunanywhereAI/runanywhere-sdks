@@ -492,8 +492,21 @@ object OkHttpHttpTransport {
         // interceptors still see the response before the SDK consumes it.
         val interceptor =
             Interceptor { chain ->
+                // Host interceptors may clone the Call; a clone reuses this
+                // client interceptor. Only the original stream slot's Call may
+                // drain the body and invoke the captured native callback.
+                val originalCall = synchronized(slot) { slot.call }
+                if (originalCall == null || chain.call() !== originalCall) {
+                    return@Interceptor chain.proceed(chain.request())
+                }
                 val response = chain.proceed(chain.request())
                 try {
+                    // A call cancelled before the body is consumed must dispatch
+                    // no chunks; throwing here closes the response and lets
+                    // streamInternal classify the failure as cancellation.
+                    if (chain.call().isCanceled()) {
+                        throw IOException("Canceled")
+                    }
                     // Range-honored disclosure: surface a synthetic header so
                     // the C++ download manager can detect when the server
                     // ignored the Range request and replayed the full file
