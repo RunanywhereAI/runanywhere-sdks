@@ -1270,6 +1270,33 @@ TEST(voice_agent_barge_in_params_reach_the_vad_operator) {
     runner.wait();
 }
 
+TEST(yaml_accepts_leading_utf8_bom) {
+    for (const char* first_line : {"", "# example\n", "---\n"}) {
+        for (const char* bom : {"", "\xEF\xBB\xBF"}) {
+            const std::string prefix = std::string(bom) + first_line;
+            // Only the first key identifies this document as a pipeline.
+            const std::string pipeline = prefix + "operators:\n  - name: src\n    type: source\n";
+            const std::string solution = prefix + "voice_agent:\n  llm_model_id: demo\n";
+
+            for (const auto* yaml : {pipeline.c_str(), solution.c_str()}) {
+                rac_solution_handle_t h = nullptr;
+                CHECK(rac_solution_create_from_yaml(yaml, &h) == RAC_SUCCESS);
+                CHECK(h != nullptr);
+                rac_solution_destroy(h);
+            }
+
+            PipelineSpec spec;
+            CHECK(rac::solutions::load_pipeline_from_yaml(pipeline, &spec) == RAC_SUCCESS);
+            CHECK(spec.operators_size() == 1);
+            CHECK(spec.operators(0).name() == "src");
+
+            SolutionConfig config;
+            CHECK(rac::solutions::load_solution_from_yaml(solution, &config) == RAC_SUCCESS);
+            CHECK(config.voice_agent().llm_model_id() == "demo");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 12. C ABI end-to-end: YAML path (SolutionConfig shape).
 // ---------------------------------------------------------------------------
@@ -1423,6 +1450,66 @@ TEST(yaml_rejects_missing_mapping_colons) {
           RAC_ERROR_INVALID_FORMAT);
     CHECK(rac::solutions::load_pipeline_from_yaml("operators:\n- name: src\n  broken\n", &spec) ==
           RAC_ERROR_INVALID_FORMAT);
+}
+
+TEST(yaml_pipeline_lists_require_block_sequences) {
+    PipelineSpec spec;
+    for (const auto* key : {"operators", "edges"}) {
+        for (const auto* value : {" [{name: src, type: source}]", " scalar", "\n  name: src", ""}) {
+            const std::string yaml = std::string(key) + ":" + value + "\n";
+            rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
+            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+            CHECK(last_error_detail_contains(key));
+            CHECK(handle == nullptr);
+        }
+    }
+    // Omit an unused list rather than giving it an empty value.
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\n", &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 0);
+    CHECK(spec.edges_size() == 0);
+}
+
+TEST(yaml_pipeline_list_items_must_be_mappings) {
+    PipelineSpec spec;
+    const std::string pipeline = "name: demo\noperators:\n- name: src\n  type: source\n";
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_pipeline_from_yaml(pipeline + "- invalid\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("operators[1]"));
+    CHECK(spec.operators_size() == 0);
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_pipeline_from_yaml(pipeline + "edges:\n- invalid\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("edges[0]"));
+    CHECK(spec.name().empty());
+    CHECK(spec.operators_size() == 0);
+}
+
+TEST(yaml_pipeline_rejects_quoted_scalars_with_colons) {
+    for (const auto* item : {R"("a:b")", R"("note: invalid")", "'note: invalid'",
+                             R"("say \"hi: there\"")", "'it''s: invalid'"}) {
+        for (const auto* key : {"operators", "edges"}) {
+            const std::string yaml = std::string(key) + ":\n  - " + item + "\n";
+            rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
+            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+            CHECK(last_error_detail_contains(std::string(key) + "[0]"));
+            CHECK(handle == nullptr);
+        }
+    }
+}
+
+TEST(yaml_pipeline_accepts_colons_in_quoted_mapping_values) {
+    PipelineSpec spec;
+    const char* yaml =
+        "operators:\n- name: 'src: one'\n  type: source\n"
+        "edges:\n- from: \"src: one.out\"\n  to: snk.in\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src: one");
+    CHECK(spec.edges_size() == 1);
+    CHECK(spec.edges(0).from() == "src: one.out");
 }
 
 TEST(yaml_quoted_scalars_decode_escapes) {
@@ -1658,6 +1745,7 @@ int main() {
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
+    run_test_yaml_accepts_leading_utf8_bom();
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
@@ -1666,6 +1754,10 @@ int main() {
     run_test_yaml_rejects_unread_sequence_after_scalar();
     run_test_yaml_document_markers_bound_a_single_mapping();
     run_test_yaml_rejects_missing_mapping_colons();
+    run_test_yaml_pipeline_lists_require_block_sequences();
+    run_test_yaml_pipeline_list_items_must_be_mappings();
+    run_test_yaml_pipeline_rejects_quoted_scalars_with_colons();
+    run_test_yaml_pipeline_accepts_colons_in_quoted_mapping_values();
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_retrieve_pgvector_is_rejected();
     run_test_retrieve_rejects_malformed_params();

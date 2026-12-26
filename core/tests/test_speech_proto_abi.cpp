@@ -31,6 +31,7 @@
 #include "rac/features/voice_agent/rac_voice_event_abi.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
+#include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/plugin/rac_engine_vtable.h"
 #include "rac/plugin/rac_plugin_entry.h"
 
@@ -815,6 +816,89 @@ bool saw_turn_kind(const VoiceCapture& capture, runanywhere::v1::TurnLifecycleEv
     return false;
 }
 
+struct VadActivityCounts {
+    int started = 0;
+    int ended = 0;
+};
+
+// Calibration takes 20 frames; after it, one loud frame starts speech.
+void calibrate_then_speak(rac_handle_t vad) {
+    const std::vector<float> silence(1600, 0.0f);
+    const std::vector<float> loud(1600, 0.5f);
+    rac_bool_t is_speech = RAC_FALSE;
+    for (int i = 0; i < 20; ++i) {
+        (void)rac_vad_component_process(vad, silence.data(), silence.size(), &is_speech);
+    }
+    (void)rac_vad_component_process(vad, loud.data(), loud.size(), &is_speech);
+}
+
+int test_vad_reconfigure_after_initialize() {
+    rac_voice_agent_handle_t agent = nullptr;
+    CHECK(rac_voice_agent_create_standalone(&agent) == RAC_SUCCESS, "reconfigure agent creates");
+    rac_voice_agent_config_t agent_config = RAC_VOICE_AGENT_CONFIG_DEFAULT;
+    agent_config.vad_config.energy_threshold = 0.25f;
+    CHECK(rac_voice_agent_initialize(agent, &agent_config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(agent->vad_handle) == 0.25f,
+          "voice agent applies its first VAD threshold");
+    CHECK(rac_voice_agent_cleanup(agent) == RAC_SUCCESS, "voice agent cleans up");
+    agent_config.vad_config.energy_threshold = 0.5f;
+    CHECK(rac_voice_agent_initialize(agent, &agent_config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(agent->vad_handle) == 0.5f,
+          "re-initializing a voice agent changes the detector's threshold");
+    rac_voice_agent_destroy(agent);
+
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "reconfigure VAD creates");
+    VadActivityCounts counts;
+    auto on_activity = [](rac_speech_activity_t activity, void* user_data) {
+        auto* c = static_cast<VadActivityCounts*>(user_data);
+        ++(activity == RAC_SPEECH_STARTED ? c->started : c->ended);
+    };
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_set_activity_callback(vad, on_activity, &counts) == RAC_SUCCESS &&
+              rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "reconfigure VAD initializes");
+    calibrate_then_speak(vad);
+    CHECK(counts.started == 1 && counts.ended == 0, "speech is active before reconfiguring");
+
+    rac_vad_config_t rejected = config;
+    rejected.sample_rate = 0;
+    CHECK(rac_vad_component_configure(vad, &rejected) == RAC_ERROR_INVALID_PARAMETER &&
+              rac_vad_component_is_speech_active(vad) == RAC_TRUE && counts.ended == 0,
+          "a rejected config leaves the running detector alone");
+
+    // Development managers send each event as soon as a callback exists.
+    std::string telemetry;
+    auto on_telemetry = [](void* user_data, const char*, const char* body, size_t size,
+                           rac_bool_t) {
+        static_cast<std::string*>(user_data)->append(body, size);
+    };
+    auto* manager =
+        rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "vad-device", "test", "0.20.0");
+    rac_telemetry_manager_set_http_callback(manager, on_telemetry, &telemetry);
+    rac_events_set_telemetry_sink(manager);
+    config.sample_rate = 8000;
+    config.energy_threshold = 0.5f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(vad) == 0.5f,
+          "configure rebuilds an initialized detector");
+    rac_events_set_telemetry_sink(nullptr);
+    rac_telemetry_manager_destroy(manager);
+    CHECK(counts.ended == 1 && rac_vad_component_is_speech_active(vad) == RAC_FALSE,
+          "the replaced detector ends its open utterance once");
+    CHECK(telemetry.find("\"sample_rate\":16000") != std::string::npos &&
+              telemetry.find("\"sample_rate\":8000") == std::string::npos,
+          "the final speech-ended event keeps the old sample rate");
+
+    calibrate_then_speak(vad);
+    CHECK(counts.started == 2, "the replacement detector reports activity");
+    rac_vad_component_destroy(vad);
+    return 0;
+}
+
 int test_voice_agent_proto_sequence_and_component_failure() {
     rac_voice_agent_handle_t missing = nullptr;
     CHECK(rac_voice_agent_create_standalone(&missing) == RAC_SUCCESS,
@@ -1313,6 +1397,7 @@ int main() {
         test_mocked_stt();
         test_mocked_tts();
         test_mocked_vad_and_activity();
+        test_vad_reconfigure_after_initialize();
         test_voice_agent_proto_sequence_and_component_failure();
         test_voice_agent_d7_process_turn_proto_full_flow();
         test_voice_agent_d7_queued_cancel_and_next_request_isolation();
