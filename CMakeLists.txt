@@ -341,6 +341,29 @@ if(RAC_BUILD_TESTS)
         target_compile_features(test_plugin_entry_llamacpp PRIVATE cxx_std_17)
         add_test(NAME plugin_entry_llamacpp_tests COMMAND test_plugin_entry_llamacpp)
     endif()
+    # llama.cpp engine units that need no weights: they run on the vocab-only and
+    # chat-template files that ship in the pinned llama.cpp source.
+    if(RAC_BACKEND_LLAMACPP AND TARGET rac_backend_llamacpp)
+        FetchContent_GetProperties(llamacpp SOURCE_DIR _rac_llamacpp_source_dir)
+        function(rac_add_llamacpp_unit_test name)
+            add_executable(test_${name} engines/llamacpp/tests/test_${name}.cpp ${ARGN})
+            target_include_directories(test_${name} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/engines/llamacpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/core/src
+                ${_rac_llamacpp_source_dir}/src
+                ${_rac_llamacpp_source_dir}/vendor
+            )
+            target_compile_definitions(test_${name} PRIVATE
+                "RAC_LLAMACPP_MODELS_DIR=\"${_rac_llamacpp_source_dir}/models\"")
+            target_link_libraries(test_${name} PRIVATE rac_commons llama llama-common)
+            if(COMMAND rac_link_archive_deps)
+                rac_link_archive_deps(test_${name})
+            endif()
+            target_compile_features(test_${name} PRIVATE cxx_std_20)
+            add_test(NAME ${name}_tests COMMAND test_${name})
+        endfunction()
+        rac_add_llamacpp_unit_test(llamacpp_chat_format engines/llamacpp/chat_format.cpp)
+    endif()
     # Reranking primitive (RAC_PRIMITIVE_RERANK, ABI v8) contract test. Backend-
     # neutral: it registers an in-test fake rerank engine, so it needs only
     # rac_commons + the protobuf runtime (no llama.cpp / ONNX linkage).

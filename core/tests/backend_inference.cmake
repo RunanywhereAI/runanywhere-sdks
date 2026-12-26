@@ -16,6 +16,7 @@ function(rac_add_backend_inference_tests)
                                DEFINITION ${_variable})
     endforeach()
 
+    set(_registered_suites "")
     set(_inference_targets "")
     if(TARGET rac_backend_llamacpp)
         add_executable(test_llm "${_tests_dir}/test_llm.cpp")
@@ -23,6 +24,7 @@ function(rac_add_backend_inference_tests)
         target_compile_features(test_llm PRIVATE cxx_std_20)
         add_test(NAME llm_tests COMMAND test_llm --run-all)
         set_tests_properties(llm_tests PROPERTIES LABELS "native;inference;llm")
+        list(APPEND _registered_suites llm_tests)
         list(APPEND _inference_targets test_llm)
     endif()
 
@@ -38,6 +40,7 @@ function(rac_add_backend_inference_tests)
             RAG_SAMPLE_DOC_PATH="${_tests_dir}/data/rag_sample.md")
         add_test(NAME rag_e2e_tests COMMAND test_rag_e2e)
         set_tests_properties(rag_e2e_tests PROPERTIES LABELS "native;inference;rag")
+        list(APPEND _registered_suites rag_e2e_tests)
         list(APPEND _inference_targets test_rag_e2e)
     endif()
 
@@ -52,6 +55,7 @@ function(rac_add_backend_inference_tests)
             add_test(NAME ${_modality}_tests COMMAND ${_target} --run-all)
             set_tests_properties(${_modality}_tests PROPERTIES
                 LABELS "native;inference;sherpa;${_modality}")
+            list(APPEND _registered_suites ${_modality}_tests)
             list(APPEND _speech_targets ${_target})
         endforeach()
 
@@ -64,6 +68,7 @@ function(rac_add_backend_inference_tests)
             add_test(NAME voice_agent_real_inference_tests COMMAND test_voice_agent --run-all)
             set_tests_properties(voice_agent_real_inference_tests PROPERTIES
                 LABELS "native;inference;sherpa;voice")
+            list(APPEND _registered_suites voice_agent_real_inference_tests)
             list(APPEND _speech_targets test_voice_agent)
         endif()
     else()
@@ -112,6 +117,20 @@ function(rac_add_backend_inference_tests)
             endforeach()
         endif()
     endif()
+
+    # The engine-owned inspector suite registers before this module runs.
+    if(TARGET test_sherpa_model_inspector)
+        list(APPEND _registered_suites sherpa_model_inspector_tests)
+    endif()
+
+    # Export the suites actually registered so discovery checks do not duplicate
+    # these gates in Python.
+    list(SORT _registered_suites)
+    string(REPLACE ";" "\n" _registered_suite_lines "${_registered_suites}")
+    if(_registered_suite_lines)
+        string(APPEND _registered_suite_lines "\n")
+    endif()
+    file(WRITE "${CMAKE_BINARY_DIR}/backend-inference-suites.txt" "${_registered_suite_lines}")
 endfunction()
 
 rac_add_backend_inference_tests()

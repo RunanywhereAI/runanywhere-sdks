@@ -14,13 +14,35 @@
     {
       "model": "sherpa-onnx-whisper-tiny.en",
       "release_asset_id": 179374011,
-      "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models"
+      "release_tag": "asr-models",
+      "release_asset_created_at": "2024-07-13T13:31:45Z",
+      "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models",
+      "upstream_model": "openai/whisper",
+      "upstream_tag": "v20250625",
+      "upstream_revision": "31243bad24cc746f07d4c8bfdd2d974872cb1803",
+      "license": "MIT",
+      "converter_license": "Apache-2.0",
+      "converter": "k2-fsa/sherpa-onnx",
+      "notes": "OpenAI Whisper tiny.en weights (MIT) converted by k2-fsa/sherpa-onnx; the archive ships no LICENSE or MODEL_CARD file."
     },
     {
-      "model": "vits-piper-en_US-lessac-medium",
-      "release_asset_id": 323261600,
+      "model": "vits-piper-en_US-ljspeech-medium",
+      "release_asset_id": 276487068,
+      "release_tag": "tts-models",
+      "release_asset_created_at": "2025-07-26T03:06:47Z",
       "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
-      "model_card": "vits-piper-en_US-lessac-medium/MODEL_CARD"
+      "upstream": "https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/ljspeech/medium",
+      "model_card": "vits-piper-en_US-ljspeech-medium/MODEL_CARD",
+      "license": "Public domain (LJ Speech dataset)",
+      "license_url": "https://keithito.com/LJ-Speech-Dataset/",
+      "notes": "MODEL_CARD states the voice was trained from scratch on the LJ Speech dataset (public domain); archive carries the MODEL_CARD."
+    },
+    {
+      "model": "openai/whisper",
+      "tag": "v20250625",
+      "revision": "31243bad24cc746f07d4c8bfdd2d974872cb1803",
+      "license": "MIT",
+      "source": "https://github.com/openai/whisper/blob/31243bad24cc746f07d4c8bfdd2d974872cb1803/LICENSE"
     }
   ],
   "artifacts": [
@@ -80,22 +102,22 @@
       }
     },
     {
-      "name": "piper.tar.bz2",
-      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2",
-      "size": 67230653,
-      "sha256": "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+      "name": "piper-ljspeech.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ljspeech-medium.tar.bz2",
+      "size": 67169893,
+      "sha256": "3dfb4b759d8be032a4903a9538d128b0fda2a06ab1de6cbc2d93a97e2dd83dba",
       "format": "tar.bz2",
       "required": [
-        "vits-piper-en_US-lessac-medium/en_US-lessac-medium.onnx",
-        "vits-piper-en_US-lessac-medium/tokens.txt",
-        "vits-piper-en_US-lessac-medium/MODEL_CARD",
-        "vits-piper-en_US-lessac-medium/espeak-ng-data/phontab",
-        "vits-piper-en_US-lessac-medium/espeak-ng-data/phonindex",
-        "vits-piper-en_US-lessac-medium/espeak-ng-data/phondata",
-        "vits-piper-en_US-lessac-medium/espeak-ng-data/en_dict"
+        "vits-piper-en_US-ljspeech-medium/en_US-ljspeech-medium.onnx",
+        "vits-piper-en_US-ljspeech-medium/tokens.txt",
+        "vits-piper-en_US-ljspeech-medium/MODEL_CARD",
+        "vits-piper-en_US-ljspeech-medium/espeak-ng-data/phontab",
+        "vits-piper-en_US-ljspeech-medium/espeak-ng-data/phonindex",
+        "vits-piper-en_US-ljspeech-medium/espeak-ng-data/phondata",
+        "vits-piper-en_US-ljspeech-medium/espeak-ng-data/en_dict"
       ],
       "environment": {
-        "RAC_TEST_TTS_MODEL": "vits-piper-en_US-lessac-medium"
+        "RAC_TEST_TTS_MODEL": "vits-piper-en_US-ljspeech-medium"
       }
     },
     {
@@ -122,7 +144,7 @@
     },
     {
       "name": "whisper-LICENSE.txt",
-      "url": "https://raw.githubusercontent.com/openai/whisper/v20250625/LICENSE",
+      "url": "https://raw.githubusercontent.com/openai/whisper/31243bad24cc746f07d4c8bfdd2d974872cb1803/LICENSE",
       "size": 1063,
       "sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d",
       "format": "file",

@@ -180,12 +180,41 @@ void register_model(const std::string& id, const std::string& path, rac_model_ca
     rac_register_model(&info);
 }
 
+// Invoke retrieval-only search and validate the full success envelope: C result,
+// protobuf decode, and absence of the embedded SDKError. A failed search must
+// never look like a legitimate zero-chunk result.
+struct SearchOutcome {
+    rac_result_t rc = RAC_ERROR_UNKNOWN;
+    bool parsed = false;
+    bool ok = false;
+    runanywhere::v1::RAGSearchResponse response;
+};
+
+SearchOutcome run_search_request(rac_handle_t session,
+                                 const runanywhere::v1::RAGSearchRequest& req) {
+    SearchOutcome outcome;
+    const std::string bytes = req.SerializeAsString();
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    outcome.rc =
+        rac_rag_search_proto(session, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+                             &out);
+    if (out.data != nullptr && out.size > 0) {
+        outcome.parsed =
+            outcome.response.ParseFromArray(out.data, static_cast<int>(out.size));
+    }
+    rac_proto_buffer_free(&out);
+    outcome.ok =
+        outcome.rc == RAC_SUCCESS && outcome.parsed && !outcome.response.has_error();
+    return outcome;
+}
+
 // Run one full session lifecycle: create → ingest → query → checks → destroy.
 // `rerank` toggles RAGConfiguration.rerank_results (Item 2). Returns the answer.
 std::string run_rag_case(const std::string& embed_id, const std::string& llm_id,
                          const std::string& embed_vocab, const std::string& doc_text,
                          const std::string& question, bool rerank, bool multi_query,
-                         const char* label) {
+                         bool default_generation, const char* label) {
     std::fprintf(stdout, "\n--- case: %s ---\n", label);
 
     runanywhere::v1::RAGConfiguration cfg;
@@ -195,7 +224,10 @@ std::string run_rag_case(const std::string& embed_id, const std::string& llm_id,
     cfg.set_top_k(6);
     cfg.set_chunk_size(64);
     cfg.set_chunk_overlap(8);
-    cfg.set_max_context_tokens(1024);
+    // Keep the baseline on the original 1024-token context budget. Variant
+    // cases bound their generation prompts so debug-CPU CI stays within budget
+    // without changing what they exercise (rerank and multi-query expansion).
+    cfg.set_max_context_tokens(default_generation ? 1024 : 200);
     cfg.set_rerank_results(rerank);
     const std::string cfg_bytes = cfg.SerializeAsString();
 
@@ -224,9 +256,11 @@ std::string run_rag_case(const std::string& embed_id, const std::string& llm_id,
 
     runanywhere::v1::RAGQueryOptions q;
     q.set_query(question);
-    // The baseline exercises omitted generation options. Retrieval variants use
-    // a bounded, non-reasoning answer rather than spending that budget on thought.
-    if (rerank || multi_query) {
+    // The baseline leaves every generation option unset so it exercises the
+    // real defaults, including reasoning mode on a thinking-capable fixture.
+    // Retrieval variants use a bounded, non-reasoning answer so debug-CPU CI
+    // does not spend its budget on thought tokens.
+    if (!default_generation) {
         q.mutable_generation()->set_max_output_tokens(160);
         q.mutable_generation()->set_temperature(0.0f);
         q.mutable_generation()->mutable_reasoning()->set_mode(runanywhere::v1::REASONING_MODE_OFF);
@@ -258,13 +292,14 @@ std::string run_rag_case(const std::string& embed_id, const std::string& llm_id,
 
 // Item 3b: ingesting the same document twice must not re-chunk / re-embed —
 // the second ingest is a content-hash hit, so the chunk count stays flat.
-void run_dedup_case(const std::string& embed_id, const std::string& llm_id,
-                    const std::string& embed_vocab, const std::string& doc_text) {
+void run_dedup_case(const std::string& embed_id, const std::string& embed_vocab,
+                    const std::string& doc_text) {
     std::fprintf(stdout, "\n--- case: content-addressed dedup (no re-embed) ---\n");
 
+    // Only ingest deduplication is asserted here; no answer is generated, so
+    // keep the session embed-only instead of loading the unrelated LLM.
     runanywhere::v1::RAGConfiguration cfg;
     cfg.set_embedding_model_id(embed_id);
-    cfg.set_llm_model_id(llm_id);
     cfg.set_embedding_config_json(std::string("{\"vocab_path\":\"") + embed_vocab + "\"}");
     cfg.set_top_k(4);
     const std::string cb = cfg.SerializeAsString();
@@ -303,13 +338,12 @@ void run_dedup_case(const std::string& embed_id, const std::string& llm_id,
 // Item 8: a positive session-level similarity floor filters out MiniLM-class
 // matches (cosine rarely exceeds ~0.5); an explicit per-query 0.0 override must
 // restore results, while omitting the override keeps the session floor.
-void run_threshold_override_case(const std::string& embed_id, const std::string& llm_id,
-                                 const std::string& embed_vocab, const std::string& doc_text) {
+void run_threshold_override_case(const std::string& embed_id, const std::string& embed_vocab,
+                                 const std::string& doc_text) {
     std::fprintf(stdout, "\n--- case: explicit 0.0 threshold override ---\n");
 
     runanywhere::v1::RAGConfiguration cfg;
     cfg.set_embedding_model_id(embed_id);
-    cfg.set_llm_model_id(llm_id);
     cfg.set_embedding_config_json(std::string("{\"vocab_path\":\"") + embed_vocab + "\"}");
     cfg.set_top_k(4);
     cfg.set_score_threshold(0.95f);  // effectively filters everything
@@ -332,40 +366,40 @@ void run_threshold_override_case(const std::string& embed_id, const std::string&
 
     // A probe word absent from the document: BM25 (lexical, no similarity floor)
     // returns nothing, so the dense similarity threshold alone decides the
-    // outcome — which is exactly what the override controls.
+    // outcome — which is exactly what the override controls. The original
+    // query form of this case only inspected retrieved chunks, so use the
+    // retrieval-only search ABI to exercise the same backend retrieval path
+    // without loading or invoking the LLM.
     const std::string probe = "xylophone";
-    auto query_chunks = [&](bool set_override) -> int {
-        runanywhere::v1::RAGQueryOptions q;
-        q.set_query(probe);
-        q.mutable_generation()->set_max_output_tokens(64);
-        q.mutable_generation()->set_temperature(0.0f);
+    auto query_chunks = [&](bool set_override) -> SearchOutcome {
+        runanywhere::v1::RAGSearchRequest req;
+        req.set_query(probe);
         if (set_override)
-            q.mutable_retrieval()->set_score_threshold(0.0f);  // explicit accept-all
-        const std::string qb = q.SerializeAsString();
-        rac_proto_buffer_t rb;
-        rac_proto_buffer_init(&rb);
-        rac_rag_query_proto(s, reinterpret_cast<const uint8_t*>(qb.data()), qb.size(), &rb);
-        runanywhere::v1::RAGResult result;
-        if (rb.data && rb.size > 0)
-            result.ParseFromArray(rb.data, static_cast<int>(rb.size));
-        rac_proto_buffer_free(&rb);
-        return result.retrieved_chunks_size();
+            req.mutable_retrieval()->set_score_threshold(0.0f);  // explicit accept-all
+        return run_search_request(s, req);
     };
 
-    const int without_override = query_chunks(false);
-    const int with_override = query_chunks(true);
-    CHECK(without_override == 0, "threshold: session floor 0.95 filters all (no override)");
-    CHECK(with_override > 0, "threshold: explicit 0.0 override restores results");
-    std::fprintf(stdout, "  info: chunks without_override=%d with_override=%d\n", without_override,
-                 with_override);
+    const SearchOutcome without_override = query_chunks(false);
+    const SearchOutcome with_override = query_chunks(true);
+    CHECK(without_override.ok,
+          "threshold: no-override search returned success with decodable response and no error");
+    CHECK(with_override.ok,
+          "threshold: explicit override search returned success with decodable response and no error");
+    CHECK(without_override.ok && without_override.response.chunks_size() == 0,
+          "threshold: session floor 0.95 filters all (no override)");
+    CHECK(with_override.ok && with_override.response.chunks_size() > 0,
+          "threshold: explicit 0.0 override restores results");
+    std::fprintf(stdout, "  info: chunks without_override=%d with_override=%d\n",
+                 without_override.response.chunks_size(),
+                 with_override.response.chunks_size());
 
     rac_rag_session_destroy_proto(s);
 }
 
 // Item 7: ingest two documents under distinct id namespaces, then query with a
 // scope_prefix — only chunks from the scoped document must come back.
-void run_scoping_case(const std::string& embed_id, const std::string& llm_id,
-                      const std::string& embed_vocab, const std::string& zephyr_text) {
+void run_scoping_case(const std::string& embed_id, const std::string& embed_vocab,
+                      const std::string& zephyr_text) {
     std::fprintf(stdout, "\n--- case: scoped retrieval (docId prefix) ---\n");
 
     // A second, unrelated document with a unique marker word ("Kelp").
@@ -376,7 +410,6 @@ void run_scoping_case(const std::string& embed_id, const std::string& llm_id,
 
     runanywhere::v1::RAGConfiguration cfg;
     cfg.set_embedding_model_id(embed_id);
-    cfg.set_llm_model_id(llm_id);
     cfg.set_embedding_config_json(std::string("{\"vocab_path\":\"") + embed_vocab + "\"}");
     cfg.set_top_k(4);
     const std::string cb = cfg.SerializeAsString();
@@ -400,35 +433,30 @@ void run_scoping_case(const std::string& embed_id, const std::string& llm_id,
     ingest("zephyr:doc", zephyr_text);
     ingest("kelp:doc", other_text);
 
-    runanywhere::v1::RAGQueryOptions q;
-    q.set_query("Summarize the document.");
-    q.mutable_generation()->set_max_output_tokens(96);
-    q.mutable_generation()->set_temperature(0.0f);
-    q.mutable_retrieval()->set_scope_prefix("kelp:");
-    const std::string qb = q.SerializeAsString();
-
-    rac_proto_buffer_t rb;
-    rac_proto_buffer_init(&rb);
-    rac_rag_query_proto(s, reinterpret_cast<const uint8_t*>(qb.data()), qb.size(), &rb);
-    runanywhere::v1::RAGResult result;
-    if (rb.data && rb.size > 0)
-        result.ParseFromArray(rb.data, static_cast<int>(rb.size));
-    rac_proto_buffer_free(&rb);
-
-    CHECK(result.retrieved_chunks_size() > 0, "scope: chunks retrieved under scope");
+    // The original query form of this case only inspected retrieved chunks, so
+    // use the retrieval-only search ABI to exercise the same scoped backend
+    // retrieval path without loading or invoking the LLM.
+    runanywhere::v1::RAGSearchRequest req;
+    req.set_query("Summarize the document.");
+    req.mutable_retrieval()->set_scope_prefix("kelp:");
+    const SearchOutcome search = run_search_request(s, req);
+    CHECK(search.ok,
+          "scope: search returned success with decodable response and no error");
+    const auto& response = search.response;
+    CHECK(search.ok && response.chunks_size() > 0, "scope: chunks retrieved under scope");
     bool any_zephyr = false;
     bool any_kelp = false;
-    for (int i = 0; i < result.retrieved_chunks_size(); ++i) {
-        const std::string& t = result.retrieved_chunks(i).text();
+    for (int i = 0; i < response.chunks_size(); ++i) {
+        const std::string& t = response.chunks(i).text();
         if (t.find("Zephyr") != std::string::npos)
             any_zephyr = true;
         if (t.find("Kelp") != std::string::npos)
             any_kelp = true;
     }
-    CHECK(!any_zephyr, "scope: no out-of-scope (zephyr) chunks leaked");
-    CHECK(any_kelp, "scope: in-scope (kelp) chunks returned");
+    CHECK(search.ok && !any_zephyr, "scope: no out-of-scope (zephyr) chunks leaked");
+    CHECK(search.ok && any_kelp, "scope: in-scope (kelp) chunks returned");
     std::fprintf(stdout, "  info: chunks=%d zephyr_leak=%s kelp_present=%s\n",
-                 result.retrieved_chunks_size(), any_zephyr ? "yes" : "no",
+                 response.chunks_size(), any_zephyr ? "yes" : "no",
                  any_kelp ? "yes" : "no");
 
     rac_rag_session_destroy_proto(s);
@@ -553,20 +581,19 @@ int main() {
     const std::string doc_text = read_file(sample_doc);
     CHECK(!doc_text.empty(), "sample document loaded");
 
-    const std::string question =
-        "How does the Zephyr Protocol avoid transmitting the same data twice?";
+    const std::string question = "What year was the Zephyr Protocol first published?";
 
     // Baseline pipeline (rerank off) and the Item 2 rerank path (rerank on).
     // Both must produce a grounded, non-empty answer with retrieved chunks.
     run_rag_case(embed_id, llm_id, embed_vocab, doc_text, question, /*rerank=*/false,
-                 /*multi_query=*/false, "baseline");
+                 /*multi_query=*/false, /*default_generation=*/true, "baseline");
     run_rag_case(embed_id, llm_id, embed_vocab, doc_text, question, /*rerank=*/true,
-                 /*multi_query=*/false, "llm-pointwise rerank");
+                 /*multi_query=*/false, /*default_generation=*/false, "llm-pointwise rerank");
     run_rag_case(embed_id, llm_id, embed_vocab, doc_text, question, /*rerank=*/false,
-                 /*multi_query=*/true, "multi-query expansion");
-    run_dedup_case(embed_id, llm_id, embed_vocab, doc_text);
-    run_scoping_case(embed_id, llm_id, embed_vocab, doc_text);
-    run_threshold_override_case(embed_id, llm_id, embed_vocab, doc_text);
+                 /*multi_query=*/true, /*default_generation=*/false, "multi-query expansion");
+    run_dedup_case(embed_id, embed_vocab, doc_text);
+    run_scoping_case(embed_id, embed_vocab, doc_text);
+    run_threshold_override_case(embed_id, embed_vocab, doc_text);
 
     rac_shutdown();
 

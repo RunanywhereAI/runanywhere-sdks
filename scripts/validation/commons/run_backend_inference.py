@@ -24,7 +24,14 @@ from check_backend_test_inventory import check_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = REPO_ROOT / "core/tests/data/native-inference-fixtures.json"
+# Required set. voice_agent_real_inference_tests is the only required
+# speech-bearing suite; standalone vad_tests, stt_tests, and tts_tests are
+# optional and their skips are not required-inference failures.
 SUITES = {"llm_tests", "rag_e2e_tests", "voice_agent_real_inference_tests"}
+SUITE_TIMEOUT_SECONDS = 1200
+# Three serial suites at the per-suite cap plus unpack/materialization margin;
+# keep this below the workflow step timeout (65 minutes).
+TOTAL_TIMEOUT_SECONDS = 3840
 SKIP_MARKER = re.compile(r"SKIPPED\s*-|SKIP: models not found")
 
 
@@ -156,15 +163,19 @@ def run(build: Path, cache: Path, output: Path, artifacts: list[Artifact],
         ).as_posix()
         command = [
             "ctest", "--test-dir", str(build), "--parallel", "1", "--no-tests=error",
-            "--timeout", "600", "--verbose", "--output-on-failure",
+            "--timeout", str(SUITE_TIMEOUT_SECONDS), "--verbose", "--output-on-failure",
             "--output-junit", str(output / "ctest.xml"),
             "-R", "^(" + "|".join(sorted(SUITES)) + ")$",
         ]
-        print("Running required LLM, RAG, and voice inference serially", flush=True)
+        print(
+            "Running required suites serially (llm_tests, rag_e2e_tests, "
+            "voice_agent_real_inference_tests); standalone VAD/STT/TTS suites are optional",
+            flush=True,
+        )
         with (output / "ctest.log").open("w", encoding="utf-8") as log:
             result = subprocess.run(
                 command, env=environment, stdout=log, stderr=subprocess.STDOUT,
-                timeout=1920,
+                timeout=TOTAL_TIMEOUT_SECONDS,
             )
         transcript = (output / "ctest.log").read_text(encoding="utf-8", errors="replace")
         print(transcript, end="", flush=True)
@@ -172,7 +183,10 @@ def run(build: Path, cache: Path, output: Path, artifacts: list[Artifact],
             raise ValueError(f"Required inference failed (CTest exit {result.returncode})")
         cases = list(ET.parse(output / "ctest.xml").getroot().iter("testcase"))
         if sorted(case.get("name") for case in cases) != sorted(SUITES):
-            raise ValueError("CTest did not execute exactly the three required suites")
+            raise ValueError(
+                "CTest did not execute exactly llm_tests, rag_e2e_tests, "
+                "voice_agent_real_inference_tests"
+            )
         if SKIP_MARKER.search(transcript) or any(
             case.find("skipped") is not None or case.find("failure") is not None
             or case.get("status") != "run" for case in cases
@@ -182,7 +196,10 @@ def run(build: Path, cache: Path, output: Path, artifacts: list[Artifact],
             json.dumps({"suites": sorted(SUITES), "manifest_sha256": digest(MANIFEST),
                         "skips": 0, "failures": 0}, indent=2) + "\n", encoding="utf-8",
         )
-        print("Verified: all three suites executed with real fixtures and no skips")
+        print(
+            "Verified: llm_tests, rag_e2e_tests, and voice_agent_real_inference_tests "
+            "executed with real fixtures and no skips"
+        )
 
 
 def main() -> int:

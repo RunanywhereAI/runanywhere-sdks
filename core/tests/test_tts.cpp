@@ -3,7 +3,7 @@
  * @brief Integration tests for Sherpa TTS backend via direct RAC API
  *
  * Tests text-to-speech using the Piper VITS ONNX model.
- * Requires: vits-piper-en_US-lessac-medium model directory at the configured path.
+ * Requires: vits-piper-en_US-ljspeech-medium model directory at the configured path.
  */
 
 #include "rac_tts_sherpa.h"  // engines/sherpa: rac_tts_sherpa_* function declarations

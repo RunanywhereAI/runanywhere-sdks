@@ -98,6 +98,7 @@ void apply_extended_sampling_options(const rac_llm_options_t* options,
     request->min_p = options->min_p;
     request->seed = options->seed;
     request->n_threads = options->n_threads;
+    request->disable_thinking = options->disable_thinking == RAC_TRUE;
     if (options->grammar != nullptr && options->grammar[0] != '\0') {
         request->grammar = options->grammar;
     }

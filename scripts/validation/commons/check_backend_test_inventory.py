@@ -14,6 +14,7 @@ INFERENCE_TESTS = {
     "voice_agent_real_inference_tests",
 }
 BACKEND_TESTS = INFERENCE_TESTS | {"sherpa_model_inspector_tests"}
+EXPORTED_SUITES = "backend-inference-suites.txt"
 
 
 def check_inventory(build_dir: Path, required: set[str]) -> None:
@@ -35,22 +36,20 @@ def check_inventory(build_dir: Path, required: set[str]) -> None:
 
     expected = set(required)
     if enabled("RAC_BUILD_TESTS"):
-        llm = enabled("RAC_BACKEND_LLAMACPP")
-        onnx = enabled("RAC_BACKEND_ONNX")
-        protobuf = enabled("RAC_PROTOBUF_RUNTIME_ENABLED")
-        speech = (
-            onnx and enabled("RAC_BACKEND_SHERPA") and enabled("RAC_SHERPA_ONNX_AVAILABLE")
-        )
-        if llm:
-            expected.add("llm_tests")
-        if enabled("RAC_BACKEND_SHERPA"):
-            expected.add("sherpa_model_inspector_tests")
-        if llm and onnx and protobuf and enabled("RAC_BACKEND_RAG"):
-            expected.add("rag_e2e_tests")
-        if speech:
-            expected.update({"vad_tests", "stt_tests", "tts_tests"})
-            if llm and protobuf:
-                expected.add("voice_agent_real_inference_tests")
+        exported_file = build_dir / EXPORTED_SUITES
+        if not exported_file.is_file():
+            raise ValueError(
+                f"{build_dir} has no {EXPORTED_SUITES}; configure it with current CMake"
+            )
+        registered = [line.strip() for line in
+                      exported_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        duplicates = sorted(name for name, count in Counter(registered).items() if count > 1)
+        if duplicates:
+            raise ValueError(f"Duplicate exported backend suites: {duplicates}")
+        unknown = sorted(set(registered) - BACKEND_TESTS)
+        if unknown:
+            raise ValueError(f"Unknown exported backend suites: {unknown}")
+        expected.update(registered)
 
     result = subprocess.run(
         ["ctest", "--test-dir", str(build_dir), "--show-only=json-v1"],
@@ -59,6 +58,7 @@ def check_inventory(build_dir: Path, required: set[str]) -> None:
     tests = json.loads(result.stdout)["tests"]
     if enabled("RAC_BUILD_TESTS") and not tests:
         raise ValueError(f"Tests are enabled but CTest discovered no tests in {build_dir}")
+
     counts = Counter(test["name"] for test in tests)
     duplicates = sorted(
         name for name, count in counts.items() if name in BACKEND_TESTS and count > 1

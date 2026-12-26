@@ -44,6 +44,26 @@ extern "C" {
  */
 typedef struct rac_model_registry *rac_model_registry_handle_t;
 
+/**
+ * @brief Owned platform artifact-write lease, independent of any registry
+ * handle.
+ *
+ * Platform writers that install model files outside the commons download path
+ * must acquire this before changing files and release it after all writes and
+ * cleanup finish, including cancellation/failure. Orphan pruning is deferred
+ * while a lease is live. No mutex is held during the lease's lifetime.
+ * Not a filesystem transaction: arbitrary external writers are not coordinated.
+ */
+typedef struct rac_model_artifact_write *rac_model_artifact_write_handle_t;
+
+/** Output is owned on success; on failure do not start the file mutation. */
+RAC_API rac_result_t
+rac_model_artifact_write_begin(rac_model_artifact_write_handle_t *out_handle);
+
+/** Release exactly once after I/O drains, on any thread. NULL is allowed. */
+RAC_API void
+rac_model_artifact_write_end(rac_model_artifact_write_handle_t handle);
+
 // =============================================================================
 // LIFECYCLE API
 // =============================================================================

@@ -1512,7 +1512,7 @@ set(_RAC_PROTO_GENERATED_SOURCES
 )
 
 # =============================================================================
-# Generate the C/C++ IDL output if it is not there yet
+# Generate the C/C++ IDL output if it is missing or from another protoc
 # =============================================================================
 # `src/generated/proto/*.pb.{cc,h}` and `include/rac/rac_defaults_generated.h`
 # are protoc output and are NOT tracked (see .gitignore + generated_trees.txt).
@@ -1548,35 +1548,50 @@ set(_RAC_PROTO_GENERATED_SOURCES
 # (a packaging job that generated once up front and configures five times).
 # =============================================================================
 option(RAC_ENSURE_GENERATED_PROTO
-       "Run idl/codegen at configure time when the generated C/C++ output is missing" ON)
+       "Run idl/codegen at configure time when the generated C/C++ output is missing or out of date" ON)
 
 set(_RAC_DEFAULTS_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/rac/rac_defaults_generated.h)
 get_filename_component(_RAC_REPO_ROOT_FOR_IDL "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(_RAC_GENERATE_ALL_SH "${_RAC_REPO_ROOT_FOR_IDL}/idl/codegen/generate_all.sh")
 
-set(_RAC_GENERATED_MISSING "")
-if(NOT EXISTS "${_RAC_DEFAULTS_HEADER}")
-    set(_RAC_GENERATED_MISSING "${_RAC_DEFAULTS_HEADER}")
-else()
-    foreach(_rac_pb IN LISTS _RAC_PROTO_GENERATED_SOURCES)
-        if(NOT EXISTS "${_rac_pb}")
-            set(_RAC_GENERATED_MISSING "${_rac_pb}")
-            break()
-        endif()
+# Sets `out_var` to the first generated file that is missing, or whose header was
+# written by a protoc other than the pinned one, and to "" when all are usable.
+# The tree is untracked, so a checkout that predates a protobuf bump still holds
+# the old output, and the new runtime refuses to compile it.
+function(_rac_find_unusable_generated out_var)
+    set(_generated "${_RAC_DEFAULTS_HEADER}")
+    foreach(_pb_cc IN LISTS _RAC_PROTO_GENERATED_SOURCES)
         # protoc writes the .cc and its .h together, but a half-finished or
         # hand-deleted tree can have one without the other.
-        string(REGEX REPLACE "\\.pb\\.cc$" ".pb.h" _rac_pb_h "${_rac_pb}")
-        if(NOT EXISTS "${_rac_pb_h}")
-            set(_RAC_GENERATED_MISSING "${_rac_pb_h}")
-            break()
+        string(REGEX REPLACE "\\.pb\\.cc$" ".pb.h" _pb_h "${_pb_cc}")
+        list(APPEND _generated "${_pb_cc}" "${_pb_h}")
+    endforeach()
+
+    foreach(_file IN LISTS _generated)
+        if(NOT EXISTS "${_file}")
+            set(${out_var} "${_file}" PARENT_SCOPE)
+            return()
+        endif()
+        if(_file MATCHES "\\.pb\\.h$")
+            # C++ runtime versions carry a major the release tag leaves out:
+            # tag v37.1 is "Protobuf C++ Version: 7.37.1".
+            file(STRINGS "${_file}" _stamp LIMIT_COUNT 1
+                 REGEX "^// Protobuf C\\+\\+ Version: ")
+            string(REGEX REPLACE "^.*: [0-9]+\\." "" _stamp "${_stamp}")
+            if(NOT _stamp STREQUAL RAC_PROTOBUF_VERSION)
+                set(${out_var} "${_file}" PARENT_SCOPE)
+                return()
+            endif()
         endif()
     endforeach()
-endif()
+    set(${out_var} "" PARENT_SCOPE)
+endfunction()
 
-if(_RAC_GENERATED_MISSING)
+_rac_find_unusable_generated(_RAC_GENERATED_UNUSABLE)
+if(_RAC_GENERATED_UNUSABLE)
     if(NOT RAC_ENSURE_GENERATED_PROTO)
         message(FATAL_ERROR
-            "Generated IDL output is missing (${_RAC_GENERATED_MISSING}) and "
+            "Generated IDL output is missing or out of date (${_RAC_GENERATED_UNUSABLE}) and "
             "RAC_ENSURE_GENERATED_PROTO=OFF.\n"
             "Run:  ./idl/codegen/generate_all.sh --only cpp")
     endif()
@@ -1594,7 +1609,7 @@ if(_RAC_GENERATED_MISSING)
         DOC "bash used to run idl/codegen/generate_all.sh")
     if(NOT RAC_IDL_BASH)
         message(FATAL_ERROR
-            "Generated IDL output is missing (${_RAC_GENERATED_MISSING}) and no "
+            "Generated IDL output is missing or out of date (${_RAC_GENERATED_UNUSABLE}) and no "
             "bash was found to run idl/codegen/generate_all.sh.\n"
             "On Windows install Git for Windows (Git Bash), then reconfigure. "
             "Or generate elsewhere and configure with "
@@ -1602,7 +1617,7 @@ if(_RAC_GENERATED_MISSING)
     endif()
     if(NOT EXISTS "${_RAC_GENERATE_ALL_SH}")
         message(FATAL_ERROR
-            "Generated IDL output is missing (${_RAC_GENERATED_MISSING}) and "
+            "Generated IDL output is missing or out of date (${_RAC_GENERATED_UNUSABLE}) and "
             "${_RAC_GENERATE_ALL_SH} does not exist — this looks like a partial "
             "checkout. A source archive must ship the generated tree instead.")
     endif()
@@ -1626,10 +1641,11 @@ if(_RAC_GENERATED_MISSING)
                        "proceeding — generate_all.sh serializes internally")
     endif()
 
-    if(EXISTS "${_RAC_DEFAULTS_HEADER}" AND EXISTS "${_RAC_GENERATED_MISSING}")
+    _rac_find_unusable_generated(_RAC_GENERATED_UNUSABLE)
+    if(NOT _RAC_GENERATED_UNUSABLE)
         message(STATUS "IDL: another configure generated the C/C++ bindings while we waited")
     else()
-        message(STATUS "IDL: generating C/C++ bindings (missing ${_RAC_GENERATED_MISSING})")
+        message(STATUS "IDL: generating C/C++ bindings (missing or out of date: ${_RAC_GENERATED_UNUSABLE})")
         execute_process(
             COMMAND "${RAC_IDL_BASH}" "${_RAC_GENERATE_ALL_SH}" --only cpp
             WORKING_DIRECTORY "${_RAC_REPO_ROOT_FOR_IDL}"
@@ -1644,23 +1660,13 @@ if(_RAC_GENERATED_MISSING)
 
     # generate_all.sh can succeed while writing nothing that this build needs;
     # re-assert rather than trust the exit code.
-    # Each .pb.cc has a .pb.h that the rest of the tree #includes; a generator
-    # that emitted the sources and not the headers would pass this loop and fail
-    # much later at the first #include. Derive and assert both.
-    set(_rac_required_generated "${_RAC_DEFAULTS_HEADER}")
-    foreach(_rac_pb_cc IN LISTS _RAC_PROTO_GENERATED_SOURCES)
-        list(APPEND _rac_required_generated "${_rac_pb_cc}")
-        string(REGEX REPLACE "\\.pb\\.cc$" ".pb.h" _rac_pb_hdr "${_rac_pb_cc}")
-        list(APPEND _rac_required_generated "${_rac_pb_hdr}")
-    endforeach()
-    foreach(_rac_required IN LISTS _rac_required_generated)
-        if(NOT EXISTS "${_rac_required}")
-            message(FATAL_ERROR
-                "idl codegen reported success but ${_rac_required} is still "
-                "missing. Run ./idl/codegen/generate_all.sh --only cpp by hand "
-                "and read its output.")
-        endif()
-    endforeach()
+    _rac_find_unusable_generated(_RAC_GENERATED_UNUSABLE)
+    if(_RAC_GENERATED_UNUSABLE)
+        message(FATAL_ERROR
+            "idl codegen reported success but ${_RAC_GENERATED_UNUSABLE} is still "
+            "missing or out of date. Run ./idl/codegen/generate_all.sh --only cpp "
+            "by hand and read its output.")
+    endif()
     message(STATUS "IDL: C/C++ bindings generated")
 endif()
 

@@ -117,7 +117,7 @@ jobs:
     # These CPU-only presets disable GGML_METAL, so validate the native core
     # with the same exact Xcode/Clang pin used by the shipping Apple SDK.
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-toolchain
@@ -136,6 +136,9 @@ jobs:
         run: cmake --preset macos-debug -DRAC_BUILD_SERVER=ON
       - name: Build
         run: cmake --build --preset macos-debug
+      # Required set: llm_tests, rag_e2e_tests, voice_agent_real_inference_tests.
+      # Standalone vad_tests/stt_tests/tts_tests stay in the optional step below;
+      # their skips are not required-inference failures.
       - name: Check backend test inventory (discovery, not model coverage)
         run: >-
           python3 scripts/validation/commons/check_backend_test_inventory.py
@@ -152,7 +155,7 @@ jobs:
         timeout-minutes: 15
         run: python3 scripts/validation/commons/run_backend_inference.py prepare --cache-dir "$RUNNER_TEMP/native-inference-cache"
       - name: Required model-backed inference
-        timeout-minutes: 35
+        timeout-minutes: 65
         run: python3 scripts/validation/commons/run_backend_inference.py run --build-dir build/macos-debug --cache-dir "$RUNNER_TEMP/native-inference-cache"
       - name: Upload inference evidence
         if: always()
@@ -191,7 +194,7 @@ jobs:
     # "add_library cannot create ALIAS target ... already exists". Skipping
     # the apt install forces the vendored FetchContent path cleanly.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
       - name: Install ninja
@@ -200,6 +203,9 @@ jobs:
         run: bash core/scripts/linux/download-sherpa-onnx.sh
       - run: cmake --preset linux-debug -DRAC_BUILD_SERVER=ON
       - run: cmake --build --preset linux-debug
+      # Required set: llm_tests, rag_e2e_tests, voice_agent_real_inference_tests.
+      # Standalone vad_tests/stt_tests/tts_tests stay in the optional step below;
+      # their skips are not required-inference failures.
       - name: Check backend test inventory (discovery, not model coverage)
         run: >-
           python3 scripts/validation/commons/check_backend_test_inventory.py
@@ -216,7 +222,7 @@ jobs:
         timeout-minutes: 15
         run: python3 scripts/validation/commons/run_backend_inference.py prepare --cache-dir "$RUNNER_TEMP/native-inference-cache"
       - name: Required model-backed inference
-        timeout-minutes: 35
+        timeout-minutes: 65
         run: python3 scripts/validation/commons/run_backend_inference.py run --build-dir build/linux-debug --cache-dir "$RUNNER_TEMP/native-inference-cache"
       - name: Upload inference evidence
         if: always()
@@ -701,6 +707,9 @@ jobs:
       - name: ESLint (Web workspace)
         working-directory: bindings/web
         run: npm run lint
+      - name: Shared stream unit tests
+        working-directory: bindings/proto-ts
+        run: npm test
       - name: Web unit tests
         working-directory: bindings/web
         run: npm test

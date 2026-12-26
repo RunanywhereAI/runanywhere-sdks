@@ -233,8 +233,8 @@ static TestResult test_full_voice_turn_real_models() {
     config.llm_config.model_id = "qwen3-0.6b-q8_0";
     config.llm_config.model_name = "Qwen3 0.6B Q8_0";
     config.tts_config.voice_path = tts_model.c_str();
-    config.tts_config.voice_id = "vits-piper-en_US-lessac-medium";
-    config.tts_config.voice_name = "Piper Lessac Medium";
+    config.tts_config.voice_id = "vits-piper-en_US-ljspeech-medium";
+    config.tts_config.voice_name = "Piper LJSpeech Medium";
 
     rc = rac_voice_agent_initialize(agent, &config);
     if (rc != RAC_SUCCESS) {

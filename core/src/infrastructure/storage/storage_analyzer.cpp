@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "features/rac_nonllm_lifecycle_bridge.h"
+#include "infrastructure/model_management/artifact_write_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/foundation/rac_proto_adapters.h"
 #include "rac/infrastructure/download/rac_download_orchestrator.h"
@@ -1112,6 +1113,7 @@ rac_result_t rac_storage_analyzer_delete_proto(rac_storage_analyzer_handle_t han
         return finish_delete_result(result_proto, RAC_ERROR_INVALID_ARGUMENT, out_buffer);
     }
 
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     std::vector<std::string> requested_ids = ordered_model_ids_from_request(request);
     std::unordered_set<std::string> seen_requested_ids(requested_ids.begin(), requested_ids.end());
     if (requested_ids.empty() && request.has_plan()) {

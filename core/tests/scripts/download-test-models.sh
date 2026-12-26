@@ -171,13 +171,13 @@ else
 fi
 
 # =============================================================================
-# 3. VITS Piper TTS Lessac Medium (~65MB, tar.bz2)
+# 3. VITS Piper TTS LJSpeech Medium (~65MB, tar.bz2; public-domain dataset)
 # =============================================================================
 
-TTS_DIR="${MODEL_DIR}/ONNX/vits-piper-en_US-lessac-medium"
-TTS_MARKER="${TTS_DIR}/en_US-lessac-medium.onnx"
+TTS_DIR="${MODEL_DIR}/ONNX/vits-piper-en_US-ljspeech-medium"
+TTS_MARKER="${TTS_DIR}/en_US-ljspeech-medium.onnx"
 
-print_step "VITS Piper TTS (Lessac Medium)..."
+print_step "VITS Piper TTS (LJSpeech Medium)..."
 
 if [ -f "${TTS_MARKER}" ] && [ "${FORCE_DOWNLOAD}" = false ]; then
     print_ok "VITS Piper TTS already exists, skipping"
@@ -186,13 +186,13 @@ else
     TEMP_DIR=$(mktemp -d)
 
     curl -L --progress-bar -o "${TEMP_DIR}/piper.tar.bz2" \
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2"
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ljspeech-medium.tar.bz2"
 
     tar -xjf "${TEMP_DIR}/piper.tar.bz2" -C "${TEMP_DIR}"
 
     # Move extracted contents into destination
-    if [ -d "${TEMP_DIR}/vits-piper-en_US-lessac-medium" ]; then
-        cp -r "${TEMP_DIR}/vits-piper-en_US-lessac-medium/"* "${TTS_DIR}/"
+    if [ -d "${TEMP_DIR}/vits-piper-en_US-ljspeech-medium" ]; then
+        cp -r "${TEMP_DIR}/vits-piper-en_US-ljspeech-medium/"* "${TTS_DIR}/"
     fi
 
     rm -rf "${TEMP_DIR}"
@@ -252,8 +252,8 @@ print_size "encoder" "${MODEL_DIR}/ONNX/whisper-tiny-en/whisper-tiny.en-encoder.
 print_size "decoder" "${MODEL_DIR}/ONNX/whisper-tiny-en/whisper-tiny.en-decoder.onnx"
 
 echo ""
-echo "TTS (Piper Lessac):"
-print_size "en_US-lessac-medium.onnx" "${MODEL_DIR}/ONNX/vits-piper-en_US-lessac-medium/en_US-lessac-medium.onnx"
+echo "TTS (Piper LJSpeech):"
+print_size "en_US-ljspeech-medium.onnx" "${MODEL_DIR}/ONNX/vits-piper-en_US-ljspeech-medium/en_US-ljspeech-medium.onnx"
 
 if [ "${SKIP_LLM}" = false ]; then
     echo ""

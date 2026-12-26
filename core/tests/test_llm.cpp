@@ -224,8 +224,17 @@ static TestResult test_generate_simple() {
     ASSERT_TRUE(gen_result.text != nullptr, "result text should not be NULL");
     ASSERT_TRUE(std::strlen(gen_result.text) > 0, "result text should not be empty");
     ASSERT_TRUE(gen_result.completion_tokens > 0, "completion_tokens should be > 0");
-    ASSERT_TRUE(std::strstr(gen_result.text, "4") != nullptr,
-                "default generation should answer the arithmetic question");
+    bool answers_four = false;
+    for (const char* p = gen_result.text; (p = std::strchr(p, '4')) != nullptr; ++p) {
+        const bool left_digit =
+            p > gen_result.text && std::isdigit(static_cast<unsigned char>(p[-1]));
+        const bool right_digit = std::isdigit(static_cast<unsigned char>(p[1]));
+        if (!left_digit && !right_digit) {
+            answers_four = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(answers_four, "default generation should answer the arithmetic question");
     if (RAC_LLM_OPTIONS_DEFAULT.max_tokens > 0) {
         ASSERT_TRUE(gen_result.completion_tokens <= RAC_LLM_OPTIONS_DEFAULT.max_tokens,
                     "default generation should respect its token budget");
