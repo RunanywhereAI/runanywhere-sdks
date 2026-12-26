@@ -45,8 +45,9 @@ class VectorStoreUSearch::Impl {
 
         // Create index
         auto result = index_dense_t::make(metric, usearch_config);
-        if (!result) {
-            RAC_LOG_ERROR(LOG_TAG, "Failed to create USearch index: %s", result.error.release());
+        // USearch errors throw when destroyed unless released first.
+        if (const char* error = result.error.release()) {
+            RAC_LOG_ERROR(LOG_TAG, "Failed to create USearch index: %s", error);
             throw std::runtime_error("Failed to create USearch index");
         }
         index_ = std::move(result.index);
@@ -57,33 +58,25 @@ class VectorStoreUSearch::Impl {
              config.dimension, config.max_elements, config.connectivity);
     }
 
-    bool add_chunk(const DocumentChunk& chunk) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return accepts(chunk) && reserve_for(1) && insert(chunk);
-    }
+    bool add_chunk(const DocumentChunk& chunk) { return add_chunks_batch({chunk}); }
 
     // Adds every valid chunk, or none: a document must not end up half indexed.
     bool add_chunks_batch(const std::vector<DocumentChunk>& chunks) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!reserve_for(chunks.size())) {
-            return false;
-        }
+        const std::size_t first_key = next_key_;
 
-        std::vector<std::string> added;
-        for (const auto& chunk : chunks) {
-            if (!accepts(chunk)) {
-                continue;
-            }
-            if (!insert(chunk)) {
-                for (const auto& id : added) {
-                    erase(id);
-                }
-                return false;
-            }
-            added.push_back(chunk.id);
+        bool stored = false;
+        try {
+            stored = reserve_for(chunks.size()) && insert_valid(chunks);
+        } catch (const std::exception& e) {
+            RAC_LOG_ERROR(LOG_TAG, "Failed to add chunks: %s", e.what());
         }
-
-        return !added.empty();
+        if (!stored) {
+            for (std::size_t key = first_key; key < next_key_; ++key) {
+                discard(key);
+            }
+        }
+        return stored && next_key_ > first_key;
     }
 
     std::vector<SearchResult> search(const std::vector<float>& query_embedding, size_t top_k,
@@ -169,7 +162,12 @@ class VectorStoreUSearch::Impl {
 
     bool remove_chunk(const std::string& chunk_id) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return erase(chunk_id);
+        auto it = id_to_key_.find(chunk_id);
+        if (it == id_to_key_.end()) {
+            return false;
+        }
+        discard(it->second);
+        return true;
     }
 
     void clear() {
@@ -244,40 +242,39 @@ class VectorStoreUSearch::Impl {
         return false;
     }
 
-    // USearch errors throw when destroyed unless released, hence release() here
-    // and in erase().
-    bool insert(const DocumentChunk& chunk) {
-        const std::size_t key = next_key_++;
-        auto add_result = index_.add(key, chunk.embedding.data());
-        if (!add_result) {
-            RAC_LOG_ERROR(LOG_TAG, "Failed to add chunk to index: %s", add_result.error.release());
-            return false;
-        }
+    // Skips invalid chunks. Returns false when the index refuses one.
+    bool insert_valid(const std::vector<DocumentChunk>& chunks) {
+        for (const auto& chunk : chunks) {
+            if (!accepts(chunk)) {
+                continue;
+            }
+            const std::size_t key = next_key_++;
+            chunks_[key] = DocumentChunk{chunk.id, chunk.text, {}, chunk.metadata};
+            id_to_key_[chunk.id] = key;
 
-        DocumentChunk metadata_copy = chunk;
-        metadata_copy.embedding.clear();
-        metadata_copy.embedding.shrink_to_fit();
-        chunks_[key] = std::move(metadata_copy);
-        id_to_key_[chunk.id] = key;
+            auto result = index_.add(key, chunk.embedding.data());
+            if (const char* error = result.error.release()) {
+                RAC_LOG_ERROR(LOG_TAG, "Failed to add chunk to index: %s", error);
+                return false;
+            }
+        }
         return true;
     }
 
-    bool erase(const std::string& chunk_id) {
-        auto it = id_to_key_.find(chunk_id);
-        if (it == id_to_key_.end()) {
-            return false;
+    // Search ignores a vector that has no metadata, so the chunk is gone even
+    // if USearch cannot free its slot.
+    void discard(std::size_t key) {
+        auto it = chunks_.find(key);
+        if (it == chunks_.end()) {
+            return;
         }
+        id_to_key_.erase(it->second.id);
+        chunks_.erase(it);
 
-        const std::size_t key = it->second;
-        auto remove_result = index_.remove(key);
-        if (!remove_result) {
-            RAC_LOG_ERROR(LOG_TAG, "Failed to remove chunk from index: %s",
-                          remove_result.error.release());
-            return false;
+        auto result = index_.remove(key);
+        if (const char* error = result.error.release()) {
+            RAC_LOG_ERROR(LOG_TAG, "Failed to free the index slot of a chunk: %s", error);
         }
-        chunks_.erase(key);
-        id_to_key_.erase(it);
-        return true;
     }
 
     VectorStoreConfig config_;

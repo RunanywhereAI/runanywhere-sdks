@@ -100,8 +100,10 @@ int main() {
         store.add_chunks_batch(chunks(0, 6));
         store.clear();
         CHECK(store.size() == 0, "clear empties the store");
-        CHECK(store.add_chunks_batch(chunks(0, 12)) && finds_all(store, 0, 12),
-              "the store works after clear");
+        CHECK(store.add_chunks_batch(chunks(0, 3)) && finds_all(store, 0, 3),
+              "a small batch works after clear");
+        CHECK(store.add_chunks_batch(chunks(3, 12)) && finds_all(store, 0, 15),
+              "the store grows after clear");
     }
 
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);
