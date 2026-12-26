@@ -1,0 +1,9 @@
+// Package the natives already unpacked into jniLibs. The Kotlin SDK build looks for arm64-v8a
+// libraries and, not finding them, compiles every ABI from source; an emulator only needs x86_64.
+allprojects {
+    tasks.configureEach {
+        if (name == 'buildLocalJniLibs') {
+            enabled = false
+        }
+    }
+}

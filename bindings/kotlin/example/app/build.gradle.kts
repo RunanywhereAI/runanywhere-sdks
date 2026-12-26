@@ -19,6 +19,13 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    buildTypes {
+        // Debug builds also run on x86_64 emulators.
+        debug {
+            ndk { abiFilters += "x86_64" }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

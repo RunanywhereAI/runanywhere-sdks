@@ -1,0 +1,46 @@
+# Chat in the full Android app (RunanywhereAI/runanywhere-android): get the smallest llama.cpp chat
+# model of its catalog through the model picker, load it, ask one question.
+appId: com.runanywhere.runanywhereai
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Choose a model"
+    timeout: 180000
+- takeScreenshot: 01-launched
+- tapOn: "Choose a model"
+# The catalog is registered after the first frame, so the picker shows a spinner for a while.
+- extendedWaitUntil:
+    visible: "Search models.*"
+    timeout: 180000
+- tapOn: "Search models.*"
+- inputText: "230M"
+- extendedWaitUntil:
+    visible: "LFM2\\.5 230M"
+    timeout: 60000
+- takeScreenshot: 02-picker
+- tapOn: "Get"
+- extendedWaitUntil:
+    visible: "Use|Loaded"
+    timeout: 600000
+- takeScreenshot: 03-downloaded
+- tapOn: "LFM2\\.5 230M"
+- extendedWaitUntil:
+    visible: ".*Local · Ready.*"
+    timeout: 300000
+- takeScreenshot: 04-loaded
+- assertNotVisible: "(?s).*Paris.*"
+- tapOn: "Message input"
+- inputText: "What is the capital of France?"
+- takeScreenshot: 05-question
+- tapOn: "Send message"
+- extendedWaitUntil:
+    visible: "(?s).*Paris.*"
+    timeout: 600000
+# The statistics footer appears once generation has finished.
+- extendedWaitUntil:
+    visible: ".*tok/s.*"
+    timeout: 300000
+- takeScreenshot: 06-answered
+- copyTextFrom:
+    text: "(?s).*Paris.*"
+- evalScript: ${console.log('MODEL REPLY ' + maestro.copiedText)}

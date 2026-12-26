@@ -1,0 +1,178 @@
+name: Platform smoke Android
+
+# Builds the Android apps, starts each on an emulator and gets one answer from a
+# real model through the app's own UI.
+#   published: the app as it is on its default branch, with the SDK it pins.
+#   main:      the app built against the SDK of this checkout.
+
+on:
+  push:
+    branches: [test/platform-smoke-android]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The run that built the x86_64 natives of main.
+  NATIVES_RUN_ID: '52026588569'
+
+jobs:
+  smoke:
+    name: ${{ matrix.app }} (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: full
+            variant: published
+            package: com.runanywhere.runanywhereai
+            project: runanywhere-android
+          - app: full
+            variant: main
+            package: com.runanywhere.runanywhereai
+            project: runanywhere-android
+          - app: minimal
+            variant: main
+            package: com.runanywhere.minimal
+            project: bindings/kotlin/example
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: matrix.app == 'full'
+        with:
+          repository: RunanywhereAI/runanywhere-android
+          path: runanywhere-android
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-toolchain
+        if: matrix.variant == 'main'
+        with:
+          platform: android
+      # The full app's own CI toolchain: a JDK 21 Gradle daemon, JDK 17 bytecode.
+      - name: Set up JDKs for the full app
+        if: matrix.app == 'full'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            17
+      - name: Set up the Android SDK for the full app
+        if: matrix.app == 'full'
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
+
+      - name: Unpack the x86_64 natives of main
+        if: matrix.variant == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 60); do
+            gh run download "$NATIVES_RUN_ID" -R RunanywhereAI/runanywhere-sdks \
+              -n natives-android-x86_64 -D "$RUNNER_TEMP/natives" && break
+            sleep 60
+          done
+          tar xzvf "$RUNNER_TEMP/natives/natives-android.tgz"
+
+      - name: Build the full app as published
+        if: matrix.app == 'full' && matrix.variant == 'published'
+        working-directory: runanywhere-android
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/smoke-out"
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          ./gradlew -q :app:dependencies --configuration debugRuntimeClasspath --no-daemon \
+            | grep -o 'io\.github\.sanchitmonga22:.*' | sort -u | tee "$GITHUB_WORKSPACE/smoke-out/sdk.txt"
+
+      # Published to Maven Local under a version Maven Central cannot serve, so a
+      # missing artifact fails the build instead of resolving to a released one.
+      - name: Publish the SDK of this checkout to Maven Local
+        if: matrix.app == 'full' && matrix.variant == 'main'
+        working-directory: bindings/kotlin
+        run: |
+          set -euo pipefail
+          SDK_VERSION="$(tr -d '[:space:]' < ../../core/VERSION)-main"
+          echo "SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          SDK_VERSION="$SDK_VERSION" ./gradlew \
+            --init-script "$GITHUB_WORKSPACE/tests/platform-smoke/prebuilt_natives.init.gradle" \
+            :publishToMavenLocal \
+            :modules:runanywhere-core-llamacpp:publishToMavenLocal \
+            :modules:runanywhere-core-onnx:publishToMavenLocal \
+            -Prunanywhere.skipSigning=true --no-daemon --stacktrace
+
+      # The app's lockfile and checksums describe the released SDK, so they are
+      # relaxed for this different dependency only. QHexRT stays published.
+      - name: Build the full app against main
+        if: matrix.app == 'full' && matrix.variant == 'main'
+        working-directory: runanywhere-android
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/smoke-out"
+          sed -i "s/^runanywhere = \".*\"/runanywhere = \"$SDK_VERSION\"/" gradle/libs.versions.toml
+          git diff
+          flags=(-Prunanywhere.useLocalSdkAars=true --dependency-verification=lenient --no-daemon)
+          env -u CI ./gradlew :app:assembleDebug "${flags[@]}" --stacktrace
+          env -u CI ./gradlew -q :app:dependencies --configuration debugRuntimeClasspath "${flags[@]}" \
+            | grep -o 'io\.github\.sanchitmonga22:.*' | sort -u | tee "$GITHUB_WORKSPACE/smoke-out/sdk.txt"
+
+      - name: Build the minimal example against main
+        if: matrix.app == 'minimal'
+        working-directory: bindings/kotlin/example
+        run: >
+          ./gradlew
+          --init-script "$GITHUB_WORKSPACE/tests/platform-smoke/prebuilt_natives.init.gradle"
+          :app:assembleDebug --no-daemon --stacktrace
+
+      - name: List the x86_64 libraries in the APK
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-out
+          unzip -l "${{ matrix.project }}/app/build/outputs/apk/debug/app-debug.apk" 'lib/x86_64/*' \
+            | tee smoke-out/apk-libs.txt
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install Maestro
+        run: bash tests/platform-smoke/install_maestro.sh
+      - name: Run the app on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          APK: ${{ matrix.project }}/app/build/outputs/apk/debug/app-debug.apk
+          PACKAGE: ${{ matrix.package }}
+          FLOW: tests/platform-smoke/flows/android-${{ matrix.app }}.yaml
+          MAESTRO_CLI_NO_ANALYTICS: '1'
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '180000'
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 6144M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          disable-animations: true
+          script: bash tests/platform-smoke/run_android_emulator.sh "$APK" "$PACKAGE" "$FLOW" smoke-out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.app }}-${{ matrix.variant }}
+          path: smoke-out
+          retention-days: 14
+          if-no-files-found: warn

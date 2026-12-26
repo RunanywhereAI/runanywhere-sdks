@@ -1,0 +1,20 @@
+# The minimal Kotlin example (bindings/kotlin/example): one button that downloads the model,
+# loads it and answers the fixed prompt "Name three colours.".
+appId: com.runanywhere.minimal
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Generate"
+    timeout: 120000
+- takeScreenshot: 01-launched
+- tapOn: "Generate"
+- takeScreenshot: 02-generating
+- extendedWaitUntil:
+    visible: "(?s).*(tok/s|failed:).*"
+    timeout: 900000
+- takeScreenshot: 03-answered
+- copyTextFrom:
+    text: "(?s).*(tok/s|failed:).*"
+- evalScript: ${console.log('MODEL REPLY ' + maestro.copiedText)}
+# Three different colour names, then the statistics line of a completed generation.
+- assertVisible: '(?is).*\b(red|orange|yellow|green|blue|indigo|violet|purple|pink|brown|black|white|gr[ae]y)\b.*?\b(?!\1\b)(red|orange|yellow|green|blue|indigo|violet|purple|pink|brown|black|white|gr[ae]y)\b.*?\b(?!(?:\1|\2)\b)(red|orange|yellow|green|blue|indigo|violet|purple|pink|brown|black|white|gr[ae]y)\b.*tok/s.*'
