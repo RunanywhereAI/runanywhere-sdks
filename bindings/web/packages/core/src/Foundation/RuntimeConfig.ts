@@ -109,7 +109,8 @@ let _preferred: RuntimeAccelerationMode = 'auto';
 let _activeMode: 'cpu' | 'webgpu' | null = null;
 let _streamingMode: StreamingMode = 'auto';
 let _switcher: RuntimeAccelerationSwitcher | null = null;
-let _inFlightSwitch: Promise<void> | null = null;
+/** Every switch still running; overlapping calls can settle in any order. */
+const _inFlightSwitches = new Set<Promise<void>>();
 let _modelLoadPreparation: RuntimeModelLoadPreparation | null = null;
 let _modelLoadFailureRecovery: RuntimeModelLoadFailureRecovery | null = null;
 let _degradedReason: string | null = null;
@@ -195,13 +196,11 @@ export const Runtime = {
       return;
     }
     const thisSwitch = _switcher(mode);
-    _inFlightSwitch = thisSwitch;
+    _inFlightSwitches.add(thisSwitch);
     try {
       await thisSwitch;
     } finally {
-      // Only clear if this switch is still the current one; a newer switch
-      // may have replaced it while we were awaiting.
-      if (_inFlightSwitch === thisSwitch) _inFlightSwitch = null;
+      _inFlightSwitches.delete(thisSwitch);
     }
     // The requested mode is only a preference. A backend may resolve WebGPU
     // to CPU after capability detection or fallback, and the switcher reports
@@ -454,18 +453,17 @@ export function setModelLoadPreparation(fn: RuntimeModelLoadPreparation | null):
 }
 
 /**
- * Await any in-flight acceleration switch before route resolution, so a
- * model load does not observe a torn-down WASM module mid-switch and fail
- * with `backendNotAvailable`. Resolves immediately when no switch is in flight.
+ * Await every in-flight acceleration switch before route resolution, including
+ * ones that start during the wait, so a model load does not observe a torn-down
+ * WASM module mid-switch and fail with `backendNotAvailable`. Resolves
+ * immediately when no switch is in flight.
+ *
+ * A failed switch does not reject here: the load resolves its own route and
+ * fails on its own terms if the backend is genuinely gone.
  */
 export async function awaitInFlightAccelerationSwitch(): Promise<void> {
-  if (_inFlightSwitch) {
-    try {
-      await _inFlightSwitch;
-    } catch {
-      // A failed switch must not fail a model load; the load will resolve its
-      // own route and fail on its own terms if the backend is genuinely gone.
-    }
+  while (_inFlightSwitches.size > 0) {
+    await Promise.allSettled(_inFlightSwitches);
   }
 }
 

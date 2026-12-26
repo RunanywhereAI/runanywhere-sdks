@@ -811,9 +811,8 @@ export const WebModelLifecycle = {
     // When the BackendWorker owns LLM load/inference, skip main-thread
     // hydration so we do not keep a second copy of the GGUF in UI-thread
     // MEMFS. The worker hydrates its own MEMFS during loadModel RPC.
-    // Re-await any acceleration switch that started during the async hydration
-    // phases above, so route resolution and loadAsync observe the post-switch
-    // adapter instead of a torn-down WASM module.
+    // Re-await any acceleration switch that started during the async steps
+    // above, so route selection sees the post-switch adapter.
     await awaitInFlightAccelerationSwitch();
     const loadRoute = selectModelLoadRoute(request, modelSnapshot);
     const { adapter } = loadRoute;

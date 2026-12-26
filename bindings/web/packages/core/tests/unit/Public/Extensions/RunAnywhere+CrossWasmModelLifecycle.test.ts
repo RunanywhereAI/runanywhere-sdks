@@ -22,6 +22,7 @@ import { Embeddings } from '../../../../src/Public/Extensions/RunAnywhere+Embedd
 import {
   clearRunanywhereModule,
   registerWasmModule,
+  unregisterWasmModule,
   type EmscriptenRunanywhereModule,
 } from '../../../../src/runtime/EmscriptenModule';
 import {
@@ -37,7 +38,12 @@ import {
 } from '../../../../src/runtime/BackendWorkerModelOwnership';
 import { ModelRegistryAdapter } from '../../../../src/Adapters/ModelRegistryAdapter';
 import { EmbeddingsProtoAdapter } from '../../../../src/Adapters/EmbeddingsProtoAdapter';
-import { setModelLoadFailureRecovery } from '../../../../src/Foundation/RuntimeConfig';
+import {
+  Runtime,
+  setAccelerationSwitcher,
+  setModelLoadFailureRecovery,
+  setModelLoadPreparation,
+} from '../../../../src/Foundation/RuntimeConfig';
 
 vi.mock('../../../../src/runtime/BackendWorkerHost.js', async () => {
   const actual = await vi.importActual<typeof BackendWorkerHostModule>(
@@ -76,6 +82,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setAccelerationSwitcher(null);
+  Runtime.preferred = 'auto';
+  setModelLoadPreparation(null);
   setModelLoadFailureRecovery(null);
   clearModelOwnedByBackendWorker();
   clearModelOwnedByBackendWorker(undefined, 'onnx');
@@ -228,6 +237,54 @@ describe('WebModelLifecycle multi-WASM routing', () => {
 
     expect(onnx.loadRequests).toEqual([request]);
     expect(llama.loadRequests).toEqual([]);
+  });
+
+  it('waits for a switch that starts while the load is already waiting on an earlier one', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    const modules = [0, 1, 2].map(() => fakeLifecycleRuntime([], { framework: llamaFramework }));
+    let current = modules[0]!.module;
+    registerWasmModule(['llm'], current, ['llamacpp']);
+    installRegistrySnapshots([modelSnapshot('model', category, llamaFramework)]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+
+    // Like LlamaCppBridge: a second switch waits for the first, then tears the
+    // module down again before it registers the replacement.
+    const loaded: Array<() => void> = [];
+    let previous = Promise.resolve();
+    let started = 0;
+    setAccelerationSwitcher(() => {
+      const next = modules[++started]!.module;
+      previous = previous.then(async () => {
+        unregisterWasmModule(current);
+        await new Promise<void>((resolve) => loaded.push(resolve));
+        current = next;
+        registerWasmModule(['llm'], current, ['llamacpp']);
+      });
+      return previous;
+    });
+
+    // Start the first switch after the load's initial wait, so the load reaches
+    // its last wait before route resolution with that switch still pending.
+    let first: Promise<void> | undefined;
+    setModelLoadPreparation(async () => {
+      first = Runtime.setAcceleration('webgpu');
+    });
+    const load = WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'model', category, framework: llamaFramework,
+    }));
+    // Settled below; keeps an early failure from surfacing as unhandled.
+    load.catch(() => undefined);
+    await vi.waitFor(() => expect(loaded).toHaveLength(1));
+    const second = Runtime.setAcceleration('cpu');
+    loaded[0]!();
+    await first;
+    await vi.waitFor(() => expect(loaded).toHaveLength(2));
+    loaded[1]!();
+    await second;
+
+    await expect(load).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+    expect(modules.map(({ loadRequests }) => loadRequests.length)).toEqual([0, 0, 1]);
   });
 
   it('keeps a llama.cpp embedding load on the llama BackendWorker', async () => {
