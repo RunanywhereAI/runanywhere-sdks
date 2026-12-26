@@ -291,7 +291,8 @@ void cleanup_environment() {
 
 bool load_mock_llm(runanywhere::v1::InferenceFramework framework =
                        runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP,
-                   bool supports_thinking = true) {
+                   bool supports_thinking = true,
+                   bool prompt_opens_reasoning = false) {
     cleanup_environment();
     // Register the mock engine under the id that actually matches the
     // requested framework so rac_model_lifecycle_load_proto's engine pin
@@ -310,6 +311,12 @@ bool load_mock_llm(runanywhere::v1::InferenceFramework framework =
 
     std::vector<uint8_t> model_bytes;
     auto model = build_llm_model(framework, supports_thinking);
+    if (supports_thinking) {
+        // Always declared: the registry keeps an earlier test's value for an unset field.
+        model.mutable_thinking_pattern()->set_open_tag("<think>");
+        model.mutable_thinking_pattern()->set_close_tag("</think>");
+        model.mutable_thinking_pattern()->set_template_prefills_open_tag(prompt_opens_reasoning);
+    }
     if (!serialize(model, &model_bytes) ||
         rac_model_registry_register_proto(g_registry, model_bytes.data(), model_bytes.size()) !=
             RAC_SUCCESS) {
@@ -617,6 +624,26 @@ So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_w
         rac_proto_buffer_free(&out);
         cleanup_environment();
     }
+    return 0;
+}
+
+/** @brief The reply ran out of tokens in reasoning that the prompt opened: nothing runs. */
+int test_call_drafted_in_cut_off_reasoning_never_executes() {
+    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP, true, true))
+        return 1;
+    set_responses({
+        R"(I could call <tool_call>{"tool":"get_weather","arguments":{"location":"Rome"}}</tool_call>)",
+    });
+    auto request = make_request("What is the weather?");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "cut-off reasoning request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    (void)run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(exec.invocation_count == 0, "a call in cut-off reasoning never executes");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
     return 0;
 }
 
@@ -2530,6 +2557,7 @@ int main() {
         test_one_tool_call_then_final_text();
         test_default_invalid_utf8_reaches_executor();
         test_call_drafted_while_thinking_never_executes();
+        test_call_drafted_in_cut_off_reasoning_never_executes();
         test_thinking_tag_in_arguments_is_preserved();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();

@@ -686,6 +686,7 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         ctx.generation.thinking_tags_resolved = step_generation.thinking_tags_resolved;
         ctx.generation.thinking_open_tag = std::move(step_generation.thinking_open_tag);
         ctx.generation.thinking_close_tag = std::move(step_generation.thinking_close_tag);
+        ctx.generation.starts_in_reasoning = step_generation.starts_in_reasoning;
 
         if (cancel_state->cancel_requested.load(std::memory_order_acquire)) {
             return finish_cancelled();

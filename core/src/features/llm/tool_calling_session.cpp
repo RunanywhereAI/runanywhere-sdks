@@ -678,6 +678,7 @@ void run_generate_loop(ToolCallingSession& session) {
     session.generation.thinking_tags_resolved = step_generation.thinking_tags_resolved;
     session.generation.thinking_open_tag = std::move(step_generation.thinking_open_tag);
     session.generation.thinking_close_tag = std::move(step_generation.thinking_close_tag);
+    session.generation.starts_in_reasoning = step_generation.starts_in_reasoning;
 
     if (session.cancel_requested.load(std::memory_order_acquire)) {
         emit_error_event(session, RAC_ERROR_CANCELLED, "LLM generation cancelled");

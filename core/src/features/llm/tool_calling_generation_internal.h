@@ -1,17 +1,15 @@
 #ifndef RAC_FEATURES_LLM_TOOL_CALLING_GENERATION_INTERNAL_H
 #define RAC_FEATURES_LLM_TOOL_CALLING_GENERATION_INTERNAL_H
 
-#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "features/llm/llm_thinking_directive_internal.h"
-#include "features/llm/llm_thinking_stream_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
+#include "features/llm/tool_call_text_internal.h"
 #include "features/llm/tool_calling_key_repair_internal.h"
 #include "features/llm/utf8_internal.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -39,6 +37,8 @@ struct GenerationState {
     bool thinking_tags_resolved = false;
     std::string thinking_open_tag;
     std::string thinking_close_tag;
+    // The chat template already opened the reasoning in the prompt.
+    bool starts_in_reasoning = false;
     // Prior conversation turns as a flat alternating list [user0, asst0, ...],
     // EXCLUDING the current turn. Owned here (not borrowed) so it survives the
     // GenerationState copies the loop makes per step / for follow-ups; each
@@ -93,49 +93,8 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
     }
 }
 
-/** True when `at` lies between a tool-call opening tag and its closing tag. A closing tag
- *  is missing when it was also the stop sequence; prose that only names the opening tag is
- *  followed by another opening tag instead. */
-inline bool inside_tool_call(const std::string& text, size_t at) {
-    static constexpr std::pair<const char*, const char*> kEnvelopes[] = {
-        {"<tool_call>", "</tool_call>"}, {"<|tool_call_start|>", "<|tool_call_end|>"}};
-    for (const auto& [open, close] : kEnvelopes) {
-        const size_t opened = text.rfind(open, at);
-        if (opened == std::string::npos || text.find(close, opened) < at) {
-            continue;
-        }
-        const size_t next_open = text.find(open, at);
-        if (next_open == std::string::npos || text.find(close, at) < next_open) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/** Where the answer starts when the prompt already opened the reasoning, so the reply holds
- *  only the closing tag. 0 when that is not the case. */
-inline size_t prefilled_reasoning_end(const std::string& text,
-                                      const std::vector<ThinkingTagPair>& tag_pairs) {
-    size_t open_at = std::string::npos;
-    size_t close_at = std::string::npos;
-    size_t end = 0;
-    for (const auto& tags : tag_pairs) {
-        open_at = std::min(open_at, text.find(tags.open));
-        const size_t at = text.find(tags.close);
-        if (at < close_at) {
-            close_at = at;
-            end = at + tags.close.size();
-        }
-    }
-    return close_at < open_at && !inside_tool_call(text, close_at) ? end : 0;
-}
-
-/** The part of a reply that may hold a tool call: everything after the reasoning it opens with.
- *
- *  A reasoning model can draft calls while it thinks (Muse Glimmer repeats the whole
- *  `<tool_call>` format), and a draft must never run. Only reasoning at the start is
- *  dropped, so a thinking tag inside a call's own arguments is passed on unchanged.
- *  Grammar backends write a bare call without an envelope and keep the full split. */
+/** The part of a reply that may hold a tool call. Grammar backends write a bare call
+ *  without a `<tool_call>` block and keep the display split. */
 inline std::string tool_call_text(const std::string& raw_text, bool grammar_backend,
                                   const GenerationState& generation) {
     if (grammar_backend) {
@@ -144,30 +103,11 @@ inline std::string tool_call_text(const std::string& raw_text, bool grammar_back
         split_display_text_and_thinking(raw_text, &body, &thinking, generation);
         return body;
     }
-
-    std::vector<ThinkingTagPair> tag_pairs = default_thinking_tag_pairs();
+    std::vector<ThinkingTagPair> tags = default_thinking_tag_pairs();
     if (!generation.thinking_open_tag.empty() && !generation.thinking_close_tag.empty()) {
-        tag_pairs.push_back({generation.thinking_open_tag, generation.thinking_close_tag});
+        tags.push_back({generation.thinking_open_tag, generation.thinking_close_tag});
     }
-    size_t start = prefilled_reasoning_end(raw_text, tag_pairs);
-    for (;;) {
-        const size_t first = raw_text.find_first_not_of(" \t\r\n", start);
-        if (first == std::string::npos) {
-            return raw_text.substr(start);
-        }
-        const auto opened =
-            std::find_if(tag_pairs.begin(), tag_pairs.end(), [&](const auto& tags) {
-                return raw_text.compare(first, tags.open.size(), tags.open) == 0;
-            });
-        if (opened == tag_pairs.end()) {
-            return raw_text.substr(start);
-        }
-        const size_t close = raw_text.find(opened->close, first + opened->open.size());
-        if (close == std::string::npos) {
-            return {};  // Cut off while thinking: there is no answer to read.
-        }
-        start = close + opened->close.size();
-    }
+    return tool_call_text(raw_text, tags, generation.starts_in_reasoning);
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -502,6 +442,8 @@ inline bool run_generate_once(GenerationState& generation,
                                                 &generation.thinking_close_tag);
         generation.thinking_tags_resolved = true;
     }
+    generation.starts_in_reasoning =
+        !generation.disable_thinking && ref.template_prefills_open_tag;
 
     if (cancel_binding.active_ref_mu && cancel_binding.active_ref &&
         cancel_binding.cancel_requested && cancel_binding.generation_started) {

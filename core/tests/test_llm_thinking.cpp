@@ -22,6 +22,7 @@
 // so they can be exercised here.
 #include "features/llm/llm_stream_metrics_internal.h"
 #include "features/llm/llm_thinking_stream_internal.h"
+#include "features/llm/tool_call_text_internal.h"
 
 #include <vector>
 
@@ -52,6 +53,50 @@ namespace {
             return 1;                                                                    \
         }                                                                                \
     } while (0)
+
+int test_tool_call_text_drops_only_reasoning() {
+    struct Case {
+        const char* reply;
+        bool starts_in_reasoning;
+        const char* expected;
+    };
+#define CALL_A "<tool_call>{\"tool\":\"a\"}</tool_call>"
+#define CALL_B "<tool_call>{\"tool\":\"b\"}</tool_call>"
+#define TAGGED_CALL "<tool_call>{\"x\":\"</think>y<think>\"}</tool_call>"
+#define LFM_CALL "<|tool_call_start|>[f(x=\"</think>\")]<|tool_call_end|>"
+    const Case cases[] = {
+        {"plain answer", false, "plain answer"},
+        {CALL_A, false, CALL_A},
+        {"<think>" CALL_A "</think>" CALL_B, false, CALL_B},
+        {CALL_A "</think>" CALL_B, false, CALL_B},
+        {CALL_A "</think>" CALL_B, true, CALL_B},
+        {"Let me check.<think>" CALL_A "</think>Done.", false, "Let me check.Done."},
+        {CALL_A "<think>why</think>Done.", false, CALL_A "Done."},
+        {"<think>a</think>\n<thinking>" CALL_A "</thinking>" CALL_B, false, "\n" CALL_B},
+        {"<think>cut off " CALL_A, false, ""},
+        {"cut off " CALL_A, true, ""},
+        {TAGGED_CALL, false, TAGGED_CALL},
+        {"<think>x</think>" TAGGED_CALL, false, TAGGED_CALL},
+        {"<think>" TAGGED_CALL "</think>" CALL_B, false, CALL_B},
+        {LFM_CALL, false, LFM_CALL},
+        // The closing tag was the stop sequence.
+        {"<think>x</think><tool_call>{\"x\":\"</think>\"}", false,
+         "<tool_call>{\"x\":\"</think>\"}"},
+        // The format is only mentioned, not used.
+        {"<think>use <tool_call> here</think>" CALL_B, false, CALL_B},
+        {"use <tool_call> here</think>" CALL_B, false, CALL_B},
+    };
+#undef CALL_A
+#undef CALL_B
+#undef TAGGED_CALL
+#undef LFM_CALL
+    for (const auto& c : cases) {
+        const std::string actual = rac::llm::tool_calling::tool_call_text(
+            c.reply, rac::llm::default_thinking_tag_pairs(), c.starts_in_reasoning);
+        ASSERT_EQ_STR(actual.c_str(), c.expected);
+    }
+    return 0;
+}
 
 int test_extract_no_think_block() {
     const char* response = nullptr;
@@ -1080,6 +1125,7 @@ int main() {
     RUN(test_metrics_reasoning_only_reports_no_content_time);
     RUN(test_metrics_batch_buffered_flag_does_not_flip_rate);
     RUN(test_metrics_decode_ms_49_50_is_continuous);
+    RUN(test_tool_call_text_drops_only_reasoning);
     RUN(test_strip_multiple_blocks);
     RUN(test_strip_prefilled_open_tag_region);
     RUN(test_strip_never_leaves_a_bare_close_tag);

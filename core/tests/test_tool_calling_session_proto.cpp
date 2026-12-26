@@ -242,7 +242,8 @@ void cleanup_environment() {
 }
 
 bool load_mock_llm(runanywhere::v1::InferenceFramework framework =
-                       runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP) {
+                       runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP,
+                   bool prompt_opens_reasoning = false) {
     cleanup_environment();
     // Register the mock engine under the id that actually matches the
     // requested framework so rac_model_lifecycle_load_proto's engine pin
@@ -261,6 +262,12 @@ bool load_mock_llm(runanywhere::v1::InferenceFramework framework =
 
     std::vector<uint8_t> model_bytes;
     auto model = build_llm_model(framework);
+    if (prompt_opens_reasoning) {
+        model.set_supports_thinking(true);
+        model.mutable_thinking_pattern()->set_open_tag("<think>");
+        model.mutable_thinking_pattern()->set_close_tag("</think>");
+        model.mutable_thinking_pattern()->set_template_prefills_open_tag(true);
+    }
     if (!serialize(model, &model_bytes) ||
         rac_model_registry_register_proto(g_registry, model_bytes.data(), model_bytes.size()) !=
             RAC_SUCCESS) {
@@ -594,6 +601,27 @@ So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_w
         rac_tool_calling_session_destroy_proto(handle);
         cleanup_environment();
     }
+    return 0;
+}
+
+int test_session_ignores_call_in_cut_off_reasoning() {
+    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP, true))
+        return 1;
+    set_responses({
+        R"(I could call <tool_call>{"tool":"get_weather","arguments":{"location":"Rome"}}</tool_call>)",
+    });
+    EventSink sink;
+    auto request = make_request("What is the weather?");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "cut-off reasoning request serializes");
+    uint64_t handle = 0;
+    sink.published_handle = &handle;
+    (void)rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback, &sink,
+                                                capture_session_handle, &handle);
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 0, "a call in cut-off reasoning is not emitted");
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
     return 0;
 }
 
@@ -1562,6 +1590,7 @@ int main() {
 #else
         test_session_emits_tool_call();
         test_session_ignores_call_drafted_while_thinking();
+        test_session_ignores_call_in_cut_off_reasoning();
         test_session_preserves_thinking_tag_in_arguments();
         test_session_repaired_key_collision_never_emits_call();
         test_step_with_result_emits_final();
