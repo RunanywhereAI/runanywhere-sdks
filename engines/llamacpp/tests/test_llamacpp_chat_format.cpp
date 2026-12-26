@@ -9,6 +9,7 @@
  */
 
 #include "chat_format.h"
+#include "llamacpp_stop_helpers.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -187,6 +188,21 @@ void test_user_text_is_never_a_marker() {
            fresh.size() == continued.size() + 1 && fresh.front() == llama_vocab_bos(vocab));
 }
 
+/** The reply parser can hand over several tokens at once, so a stop may sit anywhere in a chunk. */
+void test_stop_inside_a_long_chunk() {
+    using runanywhere::llamacpp_internal::append_until_stop;
+    const std::vector<std::string> stops = {" ", "END"};
+    std::string reply = "one";
+    expect("no stop yet", !append_until_stop(&reply, "two", stops, 3));
+    expect("stop at the start of a long chunk",
+           append_until_stop(&reply, " \xE2\x82\xAC and", stops, 3));
+    expect_equal("cut before the stop", reply, "onetwo");
+
+    std::string split = "aE";
+    expect("stop across two chunks", append_until_stop(&split, "ND of text", stops, 3));
+    expect_equal("cut before the split stop", split, "a");
+}
+
 void test_known_templates_keep_their_path() {
     for (const char* name : {"Qwen-Qwen3-0.6B.jinja", "LFM2.5-Instruct.jinja"}) {
         expect(name, ChatFormat::for_template(read_template(name)) == nullptr);
@@ -211,6 +227,7 @@ int main() {
                  "<|message_model|><|content_thinking|>17*3", "<|content_text|>"});
     test_template_with_thinking_switch();
     test_user_text_is_never_a_marker();
+    test_stop_inside_a_long_chunk();
     test_known_templates_keep_their_path();
 
     if (failures > 0) {

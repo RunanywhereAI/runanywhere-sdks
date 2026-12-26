@@ -17,6 +17,7 @@
 
 #include <llama.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -1030,9 +1031,9 @@ std::vector<std::string> collect_stop_sequences(const rac_vlm_options_t* options
     return result;
 }
 
-// The window-scanning stop helpers (find_first_stop_sequence / max_stop_length)
-// were identical to the LLM backend's; they now live in
-// engines/llamacpp/llamacpp_stop_helpers.h and are shared by both paths.
+// The stop helpers live in engines/llamacpp/llamacpp_stop_helpers.h and are shared with
+// the LLM backend.
+using runanywhere::llamacpp_internal::append_until_stop;
 using runanywhere::llamacpp_internal::find_first_stop_sequence;
 using runanywhere::llamacpp_internal::max_stop_length;
 
@@ -1486,26 +1487,13 @@ rac_result_t rac_vlm_llamacpp_process(rac_handle_t handle, const rac_vlm_image_t
         if (tokens_generated == 0) {
             t_first_token = std::chrono::steady_clock::now();
         }
-        response += reply_text(backend, vocab, token);
         tokens_generated++;
-
-        // Stop-sequence detection: scan only the tail of the accumulated response
-        // bounded by the longest caller stop length so the check stays O(maxlen)
-        // per token instead of O(|response|).
-        if (!user_stops.empty()) {
-            const size_t scan_window = user_stop_max_len * 2;
-            const size_t scan_start =
-                response.size() > scan_window ? response.size() - scan_window : 0;
-            const size_t local_pos =
-                find_first_stop_sequence(response.substr(scan_start), user_stops);
-            if (local_pos != std::string::npos) {
-                // Trim the response at the first match (preserves text before stop).
-                const size_t cut = scan_start + local_pos;
-                response.resize(cut);
-                backend->chat_exchange.reset();  // nothing after the stop is wanted
-                RAC_LOG_INFO(LOG_CAT, "Caller stop sequence matched at offset %zu, halting", cut);
-                break;
-            }
+        if (append_until_stop(&response, reply_text(backend, vocab, token), user_stops,
+                              user_stop_max_len)) {
+            backend->chat_exchange.reset();  // nothing after the stop is wanted
+            RAC_LOG_INFO(LOG_CAT, "Caller stop sequence matched at offset %zu, halting",
+                         response.size());
+            break;
         }
 
         // Prepare next token
@@ -1530,7 +1518,8 @@ rac_result_t rac_vlm_llamacpp_process(rac_handle_t handle, const rac_vlm_image_t
         return RAC_ERROR_INFERENCE_FAILED;
     }
     if (backend->chat_exchange) {
-        response += backend->chat_exchange->finish();
+        append_until_stop(&response, backend->chat_exchange->finish(), user_stops,
+                          user_stop_max_len);
     }
 
     // Fill result
@@ -1750,6 +1739,7 @@ rac_result_t rac_vlm_llamacpp_process_stream(rac_handle_t handle, const rac_vlm_
             tail = std::move(stop_window);
             if (backend->chat_exchange) {
                 tail += backend->chat_exchange->finish();
+                tail.resize(std::min(tail.size(), find_first_stop_sequence(tail, user_stops)));
             }
         }
         callback(tail.c_str(), RAC_TRUE, user_data);

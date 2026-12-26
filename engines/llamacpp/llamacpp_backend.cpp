@@ -779,6 +779,7 @@ std::string LlamaCppTextGeneration::start_chat_exchange(
     if (request.disable_thinking) {
         // Commons prepends Qwen's control token for every thinking model. These
         // formats turn thinking off in the prompt itself and would read it as text.
+        // Typed by a user, the line asks for the same thing.
         constexpr std::string_view kNoThink = "/no_think\n";
         std::string& last = chat.back().content;
         if (last.starts_with(kNoThink)) {
