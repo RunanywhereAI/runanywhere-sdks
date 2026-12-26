@@ -253,16 +253,36 @@ export function deferStream<T>(
   factory: () => Promise<AsyncIterable<T>>,
 ): AsyncIterableIterator<T> {
   let inner: AsyncIterator<T> | null = null;
-  const ensureInner = async (): Promise<AsyncIterator<T>> => {
-    if (!inner) {
-      inner = (await factory())[Symbol.asyncIterator]();
+  let pending: Promise<AsyncIterator<T> | null> | null = null;
+  let cancelled = false;
+  const open = async (): Promise<AsyncIterator<T> | null> => {
+    let source: AsyncIterable<T>;
+    try {
+      source = await factory();
+    } catch (error) {
+      if (cancelled) return null;
+      throw error;
     }
-    return inner;
+    const iterator = source[Symbol.asyncIterator]();
+    if (cancelled) {
+      // The factory was already in flight when return() ran.
+      await iterator.return?.();
+      return null;
+    }
+    inner = iterator;
+    return iterator;
   };
   return bridgeIterator<T>(
-    async (): Promise<IteratorResult<T>> => (await ensureInner()).next(),
     async (): Promise<IteratorResult<T>> => {
-      if (inner) await inner.return?.();
+      if (cancelled) return doneResult<T>();
+      const iterator = inner ?? await (pending ??= open().finally(() => { pending = null; }));
+      return cancelled || !iterator ? doneResult<T>() : iterator.next();
+    },
+    async (): Promise<IteratorResult<T>> => {
+      if (!cancelled) {
+        cancelled = true;
+        await inner?.return?.();
+      }
       return doneResult<T>();
     },
   );
