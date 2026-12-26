@@ -1,0 +1,33 @@
+# Speech to text: the virtual device has no real microphone, so this proves the model
+# loads and a recording is transcribed without an error, not what was heard.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- scrollUntilVisible:
+    element: ".*Speech to Text.*"
+    centerElement: true
+- tapOn: ".*Speech to Text.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Start Recording"
+    timeout: 900000
+- tapOn: "Start Recording"
+- extendedWaitUntil:
+    visible: "Listening\\.\\.\\."
+    timeout: 60000
+- takeScreenshot: 01-recording
+- tapOn: "Stop Recording"
+- extendedWaitUntil:
+    visible: "LATEST"
+    timeout: 300000
+- extendedWaitUntil:
+    notVisible: "Processing"
+    timeout: 300000
+- assertNotVisible: "Error:.*"
+- takeScreenshot: 02-transcription

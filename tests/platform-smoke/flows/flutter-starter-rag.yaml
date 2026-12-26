@@ -1,0 +1,33 @@
+# Retrieval: ingest one sentence, then ask for the fact only that sentence holds.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- scrollUntilVisible:
+    element: ".*RAG over Documents.*"
+    centerElement: true
+- tapOn: ".*RAG over Documents.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Ingest Document"
+    timeout: 900000
+- tapOn: "Paste your document text here.*"
+- inputText: "The secret password of the Zephyr project is banana."
+- takeScreenshot: 01-document
+- tapOn: "Ingest Document"
+- extendedWaitUntil:
+    visible: "Ask about your document"
+    timeout: 600000
+- tapOn: "Ask a question.*"
+- inputText: "What is the secret password of the Zephyr project?"
+- pressKey: Enter
+# The question does not contain the password.
+- extendedWaitUntil:
+    visible: ".*[Bb]anana.*"
+    timeout: 600000
+- takeScreenshot: 02-answer

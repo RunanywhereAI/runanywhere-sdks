@@ -1,0 +1,34 @@
+# Vision: pick a plain red picture from the gallery and have the model describe it.
+appId: ${MAESTRO_APP_ID}
+---
+- addMedia:
+    - assets/red.png
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- tapOn: ".*Image Understanding.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Gallery"
+    timeout: 900000
+- tapOn: "Gallery"
+# The system photo picker names each thumbnail "Photo ..." on both platforms.
+- extendedWaitUntil:
+    visible: "Photo.*"
+    timeout: 60000
+- takeScreenshot: 01-picker
+- tapOn:
+    text: "Photo.*"
+    index: 0
+- extendedWaitUntil:
+    visible: "Describe"
+    timeout: 60000
+- tapOn: "Describe"
+- extendedWaitUntil:
+    visible: ".*\\b[Rr]ed\\b.*"
+    timeout: 600000
+- takeScreenshot: 02-description

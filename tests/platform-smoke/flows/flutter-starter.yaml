@@ -1,0 +1,30 @@
+# Chat: download and load the app's only chat model, then ask one question.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- takeScreenshot: 01-launch
+- tapOn: ".*LLM Text Generation.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- takeScreenshot: 02-model-required
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Start a Conversation"
+    timeout: 900000
+- takeScreenshot: 03-model-loaded
+- tapOn: "Type a message.*"
+- inputText: "What is the capital of France?"
+- pressKey: Enter
+# "Paris" is not in the question, so only the model's reply can match.
+- extendedWaitUntil:
+    visible: ".*Paris.*"
+    timeout: 600000
+# The speed line appears once generation has completed.
+- extendedWaitUntil:
+    visible: ".*tok/s.*"
+    timeout: 600000
+- takeScreenshot: 04-answer

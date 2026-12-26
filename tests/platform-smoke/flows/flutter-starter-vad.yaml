@@ -1,0 +1,28 @@
+# Voice activity: load Silero and listen. A virtual microphone only gives silence.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- scrollUntilVisible:
+    element: ".*Voice Detection.*"
+    centerElement: true
+- tapOn: ".*Voice Detection.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Start Listening"
+    timeout: 900000
+- tapOn: "Start Listening"
+- extendedWaitUntil:
+    visible: ".*(Silence|Speech detected).*"
+    timeout: 120000
+- takeScreenshot: 01-listening
+- tapOn: "Stop Listening"
+- extendedWaitUntil:
+    visible: "Start Listening"
+    timeout: 60000
+- assertNotVisible: ".*(failed|Error).*"

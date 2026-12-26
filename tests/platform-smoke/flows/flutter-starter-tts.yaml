@@ -1,0 +1,37 @@
+# Text to speech: load the Piper voice and speak one of the sample sentences.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- scrollUntilVisible:
+    element: ".*Text to Speech.*"
+    centerElement: true
+- tapOn: ".*Text to Speech.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Speech Rate"
+    timeout: 900000
+- scrollUntilVisible:
+    element: "The quick brown fox.*"
+- tapOn: "The quick brown fox.*"
+- scrollUntilVisible:
+    element: "Tap to synthesize"
+    direction: UP
+    centerElement: true
+# The play button has no label; it sits right above the status line.
+- tapOn:
+    above: "Tap to synthesize"
+- extendedWaitUntil:
+    visible: "Playing\\.\\.\\."
+    timeout: 300000
+- takeScreenshot: 01-playing
+- extendedWaitUntil:
+    visible: "Tap to synthesize"
+    timeout: 300000
+- assertNotVisible: "Error:.*"
+- takeScreenshot: 02-finished

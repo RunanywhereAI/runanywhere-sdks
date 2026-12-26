@@ -1,0 +1,181 @@
+name: Platform smoke Flutter
+
+# Builds the Flutter apps, opens them on an Android emulator and an iOS
+# simulator, and drives their own UI through a real model.
+
+on:
+  push:
+    branches: [test/platform-smoke-flutter]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NATIVES_RUN_ID: '52026588569'
+  MAESTRO_CLI_NO_ANALYTICS: '1'
+  MAESTRO_DRIVER_STARTUP_TIMEOUT: '180000'
+
+jobs:
+  android:
+    name: android ${{ matrix.app }} ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: flutter-starter
+            variant: published
+            dir: starter
+            package: ai.runanywhere.runanywhere_starter
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: matrix.app == 'flutter-starter'
+        with:
+          repository: RunanywhereAI/flutter-starter-example
+          path: starter
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: java
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: flutter
+      - name: Point the app at this SDK checkout
+        if: matrix.variant == 'main'
+        run: bash tests/platform-smoke/use_flutter_sdk_checkout.sh '${{ matrix.dir }}'
+      - uses: ./.github/actions/generate-idl
+        if: matrix.variant == 'main'
+        with:
+          languages: dart
+      - name: Stage the native libraries of this commit
+        if: matrix.variant == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$NATIVES_RUN_ID" -R "$GITHUB_REPOSITORY" -n natives-android-x86_64 -D "$RUNNER_TEMP/natives"
+          tar xzf "$RUNNER_TEMP/natives/natives-android.tgz"
+      - name: Resolve the Dart packages
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/smoke-out"
+          # The published app must resolve exactly what its committed lockfile says.
+          flutter pub get ${{ matrix.variant == 'published' && '--enforce-lockfile' || '' }}
+          { flutter --version; flutter pub deps --style=compact | grep -E '^- runanywhere'; } \
+            | tee "$GITHUB_WORKSPACE/smoke-out/versions.txt"
+      - name: Build the debug APK for the emulator
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --target-platform android-x64
+          unzip -l build/app/outputs/flutter-apk/app-debug.apk | grep 'lib/x86_64/' \
+            | tee "$GITHUB_WORKSPACE/smoke-out/apk-libs.txt"
+          # The emulator needs the disk space more than the build tree does.
+          cp build/app/outputs/flutter-apk/app-debug.apk "$RUNNER_TEMP/app.apk"
+      - name: Enable KVM and free disk space
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - run: bash tests/platform-smoke/install_maestro.sh
+      - name: Drive the app on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          MAESTRO_APP_ID: ${{ matrix.package }}
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          cores: 4
+          ram-size: 6144M
+          disk-size: 8G
+          force-avd-creation: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash tests/platform-smoke/run_flutter_flows.sh ${{ matrix.app }} smoke-out tests/platform-smoke/run_android_emulator.sh "$RUNNER_TEMP/app.apk" ${{ matrix.package }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.app }}-${{ matrix.variant }}-android
+          path: smoke-out
+          retention-days: 14
+
+  ios:
+    name: ios ${{ matrix.app }} ${{ matrix.variant }}
+    runs-on: macos-26
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: flutter-starter
+            variant: published
+            dir: starter
+            bundle: ai.runanywhere.runanywhereStarter
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: matrix.app == 'flutter-starter'
+        with:
+          repository: RunanywhereAI/flutter-starter-example
+          path: starter
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: ios
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: flutter
+      - name: Point the app at this SDK checkout
+        if: matrix.variant == 'main'
+        run: bash tests/platform-smoke/use_flutter_sdk_checkout.sh '${{ matrix.dir }}'
+      - uses: ./.github/actions/generate-idl
+        if: matrix.variant == 'main'
+        with:
+          languages: dart
+      - name: Stage the native libraries of this commit
+        if: matrix.variant == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$NATIVES_RUN_ID" -R "$GITHUB_REPOSITORY" -n natives-apple-flutter -D "$RUNNER_TEMP/natives"
+          tar xzf "$RUNNER_TEMP/natives/natives-apple-flutter.tgz"
+      - name: Resolve the Dart packages
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/smoke-out"
+          flutter pub get ${{ matrix.variant == 'published' && '--enforce-lockfile' || '' }}
+          { flutter --version; flutter pub deps --style=compact | grep -E '^- runanywhere'; } \
+            | tee "$GITHUB_WORKSPACE/smoke-out/versions.txt"
+      - name: Build the app for the simulator
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          flutter build ios --simulator --debug
+          # Records what the build had to change in the committed lockfiles.
+          git diff -- pubspec.lock ios/Podfile.lock | tee "$GITHUB_WORKSPACE/smoke-out/lockfile-drift.diff"
+      - run: bash tests/platform-smoke/install_maestro.sh
+      - name: Drive the app on a simulator
+        env:
+          MAESTRO_APP_ID: ${{ matrix.bundle }}
+        run: >-
+          bash tests/platform-smoke/run_flutter_flows.sh ${{ matrix.app }} smoke-out
+          tests/platform-smoke/run_ios_simulator.sh
+          '${{ matrix.dir }}/build/ios/iphonesimulator/Runner.app'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.app }}-${{ matrix.variant }}-ios
+          path: smoke-out
+          retention-days: 14

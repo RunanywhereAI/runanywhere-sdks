@@ -1,0 +1,23 @@
+# Tool calling: the model must call the app's calculator and report 15 * 7 + 23.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*LLM Text Generation.*"
+    timeout: 180000
+- scrollUntilVisible:
+    element: ".*Function Calling.*"
+    centerElement: true
+- tapOn: ".*Function Calling.*"
+- extendedWaitUntil:
+    visible: "Download & Load"
+    timeout: 60000
+- tapOn: "Download & Load"
+- extendedWaitUntil:
+    visible: "Tool Calling Demo"
+    timeout: 900000
+- tapOn: "Calculate 15 \\* 7 \\+ 23"
+- extendedWaitUntil:
+    visible: ".*128.*"
+    timeout: 600000
+- takeScreenshot: 01-tool-answer
