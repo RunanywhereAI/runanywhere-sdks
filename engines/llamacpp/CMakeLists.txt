@@ -31,12 +31,15 @@ if(NOT RAC_LLAMACPP_GIT_REPOSITORY)
 endif()
 message(STATUS "llama.cpp source: ${RAC_LLAMACPP_GIT_REPOSITORY} @ ${RAC_LLAMACPP_VERSION}")
 
+# core.longpaths: llama.cpp's web UI, which we never build, has file paths that
+# pass Windows' 260-character limit inside our build tree and fail the checkout.
 FetchContent_Declare(
     llamacpp
     GIT_REPOSITORY ${RAC_LLAMACPP_GIT_REPOSITORY}
     GIT_TAG        ${RAC_LLAMACPP_VERSION}
     GIT_SHALLOW    TRUE
     GIT_PROGRESS   TRUE
+    GIT_CONFIG     core.longpaths=true
 )
 
 # Configure llama.cpp build options
