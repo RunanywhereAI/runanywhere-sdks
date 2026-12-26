@@ -536,7 +536,7 @@ import 'package:runanywhere_onnx/runanywhere_onnx.dart';
 
 - Canonical SDK version: `RunAnywhere.version` (currently `0.20.37`).
 - Native commons version: vendored `RACommons` build (`0.1.6`).
-- llama.cpp engine: `runanywhere-b10453.4`.
+- llama.cpp engine: `runanywhere-v1.2.0.1`.
 - ONNX Runtime: `1.28.0`.
 
 All four Flutter packages share the same version, bumped together via the

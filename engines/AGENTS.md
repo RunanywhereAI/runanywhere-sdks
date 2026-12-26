@@ -24,8 +24,8 @@ primitive slots (`llm_ops`/`stt_ops`/`tts_ops`/`vad_ops`/`embedding_ops`/
 `vlm_ops`/`diffusion_ops`/`diarization_ops`/`segmentation_ops`/`rerank_ops`/
 `image_embedding_ops`/`ocr_ops`/`decision_ops`);
 **NULL means "I do not serve that primitive."** Serving more than one modality
-just means filling more than one slot — today `llamacpp` fills four
-(`llm`/`embedding`/`vlm`/`rerank`), `sherpa` fills three (`stt`/`tts`/`vad`). It
+just means filling more than one slot — today `llamacpp` fills five
+(`llm`/`embedding`/`vlm`/`rerank`/`decision`), `sherpa` fills three (`stt`/`tts`/`vad`). It
 also attaches a declarative `rac_engine_manifest_t` (name, `primitives[]`,
 `runtimes[]`, `formats[]`, `availability`, `priority`, package ownership) and
 registers via `rac_plugin_register(vtable)`.
@@ -63,7 +63,7 @@ this tree — don't resurrect one from old docs/memory.
 
 | Engine | Modalities (filled slots) | Wraps | Pattern¹ | Default | Notes |
 |---|---|---|---|---|---|
-| **llamacpp** | LLM + EMBED + VLM + RERANK | llama.cpp/ggml (FetchContent); mtmd for VLM | 1 | ON | priority 100. Declares `RAC_RUNTIME_CPU` always + Metal/CUDA/Vulkan gated on `GGML_USE_*`. Also registers a CPU **provider** into `runtimes/cpu` for session dispatch. |
+| **llamacpp** | LLM + EMBED + VLM + RERANK + DECIDE | llama.cpp/ggml (FetchContent); mtmd for VLM | 1 | ON | priority 100. Declares `RAC_RUNTIME_CPU` always + Metal/CUDA/Vulkan gated on `GGML_USE_*`. Also registers a CPU **provider** into `runtimes/cpu` for session dispatch. |
 | **sherpa** | STT + TTS + VAD | Sherpa-ONNX C API (prebuilt, bundles its own ORT) | 3 (bundled-lib) | ON | priority 90. Declares `RAC_RUNTIME_CPU`. Offline recognizer; VAD is Silero-style. Routable only when `SHERPA_ONNX_AVAILABLE` + `RAC_SHERPA_SPEECH_OPS_AVAILABLE`. |
 | **onnx** | SEGMENT + DIARIZE (always) + EMBED (when `RAC_BACKEND_RAG`) | ONNX Runtime via `runtimes/onnxrt`'s `Session` class | 2 | ON | priority 50. Declares `RAC_RUNTIME_ONNXRT`. STT/TTS/VAD are sherpa's, not onnx's. |
 | **cloud** | STT | none — HTTP to a provider (Sarvam today) | 3 (no runtime) | ON | priority 50, modality-agnostic name. `runtimes = NULL` → never runtime-rejected. Provider chosen via `config_json["provider"]`. Multi-modality-ready. |
