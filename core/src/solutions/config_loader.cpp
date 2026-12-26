@@ -311,6 +311,24 @@ class YamlParser {
         return YamlNode::make_mapping();
     }
 
+    // A sequence item can start with a quoted scalar or a quoted mapping key.
+    // Only a colon outside the opening quoted token can start a mapping.
+    static size_t sequence_mapping_colon(std::string_view item) {
+        if (item.empty() || (item.front() != '"' && item.front() != '\''))
+            return item.find(':');
+
+        const char quote = item.front();
+        for (size_t i = 1; i < item.size(); ++i) {
+            if ((quote == '"' && item[i] == '\\') ||
+                (quote == '\'' && item[i] == '\'' && i + 1 < item.size() && item[i + 1] == '\'')) {
+                ++i;
+            } else if (item[i] == quote) {
+                return item.find(':', i + 1);
+            }
+        }
+        return std::string_view::npos;
+    }
+
     YamlNodePtr parse_sequence(size_t& idx, int indent, std::string* err) {
         auto node = YamlNode::make_sequence();
         while (idx < lines_.size()) {
@@ -334,7 +352,7 @@ class YamlParser {
             // Three flavours: "- scalar", "- key: value" (inline map
             // starting element), or "-" followed by indented block.
             if (!after.empty()) {
-                auto colon = after.find(':');
+                const auto colon = sequence_mapping_colon(after);
                 if (colon != std::string::npos) {
                     // Element is a mapping. Re-emit the current key/value
                     // pair and let parse_mapping handle the remainder.
