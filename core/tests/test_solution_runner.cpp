@@ -1270,6 +1270,33 @@ TEST(voice_agent_barge_in_params_reach_the_vad_operator) {
     runner.wait();
 }
 
+TEST(yaml_accepts_leading_utf8_bom) {
+    for (const char* first_line : {"", "# example\n", "---\n"}) {
+        for (const char* bom : {"", "\xEF\xBB\xBF"}) {
+            const std::string prefix = std::string(bom) + first_line;
+            // Only the first key identifies this document as a pipeline.
+            const std::string pipeline = prefix + "operators:\n  - name: src\n    type: source\n";
+            const std::string solution = prefix + "voice_agent:\n  llm_model_id: demo\n";
+
+            for (const auto* yaml : {pipeline.c_str(), solution.c_str()}) {
+                rac_solution_handle_t h = nullptr;
+                CHECK(rac_solution_create_from_yaml(yaml, &h) == RAC_SUCCESS);
+                CHECK(h != nullptr);
+                rac_solution_destroy(h);
+            }
+
+            PipelineSpec spec;
+            CHECK(rac::solutions::load_pipeline_from_yaml(pipeline, &spec) == RAC_SUCCESS);
+            CHECK(spec.operators_size() == 1);
+            CHECK(spec.operators(0).name() == "src");
+
+            SolutionConfig config;
+            CHECK(rac::solutions::load_solution_from_yaml(solution, &config) == RAC_SUCCESS);
+            CHECK(config.voice_agent().llm_model_id() == "demo");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 12. C ABI end-to-end: YAML path (SolutionConfig shape).
 // ---------------------------------------------------------------------------
@@ -1658,6 +1685,7 @@ int main() {
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
+    run_test_yaml_accepts_leading_utf8_bom();
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
