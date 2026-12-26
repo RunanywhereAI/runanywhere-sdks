@@ -883,6 +883,19 @@ if(TARGET rac_backend_rag)
     target_compile_features(test_rag_fusion PRIVATE cxx_std_17)
     rac_test_define_have_protobuf(test_rag_fusion)
     add_test(NAME rag_fusion_tests COMMAND test_rag_fusion)
+
+    # Growth, removal and clear() of the USearch vector store.
+    add_executable(test_rag_vector_store test_rag_vector_store.cpp)
+    target_include_directories(test_rag_vector_store PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/core/src
+    )
+    target_link_libraries(test_rag_vector_store PRIVATE rac_commons)
+    rac_link_archive_deps(test_rag_vector_store)
+    target_compile_features(test_rag_vector_store PRIVATE cxx_std_17)
+    rac_test_define_have_protobuf(test_rag_vector_store)
+    add_test(NAME rag_vector_store_tests COMMAND test_rag_vector_store)
 endif()
 
 # End-to-end RAG test with real models (ONNX embeddings + GGUF LLM). SKIPs

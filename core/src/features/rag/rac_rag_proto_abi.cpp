@@ -865,10 +865,12 @@ rac_result_t rac_rag_session_create_proto(const uint8_t* config_proto_bytes,
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
-    // reranker_model_id was deleted from RAGConfiguration outright (a
-    // dedicated cross-encoder reranker was never wired into the query path).
-    // rerank_results (LLM-pointwise reranking with the session LLM) remains
-    // the only reranking path and is fully wired via rag_pipeline_graph.
+    if (!proto.reranker_model_id().empty()) {
+        publish_failure(RAC_ERROR_NOT_IMPLEMENTED, "rag.sessionCreate",
+                        "RAGConfiguration.reranker_model_id is not supported yet; use "
+                        "rerank_results");
+        return RAC_ERROR_NOT_IMPLEMENTED;
+    }
 
     std::string err_message;
     std::string embedding_path = resolve_rag_model_id_to_path(embedding_model_id, &err_message);
