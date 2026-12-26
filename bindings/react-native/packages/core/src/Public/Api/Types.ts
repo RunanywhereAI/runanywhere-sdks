@@ -25,7 +25,7 @@ import type {
 } from '@runanywhere/proto-ts/model_types';
 import type { ToolCall, ToolDefinition } from '@runanywhere/proto-ts/tool_calling';
 
-export type { ModelCategory, InferenceFramework, ModelInfo };
+export type { ModelCategory, InferenceFramework, ModelInfo, ModelSource };
 export type { ToolCall, ToolDefinition };
 
 /**
