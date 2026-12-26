@@ -28,7 +28,6 @@ public enum RAVersions {
     public static let swiftToolsVersion = "6.2"
     // Pinned SPM dep version floors (must match Package.swift) — bumped in T5.4.
     public static let swiftProtobuf = "1.38.0"
-    public static let deviceKit = "5.8.0"
     public static let swiftCrypto = "3.15.1"
     public static let files = "4.3.0"
     // Mirrors core/VERSIONS::ONNX_VERSION_IOS.
