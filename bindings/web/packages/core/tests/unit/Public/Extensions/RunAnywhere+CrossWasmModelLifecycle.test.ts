@@ -22,6 +22,7 @@ import { WebModelLifecycle } from '../../../../src/Public/Extensions/RunAnywhere
 import { Embeddings } from '../../../../src/Public/Extensions/RunAnywhere+Embeddings';
 import {
   clearRunanywhereModule,
+  getWasmModuleRecord,
   registerWasmModule,
   unregisterWasmModule,
   type EmscriptenRunanywhereModule,
@@ -154,6 +155,127 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     );
     expect(owner.loadRequests).toHaveLength(2);
     expect(other.loadRequests).toEqual([]);
+  });
+
+  it('routes an ONNX-first LANGUAGE request to llama.cpp when ONNX lacks LLM', async () => {
+    const llama = fakeLifecycleRuntime([], {
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    });
+    const onnx = fakeLifecycleRuntime([], {
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+    });
+    // ONNX is both registered first and preferred first: registration-order
+    // selection would choose ONNX, while capability routing skips it for LLM.
+    registerBackends(llama.module, onnx.module, true);
+    installRegistrySnapshots([
+      modelSnapshot(
+        'language-model',
+        ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+      ),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    expect(getWasmModuleRecord(llama.module)?.capabilities).toContain('llm');
+    expect(getWasmModuleRecord(onnx.module)?.capabilities).not.toContain('llm');
+    const request = ModelLoadRequest.create({
+      modelId: 'language-model',
+      category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+      backendPreferences: [
+        InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+        InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      ],
+    });
+
+    expect(WebModelLifecycle.loadModel(request)?.framework).toBe(
+      InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    );
+    await expect(WebModelLifecycle.loadModelAsync(request)).resolves.toMatchObject({
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    });
+    expect(llama.loadRequests).toEqual([request, request]);
+    expect(onnx.loadRequests).toEqual([]);
+
+    const resultBytes = ModelLoadResult.encode(ModelLoadResult.create({
+      modelId: 'language-model',
+      category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    })).finish();
+    const host = { loadModel: vi.fn(async () => ({ resultBytes })) } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockImplementation((id) => (
+      id === 'llamacpp' ? host : null
+    ));
+    await expect(WebModelLifecycle.loadModelAsync(request)).resolves.toMatchObject({
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    });
+    expect(host.loadModel).toHaveBeenCalledWith(
+      'llm',
+      expect.objectContaining({ requestBytes: expect.any(Uint8Array) }),
+    );
+    expect(getActiveBackendWorkerHost).not.toHaveBeenCalledWith('onnx');
+    expect(llama.loadRequests).toEqual([request, request]);
+    expect(onnx.loadRequests).toEqual([]);
+  });
+
+  it('routes a llama-first SPEECH model to the capable ONNX/Sherpa module', async () => {
+    const llama = fakeLifecycleRuntime([], {
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    });
+    const onnx = fakeLifecycleRuntime([], {
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+    });
+    registerBackends(llama.module, onnx.module);
+    installRegistrySnapshots([
+      modelSnapshot(
+        'speech-model',
+        ModelCategory.MODEL_CATEGORY_SPEECH_RECOGNITION,
+        InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+      ),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    expect(getWasmModuleRecord(llama.module)?.capabilities).not.toContain('stt');
+    expect(getWasmModuleRecord(llama.module)?.capabilities).toContain('llm');
+    expect(getWasmModuleRecord(onnx.module)?.capabilities).toContain('stt');
+    expect(getWasmModuleRecord(onnx.module)?.capabilities).not.toContain('llm');
+    expect(getWasmModuleRecord(onnx.module)?.frameworks).toContain('sherpa');
+    const request = ModelLoadRequest.create({
+      modelId: 'speech-model',
+      category: ModelCategory.MODEL_CATEGORY_SPEECH_RECOGNITION,
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      backendPreferences: [
+        InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+      ],
+    });
+
+    expect(WebModelLifecycle.loadModel(request)?.framework).toBe(
+      InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+    );
+    await expect(WebModelLifecycle.loadModelAsync(request)).resolves.toMatchObject({
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+    });
+    expect(onnx.loadRequests).toEqual([request, request]);
+    expect(llama.loadRequests).toEqual([]);
+
+    const resultBytes = ModelLoadResult.encode(ModelLoadResult.create({
+      modelId: 'speech-model',
+      category: ModelCategory.MODEL_CATEGORY_SPEECH_RECOGNITION,
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+    })).finish();
+    const host = { loadModel: vi.fn(async () => ({ resultBytes })) } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockImplementation((id) => (
+      id === 'onnx' ? host : null
+    ));
+    await expect(WebModelLifecycle.loadModelAsync(request)).resolves.toMatchObject({
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_SHERPA,
+    });
+    expect(host.loadModel).toHaveBeenCalledWith(
+      'stt',
+      expect.objectContaining({ requestBytes: expect.any(Uint8Array) }),
+    );
+    expect(getActiveBackendWorkerHost).not.toHaveBeenCalledWith('llamacpp');
+    expect(onnx.loadRequests).toEqual([request, request]);
+    expect(llama.loadRequests).toEqual([]);
   });
 
   it('does not fall back to an incapable catalog or default module', () => {
