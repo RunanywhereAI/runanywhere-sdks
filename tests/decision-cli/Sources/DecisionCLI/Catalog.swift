@@ -31,6 +31,18 @@ struct CatalogEntry {
 enum Catalog {
     static let entries: [CatalogEntry] = [
         // ---- decision models (llama.cpp) ----
+        // LFM Open License: no commercial use at US$10M or more in annual revenue.
+        CatalogEntry(
+            id: "d1-3b-gguf",
+            aliases: ["d1-3b"],
+            framework: "llamacpp",
+            category: "decision",
+            url: "https://huggingface.co/LiquidAI/d1-3B-GGUF/resolve/bb1e436ea78eb96a3f1acb6da865f70c2fbeb563/d1-3B-Q4_K_M.gguf",
+            repo: "LiquidAI/d1-3B-GGUF",
+            revision: "bb1e436ea78eb96a3f1acb6da865f70c2fbeb563",
+            file: "d1-3B-Q4_K_M.gguf",
+            sizeBytes: 1_674_456_672
+        ),
         CatalogEntry(
             id: "clef-flash-gguf",
             aliases: ["clef-gguf", "clef"],
