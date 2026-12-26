@@ -1,0 +1,32 @@
+# React Native starter app, vision: describe the bundled dog sample picture.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*Privacy-First On-Device AI.*"
+    timeout: 180000
+- tapOn: ".*Image Understanding.*"
+- extendedWaitUntil:
+    visible: "Vision Model Required"
+    timeout: 30000
+- retry:
+    maxRetries: 3
+    commands:
+      - tapOn: "Download & Load Model"
+      - extendedWaitUntil:
+          visible: ".*(Downloading|Loading model|Sample Images).*"
+          timeout: 45000
+- extendedWaitUntil:
+    visible: "Sample Images"
+    timeout: 900000
+- takeScreenshot: 01-model-loaded
+- tapOn: ".*🐶 Dog.*"
+- extendedWaitUntil:
+    visible: ".*(DESCRIPTION|ERROR).*"
+    timeout: 900000
+- extendedWaitUntil:
+    notVisible: ".*Stop.*"
+    timeout: 900000
+- takeScreenshot: 02-description
+# The sample button reads "Dog", so ask for the word inside a sentence.
+- assertVisible: "(?s).{15,}(dog|puppy).*|.*(dog|puppy).{15,}"

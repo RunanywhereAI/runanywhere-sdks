@@ -1,0 +1,35 @@
+# React Native starter app, speech to text: load the model and record once. A runner has no
+# microphone input, so this shows that the model loads and recording does not crash, not that
+# speech is transcribed.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*Privacy-First On-Device AI.*"
+    timeout: 180000
+- tapOn:
+    text: ".*Speech to Text.*"
+- extendedWaitUntil:
+    visible: ".*Download & Load Model.*"
+    timeout: 30000
+- retry:
+    maxRetries: 3
+    commands:
+      - tapOn: "Download & Load Model"
+      - extendedWaitUntil:
+          visible: ".*(Downloading|Loading model|Tap to Record).*"
+          timeout: 45000
+- extendedWaitUntil:
+    visible: "Tap to Record"
+    timeout: 600000
+- takeScreenshot: 01-model-loaded
+- tapOn: ".*Start Recording.*"
+- extendedWaitUntil:
+    visible: ".*Stop Recording.*"
+    timeout: 30000
+- takeScreenshot: 02-recording
+- tapOn: ".*Stop Recording.*"
+- extendedWaitUntil:
+    visible: ".*(Start Recording|Transcription Error).*"
+    timeout: 120000
+- takeScreenshot: 03-after-recording

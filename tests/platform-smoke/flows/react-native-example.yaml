@@ -1,0 +1,49 @@
+# React Native example app: launch, download and load the smallest chat model, ask one question.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "No language model selected"
+    timeout: 180000
+- takeScreenshot: 01-launch
+- tapOn: "Select a model"
+- extendedWaitUntil:
+    visible: "Device storage"
+    timeout: 60000
+- takeScreenshot: 02-model-list
+- scrollUntilVisible:
+    element: ".*LFM2.5 230M.*"
+    timeout: 60000
+    centerElement: true
+- tapOn: ".*LFM2.5 230M.*"
+- extendedWaitUntil:
+    visible: ".*Downloading.*"
+    timeout: 30000
+    optional: true
+- takeScreenshot: 03-downloading
+- extendedWaitUntil:
+    notVisible: ".*Downloading.*"
+    timeout: 600000
+- scrollUntilVisible:
+    element: "On device"
+    direction: UP
+    timeout: 30000
+- takeScreenshot: 04-downloaded
+# A second tap on the downloaded row loads it and closes the sheet.
+- tapOn: ".*LFM2.5 230M.*"
+- extendedWaitUntil:
+    visible: "Type a message..."
+    timeout: 300000
+- takeScreenshot: 05-model-loaded
+- tapOn: "Type a message..."
+- inputText: "What is the capital of France?"
+- takeScreenshot: 06-question
+# The send button is an icon with no label; it sits right of the text field.
+- tapOn:
+    rightOf: "What is the capital of France\\?"
+# The speed line appears only under a finished reply; an error reply starts with "Error:".
+- extendedWaitUntil:
+    visible: ".*(tok/s|Error:).*"
+    timeout: 600000
+- takeScreenshot: 07-answer
+- assertVisible: ".*Paris.*"

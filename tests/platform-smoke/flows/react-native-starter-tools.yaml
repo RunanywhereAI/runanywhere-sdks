@@ -1,0 +1,42 @@
+# React Native starter app, tool calling: the model must call the calculator tool.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*Privacy-First On-Device AI.*"
+    timeout: 180000
+- tapOn: ".*Tool Calling.*"
+- extendedWaitUntil:
+    visible: "LLM Model Required"
+    timeout: 30000
+- retry:
+    maxRetries: 3
+    commands:
+      - tapOn: "Download & Load Model"
+      - extendedWaitUntil:
+          visible: ".*(Downloading|Loading model|Register Tools).*"
+          timeout: 45000
+- extendedWaitUntil:
+    visible: "Register Tools"
+    timeout: 600000
+- tapOn: "Register Tools"
+- extendedWaitUntil:
+    visible: "Tools Ready"
+    timeout: 30000
+- takeScreenshot: 01-tools-ready
+- tapOn: "Calculate 123 \\* 456"
+- tapOn: "▶"
+- extendedWaitUntil:
+    visible: ".*(Model Response|Generation Failed).*"
+    timeout: 600000
+- takeScreenshot: 02-tools-answer
+- scrollUntilVisible:
+    element: ".*Tool Call: calculate.*"
+    direction: UP
+    timeout: 20000
+- takeScreenshot: 03-tool-call
+- scrollUntilVisible:
+    element: ".*56,?088.*"
+    direction: DOWN
+    timeout: 20000
+- takeScreenshot: 04-tool-result

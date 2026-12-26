@@ -1,0 +1,36 @@
+# React Native starter app: launch, download and load the chat model, ask one question.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*Privacy-First On-Device AI.*"
+    timeout: 180000
+- takeScreenshot: 01-launch
+- tapOn: ".*LLM Text Generation.*"
+- extendedWaitUntil:
+    visible: "LLM Model Required"
+    timeout: 30000
+- takeScreenshot: 02-model-required
+# The button does nothing until the SDK has finished registering its catalog.
+- retry:
+    maxRetries: 3
+    commands:
+      - tapOn: "Download & Load Model"
+      - extendedWaitUntil:
+          visible: ".*(Downloading|Loading model|Start a Conversation).*"
+          timeout: 45000
+- takeScreenshot: 03-downloading
+- extendedWaitUntil:
+    visible: "Start a Conversation"
+    timeout: 900000
+- takeScreenshot: 04-model-loaded
+- tapOn: "Type a message..."
+- inputText: "What is the capital of France?"
+- takeScreenshot: 05-question
+- tapOn: "📤"
+# The speed line appears only under a finished reply; an error reply starts with "Error:".
+- extendedWaitUntil:
+    visible: ".*(tok/s|Error:).*"
+    timeout: 600000
+- takeScreenshot: 06-answer
+- assertVisible: ".*Paris.*"

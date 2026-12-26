@@ -1,0 +1,306 @@
+name: Platform smoke React Native
+
+# Builds the React Native apps with the JavaScript bundle inside, opens them on an
+# Android emulator and an iOS simulator, loads a small model and asks it something.
+# "published" is the starter app as users get it; "main" is built against this checkout.
+
+on:
+  push:
+    branches: [test/platform-smoke-react-native]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  # The run that built the native libraries of main.
+  NATIVES_RUN: '52026588569'
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  android:
+    name: android ${{ matrix.app }} ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: starter
+            variant: published
+            app_id: ai.runanywhere.starter
+            flows: >-
+              react-native-starter react-native-starter-tools react-native-starter-tts
+              react-native-starter-stt react-native-starter-vision
+          - app: starter
+            variant: main
+            app_id: ai.runanywhere.starter
+            flows: >-
+              react-native-starter react-native-starter-tools react-native-starter-tts
+              react-native-starter-stt react-native-starter-vision
+          - app: example
+            variant: main
+            app_id: com.runanywhereaI
+            flows: react-native-example
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check out the starter app
+        if: matrix.app == 'starter'
+        uses: actions/checkout@v7
+        with:
+          repository: RunanywhereAI/react-native-starter-app
+          path: starter
+          persist-credentials: false
+      - name: Prepare directories
+        run: |
+          set -euo pipefail
+          echo "OUT=$GITHUB_WORKSPACE/smoke-out" >> "$GITHUB_ENV"
+          mkdir -p "$GITHUB_WORKSPACE/smoke-out"
+          if [ -d starter ]; then
+            git -C starter log -1 --format='starter app %H %cd' > smoke-out/sources.txt
+            # Outside the SDK checkout, as in a user's clone.
+            mv starter "$RUNNER_TEMP/starter"
+            echo "STARTER=$RUNNER_TEMP/starter" >> "$GITHUB_ENV"
+          fi
+          echo "SDK checkout $GITHUB_SHA" >> smoke-out/sources.txt
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: android
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: node
+      - run: corepack enable
+
+      - name: Generate IDL bindings
+        if: matrix.variant == 'main'
+        uses: ./.github/actions/generate-idl
+        with:
+          languages: ts,cpp
+          ts-dist: 'true'
+      - name: Unpack the native libraries of main
+        if: matrix.variant == 'main'
+        run: bash tests/platform-smoke/fetch_natives.sh "$NATIVES_RUN" natives-android-x86_64
+
+      - name: Install the starter app's locked dependencies
+        if: matrix.app == 'starter'
+        run: |
+          set -uo pipefail
+          cd "$STARTER"
+          if ! yarn install --immutable 2>&1 | tee "$OUT/yarn-immutable.log"; then
+            echo "::warning::the committed yarn.lock does not resolve package.json, see yarn-immutable.log"
+            set -e
+            yarn install --no-immutable
+          fi
+      - name: Switch the starter app to the SDK of main
+        if: matrix.app == 'starter' && matrix.variant == 'main'
+        run: |
+          set -euo pipefail
+          bash tests/platform-smoke/use_react_native_sdk_of_main.sh "$STARTER" "$OUT"
+          cd "$STARTER"
+          yarn install --no-immutable
+          # Only x86_64 natives were built and QHexRT always compiles arm64-v8a, so leave
+          # the NPU package out. It cannot run on an emulator.
+          echo "module.exports.dependencies['@runanywhere/qhexrt'] = {platforms: {android: null}};" >> react-native.config.js
+          if ! yarn typecheck 2>&1 | tee "$OUT/typecheck.log"; then
+            echo "::warning::the starter app does not typecheck against the SDK of main, see typecheck.log"
+          fi
+
+      - name: Build the starter app
+        if: matrix.app == 'starter'
+        run: |
+          set -euo pipefail
+          sdkmanager --install "ndk;28.0.13004108" >/dev/null
+          # The app picks its own NDK; the runner's variables would override it inside the SDK.
+          unset ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK ANDROID_NDK_LATEST_HOME NDK_HOME
+          cd "$STARTER"
+          grep -H '"version"' node_modules/@runanywhere/*/package.json | tee "$OUT/sdk-versions.txt"
+          cd android
+          ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --stacktrace 2>&1 | tee "$OUT/gradle.log"
+          echo "APK=$PWD/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+
+      - name: Build the example app
+        if: matrix.app == 'example'
+        run: |
+          set -euo pipefail
+          cd bindings/react-native
+          yarn install --immutable
+          # The README installs only this workspace; record whether Metro can start from that.
+          if ! (cd example && node -e "require('./metro.config.js')") > "$OUT/metro-config.log" 2>&1; then
+            echo "::warning::metro.config.js does not load after the README's install, see metro-config.log"
+            (cd "$GITHUB_WORKSPACE" && yarn install --immutable)
+          fi
+          grep -H '"version"' packages/*/package.json | tee "$OUT/sdk-versions.txt"
+          cd example/android
+          cp gradle.properties.example gradle.properties
+          ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --stacktrace 2>&1 | tee "$OUT/gradle.log"
+          echo "APK=$PWD/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+
+      - name: List the native libraries in the APK
+        run: unzip -l "$APK" | grep '\.so$' | tee "$OUT/apk-libs.txt"
+      - name: Install Maestro
+        run: bash tests/platform-smoke/install_maestro.sh
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the flows on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          cores: 4
+          ram-size: 6144M
+          disk-size: 8192M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash tests/platform-smoke/run_react_native_flows.sh android "$APK" ${{ matrix.app_id }} "$OUT" ${{ matrix.flows }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-react-native-${{ matrix.app }}-android-${{ matrix.variant }}
+          path: smoke-out
+          retention-days: 14
+
+  ios:
+    name: ios ${{ matrix.app }} ${{ matrix.variant }}
+    runs-on: macos-26
+    # The main variants first wait for the Apple libraries, about 90 minutes.
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: starter
+            variant: published
+            app_id: org.reactjs.native.example.RunAnywhereStarter
+            scheme: RunAnywhereStarter
+            flows: >-
+              react-native-starter react-native-starter-tools react-native-starter-tts
+              react-native-starter-stt react-native-starter-vision
+          - app: starter
+            variant: main
+            app_id: org.reactjs.native.example.RunAnywhereStarter
+            scheme: RunAnywhereStarter
+            flows: >-
+              react-native-starter react-native-starter-tools react-native-starter-tts
+              react-native-starter-stt react-native-starter-vision
+          - app: example
+            variant: main
+            app_id: com.runanywhere.runanywhereai
+            scheme: RunAnywhereAI
+            flows: react-native-example
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check out the starter app
+        if: matrix.app == 'starter'
+        uses: actions/checkout@v7
+        with:
+          repository: RunanywhereAI/react-native-starter-app
+          path: starter
+          persist-credentials: false
+      - name: Prepare directories
+        run: |
+          set -euo pipefail
+          echo "OUT=$GITHUB_WORKSPACE/smoke-out" >> "$GITHUB_ENV"
+          mkdir -p "$GITHUB_WORKSPACE/smoke-out"
+          if [ -d starter ]; then
+            git -C starter log -1 --format='starter app %H %cd' > smoke-out/sources.txt
+            mv starter "$RUNNER_TEMP/starter"
+            echo "APP_DIR=$RUNNER_TEMP/starter" >> "$GITHUB_ENV"
+          else
+            echo "APP_DIR=$GITHUB_WORKSPACE/bindings/react-native/example" >> "$GITHUB_ENV"
+          fi
+          echo "SDK checkout $GITHUB_SHA" >> smoke-out/sources.txt
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: ios
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: node
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: corepack enable
+
+      - name: Generate IDL bindings
+        if: matrix.variant == 'main'
+        uses: ./.github/actions/generate-idl
+        with:
+          languages: ts,cpp
+          ts-dist: 'true'
+      - name: Unpack the native libraries of main
+        if: matrix.variant == 'main'
+        run: bash tests/platform-smoke/fetch_natives.sh "$NATIVES_RUN" natives-apple-react-native
+
+      - name: Install the starter app's locked dependencies
+        if: matrix.app == 'starter'
+        run: |
+          set -uo pipefail
+          cd "$APP_DIR"
+          if ! yarn install --immutable 2>&1 | tee "$OUT/yarn-immutable.log"; then
+            echo "::warning::the committed yarn.lock does not resolve package.json, see yarn-immutable.log"
+            set -e
+            yarn install --no-immutable
+          fi
+      - name: Switch the starter app to the SDK of main
+        if: matrix.app == 'starter' && matrix.variant == 'main'
+        run: |
+          set -euo pipefail
+          bash tests/platform-smoke/use_react_native_sdk_of_main.sh "$APP_DIR" "$OUT"
+          cd "$APP_DIR"
+          yarn install --no-immutable
+          if ! yarn typecheck 2>&1 | tee "$OUT/typecheck.log"; then
+            echo "::warning::the starter app does not typecheck against the SDK of main, see typecheck.log"
+          fi
+      - name: Install the starter app's pods
+        if: matrix.app == 'starter'
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          grep -H '"version"' node_modules/@runanywhere/*/package.json | tee "$OUT/sdk-versions.txt"
+          cd ios
+          pod install 2>&1 | tee "$OUT/pod-install.log"
+      - name: Install the example app's dependencies and pods
+        if: matrix.app == 'example'
+        run: |
+          set -euo pipefail
+          cd bindings/react-native
+          yarn install --immutable
+          if ! (cd example && node -e "require('./metro.config.js')") > "$OUT/metro-config.log" 2>&1; then
+            echo "::warning::metro.config.js does not load after the README's install, see metro-config.log"
+            (cd "$GITHUB_WORKSPACE" && yarn install --immutable)
+          fi
+          grep -H '"version"' packages/*/package.json | tee "$OUT/sdk-versions.txt"
+          cd example
+          if ! yarn pod-install 2>&1 | tee "$OUT/pod-install.log"; then
+            echo "::warning::'yarn pod-install' failed, see pod-install.log; using the runner's CocoaPods"
+            (cd ios && pod install 2>&1 | tee "$OUT/pod-install-system.log")
+          fi
+
+      - name: Build for the simulator
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR/ios"
+          xcodebuild -workspace "${{ matrix.scheme }}.xcworkspace" -scheme "${{ matrix.scheme }}" \
+            -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/derived" ARCHS=arm64 build > "$OUT/xcodebuild.log" 2>&1 \
+            || { grep -E 'error:|error |\*\* BUILD' "$OUT/xcodebuild.log" | head -60; exit 1; }
+          echo "APP=$RUNNER_TEMP/derived/Build/Products/Release-iphonesimulator/${{ matrix.scheme }}.app" >> "$GITHUB_ENV"
+      - name: Install Maestro
+        run: bash tests/platform-smoke/install_maestro.sh
+      - name: Run the flows on a simulator
+        run: bash tests/platform-smoke/run_react_native_flows.sh ios "$APP" ${{ matrix.app_id }} "$OUT" ${{ matrix.flows }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-react-native-${{ matrix.app }}-ios-${{ matrix.variant }}
+          path: smoke-out
+          retention-days: 14

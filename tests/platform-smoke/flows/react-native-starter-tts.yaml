@@ -1,0 +1,33 @@
+# React Native starter app, text to speech: load the voice and speak one sample sentence.
+# A synthesis error is only logged by the app, so the runner script also checks the device log.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: ".*Privacy-First On-Device AI.*"
+    timeout: 180000
+- tapOn: ".*Text to Speech.*"
+- extendedWaitUntil:
+    visible: "TTS Voice Required"
+    timeout: 30000
+- retry:
+    maxRetries: 3
+    commands:
+      - tapOn: "Download & Load Model"
+      - extendedWaitUntil:
+          visible: ".*(Downloading|Loading model|Tap to synthesize).*"
+          timeout: 45000
+- extendedWaitUntil:
+    visible: "Tap to synthesize"
+    timeout: 600000
+- takeScreenshot: 01-voice-loaded
+- tapOn: ".*quick brown fox.*"
+- tapOn: "▶️"
+- extendedWaitUntil:
+    visible: "Speaking..."
+    timeout: 60000
+- takeScreenshot: 02-speaking
+- extendedWaitUntil:
+    visible: "Tap to synthesize"
+    timeout: 120000
+- takeScreenshot: 03-spoken

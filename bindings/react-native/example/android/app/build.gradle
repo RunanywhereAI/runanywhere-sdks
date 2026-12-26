@@ -117,9 +117,10 @@ android {
         versionCode 1
         versionName "1.0"
 
-        // Only build for arm64-v8a (actual devices)
+        // arm64-v8a (actual devices) unless -PreactNativeArchitectures says otherwise,
+        // e.g. x86_64 for an emulator
         ndk {
-            abiFilters "arm64-v8a"
+            abiFilters(*(findProperty("reactNativeArchitectures") ?: "arm64-v8a").split(","))
         }
 
         // 16KB page size support for Android 15+ (API 35)
