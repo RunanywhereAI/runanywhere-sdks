@@ -17,7 +17,7 @@ dataclasses, an event bus, an error type, and audio/grammar/structured-output he
 The public surface is defined by `thoughts/shared/plans/public_api_spec.md` (v3) — same
 namespaces/verbs/fields/event-grammar as every other SDK, with Python snake_case and
 `a`-prefixed async twins. **Swift is the cross-SDK reference** when the spec is ambiguous.
-`native/module.cpp` is a behavioral port of the Electron addon (`bindings/electron/addon.cpp`)
+`native/module.cpp` is a behavioral port of the Electron addon (`bindings/electron/native/addon.cpp`)
 translated Node-API → pybind11 — match commons/Swift semantics, not a stale Electron shortcut.
 
 ## Build commands
