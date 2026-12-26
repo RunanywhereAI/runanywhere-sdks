@@ -2376,7 +2376,7 @@ The file at `bindings/swift/Package.swift` is the **local development manifest**
 **External dependencies** (`Package.swift:48-57`):
 - `swift-crypto` ≥ 3.0.0
 - `Files` (JohnSundell) ≥ 4.3.0
-- `swift-protobuf` ≥ 1.27.0
+- `swift-protobuf` ≥ 1.44.0
 
 **Targets** (`Package.swift:58-234`):
 

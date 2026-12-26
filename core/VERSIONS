@@ -98,9 +98,10 @@ TS_PROTO_VERSION=2.11.8
 # package. Mirrored by hand in gradle/libs.versions.toml (already set to
 # 5.5.1 there; this VERSIONS entry is the SoT mirror for setup-toolchain).
 WIRE_VERSION=5.5.1
-# SWIFT_PROTOBUF_VERSION stays at 1.38.0 (already latest stable as of
-# 2026-05-19; release tag matches v1.38.0 on apple/swift-protobuf).
-SWIFT_PROTOBUF_VERSION=1.38.0
+# (2026-12-25): 1.38.0 -> 1.44.0 (latest stable on apple/swift-protobuf).
+# Mirrored by hand in both Package.swift files and Generated/Versions.swift.
+# CI takes protoc-gen-swift from Homebrew, which cannot pin it.
+SWIFT_PROTOBUF_VERSION=1.44.0
 # Python descriptor parsing used by the convenience generators. Keep within
 # protobuf 6.x to match current CI installs while avoiding surprise 7.x drift.
 PYTHON_PROTOBUF_VERSION=6.33
@@ -109,22 +110,23 @@ PYTHON_PROTOBUF_VERSION=6.33
 # `protobuf` 6.x runtime — pubspec.yaml is bumped in lockstep. Requires
 # Dart 3.0+ at codegen time (Flutter 3.44 bundles Dart 3.10).
 PROTOC_GEN_DART_VERSION=25.0.0
-# (2026-07-05 idl-codegen bump): 34 -> 35 (matches libprotobuf
-# C++ pin 35.1 used by core/src/generated/proto/*.pb.cc).
+# (2026-12-25 idl-codegen bump): 35 -> 37 (matches libprotobuf
+# C++ pin 37.1 used by core/src/generated/proto/*.pb.cc).
 # The C++ generator emits exact runtime patch guards, so keep this in lockstep
 # with PROTOBUF_VERSION below and regenerate IDL bindings when it changes.
-PROTOC_VERSION_MAJOR=35
-# Exact protoc release that produced the committed bindings. NOT a new pin to
+PROTOC_VERSION_MAJOR=37
+# Exact protoc release the bindings are generated with. NOT a new pin to
 # chase — it records reality. protoc stamps its full major.minor.patch into the
-# output of two generators, so a patch-level difference rewrites 144 committed
-# files with no .proto change at all:
-#   core/src/generated/proto/*.pb.h  ->  "// Protobuf C++ Version: 7.35.1"
-#                                        "#if PROTOBUF_VERSION != 7035001"
-#   bindings/proto-ts/src/*.ts       ->  "//   protoc               v7.35.1"
+# output of two generators, so a patch-level difference rewrites every one of
+# their files with no .proto change at all:
+#   core/src/generated/proto/*.pb.h  ->  "// Protobuf C++ Version: 7.37.1"
+#                                        "#if PROTOBUF_VERSION != 7037001"
+#   bindings/proto-ts/src/*.ts       ->  "//   protoc               v7.37.1"
 # idl/codegen/generate_all.sh fails closed when `protoc --version` disagrees,
-# so a Homebrew/apt upgrade surfaces as one clear error instead of a 144-file
-# phantom diff in the drift gate. Bumping this REQUIRES regenerating bindings.
-PROTOC_VERSION=35.1
+# so a Homebrew/apt upgrade surfaces as one clear error instead of generated
+# code that the pinned runtime rejects. Bumping this REQUIRES regenerating
+# bindings and refreshing idl/codegen/protoc.sha256.
+PROTOC_VERSION=37.1
 
 # CMake version installed in CI. Toolchain present on the build host.
 # (2026-05-19 build-toolchain bump): 3.27 -> 4.3.2 (latest stable per cmake.org).
@@ -288,16 +290,20 @@ BZIP2_VERSION=1.0.8
 # =============================================================================
 # Protobuf (libprotobuf runtime + matching libprotobuf-lite/abseil)
 # =============================================================================
-# Must match what the checked-in generated headers under
-# core/src/generated/proto/ were emitted by (Protobuf C++
-# 7.35.1 → upstream tag v35.1). Bumping requires regenerating those headers.
-PROTOBUF_VERSION=35.1
+# Must match what the generated headers under core/src/generated/proto/ are
+# emitted by (Protobuf C++ 7.37.1 → upstream tag v37.1), i.e. PROTOC_VERSION
+# above. Bumping requires regenerating those headers.
+PROTOBUF_VERSION=37.1
 
-# Protobuf 35.1 is built and distributed by the supported Homebrew toolchain
+# Protobuf 37.1 is built and distributed by the supported Homebrew toolchain
 # against this Abseil release. Pre-fetch the exact same source for the private
 # static protobuf runtime so generated-header consumers and packaged symbols
 # share one Abseil inline namespace without linking host dylibs.
-ABSEIL_VERSION=20260107.1
+# protobuf 37.1's own build files name an older floor, 20250814.1. Do not use
+# it: its inline namespace (lts_20250814) is the one inside the statically
+# linked ONNX Runtime 1.28.0, which pins Abseil 20250814.0, so the two private
+# copies would share symbol names.
+ABSEIL_VERSION=20260817.0
 
 # =============================================================================
 # GoogleTest (test framework for commons + RAG unit tests)
