@@ -1,5 +1,5 @@
 {
-  "originHash" : "ab7f50d4b8e88bc0346f17c438a48704301b290cdc3f1c29f2ba3228b8bb0977",
+  "originHash" : "2baed58c8325e92f5ae35dcb4034ace1d214c80b96abe22b2c2d4e286c9ef412",
   "pins" : [
     {
       "identity" : "devicekit",
@@ -31,19 +31,19 @@
     {
       "identity" : "mlx-audio-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/RunanywhereAI/mlx-audio-swift.git",
+      "location" : "https://github.com/Neywa-Labs/mlx-audio-swift.git",
       "state" : {
-        "revision" : "ca3c72af5ca246ad5f8764a15521b942cf0d3237",
-        "version" : "0.1.9"
+        "revision" : "ea001a1087a813abd1d73d7267fb9f807bddb319",
+        "version" : "0.2.2"
       }
     },
     {
       "identity" : "mlx-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/RunanywhereAI/mlx-swift.git",
+      "location" : "https://github.com/ml-explore/mlx-swift.git",
       "state" : {
-        "revision" : "7bf45022ebfe22c20b14b0d648451dbdf5e66bf4",
-        "version" : "0.31.8"
+        "revision" : "4838dd67987ffb10bfa75005cdf5f8766171d3e8",
+        "version" : "0.33.1"
       }
     },
     {
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "95ae16747bf0fdea1552343fe0ee24a53266c840",
-        "version" : "3.31.11"
+        "revision" : "d824dce33e65b5dad91d6562c21458988d70397b",
+        "version" : "3.33.100"
       }
     },
     {
@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/huggingface/swift-huggingface.git",
       "state" : {
-        "revision" : "0ece9a1ef443309d26a69af9897ee8ad82f43a9a",
-        "version" : "0.12.0"
+        "revision" : "4937896c2202083ddeb7af4396ab6be909c5b572",
+        "version" : "1.0.2"
       }
     },
     {
@@ -132,8 +132,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/huggingface/swift-transformers.git",
       "state" : {
-        "revision" : "c21fdcde390313a6d98d8e33a346f2c3486c3ab0",
-        "version" : "1.3.4"
+        "revision" : "402a8a1105f52038b0949d9596981fc9e32bed17",
+        "version" : "1.4.0"
       }
     },
     {
@@ -141,8 +141,17 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ibireme/yyjson.git",
       "state" : {
-        "revision" : "8b4a38dc994a110abaec8a400615567bd996105f",
-        "version" : "0.12.0"
+        "revision" : "6447536015f3d600f3d65323b10976103b337ca7",
+        "version" : "0.13.0"
+      }
+    },
+    {
+      "identity" : "zstd",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/facebook/zstd.git",
+      "state" : {
+        "revision" : "916e8e70b33317d469a41ee837e47317807815c8",
+        "version" : "1.6.0"
       }
     }
   ],

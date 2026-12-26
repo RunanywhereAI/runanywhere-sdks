@@ -79,7 +79,7 @@ public enum MLX {
     @MainActor private static var isRegistered = false
 
     public static let version = "1.0.0"
-    public static let mlxSwiftLMVersion = "3.31.5"
+    public static let mlxSwiftLMVersion = "3.33.100"
 
     @MainActor public static var isBackendRegistered: Bool {
         isRegistered
@@ -848,6 +848,7 @@ private final class MLXSession: @unchecked Sendable {
                 from: directory,
                 using: tokenizerLoader
             )
+            await leaveThinkingToCommons(container)
             modelLock.withLock {
                 $0.generationContainer = container
                 $0.llmChatCache = nil
@@ -857,6 +858,7 @@ private final class MLXSession: @unchecked Sendable {
                 from: directory,
                 using: tokenizerLoader
             )
+            await leaveThinkingToCommons(container)
             modelLock.withLock { $0.generationContainer = container }
         case .embeddings:
             let container = try await EmbedderModelFactory.shared.loadContainer(
@@ -1025,6 +1027,8 @@ private final class MLXSession: @unchecked Sendable {
                 break
             }
             switch event {
+            case .reasoning, .steering:
+                break
             case .chunk(let text):
                 assistantText += text
                 if !emitLLMText(text, callback: callback, userData: userData) {
@@ -1339,6 +1343,8 @@ private final class MLXSession: @unchecked Sendable {
                 throw CancellationError()
             }
             switch event {
+            case .reasoning, .steering:
+                break
             case .chunk(let token):
                 switch repetitionGuard.consume(token) {
                 case .emit(let tokens):
@@ -1389,6 +1395,13 @@ private final class MLXSession: @unchecked Sendable {
             metrics.totalTimeMs = Int64(Date().timeIntervalSince(started) * 1000)
         }
         return metrics
+    }
+
+    /// Commons splits thinking from the answer, for every engine. MLX-LM now does
+    /// that too when a model declares its thinking tags, which would drop the
+    /// thinking text before commons sees it.
+    private func leaveThinkingToCommons(_ container: ModelContainer) async {
+        await container.update { $0.configuration.reasoningConfig = nil }
     }
 
     /// Emit whatever the repetition guard was still holding when generation ended.
@@ -1512,6 +1525,8 @@ private final class MLXSession: @unchecked Sendable {
                 generationTask.cancel()
             }
             switch event {
+            case .reasoning, .steering:
+                break
             case .chunk(let text):
                 if !externallyCancelled && !consumerStopped && !onToken(text) {
                     consumerStopped = true

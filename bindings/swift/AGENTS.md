@@ -203,8 +203,9 @@ Periphery scans `RunAnywhere`, `ONNXRuntime`, `LlamaCPPRuntime` (not the MLX/Neu
 | swift-crypto, swift-protobuf | Crypto ops; proto-generated type support |
 | Files (JohnSundell) | Filesystem abstractions |
 | DeviceKit | Device model identification |
-| mlx-swift, mlx-swift-lm (RunanywhereAI forks) | MLX core + LLM/VLM/embeddings — pin exactly, mirrored in `Generated/Versions.swift` |
-| mlx-audio-swift (RunanywhereAI fork) | MLX STT/TTS/VAD/diarization |
+| mlx-swift (ml-explore) | MLX core — pin exactly |
+| mlx-swift-lm (RunanywhereAI fork) | LLM/VLM/embeddings plus Maple and the decision models — pin exactly |
+| mlx-audio-swift (Neywa-Labs) | MLX STT/TTS/VAD/diarization — pin exactly |
 | swift-transformers (huggingface) | Tokenizers for MLX |
 
 ## Capability notes

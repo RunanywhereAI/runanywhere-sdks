@@ -121,15 +121,11 @@ let homebrewPrefix = ProcessInfo.processInfo.environment["RUNANYWHERE_HOMEBREW_P
     ?? ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"]
     ?? "/opt/homebrew"
 
-// The MLX stack is canonical-first: RunAnywhere forks track the current Apple
-// and Blaizzy repositories and carry only the Bonsai/Prism kernels, native
-// Maple graph, and dependency-identity alignment needed by this SDK. Exact
-// fork-local tags ensure every direct and transitive SwiftPM edge resolves the
-// same MLX core instead of silently substituting the public package identity.
+// MLX and the audio models come straight from upstream, which runs the 1-bit
+// Bonsai models itself. Only mlx-swift-lm is a RunAnywhere fork: it adds Maple
+// and the decision models. Exact pins keep every build on the same MLX core.
 let mlxAudioPackageDependencies: [Package.Dependency] = [
-    // 0.1.9 carries mlx-swift-lm 3.31.11. The tag is what the distribution
-    // repo can consume (it refuses revision pins).
-    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.1.9"),
+    .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift.git", exact: "0.2.2"),
 ]
 let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
@@ -137,8 +133,8 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
 ]
 
-let runAnywhereMLXSwiftVersion: Version = "0.31.8"
-let runAnywhereMLXSwiftLMVersion: Version = "3.31.11"
+let mlxSwiftVersion: Version = "0.33.1"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.100"
 
 // Local development only: build against an mlx-swift-lm checkout instead of the
 // pinned tag, so a runtime change can be tested end to end before it is released.
@@ -224,12 +220,11 @@ let package = Package(
         // the policy applied to the other deps.
         .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.38.0")),
         .package(
-            url: "https://github.com/RunanywhereAI/mlx-swift.git",
-            exact: runAnywhereMLXSwiftVersion
+            url: "https://github.com/ml-explore/mlx-swift.git",
+            exact: mlxSwiftVersion
         ),
         mlxSwiftLMDependency,
-        // mlx-audio-swift requires Swift 6.2+ and enables MLX STT/TTS/VAD/diarization.
-        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.3.0")),
+        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.4.0")),
         //
         // grpc-swift intentionally NOT wired. The *.grpc.swift files under
         // Sources/RunAnywhere/Generated/ are excluded from the RunAnywhere
