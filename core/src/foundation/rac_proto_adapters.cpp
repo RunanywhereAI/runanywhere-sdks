@@ -26,6 +26,7 @@
 // Per-modality adapter declarations now live in features/ headers.
 // The .cpp pulls them in alongside the
 // foundation header so it can define all adapter bodies.
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -420,16 +421,19 @@ rac_result_t rac_vlm_options_from_proto(const ::runanywhere::v1::LLMGenerationOp
     // LLMGenerationOptions has explicit presence on every knob: ABSENT means
     // the annotated default applies (already loaded via RAC_VLM_OPTIONS_DEFAULT
     // above), and any value the caller sets -- including 0 -- is honoured
-    // verbatim (idl/llm_options.proto).
-    if (in.has_max_output_tokens())
+    // verbatim, except that max_output_tokens and repeat_penalty have no
+    // usable zero, so 0 keeps the default there (idl/llm_options.proto).
+    if (in.max_output_tokens() > 0)
         out->max_tokens = in.max_output_tokens();
     if (in.has_temperature())
         out->temperature = in.temperature();
-    if (in.has_top_p())
-        out->top_p = in.top_p();
+    // top_p is clamped to [0, 1] as the generate and RAG paths do; a
+    // non-finite value keeps the default.
+    if (in.has_top_p() && std::isfinite(in.top_p()))
+        out->top_p = std::clamp(in.top_p(), 0.0f, 1.0f);
     if (in.has_top_k())
         out->top_k = in.top_k();
-    if (in.has_repeat_penalty())
+    if (in.repeat_penalty() > 0.0f)
         out->repetition_penalty = in.repeat_penalty();
     if (in.has_min_p())
         out->min_p = in.min_p();

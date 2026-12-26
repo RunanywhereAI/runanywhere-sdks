@@ -123,7 +123,9 @@ const char* chat_role_name(runanywhere::v1::MessageRole role) {
 
 ra_mlx_chat_options_view_t make_options_view(const runanywhere::v1::LLMGenerationOptions& options) {
     ra_mlx_chat_options_view_t view = {};
-    view.has_max_output_tokens = options.has_max_output_tokens() ? RAC_TRUE : RAC_FALSE;
+    // max_output_tokens and repeat_penalty have no usable zero, so 0 reads as
+    // absent and keeps the default (idl/llm_options.proto).
+    view.has_max_output_tokens = options.max_output_tokens() > 0 ? RAC_TRUE : RAC_FALSE;
     view.max_output_tokens = options.max_output_tokens();
     view.has_temperature = options.has_temperature() ? RAC_TRUE : RAC_FALSE;
     view.temperature = options.temperature();
@@ -131,7 +133,7 @@ ra_mlx_chat_options_view_t make_options_view(const runanywhere::v1::LLMGeneratio
     view.top_p = options.top_p();
     view.has_top_k = options.has_top_k() ? RAC_TRUE : RAC_FALSE;
     view.top_k = options.top_k();
-    view.has_repeat_penalty = options.has_repeat_penalty() ? RAC_TRUE : RAC_FALSE;
+    view.has_repeat_penalty = options.repeat_penalty() > 0.0f ? RAC_TRUE : RAC_FALSE;
     view.repeat_penalty = options.repeat_penalty();
     view.has_seed = options.has_seed() ? RAC_TRUE : RAC_FALSE;
     view.seed = options.seed();

@@ -12,7 +12,7 @@
 #
 # Verify:  idl/codegen/schema_lock.sh --check
 # =============================================================================
-IDL_VERSION=1.10.0
+IDL_VERSION=1.10.1
 IDL_PROTO_COUNT=41
-IDL_SCHEMA_SHA256=61fdd0cf008d2ca6d138c49e8f4bc06c028a8ec42a15571b7d0d1bb4b07cfe99
+IDL_SCHEMA_SHA256=b36f1a0a1d988fb919adddb777cf6854275ec2ea3f0e5675c731bba2ac2df4c0
 IDL_PROTOC_VERSION=37.1

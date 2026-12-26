@@ -55,10 +55,11 @@ private fun checkRc(rc: Int, operation: String) {
 
 /**
  * `max_output_tokens`/`temperature`/`top_p`/`repeat_penalty` (renamed from
- * `repetition_penalty`) are all optional now (idl/llm_options.proto): absent
- * means "let the engine decide," so zero is a real caller-supplied greedy
- * temperature that survives, and only an explicit null falls back to
- * defaults(). `LLMGenerateRequest.prompt` is deleted outright
+ * `repetition_penalty`) are all optional now (idl/llm_options.proto): null
+ * falls back to defaults(). An explicit 0 survives for `temperature` (greedy)
+ * and `top_p` (most likely token only); `max_output_tokens` and
+ * `repeat_penalty` have no usable zero, so 0 falls back to defaults() as well.
+ * `LLMGenerateRequest.prompt` is deleted outright
  * (idl/llm_service.proto): the request now carries only `messages`.
  */
 internal fun RALLMGenerationOptions?.toGenerateRequest(prompt: String): RALLMGenerateRequest {
@@ -68,7 +69,7 @@ internal fun RALLMGenerationOptions?.toGenerateRequest(prompt: String): RALLMGen
         options.copy(
             max_output_tokens = options.max_output_tokens?.takeIf { it > 0 } ?: defaults.max_output_tokens,
             temperature = options.temperature?.coerceIn(0.0f, 2.0f) ?: defaults.temperature,
-            top_p = options.top_p?.takeIf { it > 0.0f } ?: defaults.top_p,
+            top_p = options.top_p ?: defaults.top_p,
             repeat_penalty = options.repeat_penalty?.takeIf { it > 0.0f } ?: defaults.repeat_penalty,
         )
     return RALLMGenerateRequest(

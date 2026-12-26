@@ -790,6 +790,54 @@ int test_options_adapter_result_codes() {
     return 0;
 }
 
+// idl/llm_options.proto: an explicit top_p of 0 reaches the VLM engine, while
+// max_output_tokens and repeat_penalty have no usable zero, so 0 keeps the
+// RAC_VLM_OPTIONS_DEFAULT value, the same as an absent field.
+int test_vlm_options_explicit_zero() {
+    const rac_vlm_options_t defaults = RAC_VLM_OPTIONS_DEFAULT;
+    runanywhere::v1::LLMGenerationOptions zeros;
+    zeros.set_max_output_tokens(0);
+    zeros.set_top_p(0.0f);
+    zeros.set_repeat_penalty(0.0f);
+    rac_vlm_options_t vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(zeros, nullptr, &vlm_raw) == RAC_SUCCESS,
+          "VLM options adapter accepts explicit zeros");
+    CHECK(vlm_raw.top_p == 0.0f, "VLM options adapter honours an explicit top_p of 0");
+    CHECK(vlm_raw.max_tokens == defaults.max_tokens,
+          "VLM options adapter keeps the default max_tokens for max_output_tokens 0");
+    CHECK(vlm_raw.repetition_penalty == defaults.repetition_penalty,
+          "VLM options adapter keeps the default repetition_penalty for repeat_penalty 0");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+
+    runanywhere::v1::LLMGenerationOptions values;
+    values.set_max_output_tokens(64);
+    values.set_top_p(0.5f);
+    values.set_repeat_penalty(1.3f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(values, nullptr, &vlm_raw) == RAC_SUCCESS &&
+              vlm_raw.max_tokens == 64 && vlm_raw.top_p == 0.5f &&
+              vlm_raw.repetition_penalty == 1.3f,
+          "VLM options adapter forwards non-zero values");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+
+    runanywhere::v1::LLMGenerationOptions out_of_range;
+    out_of_range.set_top_p(-0.5f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(out_of_range, nullptr, &vlm_raw) ==
+                  RAC_SUCCESS &&
+              vlm_raw.top_p == 0.0f,
+          "VLM options adapter clamps a negative top_p to 0");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+    out_of_range.set_top_p(1.5f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(out_of_range, nullptr, &vlm_raw) ==
+                  RAC_SUCCESS &&
+              vlm_raw.top_p == 1.0f,
+          "VLM options adapter clamps a top_p above 1 to 1");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+    return 0;
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -813,6 +861,7 @@ int main() {
         test_lifecycle_proto_operations(registry);
         test_portable_source_blockers();
         test_options_adapter_result_codes();
+        test_vlm_options_explicit_zero();
 
         rac_model_lifecycle_reset();
         rac_plugin_unregister("onnx");
