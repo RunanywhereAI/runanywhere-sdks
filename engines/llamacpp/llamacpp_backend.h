@@ -220,6 +220,8 @@ class LlamaCppTextGeneration {
     std::string
     apply_chat_template(const std::vector<std::pair<std::string, std::string>>& messages,
                         const std::string& system_prompt, bool add_assistant_token);
+    // Tokens for a new context, from the prompt build_prompt() just returned.
+    std::vector<llama_token> tokenize_prompt(const std::string& prompt) const;
     // Prompt from chat_format_; empty when the template rejects the messages.
     std::string
     start_chat_exchange(const std::vector<std::pair<std::string, std::string>>& messages,

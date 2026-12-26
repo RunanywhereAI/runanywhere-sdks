@@ -54,6 +54,23 @@ ChatExchange::ChatExchange(const common_chat_templates* templates, const llama_v
       reasoning_sent_(session_.msg().reasoning_content.size()),
       content_sent_(session_.msg().content.size()) {}
 
+std::vector<llama_token> ChatExchange::tokenize(const llama_vocab* vocab,
+                                                bool starts_context) const {
+    std::vector<llama_token> tokens;
+    if (starts_context && llama_vocab_get_add_bos(vocab)) {
+        tokens.push_back(llama_vocab_bos(vocab));
+    }
+    for (const auto& part : session_.prompt().parts) {
+        const auto piece = common_tokenize(vocab, part.text, /*add_special=*/false,
+                                           /*parse_special=*/!part.is_input());
+        tokens.insert(tokens.end(), piece.begin(), piece.end());
+    }
+    if (starts_context && llama_vocab_get_add_eos(vocab)) {
+        tokens.push_back(llama_vocab_eos(vocab));
+    }
+    return tokens;
+}
+
 std::string ChatExchange::new_text(const common_chat_msg& message) {
     std::string out;
     if (message.reasoning_content.size() > reasoning_sent_) {

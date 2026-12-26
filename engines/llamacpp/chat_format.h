@@ -19,6 +19,7 @@
  */
 
 #include "chat.h"
+#include "common.h"
 
 #include <llama.h>
 
@@ -44,6 +45,14 @@ class ChatExchange {
                  const common_chat_templates_inputs& inputs);
 
     std::string prompt() const { return session_.prompt().str(); }
+
+    /**
+     * Tokens of prompt(). Turn markers count as control tokens only where the template
+     * wrote them, so a marker typed by the user stays plain text.
+     *
+     * @param starts_context Add the vocabulary's BOS and EOS, as for a new context.
+     */
+    std::vector<llama_token> tokenize(const llama_vocab* vocab, bool starts_context) const;
 
     /** Extra stop strings the template asks for. */
     const std::vector<std::string>& stops() const { return session_.additional_stops(); }

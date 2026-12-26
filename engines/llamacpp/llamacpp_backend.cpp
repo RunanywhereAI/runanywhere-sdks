@@ -755,6 +755,12 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
     return apply_chat_template(messages, request.system_prompt, true);
 }
 
+std::vector<llama_token>
+LlamaCppTextGeneration::tokenize_prompt(const std::string& prompt) const {
+    return chat_exchange_ ? chat_exchange_->tokenize(llama_model_get_vocab(model_), true)
+                          : common_tokenize(context_, prompt, true, true);
+}
+
 std::string LlamaCppTextGeneration::start_chat_exchange(
     const std::vector<std::pair<std::string, std::string>>& messages,
     const TextGenerationRequest& request) {
@@ -1162,7 +1168,7 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
     std::string prompt = build_prompt(request);
     RAC_LOG_INFO("LLM.LlamaCpp", "Generating with prompt length: %zu", prompt.length());
 
-    auto tokens_list = common_tokenize(context_, prompt, true, true);
+    auto tokens_list = tokenize_prompt(prompt);
 
     const int n_ctx = llama_n_ctx(context_);
 
@@ -1189,7 +1195,7 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
                                       fitted.messages.begin() + static_cast<std::ptrdiff_t>(drop));
                 dropped += static_cast<int>(drop);
                 prompt = build_prompt(fitted);
-                tokens_list = common_tokenize(context_, prompt, true, true);
+                tokens_list = tokenize_prompt(prompt);
             }
             if (dropped > 0) {
                 RAC_LOG_INFO("LLM.LlamaCpp",
@@ -1524,11 +1530,12 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     const std::string prompt = build_prompt(request);
 
-    // Formats rendered by ChatFormat need their turn markers read as control tokens. Other
-    // templates still get them as plain text: append_context() adds its text outside any
-    // turn, and Qwen2.5 ignores that text once the markers are real.
-    const bool parse_special = chat_exchange_ != nullptr;
-    const auto tokens = common_tokenize(context_, prompt, false, parse_special);
+    // Templates outside ChatFormat keep their turn markers as plain text here.
+    // append_context() adds its text outside any turn, and Qwen2.5 ignores that
+    // text once the markers are real.
+    const auto tokens =
+        chat_exchange_ ? chat_exchange_->tokenize(llama_model_get_vocab(model_), false)
+                       : common_tokenize(context_, prompt, false, false);
     const int n_prompt = static_cast<int>(tokens.size());
 
     if (n_prompt <= 0) {
