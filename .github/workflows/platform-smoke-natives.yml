@@ -1,0 +1,94 @@
+name: Platform smoke natives
+
+# Builds the native libraries of this commit once, for the simulator and
+# emulator jobs that put them inside real apps.
+
+on:
+  push:
+    branches: [test/platform-smoke]
+    paths: ['.github/workflows/platform-smoke-natives.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: android
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Download vendored Sherpa-ONNX
+        run: bash core/scripts/android/download-sherpa-onnx.sh
+      # x86_64 only: that is what an emulator on a GitHub runner executes.
+      - name: Build JNI libraries
+        run: ./scripts/build/build-core-android.sh x86_64
+      - name: Pack
+        run: |
+          set -euo pipefail
+          find bindings -type d -name jniLibs -not -path '*/node_modules/*' -print0 \
+            | tar --null -czf "$RUNNER_TEMP/natives-android.tgz" --files-from -
+          tar tzf "$RUNNER_TEMP/natives-android.tgz" | grep '\.so$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-android-x86_64
+          path: ${{ runner.temp }}/natives-android.tgz
+          retention-days: 7
+          if-no-files-found: error
+
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: ios
+      - uses: ./.github/actions/generate-idl
+        with:
+          languages: swift
+      - run: bash core/scripts/ios/download-onnx.sh
+      - run: bash core/scripts/ios/download-sherpa-onnx.sh
+      - run: bash core/scripts/macos/download-sherpa-onnx.sh
+      - name: Build XCFrameworks
+        env:
+          # The Neural Engine backend lives in a private repo and cannot run in a
+          # simulator, so it is built as the stub the PR matrix also uses.
+          RAC_ALLOW_NEURT_STUB: '1'
+        run: ./bindings/swift/scripts/build-core-xcframework.sh
+      # One archive per SDK: each holds its own copy of the frameworks.
+      - name: Pack
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar czf "$RUNNER_TEMP/natives-apple-swift.tgz" bindings/swift/Binaries
+          tar czf "$RUNNER_TEMP/natives-apple-react-native.tgz" \
+            bindings/react-native/packages/*/ios/{Binaries,Resources,ThirdPartyNotices}
+          tar czf "$RUNNER_TEMP/natives-apple-flutter.tgz" \
+            bindings/flutter/packages/*/ios/*/{Frameworks,Resources,ThirdPartyNotices}
+          ls -lh "$RUNNER_TEMP"/natives-apple-*.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-apple-swift
+          path: ${{ runner.temp }}/natives-apple-swift.tgz
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-apple-react-native
+          path: ${{ runner.temp }}/natives-apple-react-native.tgz
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-apple-flutter
+          path: ${{ runner.temp }}/natives-apple-flutter.tgz
+          retention-days: 7
+          if-no-files-found: error
