@@ -10,6 +10,7 @@
 #include <io.h>        // _commit, _fileno
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -212,23 +213,43 @@ rac_result_t win_secure_get(const char* key, char** out_value, void*) {
     if (!fs::exists(p, ec) || ec) return RAC_ERROR_FILE_NOT_FOUND;  // clean miss contract
     FILE* f = wfopen_utf8(p, L"rb");
     if (!f) return RAC_ERROR_FILE_NOT_FOUND;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n < 0) {
+    if (_fseeki64(f, 0, SEEK_END) != 0) {
         fclose(f);
         return RAC_ERROR_SECURE_STORAGE_FAILED;
     }
-    std::string enc;
-    enc.resize(static_cast<size_t>(n));
-    size_t got = n ? fread(enc.data(), 1, static_cast<size_t>(n), f) : 0;
+    const __int64 sz = _ftelli64(f);
+    if (sz < 0 ||
+        static_cast<uint64_t>(sz) > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        static_cast<uint64_t>(sz) > static_cast<uint64_t>(std::numeric_limits<DWORD>::max())) {
+        fclose(f);
+        return RAC_ERROR_SECURE_STORAGE_FAILED;
+    }
+    if (_fseeki64(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return RAC_ERROR_SECURE_STORAGE_FAILED;
+    }
+    const size_t enc_size = static_cast<size_t>(sz);
+    // rac_alloc(0) returns null: allocate one owned byte for an empty blob so a
+    // valid zero-byte read reports success, not OOM. rac_alloc does not throw,
+    // so a failed allocation can fclose(f) and return RAC_ERROR_OUT_OF_MEMORY.
+    BYTE* enc = static_cast<BYTE*>(rac_alloc(enc_size > 0 ? enc_size : 1));
+    if (!enc) {
+        fclose(f);
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
+    size_t got = enc_size ? fread(enc, 1, enc_size, f) : 0;
     fclose(f);
-    if (got != static_cast<size_t>(n)) return RAC_ERROR_SECURE_STORAGE_FAILED;
+    if (got != enc_size) {
+        rac_free(enc);
+        return RAC_ERROR_SECURE_STORAGE_FAILED;
+    }
 
-    DATA_BLOB in{static_cast<DWORD>(enc.size()), reinterpret_cast<BYTE*>(enc.data())};
+    DATA_BLOB in{static_cast<DWORD>(enc_size), enc};
     DATA_BLOB out{0, nullptr};
-    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
-                            CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+    const BOOL decrypted = CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
+                                              CRYPTPROTECT_UI_FORBIDDEN, &out);
+    rac_free(enc);
+    if (!decrypted) {
         // Undecryptable (tampered, or a legacy plaintext blob) -> treat as a
         // clean miss so the caller re-persists a fresh DPAPI-protected value.
         return RAC_ERROR_FILE_NOT_FOUND;
