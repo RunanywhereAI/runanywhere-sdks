@@ -5,11 +5,19 @@
 
 namespace rac::llm {
 
+// Upper bound on the array item rules a single schema may generate. An array
+// with maxItems N emits N rules and nested arrays add to the total, so a
+// larger maxItems, or arrays whose maxItems sum above this bound, fail
+// compilation instead of allocating an unbounded grammar.
+inline constexpr int kMaxArrayItemRules = 256;
+
 // Compile a JSON Schema document (UTF-8) to a llama.cpp-style GBNF grammar.
 // Supports the same subset as bindings/python/runanywhere/grammar.py /
 // bindings/electron/src/grammar.ts: object/array/string/number/integer/
-// boolean/null/enum/const/anyOf plus maxItems via nested optional tails.
-// Returns false on invalid JSON or unsupported value types; *out_error is a short reason.
+// boolean/null/enum/const/anyOf plus maxItems via nested optional tails, up
+// to kMaxArrayItemRules array item rules per schema. Returns false on invalid
+// JSON, unsupported value types, or a maxItems value that goes over the
+// limit; *out_error is a short reason.
 bool json_schema_to_gbnf(const std::string& schema_json, std::string* out_grammar,
                          std::string* out_error = nullptr);
 

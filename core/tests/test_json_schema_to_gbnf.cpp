@@ -60,6 +60,72 @@ int test_max_items_nested_optional_tails() {
     return 0;
 }
 
+int test_max_items_at_limit_is_accepted() {
+    const std::string limit = std::to_string(rac::llm::kMaxArrayItemRules);
+    std::string grammar;
+    std::string error;
+    ASSERT_TRUE(rac::llm::json_schema_to_gbnf(
+        R"({"type":"array","items":{"type":"string"},"maxItems":)" + limit + "}", &grammar,
+        &error));
+    ASSERT_TRUE(error.empty());
+    ASSERT_SUBSTR(grammar, ("arr0t" + limit + " ::=").c_str());
+    ASSERT_SUBSTR(grammar, ("arr0 ::= \"[\" ws ( arr0t" + limit + " )? ws \"]\"").c_str());
+    return 0;
+}
+
+int test_max_items_above_limit_fails() {
+    const std::string over = std::to_string(rac::llm::kMaxArrayItemRules + 1);
+    const std::string expected = "maxItems " + over;
+    std::string grammar;
+    std::string error;
+    ASSERT_TRUE(!rac::llm::json_schema_to_gbnf(
+        R"({"type":"array","items":{"type":"string"},"maxItems":)" + over + "}", &grammar,
+        &error));
+    ASSERT_SUBSTR(error, expected.c_str());
+    ASSERT_SUBSTR(error, std::to_string(rac::llm::kMaxArrayItemRules).c_str());
+    return 0;
+}
+
+int test_very_large_max_items_fails() {
+    const char* schemas[] = {
+        R"({"type":"array","maxItems":1000000000})",
+        R"({"type":"array","maxItems":2147483648})",
+        R"({"type":"array","maxItems":18446744073709551615})",
+        R"({"type":"array","maxItems":1e300})",
+        R"({"type":"array","maxItems":-2147483649})",
+        R"({"type":"array","maxItems":-1e300})",
+        R"({"type":"object","properties":{"tags":{"type":"array",)"
+        R"("items":{"type":"string"},"maxItems":999999999}}})",
+    };
+    for (const char* schema : schemas) {
+        std::string grammar;
+        std::string error;
+        ASSERT_TRUE(!rac::llm::json_schema_to_gbnf(schema, &grammar, &error));
+        ASSERT_SUBSTR(error, "maxItems");
+    }
+    return 0;
+}
+
+int test_nested_array_max_items_share_the_limit() {
+    const std::string limit = std::to_string(rac::llm::kMaxArrayItemRules);
+    const std::string under = std::to_string(rac::llm::kMaxArrayItemRules - 1);
+
+    std::string grammar;
+    ASSERT_TRUE(rac::llm::json_schema_to_gbnf(
+        R"({"type":"array","maxItems":1,"items":{"type":"array","maxItems":)" + under +
+            R"(,"items":{"type":"string"}}})",
+        &grammar, nullptr));
+
+    std::string error;
+    ASSERT_TRUE(!rac::llm::json_schema_to_gbnf(
+        R"({"type":"array","maxItems":1,"items":{"type":"array","maxItems":)" + limit +
+            R"(,"items":{"type":"string"}}})",
+        &grammar, &error));
+    ASSERT_SUBSTR(error, "across arrays");
+    ASSERT_SUBSTR(error, limit.c_str());
+    return 0;
+}
+
 int test_unsupported_schema_types_fail() {
     const char* schemas[] = {
         R"({"type":["string","null"]})",
@@ -107,6 +173,10 @@ int main() {
         {"object_schema_compiles", test_object_schema_compiles},
         {"invalid_json_fails", test_invalid_json_fails},
         {"max_items_nested_optional_tails", test_max_items_nested_optional_tails},
+        {"max_items_at_limit_is_accepted", test_max_items_at_limit_is_accepted},
+        {"max_items_above_limit_fails", test_max_items_above_limit_fails},
+        {"very_large_max_items_fails", test_very_large_max_items_fails},
+        {"nested_array_max_items_share_the_limit", test_nested_array_max_items_share_the_limit},
         {"unsupported_schema_types_fail", test_unsupported_schema_types_fail},
         {"anyof_schema_still_compiles", test_anyof_schema_still_compiles},
         {"repair_prompt_is_deterministic", test_repair_prompt_is_deterministic},
