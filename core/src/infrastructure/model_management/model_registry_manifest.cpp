@@ -267,6 +267,7 @@ void maybe_write_model_folder_manifest_locked(rac_model_registry_handle_t handle
     }
 
     std::error_code ec;
+    ArtifactWriteLease artifact_write;
     const std::string tmp_path = manifest_path + ".tmp";
     {
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
@@ -483,6 +484,7 @@ rac_result_t persist(rac_model_registry_handle_t handle, const char* model_id) {
         return RAC_ERROR_INVALID_STATE;
     }
     std::error_code ec;
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     fs::create_directories(folder_buffer, ec);
     if (ec) {
         RAC_LOG_WARNING(LOG_CAT, "Cannot create model folder '%s': %s", folder_buffer,
