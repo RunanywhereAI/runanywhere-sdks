@@ -77,7 +77,6 @@ let package = Package(
         // Floor bumped 3.0.0 → 3.15.1 (latest stable 3.x at bump time).
         .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "3.15.1")),
         .package(url: "https://github.com/JohnSundell/Files.git", .upToNextMinor(from: "4.3.0")),
-        // Floor bumped 5.6.0 → 5.8.0 (latest stable at bump time).
         // swift-protobuf is consumed by the pb.swift files generated from
         // idl/*.proto in Sources/RunAnywhere/Generated/.
         // Floor bumped 1.27.0 → 1.38.0 (latest stable). The earlier
