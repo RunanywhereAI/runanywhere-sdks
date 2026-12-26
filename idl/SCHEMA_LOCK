@@ -14,5 +14,5 @@
 # =============================================================================
 IDL_VERSION=1.10.1
 IDL_PROTO_COUNT=41
-IDL_SCHEMA_SHA256=b36f1a0a1d988fb919adddb777cf6854275ec2ea3f0e5675c731bba2ac2df4c0
+IDL_SCHEMA_SHA256=7da3d4cc1b0a345a61d6d25d06e249de3be0b4f4c2cd5413785830c9f08ad930
 IDL_PROTOC_VERSION=37.1

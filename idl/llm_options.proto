@@ -50,7 +50,8 @@ message LLMGenerationOptions {
     ];
 
     // 1.0 = no truncation. 0 keeps only the most likely token, and is
-    // honoured as an explicit request.
+    // honoured as an explicit request. Known gap: MLX passes top_p to
+    // mlx-swift unchanged, and mlx-swift treats 0 as no top-p filtering.
     optional float top_p = 3 [
         (runanywhere.v1.rac_default) = "1.0",
         (runanywhere.v1.rac_min_float) = 0.0,
