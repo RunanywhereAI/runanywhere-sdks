@@ -243,6 +243,10 @@ int test_prepare_prompt_proto_rejects_schema_compile_errors() {
         {R"({"type":"object","properties":{"name":{"type":["string","null"]}}})",
          "unsupported schema value type: [json.exception.type_error.302] type must be string, but "
          "is array"},
+        {R"({"type":"array","maxItems":1000000000})",
+         "maxItems 1000000000 exceeds the supported maximum of 256"},
+        {R"({"type":"array","maxItems":1e300})",
+         "maxItems 1e+300 exceeds the supported maximum of 256"},
     };
     for (bool include_schema : {false, true}) {
         for (const auto& test_case : cases) {
