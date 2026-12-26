@@ -3,28 +3,6 @@
  * @brief Vector Store Implementation using USearch
  */
 
-// Disable FP16 and SIMD before including USearch headers
-#define USEARCH_USE_FP16LIB 0
-#define USEARCH_USE_SIMSIMD 0
-
-// Define f16_native_t based on platform capabilities
-// USearch expects this type to be defined when FP16LIB and SIMSIMD are disabled
-#if defined(__ARM_ARCH) || defined(__aarch64__) || defined(_M_ARM64)
-// Try to use native ARM FP16 if available (device builds)
-#if __has_include(<arm_fp16.h>) && (!defined(__APPLE__) || (defined(__APPLE__) && !TARGET_OS_SIMULATOR))
-#include <arm_fp16.h>
-using f16_native_t = __fp16;
-#else
-// Fallback for ARM without native FP16 (e.g., iOS Simulator on Apple Silicon)
-#include <cstdint>
-using f16_native_t = uint16_t;  // Use binary16 representation
-#endif
-#else
-// Non-ARM platforms (x86, x86_64)
-#include <cstdint>
-using f16_native_t = uint16_t;  // Use binary16 representation
-#endif
-
 #include "vector_store_usearch.h"
 
 #include <fstream>

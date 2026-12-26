@@ -269,7 +269,7 @@ NLOHMANN_JSON_VERSION=3.12.0
 # =============================================================================
 # USearch (vector search engine used by the RAG pipeline)
 # =============================================================================
-USEARCH_VERSION=v2.25.2
+USEARCH_VERSION=v2.26.6
 
 # =============================================================================
 # cpp-httplib (header-only HTTP server — RAC_BUILD_SERVER only)
