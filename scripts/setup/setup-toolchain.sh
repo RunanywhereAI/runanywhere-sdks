@@ -10,8 +10,8 @@
 #   Ubuntu 22.04+ (apt + user-local pip/npm)
 #
 # Tools installed (all pins sourced from core/VERSIONS):
-#   protoc                 35.x     (shared, all languages)        — PROTOC_VERSION_MAJOR
-#   protoc-gen-swift       1.38.x   (swift-protobuf)                — SWIFT_PROTOBUF_VERSION
+#   protoc                 37.x     (shared, all languages)        — PROTOC_VERSION_MAJOR
+#   protoc-gen-swift       1.44.x   (swift-protobuf)                — SWIFT_PROTOBUF_VERSION
 #   wire-compiler          5.5.x    (Kotlin via Square Wire)        — WIRE_VERSION
 #   protoc_plugin          25.0.0   (Dart — emits *.pb.dart)        — PROTOC_GEN_DART_VERSION
 #   ts-proto               2.11.x   (TypeScript message types)      — TS_PROTO_VERSION
@@ -58,8 +58,8 @@ if [ -f "${VERSIONS_FILE}" ]; then
     set +a
 fi
 
-PROTOC_EXPECTED_MAJOR="${PROTOC_VERSION_MAJOR:-35}"
-SWIFT_PROTOBUF_EXPECTED="${SWIFT_PROTOBUF_VERSION:-1.38.0}"
+PROTOC_EXPECTED_MAJOR="${PROTOC_VERSION_MAJOR:-37}"
+SWIFT_PROTOBUF_EXPECTED="${SWIFT_PROTOBUF_VERSION:-1.44.0}"
 WIRE_EXPECTED="${WIRE_VERSION:-5.5.1}"
 PROTOC_PLUGIN_DART_EXPECTED="${PROTOC_GEN_DART_VERSION:-25.0.0}"
 TS_PROTO_EXPECTED="${TS_PROTO_VERSION:-2.11.8}"

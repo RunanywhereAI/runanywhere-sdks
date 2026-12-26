@@ -264,7 +264,7 @@ if [ "$ONNX" = "ON" ]; then
     fi
     if ! grep -Fqx "protobuf_namespace=google::rac_ort_protobuf" "${_ort_provenance}" 2>/dev/null; then
         echo "ERROR: Web ONNX requires an ORT archive with its protobuf21 C++ namespace shaded."
-        echo "       Re-vendor ORT before linking it with RACommons protobuf v35:"
+        echo "       Re-vendor ORT before linking it with RACommons protobuf:"
         echo "       ${_ort_vendor_script}"
         exit 1
     fi
