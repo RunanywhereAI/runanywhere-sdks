@@ -179,7 +179,7 @@ Full native-binary inventory (which `.so`/`.xcframework` each package ships) is 
   `rac_extract_archive_native`.
 - **`runanywhere_mlx`** (Apple MLX, physical iOS only): `await MLX.register()` → FFI
   `ra_mlx_register_runtime()`. Canonical implementation is the Swift `RunAnywhereMLX`
-  product, no inference logic in Dart. CocoaPods-only (Hub/Crypto need app-root bundles
+  product, no inference logic in Dart. CocoaPods-only (Audio/Crypto/Hub need app-root bundles
   Flutter SwiftPM can't provide). Simulator slices build/link/start only — registration
   reports unavailable there. Android: unsupported, not in the manifest.
 - **`runanywhere_qhexrt`** (Qualcomm Hexagon NPU, Android-only): `await

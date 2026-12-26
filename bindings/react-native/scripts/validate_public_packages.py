@@ -55,12 +55,15 @@ MLX_SUPPORTED_PLATFORMS = {
 }
 MLX_GENERATED_BUNDLE_NAMES = {
     "swift-crypto_Crypto.bundle",
+    "MLXAudio_MLXAudioTTS.bundle",
     "swift-transformers_Hub.bundle",
 }
-MLX_RUNTIME_BUNDLE_LOOKUPS = {"swift-transformers_Hub.bundle"}
+MLX_RUNTIME_BUNDLE_LOOKUPS = {"MLXAudio_MLXAudioTTS.bundle", "swift-transformers_Hub.bundle"}
 MLX_RESOURCE_FILES = (
     "package/ios/Resources/swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy",
     "package/ios/Resources/swift-transformers_Hub.bundle/gpt2_tokenizer_config.json",
+    "package/ios/Resources/MLXAudio_MLXAudioTTS.bundle/maya2_normalization_data.json",
+    "package/ios/Resources/MLXAudio_MLXAudioTTS.bundle/outetts_default_speaker.json",
     "package/ios/Resources/swift-transformers_Hub.bundle/t5_tokenizer_config.json",
 )
 MLX_PRIVACY_MANIFEST_RELATIVE_PATH = (
@@ -691,6 +694,7 @@ def _validate_mlx_package(archive: Path, bundle: tarfile.TarFile) -> None:
         b"RunAnywhereMLXRuntime.xcframework",
         b"RunAnywhereMLXMetal.xcframework",
         b"ios/Resources/swift-crypto_Crypto.bundle",
+        b"ios/Resources/MLXAudio_MLXAudioTTS.bundle",
         b"ios/Resources/swift-transformers_Hub.bundle",
         b's.homepage      = "https://runanywhere.ai"',
         b's.license       = { type: "RunAnywhere License", file: "LICENSE" }',

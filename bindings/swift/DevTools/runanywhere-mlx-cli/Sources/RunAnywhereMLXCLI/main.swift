@@ -745,6 +745,8 @@ private struct RunAnywhereMLXCLI {
             guard MLX.register(priority: 100) else {
                 throw CLIError.modelUnavailable("MLX backend failed to register.")
             }
+            // Background sessions and notifications need an app bundle, which a tool has not got.
+            RunAnywhere.backgroundDownloadsEnabled = false
             RunAnywhere.setHfToken(ProcessInfo.processInfo.environment["HF_TOKEN"])
             await seedCatalog()
 
@@ -759,7 +761,7 @@ private struct RunAnywhereMLXCLI {
                 try await requireArgument(args, command: command, usage: "<model>").withModel { entry in
                     let result = await load(entry)
                     printLoad(result)
-                    if !result.success { throw CLIError.modelUnavailable(result.errorMessage) }
+                    if result.hasError { throw loadError(result, entry) }
                     await unload(entry)
                 }
             case "run":
@@ -942,14 +944,15 @@ private func descriptors(for entry: CatalogEntry) -> [RAModelFileDescriptor] {
 
 private func listModels() async throws {
     let result = await RunAnywhere.listModels()
-    guard result.success else {
-        throw CLIError.modelUnavailable(result.errorMessage.isEmpty ? "Model listing failed" : result.errorMessage)
+    guard !result.hasError else {
+        throw CLIError.modelUnavailable(
+            result.error.message.isEmpty ? "Model listing failed" : result.error.message)
     }
 
     let modelsByID = Dictionary(uniqueKeysWithValues: result.models.models.map { ($0.id, $0) })
     for entry in MLXCatalog.entries {
         let model = modelsByID[entry.id]
-        let status = (model?.isDownloaded ?? false) ? "downloaded" : "remote"
+        let status = (model?.isDownloadedOnDisk ?? false) ? "downloaded" : "remote"
         print("\(entry.id)\t\(entry.alias)\t\(entry.category.wireString)\t\(status)\t\(entry.name)")
     }
 }
@@ -965,7 +968,7 @@ private func modelInfo(for entry: CatalogEntry) async throws -> RAModelInfo {
 @discardableResult
 private func ensureDownloaded(_ entry: CatalogEntry) async throws -> RAModelInfo {
     let model = try await modelInfo(for: entry)
-    if model.isDownloaded {
+    if model.isDownloadedOnDisk {
         print("downloaded\t\(entry.id)\t\(model.localPath)")
         return model
     }
@@ -991,10 +994,10 @@ private func load(_ entry: CatalogEntry) async -> RAModelLoadResult {
 }
 
 private func printLoad(_ result: RAModelLoadResult) {
-    if result.success {
-        print("loaded\t\(result.modelID)\t\(result.category.wireString)\t\(result.framework.wireString)\t\(result.resolvedPath)")
+    if result.hasError {
+        print("load-failed\t\(result.modelID)\t\(result.error.message)")
     } else {
-        print("load-failed\t\(result.modelID)\t\(result.errorMessage)")
+        print("loaded\t\(result.modelID)\t\(result.category.wireString)\t\(result.framework.wireString)\t\(result.resolvedPath)")
     }
 }
 
@@ -1002,10 +1005,13 @@ private func ensureReady(_ entry: CatalogEntry) async throws {
     _ = try await ensureDownloaded(entry)
     let result = await load(entry)
     printLoad(result)
-    if !result.success {
-        let message = result.errorMessage.isEmpty ? "Unable to load \(entry.id)" : result.errorMessage
-        throw CLIError.modelUnavailable(message)
-    }
+    if result.hasError { throw loadError(result, entry) }
+}
+
+/// Names the model when the SDK gives no message, so a failure is never blank.
+private func loadError(_ result: RAModelLoadResult, _ entry: CatalogEntry) -> CLIError {
+    .modelUnavailable(
+        result.error.message.isEmpty ? "Unable to load \(entry.id)" : result.error.message)
 }
 
 private func unload(_ entry: CatalogEntry) async {
@@ -1014,10 +1020,10 @@ private func unload(_ entry: CatalogEntry) async {
     request.category = entry.category
     request.framework = entry.framework
     let result = await RunAnywhere.unloadModel(request)
-    if result.success {
+    if result.hasError {
+        print("unload-failed\t\(entry.id)\t\(result.error.message)")
+    } else {
         print("unloaded\t\(entry.id)")
-    } else if !result.errorMessage.isEmpty {
-        print("unload-failed\t\(entry.id)\t\(result.errorMessage)")
     }
 }
 
@@ -1040,14 +1046,15 @@ private func runText(_ args: [String]) async throws {
     guard args.count >= 2 else { throw CLIError.usage("Usage: RunAnywhereMLXCLI run <model> <prompt>") }
     guard let entry = MLXCatalog.resolve(args[0]) else { throw CLIError.modelNotFound(args[0]) }
     try await withReadyModel(entry) {
-        var options = RALLMGenerationOptions.defaults()
-        options.maxTokens = 64
+        var options = LlmOptions()
+        options.model = entry.id
+        options.maxOutputTokens = 64
         options.temperature = 0.2
-        options.preferredFramework = .mlx
-        options.disableThinking = true
-        let result = try await RunAnywhere.generate(prompt: args.dropFirst().joined(separator: " "), options: options)
+        options.reasoning = ReasoningOptions(mode: .off)
+        let prompt = args.dropFirst().joined(separator: " ")
+        let result = try await RunAnywhere.llm.generate(prompt: prompt, options: options)
         print("text\t\(result.text)")
-        print("tokens\t\(result.tokensGenerated)\ttps\t\(String(format: "%.2f", result.tokensPerSecond))")
+        print("tokens\t\(result.outputTokens)\ttps\t\(String(format: "%.2f", result.tokensPerSecond))")
     }
 }
 
@@ -1078,10 +1085,11 @@ private func runVLM(_ args: [String]) async throws {
 
     try await withReadyModel(entry) {
         let prompt = args.count > 2 ? args.dropFirst(2).joined(separator: " ") : "Describe the image briefly."
-        var options = RAVLMGenerationOptions.defaults(prompt: prompt)
-        options.maxTokens = 96
+        var options = LlmOptions()
+        options.model = entry.id
+        options.maxOutputTokens = 96
         options.temperature = 0.1
-        let result = try await RunAnywhere.processImage(.fromFilePath(imageURL.path), options: options)
+        let result = try await RunAnywhere.vlm.generate(image: .file(imageURL.path), prompt: prompt, options: options)
         print("vlm\t\(result.text)")
     }
 }
@@ -1127,12 +1135,13 @@ private func runCUA(_ args: [String]) async throws {
     let task = args.count > 4 ? args.dropFirst(4).joined(separator: " ") : "Open a new browser tab."
 
     try await withReadyModel(entry) {
-        var options = RAVLMGenerationOptions.defaults(prompt: task)
+        var options = LlmOptions()
+        options.model = entry.id
         options.systemPrompt = prompt
-        options.maxTokens = 256
+        options.maxOutputTokens = 256
         options.temperature = 0
 
-        let result = try await RunAnywhere.processImage(.fromFilePath(imageURL.path), options: options)
+        let result = try await RunAnywhere.vlm.generate(image: .file(imageURL.path), prompt: task, options: options)
         print("cua.raw\t\(result.text.replacingOccurrences(of: "\n", with: "\\n"))")
 
         guard let action = RunAnywhere.CUA.parseAction(
@@ -1154,14 +1163,9 @@ private func runSTT(_ args: [String]) async throws {
     let audioURL = URL(fileURLWithPath: args[1])
     let audio = try readPCM16Mono(from: audioURL)
     try await withReadyModel(entry) {
-        var options = RASTTOptions.defaults()
-        options.audioFormat = .pcm
-        options.sampleRate = Int32(audio.sampleRate)
-        options.language = .auto
-        options.detectLanguage = true
-        let result = try await RunAnywhere.transcribe(audio: audio.data, options: options)
+        let result = try await RunAnywhere.stt.transcribe(.pcm16(audio.data, sampleRate: audio.sampleRate))
         print("stt\t\(result.text)")
-        print("language\t\(result.languageCode.isEmpty ? result.language.wireString : result.languageCode)")
+        print("language\t\(result.language ?? "unknown")")
     }
 }
 

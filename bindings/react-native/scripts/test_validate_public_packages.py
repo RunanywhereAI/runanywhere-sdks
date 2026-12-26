@@ -257,6 +257,7 @@ def _mlx_package_files(
                     runtime_defined += ("_rac_duplicate_registry",)
                 markers = (
                     b"ai.runanywhere.mlx.metal",
+                    b"MLXAudio_MLXAudioTTS.bundle",
                     b"swift-transformers_Hub.bundle",
                 )
                 if mutation == "runtime_obsolete_lookup":
@@ -310,6 +311,12 @@ def _mlx_package_files(
         ] = plistlib.dumps({"AvailableLibraries": libraries})
 
     files[
+        "package/ios/Resources/MLXAudio_MLXAudioTTS.bundle/maya2_normalization_data.json"
+    ] = b"{}"
+    files[
+        "package/ios/Resources/MLXAudio_MLXAudioTTS.bundle/outetts_default_speaker.json"
+    ] = b"{}"
+    files[
         "package/ios/Resources/swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy"
     ] = b"privacy"
     files[
@@ -326,6 +333,7 @@ def _mlx_package_files(
             b'"RunAnywhereMLXRuntime.xcframework"\n'
             b'"RunAnywhereMLXMetal.xcframework"\n'
             b'"ios/Resources/swift-crypto_Crypto.bundle"\n'
+            b'"ios/Resources/MLXAudio_MLXAudioTTS.bundle"\n'
             b'"ios/Resources/swift-transformers_Hub.bundle"\n'
             b's.homepage      = "https://runanywhere.ai"\n'
             b's.license       = { type: "RunAnywhere License", file: "LICENSE" }\n'
@@ -357,6 +365,10 @@ def _mlx_package_files(
         "missing_hub_resource": (
             "package/ios/Resources/swift-transformers_Hub.bundle/"
             "gpt2_tokenizer_config.json"
+        ),
+        "missing_audio_resource": (
+            "package/ios/Resources/MLXAudio_MLXAudioTTS.bundle/"
+            "outetts_default_speaker.json"
         ),
         "missing_notices": "package/ios/ThirdPartyNotices/swift-mlx-LICENSE",
     }
@@ -703,6 +715,11 @@ class PublicPackageValidationTest(unittest.TestCase):
             (
                 "missing generated Hub resource",
                 {"mlx_mutation": "missing_hub_resource"},
+                "MLX runtime resource",
+            ),
+            (
+                "missing generated audio resource",
+                {"mlx_mutation": "missing_audio_resource"},
                 "MLX runtime resource",
             ),
             (
