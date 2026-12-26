@@ -121,11 +121,12 @@ let homebrewPrefix = ProcessInfo.processInfo.environment["RUNANYWHERE_HOMEBREW_P
     ?? ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"]
     ?? "/opt/homebrew"
 
-// MLX and the audio models come straight from upstream, which runs the 1-bit
-// Bonsai models itself. Only mlx-swift-lm is a RunAnywhere fork: it adds Maple
-// and the decision models. Exact pins keep every build on the same MLX core.
+// All three MLX packages are RunAnywhere forks, because SwiftPM allows one URL per
+// package. mlx-swift adds faster 1-bit kernels for the Bonsai models, mlx-swift-lm
+// adds Maple and the decision models, and mlx-audio-swift only changes its
+// mlx-swift pin. Exact pins keep every build on the same MLX core.
 let mlxAudioPackageDependencies: [Package.Dependency] = [
-    .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift.git", exact: "0.2.2"),
+    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.2.100"),
 ]
 let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
@@ -133,8 +134,8 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
 ]
 
-let mlxSwiftVersion: Version = "0.33.1"
-let runAnywhereMLXSwiftLMVersion: Version = "3.33.101"
+let mlxSwiftVersion: Version = "0.33.100"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.102"
 
 // Local development only: build against an mlx-swift-lm checkout instead of the
 // pinned tag, so a runtime change can be tested end to end before it is released.
@@ -220,7 +221,7 @@ let package = Package(
         // the policy applied to the other deps.
         .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.38.0")),
         .package(
-            url: "https://github.com/ml-explore/mlx-swift.git",
+            url: "https://github.com/RunanywhereAI/mlx-swift.git",
             exact: mlxSwiftVersion
         ),
         mlxSwiftLMDependency,

@@ -761,7 +761,7 @@ private struct RunAnywhereMLXCLI {
                 try await requireArgument(args, command: command, usage: "<model>").withModel { entry in
                     let result = await load(entry)
                     printLoad(result)
-                    if result.hasError { throw CLIError.modelUnavailable(result.error.message) }
+                    if result.hasError { throw loadError(result, entry) }
                     await unload(entry)
                 }
             case "run":
@@ -944,7 +944,10 @@ private func descriptors(for entry: CatalogEntry) -> [RAModelFileDescriptor] {
 
 private func listModels() async throws {
     let result = await RunAnywhere.listModels()
-    guard !result.hasError else { throw CLIError.modelUnavailable(result.error.message) }
+    guard !result.hasError else {
+        throw CLIError.modelUnavailable(
+            result.error.message.isEmpty ? "Model listing failed" : result.error.message)
+    }
 
     let modelsByID = Dictionary(uniqueKeysWithValues: result.models.models.map { ($0.id, $0) })
     for entry in MLXCatalog.entries {
@@ -1002,7 +1005,13 @@ private func ensureReady(_ entry: CatalogEntry) async throws {
     _ = try await ensureDownloaded(entry)
     let result = await load(entry)
     printLoad(result)
-    if result.hasError { throw CLIError.modelUnavailable(result.error.message) }
+    if result.hasError { throw loadError(result, entry) }
+}
+
+/// Names the model when the SDK gives no message, so a failure is never blank.
+private func loadError(_ result: RAModelLoadResult, _ entry: CatalogEntry) -> CLIError {
+    .modelUnavailable(
+        result.error.message.isEmpty ? "Unable to load \(entry.id)" : result.error.message)
 }
 
 private func unload(_ entry: CatalogEntry) async {
