@@ -63,6 +63,9 @@ typedef struct rac_plugin_load_context {
 /** Mark an in-flight loader call before calling its entry function and make
  * `context` the current thread's attachment owner until finish_load.
  * Aliased paths share the same mapped handle. Keep `context` alive until finish.
+ * A same-thread load of a mapping whose failed-load cleanup is in progress is
+ * refused with RAC_ERROR_PLUGIN_LOAD_FAILED instead of waiting on cleanup that
+ * cannot finish until the reentrant call returns.
  * Pair a successful call with rac_plugin_registry_finish_load(); on failure,
  * close the handle without entering the plugin or finishing an untracked load. */
 rac_result_t
@@ -77,6 +80,27 @@ rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) RAC_PLUGIN_RE
 rac_bool_t
 rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                                 const rac_engine_vtable_t* vtable) RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
+/**
+ * Finish a failed load that may have invoked entry-side effects (such as a
+ * retained runtime provider). When this is the last in-flight load for the
+ * mapping and `vtable` was never published or leased, the mapping stays
+ * blocked against new loads until the caller invokes
+ * rac_plugin_registry_complete_failed_load() after running rollback cleanup.
+ * That makes the last-load decision and rollback atomic with respect to a
+ * newer load entering the same library. Other threads wait in begin_load; a
+ * same-thread reentrant load for the mapping is refused with
+ * RAC_ERROR_PLUGIN_LOAD_FAILED so cleanup cannot deadlock waiting on itself.
+ * Returns RAC_FALSE without reserving cleanup when another load is in flight
+ * or the vtable is published/leased.
+ */
+rac_bool_t
+rac_plugin_registry_finish_failed_load(rac_plugin_load_context_t* context,
+                                       const rac_engine_vtable_t* vtable)
+    RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
+/** Release the cleanup barrier reserved by rac_plugin_registry_finish_failed_load. */
+void rac_plugin_registry_complete_failed_load(void* handle) RAC_PLUGIN_REGISTRY_NOEXCEPT;
 void rac_plugin_registry_release(const rac_engine_vtable_t* vtable) RAC_PLUGIN_REGISTRY_NOEXCEPT;
 
 /**
