@@ -404,6 +404,7 @@ FetchContent_Declare(
 # Disable everything except the static library and the formats we need
 set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
 set(ENABLE_NETTLE OFF CACHE BOOL "" FORCE)
+set(ENABLE_MD OFF CACHE BOOL "" FORCE)
 set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
 set(ENABLE_LIBB2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_LZ4 OFF CACHE BOOL "" FORCE)
@@ -414,6 +415,7 @@ set(ENABLE_ZLIB ON CACHE BOOL "" FORCE)      # Needed for tar.gz and zip
 set(ENABLE_BZip2 ON CACHE BOOL "" FORCE)     # Needed for tar.bz2 (k2-fsa models)
 set(ENABLE_LIBXML2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_EXPAT OFF CACHE BOOL "" FORCE)
+set(ENABLE_BSDXML OFF CACHE BOOL "" FORCE)
 set(ENABLE_PCREPOSIX OFF CACHE BOOL "" FORCE)
 set(ENABLE_PCRE2POSIX OFF CACHE BOOL "" FORCE)
 # MSVC has no libc regcomp, so libarchive's POSIX_REGEX_LIB=AUTO falls through to

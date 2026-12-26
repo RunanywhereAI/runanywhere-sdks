@@ -313,7 +313,7 @@ GOOGLETEST_VERSION=v1.17.0
 # =============================================================================
 # libarchive (archive extraction - ZIP, TAR.GZ, TAR.BZ2, TAR.XZ)
 # =============================================================================
-LIBARCHIVE_VERSION=3.8.7
+LIBARCHIVE_VERSION=3.8.12
 
 # =============================================================================
 # RAC Commons Version (for remote builds/CI)
