@@ -40,6 +40,18 @@ enum Catalog {
             repo: "ggml-org/Clef-Flash-GGUF", revision: nil, file: "Clef-Flash-Q4_K_M.gguf",
             sizeBytes: 6_486_448_192
         ),
+        // The weights alone take 33 GB of memory, so desktop only.
+        CatalogEntry(
+            id: "clef-2-gguf",
+            aliases: ["clef-2", "clef2"],
+            framework: "llamacpp",
+            category: "decision",
+            url: "https://huggingface.co/ggml-org/Clef-2-GGUF/resolve/0f829642292033e265c970c513f618e83ae95078/Clef-2-Q4_K_M.gguf",
+            repo: "ggml-org/Clef-2-GGUF",
+            revision: "0f829642292033e265c970c513f618e83ae95078",
+            file: "Clef-2-Q4_K_M.gguf",
+            sizeBytes: 33_014_210_912
+        ),
         // ---- decision models (MLX) ----
         CatalogEntry(
             id: "clef-flash-mlx-4bit",
