@@ -438,7 +438,8 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
         // Sum of file Content-Lengths: main (1107 MB) + mmproj (445 MB).
-        memoryRequirementBytes: 1_552_463_168,
+        downloadSizeBytes: 1_552_463_168,
+        memoryRequirementBytes: 2_400_000_000,
       }),
       registerModel({
         id: 'qwen3-vl-4b-instruct-q4_k_m',
@@ -458,7 +459,8 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
         // Sum of file Content-Lengths: main (2497 MB) + mmproj (453 MB).
-        memoryRequirementBytes: 2_951_255_968,
+        downloadSizeBytes: 2_951_255_968,
+        memoryRequirementBytes: 4_000_000_000,
       }),
       // LFM2-VL (Liquid AI)
       // LFM2-VL 450M - LiquidAI's compact VLM, ideal for mobile (~600MB total)
