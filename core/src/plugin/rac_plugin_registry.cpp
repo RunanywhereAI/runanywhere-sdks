@@ -624,7 +624,12 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
                 // completes, including when a concurrent unload removes the
                 // newly published plugin.
                 evicted_vtable = dup->second;
-                s.manifests_by_vtable.erase(evicted_vtable);
+                // Re-registering the same vtable keeps the shared attachment: an
+                // overlapping load of the same library attached its manifest to
+                // this vtable and a second registration still needs it.
+                if (evicted_vtable != vtable) {
+                    s.manifests_by_vtable.erase(evicted_vtable);
+                }
                 erase_from_buckets_locked(s, name);
                 s.by_name[name] = vtable;
             }
