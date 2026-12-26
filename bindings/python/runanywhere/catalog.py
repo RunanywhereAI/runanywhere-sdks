@@ -591,6 +591,16 @@ CATALOG: dict[str, CatalogEntry] = {
         True,
         revision="b44f1072cf75e918a1b82a3a17b45c4389b076e7",
     ),
+    "inkling-2-mini": _vlm(
+        "unsloth/Inkling-2-Mini-GGUF",
+        "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "mmproj-F16.gguf",
+        "Inkling 2 Mini 26B (needs 20 GB of free memory)",
+        "26B",
+        16451,
+        True,
+        revision="8078d149286eec7193795413b9e0643da6d11fa1",
+    ),
     # ---- Embeddings (ONNX) ----
     "minilm": CatalogEntry(
         type="embedder",
