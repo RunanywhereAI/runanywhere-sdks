@@ -45,9 +45,10 @@ PROVENANCE_FILE="${DEST_DIR}/.rac-wasm-provenance"
 BUILD_PROVENANCE_FILE="${ORT_BUILD_DIR}/.rac-wasm-build-provenance"
 ORT_ARCHIVE_DEST="${DEST_DIR}/lib/libonnxruntime.a"
 # ORT v1.28.0 intentionally pins protobuf v21.12, while RACommons-generated
-# protocol bindings pin protobuf v35.1. Both runtimes are linked into the one
+# protocol bindings pin a much newer protobuf (core/VERSIONS::PROTOBUF_VERSION).
+# Both runtimes are linked into the one
 # canonical ONNX/Sherpa module. Shade ORT's private C++ protobuf namespace so
-# wasm-ld can never resolve its protobuf21 virtual calls to protobuf35 symbols.
+# wasm-ld can never resolve its protobuf21 virtual calls to RACommons symbols.
 # The public Ort C ABI and Sherpa's C API do not expose protobuf types.
 ORT_PROTOBUF_NAMESPACE="google::rac_ort_protobuf"
 ORT_PROTOBUF_NAMESPACE_MANGLED="6google16rac_ort_protobuf"
@@ -159,7 +160,7 @@ audit_ort_protobuf_namespace() {
 
   if [ "${unshaded_count}" -ne 0 ]; then
     echo "ERROR: ORT WASM archive references ${unshaded_count} unshaded google::protobuf symbols." >&2
-    echo "       Linking it with RACommons protobuf v35 would mix incompatible virtual ABIs." >&2
+    echo "       Linking it with RACommons protobuf would mix incompatible virtual ABIs." >&2
     return 1
   fi
   if [ "${shaded_count}" -eq 0 ]; then
