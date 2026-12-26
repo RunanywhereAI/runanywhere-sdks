@@ -27,7 +27,8 @@ public enum RAVersions {
     public static let sdkVersion = "0.20.37"
     public static let swiftToolsVersion = "6.2"
     // Pinned SPM dep version floors (must match Package.swift) — bumped in T5.4.
-    public static let swiftProtobuf = "1.38.0"
+    public static let swiftProtobuf = "1.44.0"
+    // Unused: the SDK no longer depends on DeviceKit. Kept so apps that read it still compile.
     public static let deviceKit = "5.8.0"
     public static let swiftCrypto = "4.5.2"
     public static let files = "4.3.0"

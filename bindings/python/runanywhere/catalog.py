@@ -60,11 +60,17 @@ class CatalogEntry:
 
 
 def _llm(
-    repo: str, file: str, label: str, params: str, size_mb: int, heavy: bool = False
+    repo: str,
+    file: str,
+    label: str,
+    params: str,
+    size_mb: int,
+    heavy: bool = False,
+    revision: str = "main",
 ) -> CatalogEntry:
     return CatalogEntry(
         type="llm",
-        files=[CatalogFile(url=f"{_HF}/{repo}/resolve/main/{file}", name="model.gguf")],
+        files=[CatalogFile(url=f"{_HF}/{repo}/resolve/{revision}/{file}", name="model.gguf")],
         primary="model.gguf",
         label=label,
         params=params,
@@ -81,12 +87,13 @@ def _vlm(
     params: str,
     size_mb: int,
     heavy: bool = False,
+    revision: str = "main",
 ) -> CatalogEntry:
     return CatalogEntry(
         type="vlm",
         files=[
-            CatalogFile(url=f"{_HF}/{repo}/resolve/main/{file}", name="model.gguf"),
-            CatalogFile(url=f"{_HF}/{repo}/resolve/main/{mm}", name="mmproj.gguf"),
+            CatalogFile(url=f"{_HF}/{repo}/resolve/{revision}/{file}", name="model.gguf"),
+            CatalogFile(url=f"{_HF}/{repo}/resolve/{revision}/{mm}", name="mmproj.gguf"),
         ],
         primary="model.gguf",
         mmproj="mmproj.gguf",
@@ -237,6 +244,43 @@ CATALOG: dict[str, CatalogEntry] = {
         2283,
         True,
     ),
+    # Liquid AI, LFM Open License v1.0: commercial use is free only for companies
+    # under $10M annual revenue.
+    "lfm2.5-350m": _llm(
+        "LiquidAI/LFM2.5-350M-GGUF",
+        "LFM2.5-350M-Q4_K_M.gguf",
+        "LFM2.5 350M",
+        "350M",
+        219,
+        revision="657e078c94084481950a2d555a941481f715536b",
+    ),
+    "lfm2.5-1.2b": _llm(
+        "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+        "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+        "LFM2.5 1.2B",
+        "1.2B",
+        697,
+        revision="8ed288026e23958ad9dfa92d53ed773a8eee7125",
+    ),
+    "lfm2.5-2.6b": _llm(
+        "LiquidAI/LFM2.5-2.6B-GGUF",
+        "LFM2.5-2.6B-Q4_K_M.gguf",
+        "LFM2.5 2.6B",
+        "2.6B",
+        1597,
+        True,
+        revision="e7caca5d835a3901a8e0d63e94009429bafafdfc",
+    ),
+    # Text only: llama.cpp v1.2.0 cannot load this release's image projector.
+    "muse-glimmer-1.5-30b": _llm(
+        "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "Muse Glimmer 1.5 30B (needs 17 GB of free memory)",
+        "30B",
+        14959,
+        True,
+        revision="916bf4e6737f6e99751310a7d4c569f21da516aa",
+    ),
     # ---- VLMs (GGUF + mmproj, llama.cpp mtmd) ----
     "smolvlm-256m": _vlm(
         "ggml-org/SmolVLM-256M-Instruct-GGUF",
@@ -279,6 +323,35 @@ CATALOG: dict[str, CatalogEntry] = {
         "2B",
         2247,
         True,
+    ),
+    # Liquid AI, same license as the LFM2.5 text models above.
+    "lfm2.5-vl-450m": _vlm(
+        "LiquidAI/LFM2.5-VL-450M-GGUF",
+        "LFM2.5-VL-450M-Q4_K_M.gguf",
+        "mmproj-LFM2.5-VL-450m-BF16.gguf",
+        "LFM2.5-VL 450M",
+        "450M",
+        400,
+        revision="1abed04b6fe71314d8c446a1371c03d7c332266d",
+    ),
+    "lfm2.5-vl-1.6b": _vlm(
+        "LiquidAI/LFM2.5-VL-1.6B-GGUF",
+        "LFM2.5-VL-1.6B-Q4_K_M.gguf",
+        "mmproj-LFM2.5-VL-1.6b-BF16.gguf",
+        "LFM2.5-VL 1.6B",
+        "1.6B",
+        1513,
+        revision="36fc16bc95133424921bcc3da009e83b2f23ffb5",
+    ),
+    "muse-glimmer-30b": _vlm(
+        "meta-models/Muse-Glimmer-30B-GGUF",
+        "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+        "mmproj-Muse-Glimmer-30B-Q4_K_M.gguf",
+        "Muse Glimmer 30B (needs 20 GB of free memory)",
+        "30B",
+        17316,
+        True,
+        revision="b44f1072cf75e918a1b82a3a17b45c4389b076e7",
     ),
     # ---- Embeddings (ONNX) ----
     "minilm": CatalogEntry(

@@ -143,12 +143,30 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         memoryRequirementBytes: 229_309_376,
       }),
+      // LFM2.5 weights use the LFM Open License v1.0: commercial use is free only
+      // for companies under $10M annual revenue.
+      registerModel({
+        id: 'lfm2.5-350m-q4_k_m',
+        name: 'LiquidAI LFM2.5 350M Q4_K_M',
+        url: 'https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/657e078c94084481950a2d555a941481f715536b/LFM2.5-350M-Q4_K_M.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        memoryRequirementBytes: 229_312_224,
+      }),
       registerModel({
         id: 'lfm2.5-1.2b-instruct-q4_k_m',
         name: 'LiquidAI LFM2.5 1.2B Instruct Q4_K_M',
         url: 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         memoryRequirementBytes: 730_895_168,
+      }),
+      registerModel({
+        id: 'lfm2.5-2.6b-q4_k_m',
+        name: 'LiquidAI LFM2.5 2.6B Q4_K_M',
+        url: 'https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/resolve/e7caca5d835a3901a8e0d63e94009429bafafdfc/LFM2.5-2.6B-Q4_K_M.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        memoryRequirementBytes: 1_674_455_040,
+        // Reasons before most answers, and has no switch to turn that off.
+        supportsThinking: true,
       }),
       // Same ONE-quantization-per-model rule as the 350M row above: the Q8_0
       // sibling (1.25 GB against this row's 731 MB) was the same model at a
@@ -422,6 +440,47 @@ export async function registerAll(
         category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
         // Sum of file Content-Lengths: main (379 MB) + mmproj (104 MB).
         memoryRequirementBytes: 483_105_280,
+      }),
+      // LFM2.5-VL (Liquid AI), same license as the LFM2.5 text rows
+      registerModel({
+        id: 'lfm2.5-vl-450m-q4_k_m',
+        name: 'LiquidAI LFM2.5-VL 450M Q4_K_M',
+        files: [
+          {
+            url: 'https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/1abed04b6fe71314d8c446a1371c03d7c332266d/LFM2.5-VL-450M-Q4_K_M.gguf',
+            filename: 'LFM2.5-VL-450M-Q4_K_M.gguf',
+            required: true,
+          },
+          {
+            url: 'https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/1abed04b6fe71314d8c446a1371c03d7c332266d/mmproj-LFM2.5-VL-450m-BF16.gguf',
+            filename: 'mmproj-LFM2.5-VL-450m-BF16.gguf',
+            required: true,
+          },
+        ],
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+        // Sum of file Content-Lengths: main (229 MB) + mmproj (190 MB).
+        memoryRequirementBytes: 419_619_232,
+      }),
+      registerModel({
+        id: 'lfm2.5-vl-1.6b-q4_k_m',
+        name: 'LiquidAI LFM2.5-VL 1.6B Q4_K_M',
+        files: [
+          {
+            url: 'https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/36fc16bc95133424921bcc3da009e83b2f23ffb5/LFM2.5-VL-1.6B-Q4_K_M.gguf',
+            filename: 'LFM2.5-VL-1.6B-Q4_K_M.gguf',
+            required: true,
+          },
+          {
+            url: 'https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/36fc16bc95133424921bcc3da009e83b2f23ffb5/mmproj-LFM2.5-VL-1.6b-BF16.gguf',
+            filename: 'mmproj-LFM2.5-VL-1.6b-BF16.gguf',
+            required: true,
+          },
+        ],
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+        // Sum of file Content-Lengths: main (730 MB) + mmproj (855 MB).
+        memoryRequirementBytes: 1_586_659_584,
       }),
       // Fara (Microsoft)
       // Fara1.5-4B - Microsoft Qwen3.5-VL computer-use agent VLM (~3300MB total)

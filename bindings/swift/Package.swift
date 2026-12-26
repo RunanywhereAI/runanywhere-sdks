@@ -78,16 +78,12 @@ let package = Package(
         // requires swift-crypto "3.0.0"..<"5.0.0".
         .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "4.5.2")),
         .package(url: "https://github.com/JohnSundell/Files.git", .upToNextMinor(from: "4.3.0")),
-        // Floor bumped 5.6.0 → 5.8.0 (latest stable at bump time).
-        .package(url: "https://github.com/devicekit/DeviceKit.git", .upToNextMinor(from: "5.8.0")),
         // swift-protobuf is consumed by the pb.swift files generated from
         // idl/*.proto in Sources/RunAnywhere/Generated/.
-        // Floor bumped 1.27.0 → 1.38.0 (latest stable). The earlier
-        // .upToNextMajor exception (needed because generated code uses
-        // SwiftProtobuf._NameMap(bytecode:) from 1.28.0+) is now resolved by
-        // floor >= 1.38.0, so we re-tighten to .upToNextMinor in line with
-        // the dep-version policy applied to the other deps.
-        .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.38.0")),
+        // Floor 1.44.0 (latest stable at bump time). Generated code needs 1.28.0+
+        // for SwiftProtobuf._NameMap(bytecode:), which this floor covers, so it
+        // follows the same .upToNextMinor policy as the other deps.
+        .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.44.0")),
         .package(
             url: "https://github.com/RunanywhereAI/mlx-swift.git",
             exact: runAnywhereMLXSwiftVersion
@@ -186,7 +182,6 @@ let package = Package(
             dependencies: [
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "Files", package: "Files"),
-                .product(name: "DeviceKit", package: "DeviceKit"),
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
                 "CRACommons",
                 "RACommonsBinary",
