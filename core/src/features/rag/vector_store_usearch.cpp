@@ -88,15 +88,18 @@ class VectorStoreUSearch::Impl {
             return {};
         }
 
-        if (index_.size() == 0) {
+        if (chunks_.empty()) {
             return {};
         }
 
-        // Search for the closest K matches
-        auto matches = index_.search(query_embedding.data(), top_k);
+        // Search for the closest K matches among the chunks we still hold.
+        auto matches =
+            index_.filtered_search(query_embedding.data(), top_k, [this](std::size_t key) {
+                return chunks_.find(key) != chunks_.end();
+            });
 
         RAC_LOG_INFO(LOG_TAG, "USearch returned %zu matches from %zu total vectors", matches.size(),
-                     index_.size());
+                     chunks_.size());
 
         // Real-RAG retrieval: let top_k (+ downstream fusion/rerank) do the
         // selecting rather than an absolute cosine floor. all-MiniLM-class
@@ -127,17 +130,12 @@ class VectorStoreUSearch::Impl {
                 continue;
             }
 
-            auto it = chunks_.find(key);
-            if (it == chunks_.end()) {
-                RAC_LOG_ERROR(LOG_TAG, "Chunk key %zu not found in metadata map", key);
-                continue;
-            }
-
+            const DocumentChunk& chunk = chunks_.at(key);
             SearchResult result;
-            result.id = it->second.id;
-            result.text = it->second.text;
+            result.id = chunk.id;
+            result.text = chunk.text;
             result.score = similarity;
-            result.metadata = it->second.metadata;
+            result.metadata = chunk.metadata;
             results.push_back(std::move(result));
         }
 
@@ -181,7 +179,7 @@ class VectorStoreUSearch::Impl {
 
     size_t size() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return index_.size();
+        return chunks_.size();
     }
 
     size_t memory_usage() const {
@@ -193,7 +191,7 @@ class VectorStoreUSearch::Impl {
         std::lock_guard<std::mutex> lock(mutex_);
 
         nlohmann::json stats;
-        stats["num_chunks"] = index_.size();
+        stats["num_chunks"] = chunks_.size();
         stats["dimension"] = config_.dimension;
         stats["memory_bytes"] = index_.memory_usage();
         stats["connectivity"] = config_.connectivity;
@@ -261,8 +259,8 @@ class VectorStoreUSearch::Impl {
         return true;
     }
 
-    // Search ignores a vector that has no metadata, so the chunk is gone even
-    // if USearch cannot free its slot.
+    // chunks_ decides what exists: search() and size() ignore a vector without
+    // an entry there, so the chunk is gone even if USearch cannot free its slot.
     void discard(std::size_t key) {
         auto it = chunks_.find(key);
         if (it == chunks_.end()) {
