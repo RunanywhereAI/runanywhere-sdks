@@ -567,13 +567,15 @@ manual_fallback:
  * Build the prompt for one request, through the model's own chat format when it
  * has one. The vision API has no field for reasoning, so those models are asked
  * for the answer directly instead of putting their reasoning in the caption.
+ * A family or template picked by the caller wins over the model's own format.
  */
 std::string build_vlm_prompt(LlamaCppVLMBackend* backend, const std::string& user_prompt,
                              const char* image_marker, bool has_image, const char* system_prompt,
                              VLMModelType model_type,
-                             const rac_vlm_chat_template_t* custom_template) {
+                             const rac_vlm_chat_template_t* custom_template,
+                             bool caller_chose_format) {
     backend->chat_exchange.reset();
-    if (backend->chat_format && custom_template == nullptr) {
+    if (backend->chat_format && !caller_chose_format) {
         std::vector<runanywhere::llamacpp_internal::ChatMessage> messages;
         if (system_prompt != nullptr && system_prompt[0] != '\0') {
             messages.push_back({"system", system_prompt, {}});
@@ -896,10 +898,13 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
 
     const rac_vlm_chat_template_t* custom_chat_template =
         (options && options->custom_chat_template) ? options->custom_chat_template : nullptr;
+    const bool caller_chose_format =
+        custom_chat_template != nullptr ||
+        (options && options->model_family != RAC_VLM_MODEL_FAMILY_AUTO);
 
     RAC_LOG_INFO(LOG_CAT, "[v3-prep] formatting prompt");
     full_prompt = build_vlm_prompt(backend, prompt, image_marker, has_image, system_prompt,
-                                   effective_model_type, custom_chat_template);
+                                   effective_model_type, custom_chat_template, caller_chose_format);
 
     RAC_LOG_INFO(LOG_CAT, "[v3-prep] Prompt ready (chars=%d, img=%d, type=%d)",
                  (int)full_prompt.length(), has_image ? 1 : 0, (int)effective_model_type);
@@ -962,7 +967,8 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
         // Text-only mode - still apply chat template for consistent formatting
         if (has_image) {
             full_prompt = build_vlm_prompt(backend, prompt, image_marker, false, system_prompt,
-                                           effective_model_type, custom_chat_template);
+                                           effective_model_type, custom_chat_template,
+                                           caller_chose_format);
         }
 
         std::vector<llama_token> tokens;

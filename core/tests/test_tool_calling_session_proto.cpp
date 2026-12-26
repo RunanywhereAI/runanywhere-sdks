@@ -564,59 +564,65 @@ int test_session_emits_tool_call() {
 }
 
 int test_session_ignores_call_drafted_while_thinking() {
-    if (!load_mock_llm())
-        return 1;
-    set_responses({
-        R"(<think>When you need a tool, output ONLY this:
+    // The opening tag is missing when the chat template already put it in the prompt.
+    for (const char* opening : {"<think>", ""}) {
+        if (!load_mock_llm())
+            return 1;
+        set_responses({
+            std::string(opening) + R"(When you need a tool, output ONLY this:
 <tool_call>{"tool": "<tool_name>", "arguments": {"<param>": "<value>"}}</tool_call>
 So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_weather", "arguments": {"location": "Paris"}}</tool_call>)",
-    });
-    EventSink sink;
-    auto request = make_request("What is the weather in Paris?");
-    std::vector<uint8_t> bytes;
-    CHECK(serialize(request, &bytes), "drafted call request serializes");
-    uint64_t handle = 0;
-    sink.published_handle = &handle;
-    const rac_result_t rc = rac_tool_calling_session_create_proto(
-        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
-    CHECK(rc == RAC_SUCCESS, "a drafted call does not fail the session");
+        });
+        EventSink sink;
+        auto request = make_request("What is the weather in Paris?");
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "drafted call request serializes");
+        uint64_t handle = 0;
+        sink.published_handle = &handle;
+        const rac_result_t rc = rac_tool_calling_session_create_proto(
+            bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+        CHECK(rc == RAC_SUCCESS, "a drafted call does not fail the session");
 
-    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
-    CHECK(sink.count_kind(EvCase::kToolCall) == 1, "only the real call is emitted");
-    const auto* event = sink.find_first(EvCase::kToolCall);
-    if (event) {
-        CHECK(event->tool_call().name() == "get_weather", "the real tool is emitted");
-        CHECK(event->tool_call().arguments_json().find("Paris") != std::string::npos,
-              "the real arguments are emitted");
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        CHECK(sink.count_kind(EvCase::kToolCall) == 1, "only the real call is emitted");
+        const auto* event = sink.find_first(EvCase::kToolCall);
+        if (event) {
+            CHECK(event->tool_call().name() == "get_weather", "the real tool is emitted");
+            CHECK(event->tool_call().arguments_json().find("Paris") != std::string::npos,
+                  "the real arguments are emitted");
+        }
+        rac_tool_calling_session_destroy_proto(handle);
+        cleanup_environment();
     }
-    rac_tool_calling_session_destroy_proto(handle);
-    cleanup_environment();
     return 0;
 }
 
 int test_session_preserves_thinking_tag_in_arguments() {
-    if (!load_mock_llm())
-        return 1;
-    set_responses({
-        R"(<think>One call.</think><tool_call>{"tool": "get_weather", "arguments": {"location": "<think>Paris</think>"}}</tool_call>)",
-    });
-    EventSink sink;
-    auto request = make_request("What is the weather in <think>Paris</think>?");
-    std::vector<uint8_t> bytes;
-    CHECK(serialize(request, &bytes), "tagged argument request serializes");
-    uint64_t handle = 0;
-    sink.published_handle = &handle;
-    const rac_result_t rc = rac_tool_calling_session_create_proto(
-        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
-    CHECK(rc == RAC_SUCCESS, "a tagged argument does not fail the session");
+    for (const char* opening : {"<think>One call.</think>", ""}) {
+        if (!load_mock_llm())
+            return 1;
+        set_responses({
+            std::string(opening) + R"(<tool_call>{"tool": "get_weather", "arguments": {"location": "</think>Paris<think>"}}</tool_call>)",
+        });
+        EventSink sink;
+        auto request = make_request("What is the weather in </think>Paris<think>?");
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "tagged argument request serializes");
+        uint64_t handle = 0;
+        sink.published_handle = &handle;
+        const rac_result_t rc = rac_tool_calling_session_create_proto(
+            bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+        CHECK(rc == RAC_SUCCESS, "a tagged argument does not fail the session");
 
-    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
-    const auto* event = sink.find_first(EvCase::kToolCall);
-    CHECK(event != nullptr && event->tool_call().arguments_json().find("<think>Paris</think>") !=
-                                  std::string::npos,
-          "the tagged argument is unchanged");
-    rac_tool_calling_session_destroy_proto(handle);
-    cleanup_environment();
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        const auto* event = sink.find_first(EvCase::kToolCall);
+        CHECK(event != nullptr &&
+                  event->tool_call().arguments_json().find("</think>Paris<think>") !=
+                      std::string::npos,
+              "the tagged argument is unchanged");
+        rac_tool_calling_session_destroy_proto(handle);
+        cleanup_environment();
+    }
     return 0;
 }
 
