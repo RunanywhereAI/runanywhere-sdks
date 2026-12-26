@@ -619,6 +619,7 @@ int test_session_ignores_call_in_cut_off_reasoning() {
     (void)rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback, &sink,
                                                 capture_session_handle, &handle);
     using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(generate_calls() == 1, "the cut-off reply was generated");
     CHECK(sink.count_kind(EvCase::kToolCall) == 0, "a call in cut-off reasoning is not emitted");
     rac_tool_calling_session_destroy_proto(handle);
     cleanup_environment();

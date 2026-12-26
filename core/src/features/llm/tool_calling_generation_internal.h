@@ -442,8 +442,9 @@ inline bool run_generate_once(GenerationState& generation,
                                                 &generation.thinking_close_tag);
         generation.thinking_tags_resolved = true;
     }
-    generation.starts_in_reasoning =
-        !generation.disable_thinking && ref.template_prefills_open_tag;
+    // A grammar allows nothing but the call, so there is no reasoning to skip.
+    generation.starts_in_reasoning = ref.template_prefills_open_tag &&
+                                     !generation.disable_thinking && options.grammar == nullptr;
 
     if (cancel_binding.active_ref_mu && cancel_binding.active_ref &&
         cancel_binding.cancel_requested && cancel_binding.generation_started) {

@@ -23,19 +23,44 @@ struct ReplySpan {
     size_t end = std::string::npos;
 };
 
-/** End of the tool call that opens at `begin`, or npos when the tag is only mentioned in
- *  prose, which shows as a second opening tag before any closing one. A call that was cut
- *  off, or whose closing tag was the stop sequence, runs to the end of the reply. */
-inline size_t tool_call_end(const std::string& reply, size_t begin, const std::string& open,
-                            const std::string& close) {
-    const size_t closing = reply.find(close, begin);
-    if (reply.find(open, begin + open.size()) < closing) {
-        return std::string::npos;
+/** Position after the bracket that closes the one at `at`, or npos. Brackets inside quoted
+ *  text do not count. Only `[f(x='y')]` calls may quote with an apostrophe. */
+inline size_t end_of_brackets(const std::string& text, size_t at) {
+    const bool apostrophe_quotes = text[at] == '[';
+    int depth = 0;
+    char quote = '\0';
+    for (; at < text.size(); ++at) {
+        const char c = text[at];
+        if (quote != '\0') {
+            if (c == '\\') {
+                ++at;
+            } else if (c == quote) {
+                quote = '\0';
+            }
+        } else if (c == '"' || (c == '\'' && apostrophe_quotes)) {
+            quote = c;
+        } else if (c == '{' || c == '[' || c == '(') {
+            ++depth;
+        } else if ((c == '}' || c == ']' || c == ')') && --depth == 0) {
+            return at + 1;
+        }
     }
-    return closing == std::string::npos ? reply.size() : closing + close.size();
+    return std::string::npos;
 }
 
-/** The first thinking tag or complete tool call at or after `from`. */
+/** End of the arguments of the tool call whose opening tag ends at `at`. npos when no call
+ *  follows the tag, so it is only mentioned. A call that was cut off runs to its closing
+ *  tag, or else to the end of the reply. */
+inline size_t tool_call_end(const std::string& reply, size_t at, const std::string& closing_tag) {
+    const size_t first = reply.find_first_not_of(" \t\r\n", at);
+    if (first == std::string::npos || (reply[first] != '{' && reply[first] != '[')) {
+        return std::string::npos;
+    }
+    const size_t end = end_of_brackets(reply, first);
+    return end != std::string::npos ? end : std::min(reply.find(closing_tag, first), reply.size());
+}
+
+/** The first thinking tag or tool call at or after `from`. */
 inline ReplySpan next_span(const std::string& reply, size_t from,
                            const std::vector<ThinkingTagPair>& thinking_tags) {
     ReplySpan next;
@@ -55,7 +80,7 @@ inline ReplySpan next_span(const std::string& reply, size_t from,
     for (const auto& tags : kToolCallTags) {
         for (size_t begin = reply.find(tags.open, from); begin < next.begin;
              begin = reply.find(tags.open, begin + tags.open.size())) {
-            const size_t end = tool_call_end(reply, begin, tags.open, tags.close);
+            const size_t end = tool_call_end(reply, begin + tags.open.size(), tags.close);
             if (end != std::string::npos) {
                 consider(ReplyMark::kToolCall, begin, end);
             }

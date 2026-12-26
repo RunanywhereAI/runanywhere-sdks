@@ -641,7 +641,31 @@ int test_call_drafted_in_cut_off_reasoning_never_executes() {
     rac_proto_buffer_t out{};
     rac_proto_buffer_init(&out);
     (void)run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(generate_calls() == 1, "the cut-off reply was generated");
     CHECK(exec.invocation_count == 0, "a call in cut-off reasoning never executes");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
+/** @brief A required call is grammar-constrained, so it comes without any reasoning. */
+int test_required_call_runs_when_prompt_opens_reasoning() {
+    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP, true, true))
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Paris"}}</tool_call>)",
+        "</think>Sunny.",
+    });
+    auto request = make_request("What is the weather in Paris?");
+    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "required call request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS, "the required call turn succeeds");
+    CHECK(exec.invocation_count == 1, "the required call executes");
     rac_proto_buffer_free(&out);
     cleanup_environment();
     return 0;
@@ -2558,6 +2582,7 @@ int main() {
         test_default_invalid_utf8_reaches_executor();
         test_call_drafted_while_thinking_never_executes();
         test_call_drafted_in_cut_off_reasoning_never_executes();
+        test_required_call_runs_when_prompt_opens_reasoning();
         test_thinking_tag_in_arguments_is_preserved();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();

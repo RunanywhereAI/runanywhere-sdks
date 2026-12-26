@@ -63,6 +63,8 @@ int test_tool_call_text_drops_only_reasoning() {
 #define CALL_A "<tool_call>{\"tool\":\"a\"}</tool_call>"
 #define CALL_B "<tool_call>{\"tool\":\"b\"}</tool_call>"
 #define TAGGED_CALL "<tool_call>{\"x\":\"</think>y<think>\"}</tool_call>"
+#define CALL_WITH_TAG_NAME \
+    "<tool_call>{\"x\":\"a \\\"<think>keep</think><tool_call>\"}</tool_call>"
 #define LFM_CALL "<|tool_call_start|>[f(x=\"</think>\")]<|tool_call_end|>"
     const Case cases[] = {
         {"plain answer", false, "plain answer"},
@@ -79,6 +81,10 @@ int test_tool_call_text_drops_only_reasoning() {
         {"<think>x</think>" TAGGED_CALL, false, TAGGED_CALL},
         {"<think>" TAGGED_CALL "</think>" CALL_B, false, CALL_B},
         {LFM_CALL, false, LFM_CALL},
+        {CALL_WITH_TAG_NAME, false, CALL_WITH_TAG_NAME},
+        // A draft without its closing tag.
+        {"<tool_call>{\"tool\":\"a\"}</think>Never mind.", false, "Never mind."},
+        {"<tool_call>{\"tool\":\"a\"}</think>" CALL_B, true, CALL_B},
         // The closing tag was the stop sequence.
         {"<think>x</think><tool_call>{\"x\":\"</think>\"}", false,
          "<tool_call>{\"x\":\"</think>\"}"},
@@ -89,6 +95,7 @@ int test_tool_call_text_drops_only_reasoning() {
 #undef CALL_A
 #undef CALL_B
 #undef TAGGED_CALL
+#undef CALL_WITH_TAG_NAME
 #undef LFM_CALL
     for (const auto& c : cases) {
         const std::string actual = rac::llm::tool_calling::tool_call_text(
