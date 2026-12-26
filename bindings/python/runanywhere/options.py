@@ -81,9 +81,9 @@ class StructuredOutput:
 
 
 class StructuredOutputMode(IntEnum):
-    """Enforcement level ``llm.generate_structured`` applies to its schema."""
+    """Enforcement level for structured output; Python supports only CONSTRAINED."""
 
-    #: Engine-constrained decoding; fails preflight until wired in.
+    #: Engine-constrained decoding.
     CONSTRAINED = 0
     #: Generate freely, then validate against the schema.
     VALIDATION_ONLY = 1
