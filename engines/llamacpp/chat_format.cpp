@@ -45,6 +45,18 @@ common_chat_msg to_common(const ChatMessage& message) {
     return out;
 }
 
+/** Reasoning that quotes a thinking tag must not close the block it is wrapped in.
+ *  `</think>` becomes `</think >`: what was already streamed stays a prefix. */
+std::string without_thinking_tags(std::string reasoning) {
+    for (const std::string_view tag : {"<think>", "</think>", "<thinking>", "</thinking>"}) {
+        for (size_t at = reasoning.find(tag); at != std::string::npos;
+             at = reasoning.find(tag, at + tag.size())) {
+            reasoning.insert(at + tag.size() - 1, 1, ' ');
+        }
+    }
+    return reasoning;
+}
+
 }  // namespace
 
 ChatExchange::ChatExchange(const common_chat_templates* templates, const llama_vocab* vocab,
@@ -73,13 +85,14 @@ std::vector<llama_token> ChatExchange::tokenize(const llama_vocab* vocab,
 
 std::string ChatExchange::new_text(const common_chat_msg& message) {
     std::string out;
-    if (message.reasoning_content.size() > reasoning_sent_) {
+    const std::string reasoning = without_thinking_tags(message.reasoning_content);
+    if (reasoning.size() > reasoning_sent_) {
         if (!thinking_open_) {
             out += "<think>";
             thinking_open_ = true;
         }
-        out += message.reasoning_content.substr(reasoning_sent_);
-        reasoning_sent_ = message.reasoning_content.size();
+        out += reasoning.substr(reasoning_sent_);
+        reasoning_sent_ = reasoning.size();
     }
     if (message.content.size() > content_sent_) {
         if (thinking_open_) {

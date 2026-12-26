@@ -594,6 +594,32 @@ So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_w
     return 0;
 }
 
+int test_session_preserves_thinking_tag_in_arguments() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<think>One call.</think><tool_call>{"tool": "get_weather", "arguments": {"location": "<think>Paris</think>"}}</tool_call>)",
+    });
+    EventSink sink;
+    auto request = make_request("What is the weather in <think>Paris</think>?");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "tagged argument request serializes");
+    uint64_t handle = 0;
+    sink.published_handle = &handle;
+    const rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "a tagged argument does not fail the session");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    const auto* event = sink.find_first(EvCase::kToolCall);
+    CHECK(event != nullptr && event->tool_call().arguments_json().find("<think>Paris</think>") !=
+                                  std::string::npos,
+          "the tagged argument is unchanged");
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
 int test_step_with_result_emits_final(const char* location = "Tokyo",
                                       const char* expected_location = "Tokyo") {
     if (!load_mock_llm())
@@ -1530,6 +1556,7 @@ int main() {
 #else
         test_session_emits_tool_call();
         test_session_ignores_call_drafted_while_thinking();
+        test_session_preserves_thinking_tag_in_arguments();
         test_session_repaired_key_collision_never_emits_call();
         test_step_with_result_emits_final();
         test_step_with_result_emits_final("\xC3\x28", "\xEF\xBF\xBD(");

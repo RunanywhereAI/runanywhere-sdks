@@ -526,10 +526,8 @@ bool parse_tool_call_from_output(const ToolCallingSession& session, const std::s
     // its thinking first, so without this its perfectly-formed call is invisible
     // and is returned to the user as the answer instead of being executed. Same
     // reasoning, same fix, as the run-loop path, for every backend.
-    std::string body;
-    std::string thinking;
-    rac::llm::tool_calling::split_display_text_and_thinking(llm_output, &body, &thinking,
-                                                            session.generation);
+    const std::string body = rac::llm::tool_calling::tool_call_text(
+        llm_output, session.grammar_backend, session.generation);
 
     runanywhere::v1::ToolParseRequest request;
     request.set_text(body);

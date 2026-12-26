@@ -310,13 +310,9 @@ bool parse_tool_call_from_output(const LoopContext& ctx, const std::string& llm_
     // AS THE ANSWER and the tool never ran. Parse the post-thinking body instead.
     // Use the same extractor the display split uses, because the tag pair is
     // usually unresolved here and it falls back to the default set.
-    //
-    // This holds for every backend: Muse Glimmer drafts `<tool_call>` examples while
-    // it thinks, and the JSON parser would run the first draft instead of the call.
-    std::string body;
-    std::string thinking;
-    rac::llm::tool_calling::split_display_text_and_thinking(llm_output, &body, &thinking,
-                                                            ctx.generation);
+    // Other backends need the same for a different reason: see tool_call_text().
+    const std::string body = rac::llm::tool_calling::tool_call_text(
+        llm_output, ctx.grammar_backend, ctx.generation);
 
     runanywhere::v1::ToolParseRequest request;
     request.set_text(body);

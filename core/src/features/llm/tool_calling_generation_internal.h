@@ -1,12 +1,14 @@
 #ifndef RAC_FEATURES_LLM_TOOL_CALLING_GENERATION_INTERNAL_H
 #define RAC_FEATURES_LLM_TOOL_CALLING_GENERATION_INTERNAL_H
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "features/llm/llm_thinking_directive_internal.h"
+#include "features/llm/llm_thinking_stream_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
 #include "features/llm/tool_calling_key_repair_internal.h"
@@ -87,6 +89,46 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
     if (out_thinking) {
         *out_thinking =
             (thinking && thinking_len > 0) ? std::string(thinking, thinking_len) : std::string();
+    }
+}
+
+/** The part of a reply that may hold a tool call: everything after the reasoning it opens with.
+ *
+ *  A reasoning model can draft calls while it thinks (Muse Glimmer repeats the whole
+ *  `<tool_call>` format), and a draft must never run. Only reasoning at the start is
+ *  dropped, so a thinking tag inside a call's own arguments is passed on unchanged.
+ *  Grammar backends write a bare call without an envelope and keep the full split. */
+inline std::string tool_call_text(const std::string& raw_text, bool grammar_backend,
+                                  const GenerationState& generation) {
+    if (grammar_backend) {
+        std::string body;
+        std::string thinking;
+        split_display_text_and_thinking(raw_text, &body, &thinking, generation);
+        return body;
+    }
+
+    std::vector<ThinkingTagPair> tag_pairs = default_thinking_tag_pairs();
+    if (!generation.thinking_open_tag.empty() && !generation.thinking_close_tag.empty()) {
+        tag_pairs.push_back({generation.thinking_open_tag, generation.thinking_close_tag});
+    }
+    size_t start = 0;
+    for (;;) {
+        const size_t first = raw_text.find_first_not_of(" \t\r\n", start);
+        if (first == std::string::npos) {
+            return raw_text.substr(start);
+        }
+        const auto opened =
+            std::find_if(tag_pairs.begin(), tag_pairs.end(), [&](const auto& tags) {
+                return raw_text.compare(first, tags.open.size(), tags.open) == 0;
+            });
+        if (opened == tag_pairs.end()) {
+            return raw_text.substr(start);
+        }
+        const size_t close = raw_text.find(opened->close, first + opened->open.size());
+        if (close == std::string::npos) {
+            return {};  // Cut off while thinking: there is no answer to read.
+        }
+        start = close + opened->close.size();
     }
 }
 
@@ -480,19 +522,10 @@ inline bool run_generate_once(GenerationState& generation,
     }
 
     if (raw.text) {
-        // Grammar backends strip closed thinking blocks before parsing, so a
-        // collision that only exists inside a think block can never reach a
-        // parser or an executor. Every other backend parses the whole raw
-        // output, so it keeps the full check.
-        std::string body;
-        const std::string full(raw.text);
-        const std::string* check_text = &full;
-        if (ref.supports_grammar) {
-            std::string thinking;
-            split_display_text_and_thinking(full, &body, &thinking, generation);
-            check_text = &body;
-        }
-        if (default_call_has_repaired_key_collision(*check_text)) {
+        // Check exactly the text the tool loops parse. A collision that only exists
+        // inside a think block can never reach a parser or an executor.
+        if (default_call_has_repaired_key_collision(
+                tool_call_text(raw.text, ref.supports_grammar, generation))) {
             rac_llm_result_free(&raw);
             release_lifecycle_llm(&ref);
             if (out_rc) {

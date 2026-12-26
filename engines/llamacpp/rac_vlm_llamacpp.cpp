@@ -960,8 +960,10 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
         backend->n_past = new_n_past;
     } else {
         // Text-only mode - still apply chat template for consistent formatting
-        full_prompt = build_vlm_prompt(backend, prompt, image_marker, false, system_prompt,
-                                       effective_model_type, custom_chat_template);
+        if (has_image) {
+            full_prompt = build_vlm_prompt(backend, prompt, image_marker, false, system_prompt,
+                                           effective_model_type, custom_chat_template);
+        }
 
         std::vector<llama_token> tokens;
         const rac_result_t tokenized = tokenize_text_prompt(backend, full_prompt, &tokens);

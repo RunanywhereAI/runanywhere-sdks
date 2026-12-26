@@ -95,6 +95,12 @@ void test_family(const Family& family) {
     const auto cut = format->start({{"user", "What is 17*3?", {}}}, false);
     expect_equal("cut inside reasoning", run(*cut, family.cut_reply), "<think>17*3</think>");
 
+    std::string quoting = family.reply;
+    quoting.replace(quoting.find("17*3=51"), 7, "a </think> b");
+    const auto quoted = format->start({{"user", "What is 17*3?", {}}}, false);
+    expect_equal("a thinking tag quoted in the reasoning does not end it", run(*quoted, quoting),
+                 "<think>a </think > b</think>51 \xC3\xA9");
+
     const auto direct = format->start({{"user", "What is 17*3?", {}}}, true);
     expect("direct answer renders", direct != nullptr);
     if (direct) {

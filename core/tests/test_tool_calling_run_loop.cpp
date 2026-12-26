@@ -616,6 +616,31 @@ So we should call get_weather with city Paris.</think><tool_call>{"tool": "get_w
     return 0;
 }
 
+/** @brief A thinking tag inside a call's own arguments reaches the tool unchanged. */
+int test_thinking_tag_in_arguments_is_preserved() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<think>One call.</think><tool_call>{"tool": "get_weather", "arguments": {"location": "<think>Paris</think>"}}</tool_call>)",
+        "Done.",
+    });
+    auto request = make_request("What is the weather in <think>Paris</think>?");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "tagged argument request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS, "a tagged argument does not fail the turn");
+    CHECK(exec.received_calls.size() == 1 &&
+              exec.received_calls[0].arguments_json().find("<think>Paris</think>") !=
+                  std::string::npos,
+          "the tagged argument is unchanged");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
 int test_default_repaired_key_collision_never_executes() {
     if (!load_mock_llm())
         return 1;
@@ -2487,6 +2512,7 @@ int main() {
         test_one_tool_call_then_final_text();
         test_default_invalid_utf8_reaches_executor();
         test_call_drafted_while_thinking_never_executes();
+        test_thinking_tag_in_arguments_is_preserved();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();
         test_envelope_string_arguments_collision_never_executes();
