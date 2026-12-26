@@ -161,13 +161,15 @@ class YamlParser {
 
     YamlNodePtr parse(std::string* err) {
         size_t idx = 0;
-        // Skip leading blanks.
-        while (idx < lines_.size() && is_blank(lines_[idx]))
+        // Blanks and comments have already been removed. Accept one YAML document.
+        if (idx < lines_.size() && lines_[idx] == "---")
             ++idx;
         if (idx >= lines_.size())
             return YamlNode::make_mapping();
         const int base_indent = leading_spaces(lines_[idx]);
         auto root = parse_block(idx, base_indent, err);
+        if (idx < lines_.size() && lines_[idx] == "...")
+            ++idx;
         if (idx < lines_.size() && err && err->empty()) {
             *err = "unexpected trailing content after YAML root block";
         }
@@ -361,10 +363,8 @@ class YamlParser {
                         }
                         // Sub-key of the same element.
                         auto cc = tt.find(':');
-                        if (cc == std::string::npos) {
-                            ++idx;
-                            continue;
-                        }
+                        if (cc == std::string::npos)
+                            break;
                         std::string k2 = strip(tt.substr(0, cc));
                         std::string v2 = strip(tt.substr(cc + 1));
                         ++idx;
@@ -412,10 +412,8 @@ class YamlParser {
             if (trimmed.starts_with("- ") || trimmed == "-")
                 break;
             auto colon = trimmed.find(':');
-            if (colon == std::string::npos) {
-                ++idx;
-                continue;
-            }
+            if (colon == std::string::npos)
+                break;
             std::string key = strip(trimmed.substr(0, colon));
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;

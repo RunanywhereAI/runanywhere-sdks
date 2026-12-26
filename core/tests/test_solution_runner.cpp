@@ -1407,6 +1407,24 @@ TEST(yaml_rejects_unread_sequence_after_scalar) {
     CHECK(spec.name().empty());
 }
 
+TEST(yaml_document_markers_bound_a_single_mapping) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("  name: demo\n... # end\n", &spec) ==
+          RAC_SUCCESS);
+    CHECK(spec.name() == "demo");
+    CHECK(rac::solutions::load_pipeline_from_yaml("---\nname: demo\n...\nname: extra\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("unexpected trailing content"));
+}
+
+TEST(yaml_rejects_missing_mapping_colons) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\nbroken\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(rac::solutions::load_pipeline_from_yaml("operators:\n- name: src\n  broken\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+}
+
 TEST(yaml_quoted_scalars_decode_escapes) {
     runanywhere::v1::SolutionConfig single;
     CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
@@ -1646,6 +1664,8 @@ int main() {
     run_test_yaml_sequences_at_mapping_key_indent();
     run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
     run_test_yaml_rejects_unread_sequence_after_scalar();
+    run_test_yaml_document_markers_bound_a_single_mapping();
+    run_test_yaml_rejects_missing_mapping_colons();
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_retrieve_pgvector_is_rejected();
     run_test_retrieve_rejects_malformed_params();
