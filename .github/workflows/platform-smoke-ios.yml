@@ -1,0 +1,233 @@
+name: Platform smoke iOS app
+
+# Builds RunanywhereAI/runanywhere-ios, starts it on an iPhone simulator and chats
+# with a real model. "published" is the app with the SDK release it pins; "main" is
+# the same app on the SDK of this checkout.
+
+on:
+  push:
+    branches: [test/platform-smoke-ios]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  # To change only a flow, set these to the id of an earlier run of this workflow:
+  # its built app is reused instead of rebuilt.
+  PUBLISHED_BUILD_RUN: ''
+  MAIN_BUILD_RUN: ''
+  # Run of "Platform smoke natives" that built this commit's Apple libraries.
+  NATIVES_RUN: '52026588569'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      published: ${{ env.PUBLISHED_BUILD_RUN }}
+      main: ${{ env.MAIN_BUILD_RUN }}
+    steps:
+      - run: 'true'
+
+  build-published:
+    needs: plan
+    if: needs.plan.outputs.published == ''
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out the app
+        uses: actions/checkout@v7
+        with:
+          repository: RunanywhereAI/runanywhere-ios
+          persist-credentials: false
+      - name: Select the newest installed Xcode
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          sudo xcode-select -s "${xcode}/Contents/Developer"
+          xcodebuild -version
+      - name: Resolve the SDK release the app pins
+        run: |
+          set -euo pipefail
+          pinned="$(jq -r '.pins[] | select(.identity == "runanywhere-swift") | .state.version' Package.resolved)"
+          # The Xcode project does not read the root Package.resolved, so without this
+          # copy xcodebuild takes the newest release the version range allows.
+          dest=RunAnywhereAI.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          mkdir -p "$dest" && cp Package.resolved "$dest/"
+          xcodebuild -project RunAnywhereAI.xcodeproj -scheme RunAnywhereAI \
+            -derivedDataPath "$RUNNER_TEMP/dd" -resolvePackageDependencies | tee resolve.log
+          grep -F "runanywhere-swift.git @ $pinned" resolve.log
+      - name: Build the app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project RunAnywhereAI.xcodeproj \
+            -scheme RunAnywhereAI \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log | { grep -E 'error:|\*\* BUILD' || true; }
+          tar -C "$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator" -cf "$RUNNER_TEMP/app.tar" RunAnywhereAI.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-runanywhere-ios-published
+          path: ${{ runner.temp }}/app.tar
+          retention-days: 14
+          if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-runanywhere-ios-published
+          path: '*.log'
+          retention-days: 14
+
+  build-main:
+    needs: plan
+    if: needs.plan.outputs.main == ''
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      RUNANYWHERE_USE_LOCAL_NATIVES: '1'
+    steps:
+      - name: Check that the native libraries of main are built
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          found="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVES_RUN/artifacts" \
+            --jq '[.artifacts[] | select(.name == "natives-apple-swift")] | length')"
+          if [ "$found" != 1 ]; then
+            echo "::error::run $NATIVES_RUN has not uploaded natives-apple-swift yet; re-run the failed jobs once it has"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: ios
+      - uses: ./.github/actions/generate-idl
+        with:
+          languages: swift
+      # Xcode replaces the app's remote package with a local one of the same folder name.
+      - name: Stage the SDK as runanywhere-swift
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$NATIVES_RUN" -R "$GITHUB_REPOSITORY" -n natives-apple-swift -D "$RUNNER_TEMP"
+          tar xzf "$RUNNER_TEMP/natives-apple-swift.tgz"
+          ls bindings/swift/Binaries
+          rsync -a --exclude .git ./ "$RUNNER_TEMP/runanywhere-swift/"
+      - name: Check out the app
+        uses: actions/checkout@v7
+        with:
+          repository: RunanywhereAI/runanywhere-ios
+          path: app
+          persist-credentials: false
+      - name: Point the app at this SDK
+        working-directory: app
+        run: |
+          set -euo pipefail
+          mkdir Smoke.xcworkspace
+          cat > Smoke.xcworkspace/contents.xcworkspacedata <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Workspace version="1.0">
+             <FileRef location="group:RunAnywhereAI.xcodeproj"></FileRef>
+             <FileRef location="absolute:$RUNNER_TEMP/runanywhere-swift"></FileRef>
+          </Workspace>
+          EOF
+          xcodebuild -workspace Smoke.xcworkspace -scheme RunAnywhereAI \
+            -derivedDataPath "$RUNNER_TEMP/dd" -resolvePackageDependencies | tee resolve.log
+          grep -F "$RUNNER_TEMP/runanywhere-swift @ local" resolve.log
+          if grep -F 'runanywhere-swift.git' resolve.log; then
+            echo "::error::the remote SDK package is still resolved"; exit 1
+          fi
+      - name: Build the app
+        working-directory: app
+        run: |
+          set -euo pipefail
+          # ARCHS: the libraries of main have no x86_64 simulator slice.
+          xcodebuild \
+            -workspace Smoke.xcworkspace \
+            -scheme RunAnywhereAI \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log | { grep -E 'error:|\*\* BUILD' || true; }
+          echo "Proof that the SDK and its libraries came from this checkout:"
+          grep -m3 -F "$RUNNER_TEMP/runanywhere-swift/bindings/swift/Sources/RunAnywhere/" build.log | cut -c1-300
+          grep -m3 -F "$RUNNER_TEMP/runanywhere-swift/bindings/swift/Binaries/" build.log | cut -c1-300
+          tar -C "$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator" -cf "$RUNNER_TEMP/app.tar" RunAnywhereAI.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-runanywhere-ios-main
+          path: ${{ runner.temp }}/app.tar
+          retention-days: 14
+          if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-runanywhere-ios-main
+          path: app/*.log
+          retention-days: 14
+
+  run-published:
+    needs: [plan, build-published]
+    if: ${{ !cancelled() && (needs.build-published.result == 'success' || needs.plan.outputs.published != '') }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      VARIANT: published
+      BUILD_RUN: ${{ needs.plan.outputs.published || github.run_id }}
+    steps: &run_app
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/platform-smoke
+      - run: bash tests/platform-smoke/install_maestro.sh
+      - name: Get the built app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n "app-runanywhere-ios-$VARIANT" -D "$RUNNER_TEMP"
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/app.tar"
+      - name: Run the flows
+        env:
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '180000'
+        run: |
+          status=0
+          for flow in tests/platform-smoke/flows/runanywhere-ios*.yaml; do
+            name="$(basename "$flow" .yaml)"
+            echo "::group::$name"
+            bash tests/platform-smoke/run_ios_simulator.sh "$RUNNER_TEMP/RunAnywhereAI.app" "$flow" "out/$name" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-runanywhere-ios-${{ env.VARIANT }}
+          path: out
+          include-hidden-files: true
+          retention-days: 14
+
+  run-main:
+    needs: [plan, build-main]
+    if: ${{ !cancelled() && (needs.build-main.result == 'success' || needs.plan.outputs.main != '') }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      VARIANT: main
+      BUILD_RUN: ${{ needs.plan.outputs.main || github.run_id }}
+    steps: *run_app

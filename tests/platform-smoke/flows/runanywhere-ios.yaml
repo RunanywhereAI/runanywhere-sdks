@@ -1,0 +1,47 @@
+# Native iOS app: first launch, download the smallest llama.cpp chat model, load it, chat.
+appId: com.runanywhere.RunAnywhere
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible: "Choose a model"
+    timeout: 120000
+- takeScreenshot: 01-launched
+
+- tapOn: "Choose a model"
+- extendedWaitUntil:
+    visible: "Search models by name or ability"
+    timeout: 30000
+- tapOn: "Search models by name or ability"
+- inputText: "230M"
+- extendedWaitUntil:
+    visible: "LFM2.5 230M"
+    timeout: 30000
+- takeScreenshot: 02-model-found
+
+- tapOn: "(.*, )?Get"
+- takeScreenshot: 03-downloading
+- extendedWaitUntil:
+    visible: "Use"
+    timeout: 600000
+- takeScreenshot: 04-downloaded
+
+- tapOn: "Use"
+- extendedWaitUntil:
+    visible: ".*LFM2.5 230M.*Choose a different model"
+    timeout: 300000
+- takeScreenshot: 05-loaded
+
+- tapOn: "Message input"
+- inputText: "What is the capital of France?"
+- takeScreenshot: 06-question
+- tapOn: "Send message"
+# The question does not contain the answer, so only the model's reply can match.
+- extendedWaitUntil:
+    visible: ".*Paris.*"
+    timeout: 300000
+# "Regenerate" is offered only once generation has finished.
+- extendedWaitUntil:
+    visible: "Regenerate"
+    timeout: 300000
+- takeScreenshot: 07-answered
