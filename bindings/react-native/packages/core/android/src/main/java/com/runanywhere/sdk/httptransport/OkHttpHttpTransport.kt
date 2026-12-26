@@ -249,19 +249,56 @@ object OkHttpHttpTransport {
         timeoutMs: Long,
         followRedirects: Boolean = true,
     ): HttpResponse {
+        val slot = StreamSlot()
+        var activeCall: Call? = null
+        var responseResult: HttpResponse? = null
+
+        // Read the buffered body inside an application interceptor so the
+        // synchronous call stays registered with the OkHttp Dispatcher for the
+        // whole transfer. `Call.execute()` calls `Dispatcher.finished()` before
+        // it returns the response, so a host `dispatcher.cancelAll()` issued
+        // during the body read would otherwise not reach the call.
+        //
+        // Inserting at index 0 keeps this interceptor outermost, so host
+        // interceptors still see the response before the SDK consumes it.
+        val interceptor =
+            Interceptor { chain ->
+                // Host interceptors may clone the Call; a clone reuses this
+                // client interceptor. Only the original request Call may read
+                // the buffered body into responseResult.
+                val originalCall = synchronized(slot) { slot.call }
+                if (originalCall == null || chain.call() !== originalCall) {
+                    return@Interceptor chain.proceed(chain.request())
+                }
+                val response = chain.proceed(chain.request())
+                try {
+                    val headerPairs = flattenHeaders(response.headers)
+                    val responseBody = response.body?.bytes() ?: ByteArray(0)
+                    responseResult =
+                        HttpResponse(
+                            statusCode = response.code,
+                            headers = headerPairs,
+                            bodyBytes = responseBody,
+                            errorMessage = null,
+                            cancelled = false,
+                        )
+                    response
+                } catch (t: Throwable) {
+                    // Let OkHttp finish its timeout wrapping before
+                    // executeRequest classifies the failure.
+                    response.close()
+                    throw t
+                }
+            }
+
         return try {
             val request = buildRequest(method, url, headersFlat, bodyBytes, resumeFromByte = 0L)
-            val clientForCall = resolveClient(timeoutMs, followRedirects)
-
-            clientForCall.newCall(request).execute().use { resp ->
-                val headerPairs = flattenHeaders(resp.headers)
-                val responseBody = resp.body?.bytes() ?: ByteArray(0)
-                HttpResponse(
-                    statusCode = resp.code,
-                    headers = headerPairs,
-                    bodyBytes = responseBody,
-                    errorMessage = null,
-                )
+            val clientForCall = resolveClient(timeoutMs, followRedirects, interceptor)
+            val call = clientForCall.newCall(request)
+            activeCall = call
+            synchronized(slot) { slot.call = call }
+            call.execute().use {
+                checkNotNull(responseResult) { "buffered interceptor did not capture a result" }
             }
         } catch (e: Throwable) {
             HttpResponse(
@@ -269,6 +306,7 @@ object OkHttpHttpTransport {
                 headers = emptyArray(),
                 bodyBytes = ByteArray(0),
                 errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "unknown"}",
+                cancelled = isStreamCancellation(e, activeCall, slot),
             )
         }
     }
@@ -548,7 +586,8 @@ object OkHttpHttpTransport {
     // -------------------------------------------------------------------------
 
     /**
-     * Classifies a streaming failure as cancellation.
+     * Classifies a transport failure as cancellation (shared by the buffered
+     * and streaming paths).
      *
      * True when the SDK-owned [StreamSlot.cancelRequested] marker is set (the
      * native chunk callback returned `false`, or [cancelAllStreams] ran), or
@@ -610,12 +649,24 @@ object OkHttpHttpTransport {
         return builder.build()
     }
 
-    private fun resolveClient(timeoutMs: Long, followRedirects: Boolean): OkHttpClient {
+    /**
+     * Buffered client with [interceptor] inserted at index 0 so it stays the
+     * outermost application interceptor; host interceptors must process the
+     * response before the SDK reads the buffered body.
+     */
+    private fun resolveClient(
+        timeoutMs: Long,
+        followRedirects: Boolean,
+        interceptor: Interceptor,
+    ): OkHttpClient {
         val base = clientRef.get() ?: defaultClient
         return base.newBuilder()
             .followRedirects(followRedirects)
             .followSslRedirects(followRedirects)
-            .apply { if (timeoutMs > 0) callTimeout(timeoutMs, TimeUnit.MILLISECONDS) }
+            .apply {
+                if (timeoutMs > 0) callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                interceptors().add(0, interceptor)
+            }
             .build()
     }
 
@@ -683,12 +734,18 @@ object OkHttpHttpTransport {
      * Response DTO for the blocking path. Layout matches the JNI
      * FindClass/GetFieldID lookups in `okhttp_transport_adapter.cpp` — do NOT
      * rename fields without updating the C++ side.
+     *
+     * [cancelled] is true for explicit cancellation: a host-owned OkHttp
+     * client cancelled the call through its own Dispatcher, including while
+     * the buffered body is being read. OkHttp call/read timeouts remain
+     * transport errors for JNI to map to `RAC_ERROR_TIMEOUT`.
      */
     class HttpResponse(
         @JvmField val statusCode: Int,
         @JvmField val headers: Array<String>,
         @JvmField val bodyBytes: ByteArray,
         @JvmField val errorMessage: String?,
+        @JvmField val cancelled: Boolean,
     )
 
     /**

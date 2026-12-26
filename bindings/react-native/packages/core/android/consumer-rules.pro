@@ -53,6 +53,7 @@
     java.lang.String[] headers;
     byte[] bodyBytes;
     java.lang.String errorMessage;
+    boolean cancelled;
 }
 
 -keep,allowoptimization class com.runanywhere.sdk.httptransport.OkHttpHttpTransport$StreamResponse {
