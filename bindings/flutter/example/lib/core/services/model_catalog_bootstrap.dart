@@ -148,6 +148,16 @@ abstract final class ModelCatalogBootstrap {
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 250000000,
     );
+    // LFM2.5 weights use the LFM Open License v1.0: commercial use is free only
+    // for companies under $10M annual revenue.
+    await _registerLLM(
+      id: 'lfm2.5-350m-q4_k_m',
+      name: 'LiquidAI LFM2.5 350M Q4_K_M',
+      url:
+          'https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/657e078c94084481950a2d555a941481f715536b/LFM2.5-350M-Q4_K_M.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 300000000,
+    );
     await _registerLLM(
       id: 'lfm2.5-1.2b-instruct-q4_k_m',
       name: 'LiquidAI LFM2.5 1.2B Instruct Q4_K_M',
@@ -155,6 +165,16 @@ abstract final class ModelCatalogBootstrap {
           'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 900000000,
+    );
+    await _registerLLM(
+      id: 'lfm2.5-2.6b-q4_k_m',
+      name: 'LiquidAI LFM2.5 2.6B Q4_K_M',
+      url:
+          'https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/resolve/e7caca5d835a3901a8e0d63e94009429bafafdfc/LFM2.5-2.6B-Q4_K_M.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 2000000000,
+      // Reasons before most answers, and has no switch to turn that off.
+      supportsThinking: true,
     );
     // Same one-quant-per-model rule: the Q8_0 sibling of this row was removed
     // (1.4 GB vs 800 MB for identical capability).
@@ -319,6 +339,45 @@ abstract final class ModelCatalogBootstrap {
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
       memoryRequirement: 600000000,
+    );
+    // LFM2.5-VL (Liquid AI), same license as the LFM2.5 text rows
+    await _registerMultiFile(
+      id: 'lfm2.5-vl-450m-q4_k_m',
+      name: 'LiquidAI LFM2.5-VL 450M Q4_K_M',
+      files: [
+        (
+          url:
+              'https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/1abed04b6fe71314d8c446a1371c03d7c332266d/LFM2.5-VL-450M-Q4_K_M.gguf',
+          filename: 'LFM2.5-VL-450M-Q4_K_M.gguf',
+        ),
+        (
+          url:
+              'https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/1abed04b6fe71314d8c446a1371c03d7c332266d/mmproj-LFM2.5-VL-450m-BF16.gguf',
+          filename: 'mmproj-LFM2.5-VL-450m-BF16.gguf',
+        ),
+      ],
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+      memoryRequirement: 650000000,
+    );
+    await _registerMultiFile(
+      id: 'lfm2.5-vl-1.6b-q4_k_m',
+      name: 'LiquidAI LFM2.5-VL 1.6B Q4_K_M',
+      files: [
+        (
+          url:
+              'https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/36fc16bc95133424921bcc3da009e83b2f23ffb5/LFM2.5-VL-1.6B-Q4_K_M.gguf',
+          filename: 'LFM2.5-VL-1.6B-Q4_K_M.gguf',
+        ),
+        (
+          url:
+              'https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/36fc16bc95133424921bcc3da009e83b2f23ffb5/mmproj-LFM2.5-VL-1.6b-BF16.gguf',
+          filename: 'mmproj-LFM2.5-VL-1.6b-BF16.gguf',
+        ),
+      ],
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+      memoryRequirement: 1900000000,
     );
     // Fara (Microsoft)
     // Fara1.5 — Computer-Use Agent profile model, mirrors the Android/iOS/RN

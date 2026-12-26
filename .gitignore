@@ -486,7 +486,7 @@ engines/qhexrt/prebuilt/
 #
 # NOTHING generated is tracked any more, including the C/C++ and Kotlin trees
 # that used to be. They stayed on the argument that ~29 native CI runners plus
-# every Gradle host would each need protoc 35.1 exactly, which no package
+# every Gradle host would each need protoc 37.1 exactly, which no package
 # manager ships. That was true of package managers and false of protobuf, which
 # publishes an immutable prebuilt archive per platform on every release:
 # idl/codegen/bootstrap_protoc.sh downloads and checksum-verifies the pinned one

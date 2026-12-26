@@ -89,8 +89,11 @@ class RunAnywhereStructuredOutput {
               : 'Structured-output prompt preparation failed',
         );
       }
-      if (result.hasSystemPrompt()) {
-        effectiveOptions.systemPrompt = result.systemPrompt;
+      if (result.systemPrompt.isNotEmpty) {
+        final callerPrompt = effectiveOptions.systemPrompt;
+        effectiveOptions.systemPrompt = callerPrompt.isEmpty
+            ? result.systemPrompt
+            : '$callerPrompt\n\n${result.systemPrompt}';
       }
     }
 

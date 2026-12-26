@@ -9,12 +9,12 @@
  *
  *   1. hands the template the request as raw JSON with sorted keys,
  *   2. splits the rendered text at the separator markers the template emits,
- *   3. tokenizes each piece and tags its tokens with a llama_decision_order
- *      value (question span typed by the answer kind, option span, or NONE for
- *      glue text the head ignores).
+ *   3. tokenizes each piece and numbers its tokens with the span they belong to
+ *      (a question span typed by the answer kind, an option span, or 0 for glue
+ *      text the head ignores).
  *
- * The span array is what the joint head reads: one run of TOKENS per question,
- * one run per option, everything else NONE. Without it the head scores nothing.
+ * The spans are what the joint head reads: one run of tokens per question, one
+ * run per option. Without them the head scores nothing.
  */
 
 #ifndef RAC_ENGINE_LLAMACPP_DECISION_PROMPT_H
@@ -30,33 +30,27 @@
 
 #include "chat.h"
 #include "common.h"
+#include "json.h"
+#include "llama-ext.h"
 #include "llama.h"
-#include "nlohmann/json.hpp"
 
 #include "rac/features/decision/rac_decision_types.h"
-
-#if !defined(RAC_LLAMACPP_HAS_CLEF_SPAN)
-enum {
-    LLAMA_DECISION_ORDER_NONE = 0,
-    LLAMA_DECISION_ORDER_QUESTION_NOUL = 1,
-    LLAMA_DECISION_ORDER_QUESTION_CHOICE = 2,
-    LLAMA_DECISION_ORDER_QUESTION_SCORE = 3,
-    LLAMA_DECISION_ORDER_OPTION = 4,
-};
-#endif
 
 namespace runanywhere::decision_prompt {
 
 // Tokens and their span roles for one decision prompt.
 struct TaggedPrompt {
     std::vector<llama_token> tokens;
-    // Parallel to `tokens`; values are llama_decision_order.
-    std::vector<int32_t> order;
-    size_t option_count = 0;
-    // The k-th option in the model's canonical render order came from request
-    // option `option_request_index[k]` of its question. Parallel to the score
-    // rows the joint head returns, so callers can place each score back onto
-    // the option index the request used.
+    // Parallel to `tokens`; the span id of each token, 0 = no span.
+    std::vector<int32_t> token_spans;
+    // Role of span `i + 1`.
+    std::vector<llama_pool_span_type> span_types;
+    // Span id of the k-th option in the model's canonical render order; the
+    // joint head returns one score for each of these spans.
+    std::vector<int32_t> option_spans;
+    // The k-th rendered option came from request option
+    // `option_request_index[k]` of its question. Parallel to `option_spans`, so
+    // callers can place each score back onto the option index the request used.
     std::vector<int32_t> option_request_index;
 };
 
@@ -79,16 +73,16 @@ inline const char* question_type_name(rac_decision_question_type_t type) {
     }
 }
 
-inline int32_t question_order(rac_decision_question_type_t type) {
+inline llama_pool_span_type question_span_type(rac_decision_question_type_t type) {
     switch (type) {
         case RAC_DECISION_QUESTION_NOUL:
-            return LLAMA_DECISION_ORDER_QUESTION_NOUL;
+            return LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;
         case RAC_DECISION_QUESTION_CHOICE:
-            return LLAMA_DECISION_ORDER_QUESTION_CHOICE;
+            return LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE;
         case RAC_DECISION_QUESTION_SCORE:
-            return LLAMA_DECISION_ORDER_QUESTION_SCORE;
+            return LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;
         default:
-            return LLAMA_DECISION_ORDER_NONE;
+            throw std::invalid_argument("decision prompt: unknown question type");
     }
 }
 
@@ -127,23 +121,22 @@ inline std::vector<size_t> canonical_option_order(const rac_decision_question_t&
     return order;
 }
 
-inline nlohmann::ordered_json replace_text(const nlohmann::ordered_json& val,
-                                           const std::string& search,
-                                           const std::string& replace) {
+inline common_json replace_text(const common_json& val, const std::string& search,
+                                const std::string& replace) {
     if (val.is_string()) {
         std::string str = val.get<std::string>();
         string_replace_all(str, search, replace);
         return str;
     }
     if (val.is_array()) {
-        auto out = nlohmann::ordered_json::array();
+        auto out = common_json::array();
         for (const auto& item : val) {
             out.push_back(replace_text(item, search, replace));
         }
         return out;
     }
     if (val.is_object()) {
-        auto out = nlohmann::ordered_json::object();
+        auto out = common_json::object();
         for (const auto& [key, item] : val.items()) {
             out[key] = replace_text(item, search, replace);
         }
@@ -152,20 +145,20 @@ inline nlohmann::ordered_json replace_text(const nlohmann::ordered_json& val,
     return val;
 }
 
-inline nlohmann::ordered_json sort_keys(const nlohmann::ordered_json& val) {
+inline common_json sort_keys(const common_json& val) {
     if (val.is_array()) {
-        auto out = nlohmann::ordered_json::array();
+        auto out = common_json::array();
         for (const auto& item : val) {
             out.push_back(sort_keys(item));
         }
         return out;
     }
     if (val.is_object()) {
-        std::map<std::string, nlohmann::ordered_json> sorted;
+        std::map<std::string, common_json> sorted;
         for (const auto& [key, item] : val.items()) {
             sorted[key] = sort_keys(item);
         }
-        auto out = nlohmann::ordered_json::object();
+        auto out = common_json::object();
         for (const auto& [key, item] : sorted) {
             out[key] = item;
         }
@@ -191,12 +184,12 @@ inline TaggedPrompt build(const std::string& template_src, const llama_vocab* vo
         throw std::invalid_argument("decision prompt: null argument");
     }
 
-    auto inp_questions = nlohmann::ordered_json::array();
+    auto inp_questions = common_json::array();
     std::vector<int32_t> option_request_index;
     for (size_t i = 0; i < question_count; ++i) {
         const auto& question = questions[i];
         const std::vector<size_t> render_order = detail::canonical_option_order(question);
-        auto options = nlohmann::ordered_json::array();
+        auto options = common_json::array();
         for (size_t position = 0; position < render_order.size(); ++position) {
             const size_t request_index = render_order[position];
             const rac_decision_option_t& option = question.options[request_index];
@@ -208,27 +201,25 @@ inline TaggedPrompt build(const std::string& template_src, const llama_vocab* vo
             } else {
                 key = option.key != nullptr ? option.key : "";
             }
-            options.push_back(nlohmann::ordered_json{
+            options.push_back(common_json{
                 {"key", key},
-                {"description", option.description
-                                    ? nlohmann::ordered_json(option.description)
-                                    : nlohmann::ordered_json(nullptr)},
+                {"description",
+                 option.description ? common_json(option.description) : common_json(nullptr)},
             });
             option_request_index.push_back(static_cast<int32_t>(request_index));
         }
-        inp_questions.push_back(nlohmann::ordered_json{
+        inp_questions.push_back(common_json{
             {"id", question.id ? question.id : ""},
             {"type", question_type_name(question.type)},
-            {"instructions", question.instructions
-                                 ? nlohmann::ordered_json(question.instructions)
-                                 : nlohmann::ordered_json(nullptr)},
+            {"instructions",
+             question.instructions ? common_json(question.instructions) : common_json(nullptr)},
             {"options", options},
         });
     }
 
     // The template is given raw values with sorted keys, and no template marker
     // may survive inside the input.
-    auto inp = nlohmann::ordered_json{
+    auto inp = common_json{
         {"state", state},
         {"questions", inp_questions},
     };
@@ -249,17 +240,19 @@ inline TaggedPrompt build(const std::string& template_src, const llama_vocab* vo
     TaggedPrompt out;
     size_t i_question = 0;
     for (std::string piece : string_split(prompt, kSep)) {
-        int32_t order = LLAMA_DECISION_ORDER_NONE;
+        int32_t span = 0;
         if (string_starts_with(piece, kMarkQuestion)) {
             piece = piece.substr(kMarkQuestion.size());
             if (i_question >= question_count) {
                 throw std::invalid_argument("unexpected layout of the decision prompt");
             }
-            order = question_order(questions[i_question++].type);
+            out.span_types.push_back(question_span_type(questions[i_question++].type));
+            span = static_cast<int32_t>(out.span_types.size());
         } else if (string_starts_with(piece, kMarkOption)) {
             piece = piece.substr(kMarkOption.size());
-            order = LLAMA_DECISION_ORDER_OPTION;
-            out.option_count++;
+            out.span_types.push_back(LLAMA_POOL_SPAN_TYPE_DECISION_OPTION);
+            span = static_cast<int32_t>(out.span_types.size());
+            out.option_spans.push_back(span);
         }
 
         std::vector<llama_token> piece_tokens(piece.size() + 8);
@@ -276,19 +269,19 @@ inline TaggedPrompt build(const std::string& template_src, const llama_vocab* vo
             throw std::runtime_error("decision prompt: tokenization failed");
         }
         piece_tokens.resize(n);
-        if (order != LLAMA_DECISION_ORDER_NONE && piece_tokens.empty()) {
+        if (span != 0 && piece_tokens.empty()) {
             throw std::invalid_argument(
                 "the instructions and the options of a question must not be empty");
         }
         out.tokens.insert(out.tokens.end(), piece_tokens.begin(), piece_tokens.end());
-        out.order.insert(out.order.end(), piece_tokens.size(), order);
+        out.token_spans.insert(out.token_spans.end(), piece_tokens.size(), span);
     }
 
     size_t expected_options = 0;
     for (size_t i = 0; i < question_count; ++i) {
         expected_options += questions[i].option_count;
     }
-    if (i_question != question_count || out.option_count != expected_options ||
+    if (i_question != question_count || out.option_spans.size() != expected_options ||
         option_request_index.size() != expected_options) {
         throw std::invalid_argument("unexpected layout of the decision prompt");
     }

@@ -633,12 +633,14 @@ target_compile_features(test_proto_buffer PRIVATE cxx_std_17)
 add_test(NAME proto_buffer_tests COMMAND test_proto_buffer)
 
 # --- rac_result_t -> RASDKError proto parity tests --------------------------
+find_package(Threads REQUIRED)
 add_executable(test_result_to_proto_error test_result_to_proto_error.cpp)
 target_include_directories(test_result_to_proto_error PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(test_result_to_proto_error PRIVATE rac_commons)
+# Threads: the detail-isolation test spawns a std::thread.
+target_link_libraries(test_result_to_proto_error PRIVATE rac_commons Threads::Threads)
 rac_link_archive_deps(test_result_to_proto_error)
 target_compile_features(test_result_to_proto_error PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_result_to_proto_error)
@@ -1058,6 +1060,13 @@ target_link_libraries(test_lora_proto_abi PRIVATE rac_commons)
 rac_link_archive_deps(test_lora_proto_abi)
 target_compile_features(test_lora_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_lora_proto_abi)
+get_target_property(_rac_commons_type rac_commons TYPE)
+
+if(_RAC_COMMONS_TESTS_HAVE_PROTOBUF AND
+   _rac_commons_type STREQUAL "STATIC_LIBRARY")
+    target_compile_definitions(test_lora_proto_abi PRIVATE
+        RAC_TEST_INTERPOSE_RAC_MEMORY=1)
+endif()
 add_test(NAME lora_proto_abi_tests COMMAND test_lora_proto_abi)
 
 # --- Speech/VAD/voice-agent proto-byte ABI tests -----------------------------

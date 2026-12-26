@@ -469,7 +469,7 @@ lives in the bundled native backend (C++ engines or the Swift MLX runtime).
 | `runanywhere_onnx` | 0.20.37 |
 | `runanywhere_qhexrt` | 0.20.37 |
 | `RACommons` native | 0.1.6 |
-| llama.cpp engine | runanywhere-b10453.4 |
+| llama.cpp engine | runanywhere-v1.2.0.1 |
 | ONNX Runtime | 1.28.0 |
 | Android NDK | 28.2.13676358 |
 | iOS deployment target | 17.5 |
