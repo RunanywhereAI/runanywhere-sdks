@@ -1358,6 +1358,73 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(yaml_sequences_at_mapping_key_indent) {
+    const char* yaml =
+        "operators:\n"
+        "# No extra indentation before the list.\n"
+        "- name: src\n"
+        "  type: source\n"
+        "- name: snk\n"
+        "  type: sink\n"
+        "edges:\n"
+        "-\n"
+        "  from: src.out\n"
+        "  to: snk.in\n"
+        "name: demo\n";
+
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 2);
+    CHECK(spec.operators(0).name() == "src");
+    CHECK(spec.operators(1).name() == "snk");
+    CHECK(spec.edges_size() == 1);
+    CHECK(spec.edges(0).from() == "src.out");
+    CHECK(spec.edges(0).to() == "snk.in");
+    CHECK(spec.name() == "demo");
+}
+
+TEST(yaml_sequence_at_later_key_indent_preserves_siblings) {
+    // The loader ignores metadata, but must consume its list before reading type.
+    const char* yaml =
+        "operators:\n"
+        "  - name: src\n"
+        "    metadata:\n"
+        "    - first\n"
+        "    - second\n"
+        "    type: source\n";
+
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).type() == "source");
+}
+
+TEST(yaml_rejects_unread_sequence_after_scalar) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\n- stray\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("unexpected trailing content"));
+    CHECK(spec.name().empty());
+}
+
+TEST(yaml_document_markers_bound_a_single_mapping) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("  name: demo\n... # end\n", &spec) ==
+          RAC_SUCCESS);
+    CHECK(spec.name() == "demo");
+    CHECK(rac::solutions::load_pipeline_from_yaml("---\nname: demo\n...\nname: extra\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("unexpected trailing content"));
+}
+
+TEST(yaml_rejects_missing_mapping_colons) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\nbroken\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(rac::solutions::load_pipeline_from_yaml("operators:\n- name: src\n  broken\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+}
+
 TEST(yaml_quoted_scalars_decode_escapes) {
     runanywhere::v1::SolutionConfig single;
     CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
@@ -1594,6 +1661,11 @@ int main() {
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
+    run_test_yaml_sequences_at_mapping_key_indent();
+    run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
+    run_test_yaml_rejects_unread_sequence_after_scalar();
+    run_test_yaml_document_markers_bound_a_single_mapping();
+    run_test_yaml_rejects_missing_mapping_colons();
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_retrieve_pgvector_is_rejected();
     run_test_retrieve_rejects_malformed_params();
