@@ -1134,7 +1134,8 @@ rac_result_t rac_vlm_llamacpp_load_model(rac_handle_t handle, const char* model_
     // The upstream WebGPU RoPE shader does contain M-RoPE handling, but f16
     // accumulation overflow causes all 151k+ logits to become NaN.
     //
-    // Force CPU execution for these models by reloading with n_gpu_layers=0.
+    // Force CPU execution for these models on the web by reloading with
+    // n_gpu_layers=0. Metal runs them correctly on the GPU.
     // NOTE: default gpu_layers is -1 (all layers), so we check != 0 not > 0.
     //
     // PERFORMANCE: CPU fallback runs at ~1 tok/s in single-threaded WASM, which
@@ -1147,6 +1148,7 @@ rac_result_t rac_vlm_llamacpp_load_model(rac_handle_t handle, const char* model_
     backend->model_type = detect_vlm_model_type(backend->model);
     bool force_cpu = false;
 
+#ifdef __EMSCRIPTEN__
     if (backend->model_type == VLMModelType::Qwen2VL && gpu_layers != 0) {
         RAC_LOG_WARNING(LOG_CAT,
                         "Qwen2-VL uses M-RoPE which is incompatible with WebGPU "
@@ -1164,6 +1166,7 @@ rac_result_t rac_vlm_llamacpp_load_model(rac_handle_t handle, const char* model_
         force_cpu = true;
         gpu_layers = 0;
     }
+#endif
 
     // Determine context size
     int ctx_size = backend->config.context_size;

@@ -320,6 +320,45 @@ abstract final class ModelCatalogBootstrap {
       modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
       memoryRequirement: 1800000000,
     );
+    // Qwen3-VL (Apache-2.0), files published by Qwen
+    await _registerMultiFile(
+      id: 'qwen3-vl-2b-instruct-q4_k_m',
+      name: 'Qwen3-VL 2B Instruct Q4_K_M',
+      files: [
+        (
+          url:
+              'https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/52d6c8ffea26cc873ac5ad116f8631268d7eb503/Qwen3VL-2B-Instruct-Q4_K_M.gguf',
+          filename: 'Qwen3VL-2B-Instruct-Q4_K_M.gguf',
+        ),
+        (
+          url:
+              'https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/52d6c8ffea26cc873ac5ad116f8631268d7eb503/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf',
+          filename: 'mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf',
+        ),
+      ],
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+      memoryRequirement: 2400000000,
+    );
+    await _registerMultiFile(
+      id: 'qwen3-vl-4b-instruct-q4_k_m',
+      name: 'Qwen3-VL 4B Instruct Q4_K_M',
+      files: [
+        (
+          url:
+              'https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q4_K_M.gguf',
+          filename: 'Qwen3VL-4B-Instruct-Q4_K_M.gguf',
+        ),
+        (
+          url:
+              'https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf',
+          filename: 'mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf',
+        ),
+      ],
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+      memoryRequirement: 4000000000,
+    );
     // LFM2-VL (Liquid AI)
     await _registerMultiFile(
       id: 'lfm2-vl-450m-q8_0',

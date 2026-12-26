@@ -419,6 +419,49 @@ export async function registerAll(
         // Sum of file Content-Lengths: main (986 MB) + mmproj (710 MB).
         memoryRequirementBytes: 1_695_930_304,
       }),
+      // Qwen3-VL (Apache-2.0), files published by Qwen
+      registerModel({
+        id: 'qwen3-vl-2b-instruct-q4_k_m',
+        name: 'Qwen3-VL 2B Instruct Q4_K_M',
+        files: [
+          {
+            url: 'https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/52d6c8ffea26cc873ac5ad116f8631268d7eb503/Qwen3VL-2B-Instruct-Q4_K_M.gguf',
+            filename: 'Qwen3VL-2B-Instruct-Q4_K_M.gguf',
+            required: true,
+          },
+          {
+            url: 'https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/52d6c8ffea26cc873ac5ad116f8631268d7eb503/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf',
+            filename: 'mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf',
+            required: true,
+          },
+        ],
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+        // Sum of file Content-Lengths: main (1107 MB) + mmproj (445 MB).
+        downloadSizeBytes: 1_552_463_168,
+        memoryRequirementBytes: 2_400_000_000,
+      }),
+      registerModel({
+        id: 'qwen3-vl-4b-instruct-q4_k_m',
+        name: 'Qwen3-VL 4B Instruct Q4_K_M',
+        files: [
+          {
+            url: 'https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q4_K_M.gguf',
+            filename: 'Qwen3VL-4B-Instruct-Q4_K_M.gguf',
+            required: true,
+          },
+          {
+            url: 'https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf',
+            filename: 'mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf',
+            required: true,
+          },
+        ],
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+        // Sum of file Content-Lengths: main (2497 MB) + mmproj (453 MB).
+        downloadSizeBytes: 2_951_255_968,
+        memoryRequirementBytes: 4_000_000_000,
+      }),
       // LFM2-VL (Liquid AI)
       // LFM2-VL 450M - LiquidAI's compact VLM, ideal for mobile (~600MB total)
       registerModel({
