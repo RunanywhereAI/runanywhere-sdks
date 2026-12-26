@@ -153,11 +153,15 @@ MIN_CMAKE_VERSION=3.24
 # iOS version MUST match:
 #   1. What sherpa-onnx was built against
 #   2. What's in runanywhere-swift/Binaries/onnxruntime.xcframework
-# ONNX Runtime 1.29.0 was released on 2026-08-12, but its Apple pod archive is
-# not published. 1.28.0 is the newest official static XCFramework available
-# from download.onnxruntime.ai and is paired with Sherpa-ONNX 1.13.5 below.
+# 1.28.0 is paired with Sherpa-ONNX 1.13.5 below. The static XCFramework comes
+# from Microsoft's NuGet package, because download.onnxruntime.ai no longer
+# serves the Apple pod archive. The package and the XCFramework zip nested in it
+# are each checked before anything is extracted.
 ONNX_VERSION_IOS=1.28.0
-ONNX_IOS_SHA256=b503cf5949ab718a1dff17d1643237ecc0fecf50ad86264572dcafddb140a327
+ONNX_NUGET_SHA256=769d1d3ea8ab6cd69f737c9dd4d4462aa4ad0ccfa106eaf506efc40d7bead5db
+ONNX_NUGET_IOS_SHA256=0299c13fb655fe8a23ad752fa049f78d6b983d905b101ba125fd2ccd4b69304d
+# Matching public headers for Android and the macOS static build (Maven AAR).
+ONNX_ANDROID_AAR_SHA256=f351a0638696f54b35184290dbc001d66daae17281ad0b548d2c70347d53b8a9
 
 # Android ONNX Runtime ships inside the pinned Sherpa-ONNX Android archive.
 # The fork workflow builds that archive against this exact upstream source
@@ -244,15 +248,14 @@ SHERPA_ONNX_COMMIT_WEB=3dc7c569f31ca2cd4a20ed6f7db780327e6714c5
 # =============================================================================
 # llama.cpp (LLM inference)
 # =============================================================================
-# (2026-08-16 runtime/model bump): RunAnywhere's direct fork of canonical
-# ggml-org/llama.cpp at b10453 plus the following narrow compatibility patches:
-# DeepGrove Maple architecture/ternary-expert support. Q1_0 Bonsai remains
-# supported by canonical upstream, and Ternary-Bonsai uses Prism's canonical
+# RunAnywhere's direct fork of ggml-org/llama.cpp at the stable v1.2.0 release
+# plus what upstream does not have: Metal residency sets only on Apple6 and newer
+# GPUs, the DeBERTa-v3 encoder with the GLiNER decision head, and conversion of
+# pplx-decider v1.2 joint checkpoints. Ternary-Bonsai uses Prism's canonical
 # Q2_0_g64 artifacts instead of its older conflicting 128-value Q2_0 encoding.
-# Maple is CPU-only until its ternary expert mul_mm_id kernels exist on GPU;
-# the engine enforces that after reading general.architecture from the GGUF.
+# The engine runs Maple on the CPU after reading general.architecture from the GGUF.
 # See the fork's RUNANYWHERE.md before rebasing.
-LLAMACPP_VERSION=runanywhere-b10453.8
+LLAMACPP_VERSION=runanywhere-v1.2.0.1
 # Repository the llama.cpp FetchContent clones. Consumed by
 # engines/llamacpp/CMakeLists.txt via LoadVersions (RAC_LLAMACPP_GIT_REPOSITORY).
 LLAMACPP_GIT_REPOSITORY=https://github.com/RunanywhereAI/llama.cpp.git

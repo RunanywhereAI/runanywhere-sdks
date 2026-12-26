@@ -1799,7 +1799,7 @@ LLAMACPP_MAC_LIB="${STAGING_DIR}/Release-macos/librac_backend_llamacpp.a"
 merge_llamacpp_backend_slice "${DEV_BIN}" "Release-iphoneos" "${LLAMACPP_DEV_LIB}" "arm64"
 merge_llamacpp_backend_slice "${SIM_BIN}" "Release-iphonesimulator" "${LLAMACPP_SIM_LIB}" "arm64"
 merge_llamacpp_backend_macos_slice "${MAC_BIN}" "${LLAMACPP_MAC_LIB}" "arm64"
-# runanywhere-b10453.8 unity-builds models/*.cpp, so src/models/llama.cpp no
+# llama.cpp unity-builds models/*.cpp, so src/models/llama.cpp no
 # longer collides with src/llama.cpp. The remaining stems are still doubled.
 LLAMACPP_HASHED_MEMBER_INVENTORY=(
     ggml=2 ggml-cpu=2 ggml-metal-device=2 quants=2 repack=2
@@ -1825,12 +1825,12 @@ if [ "${RAC_BACKEND_ONNX}" = "ON" ]; then
     run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${ONNX_MAC_LIB}"
     sanitize_and_validate_archive_host_paths \
         "${ONNX_DEV_LIB}" "ios-device RABackendONNX" \
-        "/Users/runner/work/1/s" "/runanywhere/vendor/rt" 552 \
-        "/Users/runner/work/1/b" "/runanywhere/build/ort" 108
+        "/Users/cloudtest/vss/_work/1/s" "/runanywhere/vendor/ort-source" 552 \
+        "/Users/cloudtest/vss/_work/1/b" "/runanywhere/build/onnxruntime" 108
     sanitize_and_validate_archive_host_paths \
         "${ONNX_SIM_LIB}" "ios-simulator RABackendONNX" \
-        "/Users/runner/work/1/s" "/runanywhere/vendor/rt" 552 \
-        "/Users/runner/work/1/b" "/runanywhere/build/ort" 108
+        "/Users/cloudtest/vss/_work/1/s" "/runanywhere/vendor/ort-source" 552 \
+        "/Users/cloudtest/vss/_work/1/b" "/runanywhere/build/onnxruntime" 108
     sanitize_and_validate_archive_host_paths \
         "${ONNX_MAC_LIB}" "macos RABackendONNX" \
         "/Users/runner/work/onnxruntime-build/onnxruntime-build" \
