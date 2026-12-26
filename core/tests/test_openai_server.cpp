@@ -332,6 +332,88 @@ void test_validation_and_choices() {
     check(fixture.post(toolRequest())->status == 500, "incomplete tool call fails explicitly");
 }
 
+void test_invalid_utf8_output() {
+    const std::string invalid = std::string("bad \xC3\x28 byte");
+    const std::string repaired = std::string("bad \xEF\xBF\xBD( byte");
+
+    // Without tools: plain chat completion.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(base());
+        check(response && response->status == 200, "invalid UTF-8 completion succeeds");
+        const auto body = Json::parse(response->body);
+        check(body["choices"][0]["message"]["content"] == repaired,
+              "invalid UTF-8 replaced in plain completion");
+    }
+
+    // Without tools: streaming.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(base(true));
+        check(response && response->status == 200, "invalid UTF-8 stream succeeds");
+        std::string content;
+        for (const auto& event : events(response->body)) {
+            if (!event["choices"].empty())
+                content += event["choices"][0]["delta"].value("content", "");
+        }
+        check(content == repaired, "invalid UTF-8 replaced in plain stream");
+    }
+
+    // With tools: ordinary text with an invalid byte is still a text answer.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 200, "invalid UTF-8 tool completion succeeds");
+        const auto body = Json::parse(response->body);
+        check(body["choices"][0]["finish_reason"] == "stop",
+              "invalid UTF-8 text stays a text answer with tools");
+        check(body["choices"][0]["message"]["content"] == repaired,
+              "invalid UTF-8 replaced in tool-enabled completion");
+    }
+
+    // With tools: streaming buffers the same output through responseMessage.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(toolRequest(true));
+        check(response && response->status == 200, "invalid UTF-8 tool stream succeeds");
+        std::string content;
+        bool sawError = false;
+        bool finished = false;
+        for (const auto& event : events(response->body)) {
+            sawError = sawError || event.contains("error");
+            if (event["choices"].empty())
+                continue;
+            content += event["choices"][0]["delta"].value("content", "");
+            finished = finished || event["choices"][0].value("finish_reason", Json()) == "stop";
+        }
+        check(!sawError, "invalid UTF-8 tool stream emits no error event");
+        check(finished, "invalid UTF-8 tool stream finishes with stop");
+        check(content == repaired, "invalid UTF-8 replaced in tool-enabled stream");
+    }
+
+    // With tools: an invalid byte inside a tool argument is repaired before the
+    // parser reads it, so the call still executes.
+    {
+        Fixture fixture;
+        fixture.backend.output =
+            std::string("<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a") +
+            "\xC3\x28" + "b\"}}</tool_call>";
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 200, "invalid UTF-8 tool call succeeds");
+        const auto body = Json::parse(response->body);
+        const auto& calls = body["choices"][0]["message"]["tool_calls"];
+        check(calls.size() == 1 && calls[0]["function"]["name"] == "read_file",
+              "tool call with invalid UTF-8 parsed");
+        check(calls[0]["function"]["arguments"].get<std::string>().find("\xEF\xBF\xBD") !=
+                  std::string::npos,
+              "invalid UTF-8 replaced in tool arguments");
+    }
+}
+
 void test_structured_history_and_fallback() {
     Fixture fixture;
     auto exact = base();
@@ -394,6 +476,7 @@ int main() {
         test_conversation_and_tools();
         test_text_options_and_errors();
         test_validation_and_choices();
+        test_invalid_utf8_output();
         test_structured_history_and_fallback();
         test_serialization_and_timeout();
         test_server_context_query_requires_running_model();
