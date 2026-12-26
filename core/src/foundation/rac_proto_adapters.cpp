@@ -946,48 +946,43 @@ bool rac_lora_entry_from_proto(const ::runanywhere::v1::LoraAdapterCatalogEntry&
     if (!out)
         return false;
     std::memset(out, 0, sizeof(*out));
+
+    auto fail = [&]() {
+        rac_free(out->id);
+        rac_free(out->name);
+        if (out->compatible_model_ids) {
+            for (size_t i = 0; i < out->compatible_model_count; ++i) {
+                rac_free(out->compatible_model_ids[i]);
+            }
+            std::free(out->compatible_model_ids);
+        }
+        std::memset(out, 0, sizeof(*out));
+        return false;
+    };
+
     out->id = copy_string(in.id());
     if (!in.id().empty() && !out->id) {
-        return false;
+        return fail();
     }
     out->name = copy_string(in.name());
     if (!in.name().empty() && !out->name) {
-        rac_free(out->id);
-        out->id = nullptr;
-        return false;
+        return fail();
     }
     // Preserve an explicit catalog 0.0; only absent default_scale falls back.
     out->default_scale = in.has_default_scale() ? in.default_scale() : 1.0f;
     if (in.compatible_models_size() > 0) {
-        out->compatible_model_count = static_cast<size_t>(in.compatible_models_size());
+        const size_t model_count = static_cast<size_t>(in.compatible_models_size());
         out->compatible_model_ids =
-            static_cast<char**>(std::calloc(out->compatible_model_count, sizeof(char*)));
+            static_cast<char**>(std::calloc(model_count, sizeof(char*)));
         if (!out->compatible_model_ids) {
-            // Keep the count consistent with the null pointer so the entry never
-            // advertises elements that were never allocated.
-            out->compatible_model_count = 0;
-            rac_free(out->id);
-            rac_free(out->name);
-            out->id = nullptr;
-            out->name = nullptr;
-            return false;
+            return fail();
         }
         for (int i = 0; i < in.compatible_models_size(); ++i) {
             out->compatible_model_ids[i] = rac_strdup(in.compatible_models(i).c_str());
             if (!out->compatible_model_ids[i]) {
-                // Free partial allocations and zero the destination.
-                for (int j = 0; j < i; ++j) {
-                    rac_free(out->compatible_model_ids[j]);
-                }
-                std::free(out->compatible_model_ids);
-                out->compatible_model_ids = nullptr;
-                out->compatible_model_count = 0;
-                rac_free(out->id);
-                rac_free(out->name);
-                out->id = nullptr;
-                out->name = nullptr;
-                return false;
+                return fail();
             }
+            out->compatible_model_count = static_cast<size_t>(i + 1);
         }
     }
     return true;
