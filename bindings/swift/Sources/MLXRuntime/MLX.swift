@@ -1343,7 +1343,7 @@ private final class MLXSession: @unchecked Sendable {
                 throw CancellationError()
             }
             switch event {
-            case .reasoning, .steering:
+            case .reasoning, .steering, .toolCall:
                 break
             case .chunk(let token):
                 switch repetitionGuard.consume(token) {
@@ -1376,8 +1376,6 @@ private final class MLXSession: @unchecked Sendable {
                 metrics.completionTokens = info.generationTokenCount
                 metrics.tokensPerSecond = Float(info.tokensPerSecond)
                 metrics.totalTimeMs = Int64((info.promptTime + info.generateTime) * 1000)
-            case .toolCall:
-                break
             case .rejectedToolCall(let rejection):
                 // The commons token callback cannot represent structured tool
                 // rejection events. Preserve MLX-LM's fail-closed contract
@@ -1525,7 +1523,7 @@ private final class MLXSession: @unchecked Sendable {
                 generationTask.cancel()
             }
             switch event {
-            case .reasoning, .steering:
+            case .reasoning, .steering, .toolCall:
                 break
             case .chunk(let text):
                 if !externallyCancelled && !consumerStopped && !onToken(text) {
@@ -1537,8 +1535,6 @@ private final class MLXSession: @unchecked Sendable {
                 metrics.completionTokens = info.generationTokenCount
                 metrics.tokensPerSecond = Float(info.tokensPerSecond)
                 metrics.totalTimeMs = Int64((info.promptTime + info.generateTime) * 1000)
-            case .toolCall:
-                break
             case .rejectedToolCall(let rejection):
                 throw RejectedToolCallError(rejection)
             }
