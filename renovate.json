@@ -23,7 +23,7 @@
     },
     {
       "customType": "regex",
-      "description": "Native-toolchain pins in core/VERSIONS (shell KEY=VALUE) — GitHub-tag-sourced C/C++ deps. Keyed on concrete KEY names rather than the previous `# renovate:` annotation gate (no such annotations exist in the file, which made the manager match zero entries). LLAMACPP_VERSION tracks the canonical-first RunAnywhere fork and must retain its reviewed Maple/Apple compatibility delta.",
+      "description": "Native-toolchain pins in core/VERSIONS (shell KEY=VALUE) — GitHub-tag-sourced C/C++ deps. Keyed on concrete KEY names rather than the previous `# renovate:` annotation gate (no such annotations exist in the file, which made the manager match zero entries). LLAMACPP_VERSION tracks the canonical-first RunAnywhere fork and must retain its reviewed patches (see its RUNANYWHERE.md).",
       "fileMatch": ["^core/VERSIONS$"],
       "matchStrings": [
         "^LLAMACPP_VERSION=(?<currentValue>\\S+)"
