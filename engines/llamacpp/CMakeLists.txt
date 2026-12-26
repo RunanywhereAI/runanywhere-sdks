@@ -230,34 +230,6 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Force static libraries for llama.cpp" FORC
 
 FetchContent_MakeAvailable(llamacpp)
 
-# =============================================================================
-# Decision-model support probe
-# =============================================================================
-# The decision engine op needs both the joint decision head model and the
-# per-token span API from llama.cpp. Older pinned revisions of the fork have
-# neither, so the op is only built when both are present. The probe reads the
-# fetched source tree; a miss keeps the engine's decision_ops slot NULL, which
-# the registry already treats as "this engine does not serve the primitive".
-file(READ "${llamacpp_SOURCE_DIR}/include/llama.h" _rac_llama_public_header)
-file(READ "${llamacpp_SOURCE_DIR}/common/common.h" _rac_llama_common_header)
-set(RAC_LLAMACPP_HAS_CLEF_SPAN OFF)
-set(RAC_LLAMACPP_HAS_D1 OFF)
-if(_rac_llama_public_header MATCHES "llama_batch_set_decision_order")
-    set(RAC_LLAMACPP_HAS_CLEF_SPAN ON)
-endif()
-if(_rac_llama_common_header MATCHES "common_get_decision_type")
-    set(RAC_LLAMACPP_HAS_D1 ON)
-endif()
-if(RAC_LLAMACPP_HAS_CLEF_SPAN OR RAC_LLAMACPP_HAS_D1)
-    set(RAC_LLAMACPP_HAS_DECISION ON)
-else()
-    set(RAC_LLAMACPP_HAS_DECISION OFF)
-    message(STATUS
-        "llama.cpp @ ${RAC_LLAMACPP_VERSION} has no decision span API — "
-        "the llamacpp decision_ops slot stays NULL (pin a fork revision with "
-        "the decision support to enable it).")
-endif()
-
 # Android: map POSIX_MADV_* to MADV_* to avoid missing constants
 if(RAC_PLATFORM_ANDROID)
     if(TARGET llama)
@@ -304,17 +276,11 @@ set(LLAMACPP_BACKEND_SOURCES
     # plugin entry). Extracted from the (now-deleted) VLM register file when
     # the two plugin entries were unified.
     rac_llamacpp_vlm_ops.cpp
+    # Joint decision scoring (state + typed questions -> calibrated answers).
+    # See decision_prompt.h for the span construction.
+    rac_decision_llamacpp.cpp
+    d1_decision.cpp
 )
-
-# Joint decision scoring (state + typed questions -> calibrated answers). Only
-# builds against a fork revision that carries the decision head + span API; the
-# probe above decides. See decision_prompt.h for the span construction.
-if(RAC_LLAMACPP_HAS_DECISION)
-    list(APPEND LLAMACPP_BACKEND_SOURCES rac_decision_llamacpp.cpp)
-endif()
-if(RAC_LLAMACPP_HAS_D1)
-    list(APPEND LLAMACPP_BACKEND_SOURCES d1_decision.cpp)
-endif()
 
 set(LLAMACPP_BACKEND_HEADERS
     llamacpp_backend.h
@@ -326,7 +292,8 @@ set(LLAMACPP_BACKEND_HEADERS
 # that supports both LLM and VLM modalities. The two are exposed through
 # a single unified plugin vtable, not two separate plugins.
 #
-# Add mtmd sources from llama.cpp tools directory. mtmd-image.cpp carries
+# Add mtmd sources from llama.cpp tools directory: MTMD_CORE_SOURCES of
+# tools/mtmd/CMakeLists.txt without the ffmpeg video decoder. mtmd-image.cpp carries
 # the `mtmd_image_preprocessor_*` vtables that mtmd.cpp references during
 # `mtmd_context::init_vision()`; without it ld.lld on Linux/Android complains:
 #   ld.lld: error: undefined symbol: vtable for
@@ -334,20 +301,24 @@ set(LLAMACPP_BACKEND_HEADERS
 list(APPEND LLAMACPP_BACKEND_SOURCES
     ${llamacpp_SOURCE_DIR}/vendor/hash/hash.cpp
     ${llamacpp_SOURCE_DIR}/vendor/hash/sha256/sha256.c
+    ${llamacpp_SOURCE_DIR}/vendor/wuffs/wuffs-image.c
+    ${llamacpp_SOURCE_DIR}/vendor/wuffs/wuffs-v0.4-impl.c
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd.cpp
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-helper.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-helper-gen.cpp
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-audio.cpp
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-image.cpp
-    ${llamacpp_SOURCE_DIR}/tools/mtmd/clip.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-model.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-subcontext.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-graph.cpp
 )
 
 # Glob every mtmd model implementation upstream ships. The hand-curated list
 # drifts each llama.cpp bump (b9180 adds deepseekocr / dotsocr / gemma4a /
 # gemma4v / granite-speech / hunyuanocr / mimovl / qwen3a / step3vl / yasa2
-# etc.). On Linux/Android the resulting clip_image_build_graph references
-# unconditionally need every clip_graph_<name>::* vtable to be present at
-# link time, otherwise ld.lld bails with
-#   ld.lld: error: undefined symbol: vtable for clip_graph_<name>
+# etc.). On Linux/Android the graph builder unconditionally needs the vtable
+# of every model graph at link time, otherwise ld.lld bails with an undefined
+# symbol error.
 # `CONFIGURE_DEPENDS` re-globs when the directory changes; it is best-effort
 # on Visual Studio / Xcode generators but reliable on Ninja (which RAC's
 # CMakePresets use). Developers running an Xcode-driven CMake build for
@@ -404,14 +375,11 @@ rac_add_engine_plugin(llamacpp
                         ${RAC_COMMONS_ROOT_DIR}/src   # core/internal/platform_compat.h (POSIX dirent/stat shim on MSVC)
                         ${CMAKE_CURRENT_SOURCE_DIR}/..  # engines/ — for engines/common/*.h
                         ${llamacpp_SOURCE_DIR}/include
-                        ${llamacpp_SOURCE_DIR}/src    # llama-adapter.h for LoRA introspection
+                        ${llamacpp_SOURCE_DIR}/src    # llama-adapter.h (LoRA introspection), llama-ext.h (decision spans)
                         ${llamacpp_SOURCE_DIR}/common
                         ${llamacpp_SOURCE_DIR}/ggml/include
                         ${llamacpp_SOURCE_DIR}/vendor # nlohmann/json.hpp
     COMPILE_DEFINITIONS RAC_LLAMACPP_BUILDING
-                        $<$<BOOL:${RAC_LLAMACPP_HAS_DECISION}>:RAC_LLAMACPP_HAS_DECISION=1>
-                        $<$<BOOL:${RAC_LLAMACPP_HAS_CLEF_SPAN}>:RAC_LLAMACPP_HAS_CLEF_SPAN=1>
-                        $<$<BOOL:${RAC_LLAMACPP_HAS_D1}>:RAC_LLAMACPP_HAS_D1=1>
     AVAILABILITY        PUBLIC
     PACKAGE_OWNER       runanywhere
     PACKAGE_NAME        runanywhere_llamacpp
@@ -463,12 +431,6 @@ else()
         CXX_VISIBILITY_PRESET hidden
     )
     target_compile_definitions(runanywhere_llamacpp PRIVATE RAC_BUILDING_PLUGIN=1)
-    # The carrier compiles rac_plugin_entry_llamacpp.cpp itself, so it needs the
-    # same decision probe result the backend target gets — without it the entry
-    # omits RAC_PRIMITIVE_DECIDE and ships a NULL decision_ops slot.
-    if(RAC_LLAMACPP_HAS_DECISION)
-        target_compile_definitions(runanywhere_llamacpp PRIVATE RAC_LLAMACPP_HAS_DECISION=1)
-    endif()
     target_link_libraries(runanywhere_llamacpp PUBLIC
         rac_backend_llamacpp
         rac_commons
