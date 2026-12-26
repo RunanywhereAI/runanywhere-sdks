@@ -1,5 +1,5 @@
 {
-  "originHash" : "5fe7f528c94a303afa5eb5cbebf696fd0cfbdf6a56ed9483c41126d648d5d7f5",
+  "originHash" : "8d782fe607c64fa81d704182d5b5022b63b91bfa1bf9083705b1a329092a428d",
   "pins" : [
     {
       "identity" : "devicekit",
@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-crypto.git",
       "state" : {
-        "revision" : "95ba0316a9b733e92bb6b071255ff46263bbe7dc",
-        "version" : "3.15.1"
+        "revision" : "da9d28d69ebe3894b18376c8f2395c2f37b8448f",
+        "version" : "4.5.2"
       }
     },
     {
