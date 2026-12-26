@@ -106,7 +106,7 @@ export function pushStream<T>(
   };
 
   const start = (): void => {
-    if (started) return;
+    if (started || cancelled) return;
     started = true;
     try {
       const maybe = producer(sink);
