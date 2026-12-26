@@ -21,6 +21,7 @@
 #include <initializer_list>
 
 #include "../src/generated/proto/model_types.pb.h"
+#include "../src/plugin/plugin_registry_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/segmentation/rac_segmentation_types.h"
 #include "rac/infrastructure/model_management/rac_model_types.h"
@@ -239,6 +240,51 @@ const rac_engine_vtable_t k_manifest_vtable = {
     nullptr,
 };
 
+// A second library registered under the same engine name as k_manifest.
+const rac_engine_manifest_t k_alt_manifest = {
+    .name = "manifested",
+    .display_name = "Manifested Engine",
+    .version = "1.2.3",
+    .package_owner = "runanywhere-tests",
+    .package_name = "test_engine_manifest_alt",
+    .availability = RAC_ENGINE_AVAILABILITY_PUBLIC,
+    .priority = 77,
+    .capability_flags = 4,
+    .primitives = k_manifest_primitives,
+    .primitives_count = sizeof(k_manifest_primitives) / sizeof(k_manifest_primitives[0]),
+    .runtimes = k_manifest_runtimes,
+    .runtimes_count = sizeof(k_manifest_runtimes) / sizeof(k_manifest_runtimes[0]),
+    .formats = k_manifest_formats,
+    .formats_count = sizeof(k_manifest_formats) / sizeof(k_manifest_formats[0]),
+    .reserved_0 = 0,
+    .reserved_1 = 0,
+};
+
+const rac_engine_vtable_t k_alt_manifest_vtable = {
+    /* metadata */ RAC_ENGINE_METADATA_FROM_MANIFEST(k_alt_manifest),
+    /* capability_check */ nullptr,
+    /* on_unload        */ nullptr,
+    /* llm_ops          */
+    reinterpret_cast<const struct rac_llm_service_ops*>(&k_fake_llm_ops_sentinel),
+    /* stt_ops          */ nullptr,
+    /* tts_ops          */ nullptr,
+    /* vad_ops          */ nullptr,
+    /* embedding_ops    */ nullptr,
+    /* vlm_ops          */ nullptr,
+    /* diffusion_ops    */ nullptr,
+    /* diarization_ops  */ nullptr,
+    /* segmentation_ops */ nullptr,
+    /* rerank_ops       */ nullptr,
+    /* image_embedding_ops, ocr_ops, decision_ops, reserved_slot_6..9 — 7 pointers */
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
 rac_engine_vtable_t make_vt(const char* name, int32_t priority,
                             uint32_t abi_version = RAC_PLUGIN_API_VERSION,
                             rac_result_t (*cap)() = nullptr, const void* llm_ops = k_fake_llm_ops) {
@@ -417,6 +463,46 @@ int main() {
         CHECK(rac_plugin_unregister("manifested") == RAC_SUCCESS, "manifest: unregister ok");
         CHECK(rac_engine_manifest_find("manifested") == nullptr,
               "manifest: unregister removes manifest");
+    }
+
+    // (10b) Two overlapping loads of the same already-registered library both
+    //       attach the manifest to its vtable before either registration runs.
+    //       The first registration must keep that shared attachment so the
+    //       second one republishes the manifest.
+    {
+        CHECK(rac_engine_manifest_attach_vtable(&k_manifest, &k_manifest_vtable) == RAC_SUCCESS,
+              "manifest reload: initial attach ok");
+        CHECK(rac_plugin_register(&k_manifest_vtable) == RAC_SUCCESS,
+              "manifest reload: initial register ok");
+        CHECK(rac_engine_manifest_attach_vtable(&k_manifest, &k_manifest_vtable) == RAC_SUCCESS,
+              "manifest reload: first overlapping load attaches");
+        CHECK(rac_engine_manifest_attach_vtable(&k_manifest, &k_manifest_vtable) == RAC_SUCCESS,
+              "manifest reload: second overlapping load attaches");
+        CHECK(rac_plugin_register(&k_manifest_vtable) == RAC_SUCCESS,
+              "manifest reload: first registration succeeds");
+        CHECK(rac_plugin_register(&k_manifest_vtable) == RAC_SUCCESS,
+              "manifest reload: second registration succeeds");
+        CHECK(rac_engine_manifest_find("manifested") == &k_manifest,
+              "manifest reload: active manifest survives overlapping reloads");
+        const rac_engine_manifest_t* acquired = nullptr;
+        CHECK(rac_plugin_registry_acquire(&k_manifest_vtable, &acquired) == RAC_SUCCESS &&
+                  acquired == &k_manifest,
+              "manifest reload: acquire returns the active manifest");
+        rac_plugin_registry_release(&k_manifest_vtable);
+
+        CHECK(rac_engine_manifest_attach_vtable(&k_alt_manifest, &k_alt_manifest_vtable) ==
+                  RAC_SUCCESS,
+              "manifest replace: attach ok");
+        CHECK(rac_plugin_register(&k_alt_manifest_vtable) == RAC_SUCCESS,
+              "manifest replace: register ok");
+        CHECK(rac_engine_manifest_find("manifested") == &k_alt_manifest,
+              "manifest replace: new manifest published");
+        CHECK(rac_plugin_register(&k_manifest_vtable) == RAC_SUCCESS,
+              "manifest replace: old vtable registers without a new attachment");
+        CHECK(rac_engine_manifest_find("manifested") == nullptr,
+              "manifest replace: evicted attachment was dropped");
+        CHECK(rac_plugin_unregister("manifested") == RAC_SUCCESS,
+              "manifest replace: unregister ok");
     }
 
     // (11) static registration — validate RAC_STATIC_PLUGIN_REGISTER expands
