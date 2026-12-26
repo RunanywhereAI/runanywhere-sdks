@@ -210,8 +210,9 @@ let package = Package(
         // a Package.swift edit. Version floors are mirrored in
         // bindings/swift/Sources/RunAnywhere/Generated/Versions.swift
         // (RAVersions) — keep both in sync via scripts/release/sync-versions.sh.
-        // Floor bumped 3.0.0 → 3.15.1 (latest stable 3.x at bump time).
-        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "3.15.1")),
+        // Newest 4.x. 5.x cannot resolve: swift-transformers (through 1.4.0)
+        // requires swift-crypto "3.0.0"..<"5.0.0".
+        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "4.5.2")),
         .package(url: "https://github.com/JohnSundell/Files.git", .upToNextMinor(from: "4.3.0")),
         // swift-protobuf for idl/*.proto generated types consumed by
         // bindings/swift/Sources/RunAnywhere/Generated/*.pb.swift.
