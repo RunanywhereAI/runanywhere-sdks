@@ -153,10 +153,15 @@ bool published_or_leased_locked(const State& s, const rac_engine_vtable_t* vtabl
                                [vtable](const auto& entry) { return entry.second == vtable; });
 }
 
+/* Drop an unpublished pending attachment. An attachment shared with an active
+ * (published or leased) vtable is preserved so a rejected reload of the same
+ * library cannot erase the active plugin's manifest state. */
 void detach_pending_manifest(const rac_engine_vtable_t* vtable) {
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    s.manifests_by_vtable.erase(vtable);
+    if (!published_or_leased_locked(s, vtable)) {
+        s.manifests_by_vtable.erase(vtable);
+    }
 }
 
 /** Erase `name` from every `by_primitive` bucket. Caller must hold `s.mu`. */
@@ -532,7 +537,9 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
                     RAC_LOG_ERROR(LOG_CAT,
                                   "rac_plugin_register: '%s' manifest validation failed (%d)",
                                   vtable->metadata.name, (int)manifest_rc);
-                    s.manifests_by_vtable.erase(vtable);
+                    if (!published_or_leased_locked(s, vtable)) {
+                        s.manifests_by_vtable.erase(vtable);
+                    }
                     rac_registry_record_plugin_unavailable(vtable->metadata.name, nullptr,
                                                            manifest_rc);
                     return manifest_rc;
@@ -624,7 +631,11 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
                 // completes, including when a concurrent unload removes the
                 // newly published plugin.
                 evicted_vtable = dup->second;
-                s.manifests_by_vtable.erase(evicted_vtable);
+                // A same-library reload shares the incoming vtable pointer;
+                // keep its attachment rather than erasing the active one.
+                if (evicted_vtable != vtable) {
+                    s.manifests_by_vtable.erase(evicted_vtable);
+                }
                 erase_from_buckets_locked(s, name);
                 s.by_name[name] = vtable;
             }
