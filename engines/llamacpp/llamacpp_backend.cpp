@@ -1524,7 +1524,9 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     const std::string prompt = build_prompt(request);
 
-    const auto tokens = common_tokenize(context_, prompt, false, false);
+    // No BOS, because the context already has one. Special tokens must be parsed: the
+    // template's turn markers are control tokens and mean nothing to the model as text.
+    const auto tokens = common_tokenize(context_, prompt, false, true);
     const int n_prompt = static_cast<int>(tokens.size());
 
     if (n_prompt <= 0) {
