@@ -3,6 +3,8 @@
 
 #include <string>
 
+#include "features/common/utf8_decode.h"
+
 namespace rac {
 namespace tokens {
 
@@ -54,6 +56,14 @@ class Utf8Assembler {
     std::string pending_;
     std::string out_;
 };
+
+// Feed `chunk` to the assembler and replace any byte that cannot be part of a
+// well-formed character, so a chunk handed to a callback or a proto string field
+// is valid UTF-8. Bytes of a character split across chunks stay in the assembler
+// until the rest arrives.
+inline std::string feed_valid_utf8(Utf8Assembler& assembler, const std::string& chunk) {
+    return rac::utf8::replace_invalid(assembler.feed(chunk));
+}
 
 }  // namespace tokens
 }  // namespace rac

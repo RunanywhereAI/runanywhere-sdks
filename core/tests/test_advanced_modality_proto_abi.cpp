@@ -28,6 +28,7 @@
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/lora/rac_lora_service.h"
 #include "rac/features/rag/rac_rag.h"
+#include "rac/features/vlm/rac_vlm_component.h"
 #include "rac/features/vlm/rac_vlm_proto_adapters.h"
 #include "rac/features/vlm/rac_vlm_service.h"
 #include "rac/foundation/rac_proto_buffer.h"
@@ -307,6 +308,15 @@ rac_result_t dummy_vlm_initialize(void*, const char*, const char*) {
     return RAC_SUCCESS;
 }
 
+rac_result_t dummy_vlm_get_info(void*, rac_vlm_info_t* out_info) {
+    if (!out_info)
+        return RAC_ERROR_NULL_POINTER;
+    std::memset(out_info, 0, sizeof(*out_info));
+    out_info->is_ready = RAC_TRUE;
+    out_info->supports_streaming = RAC_TRUE;
+    return RAC_SUCCESS;
+}
+
 rac_result_t dummy_vlm_process(void* impl, const rac_vlm_image_t* image, const char* prompt,
                                const rac_vlm_options_t* options, rac_vlm_result_t* out_result) {
     if (!impl || !image || !prompt || !options || !out_result)
@@ -366,6 +376,20 @@ rac_result_t silent_vlm_stream(void*, const rac_vlm_image_t*, const char*, const
     (void)callback;
     (void)user_data;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return RAC_SUCCESS;
+}
+
+// Splits a valid character across callbacks, mixes in a byte that can never be
+// part of one, and ends on a dangling lead byte.
+rac_result_t split_utf8_vlm_stream(void*, const rac_vlm_image_t*, const char*,
+                                   const rac_vlm_options_t*, rac_vlm_stream_callback_fn callback,
+                                   void* user_data) {
+    if (!callback)
+        return RAC_ERROR_NULL_POINTER;
+    for (const char* token : {"\xE4\xBD", "\xA0 a\xFF", "b\xF0\x9F"}) {
+        if (callback(token, user_data) != RAC_TRUE)
+            return RAC_ERROR_CANCELLED;
+    }
     return RAC_SUCCESS;
 }
 
@@ -989,6 +1013,116 @@ int test_vlm_stream_without_tokens_falls_back() {
     CHECK(usage.decode_tokens_per_second() == 0.0, "tokenless stream reports no decode rate");
 
     unload_mock_vlm("mock-vlm-silent", registry);
+    return 0;
+}
+
+// VLM token events land in proto string fields, so an invalid byte has to be
+// replaced and a split character rejoined before delivery. The final result
+// carries the same repaired text; the dangling tail at the end is dropped.
+int test_vlm_stream_chunks_are_valid_utf8() {
+    rac_sdk_event_clear_queue();
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process_stream = split_utf8_vlm_stream;
+    rac_engine_vtable_t vtable{};
+    auto registry = load_mock_vlm("mock-vlm-utf8", &ops, &vtable);
+
+    const auto request_bytes = vlm_stream_request_bytes("vlm-utf8");
+    StreamCapture capture;
+    CHECK(rac_vlm_stream_proto(request_bytes.data(), request_bytes.size(), vlm_stream_capture,
+                               &capture) == RAC_SUCCESS,
+          "UTF-8 stream succeeds");
+
+    std::vector<std::string> tokens;
+    for (const auto& event_bytes : capture.events) {
+        runanywhere::v1::VLMStreamEvent event;
+        CHECK(event.ParseFromArray(event_bytes.data(), static_cast<int>(event_bytes.size())),
+              "UTF-8 stream event parses");
+        if (!event.token().empty()) {
+            tokens.push_back(event.token());
+        }
+        if (event.kind() == runanywhere::v1::VLM_STREAM_EVENT_KIND_COMPLETED) {
+            CHECK(event.result().text() == "\xE4\xBD\xA0 a\xEF\xBF\xBD" "b",
+                  "UTF-8 stream result holds the repaired text");
+            CHECK(event.result().usage().output_tokens() == 3,
+                  "UTF-8 stream counts the held chunk");
+        }
+    }
+    CHECK((tokens == std::vector<std::string>{"\xE4\xBD\xA0 a\xEF\xBF\xBD", "b"}),
+          "split character is rejoined, invalid byte replaced, dangling tail dropped");
+
+    unload_mock_vlm("mock-vlm-utf8", registry);
+    return 0;
+}
+
+struct LegacyStreamCapture {
+    std::vector<std::string> token_chunks;
+    std::string result_text;
+    bool completed{false};
+};
+
+rac_bool_t legacy_vlm_token_capture(const char* token, void* user_data) {
+    static_cast<LegacyStreamCapture*>(user_data)->token_chunks.emplace_back(token);
+    return RAC_TRUE;
+}
+
+void legacy_vlm_complete_capture(const rac_vlm_result_t* result, void* user_data) {
+    auto* capture = static_cast<LegacyStreamCapture*>(user_data);
+    capture->result_text = result && result->text ? result->text : "";
+    capture->completed = true;
+}
+
+void legacy_vlm_error_capture(rac_result_t, const char*, void*) {}
+
+// The handle-based component stream has its own token and complete callbacks;
+// it has to repair invalid bytes the same way before the caller or the result
+// sees them.
+int test_vlm_component_stream_chunks_are_valid_utf8() {
+    auto root = temp_root("vlm-utf8-component");
+    auto model_path = root / "model.gguf";
+    write_file(model_path, "GGUFmodel");
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process_stream = split_utf8_vlm_stream;
+    ops.get_info = dummy_vlm_get_info;
+    rac_engine_vtable_t vtable = make_vtable("llamacpp", nullptr, nullptr, &ops);
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&vtable) == RAC_SUCCESS, "component stream plugin registers");
+
+    rac_model_info_t model{};
+    model.id = const_cast<char*>("advanced.vlm.utf8");
+    model.name = const_cast<char*>("Advanced VLM UTF-8");
+    model.category = RAC_MODEL_CATEGORY_MULTIMODAL;
+    model.format = RAC_MODEL_FORMAT_GGUF;
+    model.framework = RAC_FRAMEWORK_LLAMACPP;
+    std::string root_string = root.string();
+    model.local_path = const_cast<char*>(root_string.c_str());
+    CHECK(rac_register_model(&model) == RAC_SUCCESS, "component stream model registers globally");
+
+    rac_handle_t component = nullptr;
+    CHECK(rac_vlm_component_create(&component) == RAC_SUCCESS && component != nullptr,
+          "component creates");
+    const std::string model_path_string = model_path.string();
+    CHECK(rac_vlm_component_load_model(component, model_path_string.c_str(), nullptr,
+                                       "advanced.vlm.utf8", "Advanced VLM UTF-8") == RAC_SUCCESS,
+          "component model loads");
+
+    rac_vlm_image_t image{};
+    image.format = RAC_VLM_IMAGE_FORMAT_FILE_PATH;
+    image.file_path = "/tmp/test-image.png";
+    LegacyStreamCapture capture;
+    CHECK(rac_vlm_component_process_stream(component, &image, "describe", nullptr,
+                                           legacy_vlm_token_capture, legacy_vlm_complete_capture,
+                                           legacy_vlm_error_capture, &capture) == RAC_SUCCESS,
+          "component stream succeeds");
+    CHECK(capture.completed, "component stream completes");
+    CHECK((capture.token_chunks == std::vector<std::string>{"\xE4\xBD\xA0 a\xEF\xBF\xBD", "b"}),
+          "component stream rejoins the split character and replaces the invalid byte");
+    CHECK(capture.result_text == "\xE4\xBD\xA0 a\xEF\xBF\xBD" "b",
+          "component stream result holds the repaired text");
+
+    rac_vlm_component_destroy(component);
+    (void)rac_plugin_unregister("llamacpp");
     return 0;
 }
 
@@ -2541,6 +2675,8 @@ int main() {
         test_vlm_process_stream_events();
         test_vlm_stream_decode_rate_excludes_prefill();
         test_vlm_stream_without_tokens_falls_back();
+        test_vlm_stream_chunks_are_valid_utf8();
+        test_vlm_component_stream_chunks_are_valid_utf8();
         test_vlm_companion_resolution();
         test_embeddings_mocked_result();
         test_embeddings_options_mapping();

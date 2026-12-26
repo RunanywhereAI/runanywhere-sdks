@@ -47,6 +47,26 @@ inline std::size_t sequence_length(const std::string& text, std::size_t i) {
     return len;
 }
 
+// Preserve valid Unicode and replace each byte that does not start a well-formed
+// sequence with U+FFFD. Model output can end mid-character at max_tokens; repair
+// it before parsing JSON or writing proto string fields.
+inline std::string replace_invalid(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    std::size_t i = 0;
+    while (i < in.size()) {
+        const std::size_t len = sequence_length(in, i);
+        if (len > 0) {
+            out.append(in, i, len);
+            i += len;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+        }
+    }
+    return out;
+}
+
 }  // namespace utf8
 }  // namespace rac
 
