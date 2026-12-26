@@ -375,7 +375,7 @@ jobs:
         run: cmake --build --preset wasm
 
   ios-device:
-    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.2+.
+    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.3+.
     # Use the macOS 26 runner line for Xcode 26.
     runs-on: macos-26
     steps:
@@ -410,7 +410,7 @@ jobs:
 
   swift-spm:
     # Builds the Apple MLX Swift runtime, including mlx-audio-swift. This
-    # needs Swift 6.2+, so use the macOS 26/Xcode 26 runner line.
+    # needs Swift 6.3+, so use the macOS 26/Xcode 26 runner line.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7

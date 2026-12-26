@@ -119,6 +119,17 @@ final class MLXDecisionAdapterTests: XCTestCase {
         XCTAssertEqual(MLXTextDecisionCheckpoint.kind(at: directory), .jointDecider)
     }
 
+    func testLFM3CheckpointIsADecisionModelOnlyWithItsD1Class() throws {
+        let directory = try temporaryDirectory()
+        let config = directory.appending(component: "config.json")
+        try Data(#"{"model_type":"lfm3_vl"}"#.utf8).write(to: config)
+        XCTAssertNil(MLXTextDecisionCheckpoint.kind(at: directory))
+        try Data(
+            #"{"model_type":"lfm3_vl","auto_map":{"AutoModel":"modeling_d1_lfm3_vl.D1Model"}}"#.utf8)
+            .write(to: config)
+        XCTAssertEqual(MLXTextDecisionCheckpoint.kind(at: directory), .lfm3D1)
+    }
+
     // MARK: Real checkpoints
 
     /// Commons always hands a yes/no question its normalized true/false pair.
