@@ -1225,10 +1225,22 @@ if(NOT RAC_STATIC_PLUGINS)
     target_compile_definitions(rac_test_plugin_bad_abi PRIVATE RAC_TEST_PLUGIN_FORCE_BAD_ABI=1)
     target_compile_features(rac_test_plugin_bad_abi PRIVATE cxx_std_17)
 
+    # Alias fixture: entry symbol matches the library stem, but metadata.name
+    # (the registry key) intentionally differs from the filename/entry symbol.
+    add_library(rac_test_plugin_alias SHARED fixtures/rac_test_plugin.cpp)
+    set_target_properties(rac_test_plugin_alias PROPERTIES
+        OUTPUT_NAME runanywhere_test_plugin_alias
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden)
+    target_include_directories(rac_test_plugin_alias PRIVATE ${_RAC_TEST_PLUGIN_INCLUDE_DIR})
+    target_compile_definitions(rac_test_plugin_alias PRIVATE RAC_TEST_PLUGIN_ALIAS=1)
+    target_compile_features(rac_test_plugin_alias PRIVATE cxx_std_17)
+
     # Path the test can dlopen at runtime — uses generator expression so it
     # works in single- and multi-config generators.
     set(_GAP03_FIXTURE_GOOD "$<TARGET_FILE:rac_test_plugin>")
     set(_GAP03_FIXTURE_BAD  "$<TARGET_FILE:rac_test_plugin_bad_abi>")
+    set(_GAP03_FIXTURE_ALIAS "$<TARGET_FILE:rac_test_plugin_alias>")
 
     add_executable(test_plugin_loader test_plugin_loader.cpp)
     target_include_directories(test_plugin_loader PRIVATE
@@ -1274,8 +1286,9 @@ if(NOT RAC_STATIC_PLUGINS)
     target_link_libraries(test_plugin_loader_double_load PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_features(test_plugin_loader_double_load PRIVATE cxx_std_20)
     target_compile_definitions(test_plugin_loader_double_load PRIVATE
-        "RAC_TEST_PLUGIN_PATH=\"${_GAP03_FIXTURE_GOOD}\"")
-    add_dependencies(test_plugin_loader_double_load rac_test_plugin)
+        "RAC_TEST_PLUGIN_PATH=\"${_GAP03_FIXTURE_GOOD}\""
+        "RAC_TEST_PLUGIN_ALIAS_PATH=\"${_GAP03_FIXTURE_ALIAS}\"")
+    add_dependencies(test_plugin_loader_double_load rac_test_plugin rac_test_plugin_alias)
     add_test(NAME plugin_loader_double_load_tests COMMAND test_plugin_loader_double_load)
 endif()
 
