@@ -167,7 +167,11 @@ class YamlParser {
         if (idx >= lines_.size())
             return YamlNode::make_mapping();
         const int base_indent = leading_spaces(lines_[idx]);
-        return parse_block(idx, base_indent, err);
+        auto root = parse_block(idx, base_indent, err);
+        if (idx < lines_.size() && err && err->empty()) {
+            *err = "unexpected trailing content after YAML root block";
+        }
+        return root;
     }
 
    private:
@@ -292,6 +296,19 @@ class YamlParser {
         return parse_mapping(idx, indent, err);
     }
 
+    // A sequence can start at its key's column. A mapping there is a sibling.
+    YamlNodePtr parse_key_child(size_t& idx, int key_indent, std::string* err) {
+        if (idx < lines_.size()) {
+            const int indent = leading_spaces(lines_[idx]);
+            const auto next = strip(lines_[idx]);
+            if (indent > key_indent ||
+                (indent == key_indent && (next.starts_with("- ") || next == "-"))) {
+                return parse_block(idx, indent, err);
+            }
+        }
+        return YamlNode::make_mapping();
+    }
+
     YamlNodePtr parse_sequence(size_t& idx, int indent, std::string* err) {
         auto node = YamlNode::make_sequence();
         while (idx < lines_.size()) {
@@ -324,18 +341,8 @@ class YamlParser {
                     std::string val = strip(after.substr(colon + 1));
                     if (val.empty()) {
                         const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
-                        auto child = YamlNode::make_mapping();
-                        if (idx < lines_.size()) {
-                            const int next_indent = leading_spaces(lines_[idx]);
-                            const auto next = strip(lines_[idx]);
-                            // YAML permits a sequence value at the key's own indentation.
-                            if (next_indent > key_indent ||
-                                (next_indent == key_indent &&
-                                 (next.starts_with("- ") || next == "-"))) {
-                                child = parse_block(idx, next_indent, err);
-                            }
-                        }
-                        map->mapping.emplace_back(std::move(key), std::move(child));
+                        map->mapping.emplace_back(std::move(key),
+                                                  parse_key_child(idx, key_indent, err));
                     } else {
                         map->mapping.emplace_back(std::move(key),
                                                   YamlNode::make_scalar(unquote(val)));
@@ -362,14 +369,7 @@ class YamlParser {
                         std::string v2 = strip(tt.substr(cc + 1));
                         ++idx;
                         if (v2.empty()) {
-                            YamlNodePtr child;
-                            if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                                leading_spaces(lines_[idx]) > ii) {
-                                child = parse_block(idx, leading_spaces(lines_[idx]), err);
-                            } else {
-                                child = YamlNode::make_mapping();
-                            }
-                            map->mapping.emplace_back(std::move(k2), std::move(child));
+                            map->mapping.emplace_back(std::move(k2), parse_key_child(idx, ii, err));
                         } else {
                             map->mapping.emplace_back(std::move(k2),
                                                       YamlNode::make_scalar(unquote(v2)));
@@ -422,15 +422,7 @@ class YamlParser {
             if (!val.empty()) {
                 node->mapping.emplace_back(std::move(key), YamlNode::make_scalar(unquote(val)));
             } else {
-                // Child block.
-                YamlNodePtr child;
-                if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                    leading_spaces(lines_[idx]) > indent) {
-                    child = parse_block(idx, leading_spaces(lines_[idx]), err);
-                } else {
-                    child = YamlNode::make_mapping();
-                }
-                node->mapping.emplace_back(std::move(key), std::move(child));
+                node->mapping.emplace_back(std::move(key), parse_key_child(idx, indent, err));
             }
         }
         return node;
