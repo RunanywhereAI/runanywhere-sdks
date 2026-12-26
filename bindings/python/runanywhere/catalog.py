@@ -213,6 +213,35 @@ CATALOG: dict[str, CatalogEntry] = {
         1841,
         True,
     ),
+    # NVIDIA. Nemotron 3 Nano uses the NVIDIA Nemotron Open Model License: commercial use is
+    # allowed; keep the license and notice when redistributing. Bolt is built on Gemma 4.
+    "nemotron-3-nano-4b": _llm(
+        "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF",
+        "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf",
+        "Nemotron 3 Nano 4B (needs 4 GB of free memory)",
+        "4B",
+        2706,
+        True,
+        revision="ba223d14e45525f7fae81db77ea8cabeb2fc6c25",
+    ),
+    "nemotron-3.5-bolt-e2b": _llm(
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+        "Nemotron-3.5-Bolt-E2B-Q4_K_M.gguf",
+        "Nemotron 3.5 Bolt E2B (needs 5 GB of free memory)",
+        "E2B",
+        3905,
+        True,
+        revision="2d9e14bfc11f514814d65fd3c1f7126ded6cc524",
+    ),
+    "nemotron-3.5-lightning-30b-a3b": _llm(
+        "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+        "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",
+        "Nemotron 3.5 Lightning 30B-A3B (needs 20 GB of free memory)",
+        "30B",
+        18023,
+        True,
+        revision="75d8aba6a80eb9481ae3802f39ed8abb06d6e2e0",
+    ),
     "llama-3.2-1b": _llm(
         "bartowski/Llama-3.2-1B-Instruct-GGUF",
         "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
@@ -306,6 +335,16 @@ CATALOG: dict[str, CatalogEntry] = {
         "2.2B",
         2402,
         True,
+    ),
+    "nemotron-3.5-bolt-e4b": _vlm(
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+        "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+        "Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf",
+        "Nemotron 3.5 Bolt E4B (needs 9 GB of free memory)",
+        "E4B",
+        6840,
+        True,
+        revision="f42033d1f1cbbb6c01610ee05d33644e7a611f49",
     ),
     "smolvlm2-500m": _vlm(
         "ggml-org/SmolVLM2-500M-Video-Instruct-GGUF",
