@@ -563,14 +563,14 @@ endif()
 # archive to a known directory and add it to the linker search path so the
 # `-l` lookup succeeds.
 if(MSVC)
-    # zlib's own CMake gives the static target OUTPUT_NAME `zs` on Windows, but
+    # zlib's own CMake gives the static target ARCHIVE_OUTPUT_NAME `libzs` on Windows, but
     # commons + libarchive reference it by the bare string `zlibstatic`
     # (ZLIB_LIBRARIES=zlibstatic), so the link line looks for `zlibstatic.lib` —
     # which never exists, producing LNK1181 the first time an executable links the
     # chain. We build static-only (no shared zlib.lib to disambiguate from), so
     # force the output name back to match the reference.
     if(TARGET zlibstatic)
-        set_target_properties(zlibstatic PROPERTIES OUTPUT_NAME zlibstatic)
+        set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlibstatic)
     endif()
     foreach(_cfg Release Debug RelWithDebInfo MinSizeRel)
         string(TOUPPER "${_cfg}" _CFG)
