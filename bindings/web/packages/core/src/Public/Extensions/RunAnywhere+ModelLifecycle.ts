@@ -34,6 +34,7 @@ import {
 } from '../../Infrastructure/FrameworkOPFSPaths.js';
 import {
   getAllRegisteredModules,
+  getCapabilityOwnerModules,
   getModuleForModel,
   getWasmModuleRecord,
   recordModelLifecycle,
@@ -980,11 +981,13 @@ export const WebModelLifecycle = {
     ) {
       return requireAdapter(request.framework).currentModel(request);
     }
-    // Aggregate across all registered WASM modules: LlamaCPP holds LLM/VLM
-    // state in its g_loaded map; ONNX holds STT/TTS/VAD/Embedding state in
-    // its own map. The default adapter only sees one — return the first
-    // module that reports a non-empty current model.
-    const modules = getAllRegisteredModules();
+    // Aggregate across the capability-owning WASM modules: LlamaCPP holds
+    // LLM/VLM state in its g_loaded map; ONNX holds STT/TTS/VAD/Embedding
+    // state in its own map. The default adapter only sees one — return the
+    // first module that reports a non-empty current model. A module that lost
+    // every capability slot is left out: requests never reach it, so reporting
+    // its model would let callers skip a load the owner still needs.
+    const modules = getCapabilityOwnerModules();
     if (modules.length === 0) return requireAdapter().currentModel(request);
     let fallback: CurrentModelResult | null = null;
     for (const mod of modules) {
@@ -1016,10 +1019,11 @@ export const WebModelLifecycle = {
   componentLifecycleSnapshot(component: SDKComponent): ComponentLifecycleSnapshot | null {
     // Each WASM module has its own static `g_loaded` map — a model loaded
     // against the LlamaCPP WASM is invisible to ONNX's snapshot and vice
-    // versa. Walk every registered module and prefer any READY result over
+    // versa. Walk every capability-owning module and prefer any READY result over
     // NOT_LOADED so the Voice tab can correctly see LLM (loaded in
-    // LlamaCPP) + STT/TTS (loaded in ONNX) simultaneously.
-    const modules = getAllRegisteredModules();
+    // LlamaCPP) + STT/TTS (loaded in ONNX) simultaneously. Like
+    // `currentModel`, a module that lost every capability slot is left out.
+    const modules = getCapabilityOwnerModules();
     if (modules.length === 0) return requireAdapter().componentSnapshot(component);
     let best: ComponentLifecycleSnapshot | null = null;
     for (const mod of modules) {

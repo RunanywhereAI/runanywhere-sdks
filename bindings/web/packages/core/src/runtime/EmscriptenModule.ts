@@ -1218,10 +1218,29 @@ export function getModuleForCapability(
  * Emscripten WASM owns a private MEMFS and writing into one is invisible
  * to another.
  *
- * Returns an empty array when no backend has registered. Order is not
- * guaranteed; callers should treat the list as a set.
+ * This includes a module that lost every capability slot to a later
+ * registration: it is still registered, keeps its own MEMFS and lifecycle
+ * state, and can still hold a loaded model, so cleanup must reach it. To ask
+ * which module can serve a request, use `getCapabilityOwnerModules()`.
+ *
+ * Returns an empty array when no backend has registered. Order is
+ * first-registration order.
  */
 export function getAllRegisteredModules(): EmscriptenRunanywhereModule[] {
+  return Array.from(_recordByModule.keys());
+}
+
+/**
+ * Enumerate every distinct WASM module that owns at least one capability
+ * slot. Inference is routed by capability, so a module that lost every slot
+ * to a later registration cannot serve a request even if it still holds a
+ * loaded model. State queries that decide whether a load is needed
+ * (`WebModelLifecycle.currentModel`, `componentLifecycleSnapshot`) use this
+ * list, so a model resident only in such a module does not make them skip
+ * loading it into the module that will run it. Order follows the first claim
+ * of each capability slot.
+ */
+export function getCapabilityOwnerModules(): EmscriptenRunanywhereModule[] {
   const unique = new Set<EmscriptenRunanywhereModule>();
   for (const record of _recordByCapability.values()) {
     unique.add(record.module);
@@ -1232,15 +1251,13 @@ export function getAllRegisteredModules(): EmscriptenRunanywhereModule[] {
 let _currentCommonsMinLogLevel = 2; // Default to INFO (2)
 
 /**
- * Set the minimum log level across all registered WASM modules.
- *
- * Iterates `_recordByModule`, not the capability map: a module that lost
- * every capability slot to a later registration is still registered and
- * still logs, so it must receive the new level too.
+ * Set the minimum log level across all registered WASM modules, including
+ * one that lost every capability slot to a later registration: it still
+ * logs, so it must receive the new level too.
  */
 export function setCommonsMinLogLevel(racLevel: number): void {
   _currentCommonsMinLogLevel = racLevel;
-  for (const mod of _recordByModule.keys()) {
+  for (const mod of getAllRegisteredModules()) {
     try {
       mod._rac_logger_set_min_level?.(racLevel);
     } catch {
