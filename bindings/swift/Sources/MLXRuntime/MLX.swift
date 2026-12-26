@@ -79,7 +79,7 @@ public enum MLX {
     @MainActor private static var isRegistered = false
 
     public static let version = "1.0.0"
-    public static let mlxSwiftLMVersion = "3.33.103"
+    public static let mlxSwiftLMVersion = "3.33.104"
 
     @MainActor public static var isBackendRegistered: Bool {
         isRegistered
@@ -1568,7 +1568,7 @@ private final class MLXSession: @unchecked Sendable {
         let request = ClefDecisionRequest(state: state, questions: questions)
         let temperature = controls.temperature
         // The joint decider honours every control. The other checkpoints carry
-        // their own calibration and fixed layouts: only Clef applies a
+        // their own calibration and fixed layouts: only Clef and d1-2B apply a
         // temperature override, and none takes the extended controls.
         if let decider = modelLock.withLockUnchecked({ $0.jointDeciderModel }) {
             let pass = try MLXTextDecisions.scoreJoint(decider, request: request, controls: controls)
@@ -1584,7 +1584,8 @@ private final class MLXSession: @unchecked Sendable {
             return (pass, pass.inputTokens)
         }
         if let model = modelLock.withLockUnchecked({ $0.lfm3D1Model }) {
-            let pass = try MLXTextDecisions.scoreLFM3D1(model, request: request)
+            let pass = try MLXTextDecisions.scoreLFM3D1(
+                model, request: request, temperature: temperature)
             return (pass, pass.inputTokens)
         }
         if let loaded = modelLock.withLockUnchecked({ state -> (D1Omni, any MLXLMCommon.Tokenizer)? in

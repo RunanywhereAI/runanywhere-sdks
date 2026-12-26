@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "da63a696799b54d59b4526c6337da30b8f4f4069",
-        "version" : "3.33.103"
+        "revision" : "26a2d2bd3e227626a49be6ec99a9b56c30fe04cd",
+        "version" : "3.33.104"
       }
     },
     {

@@ -127,13 +127,17 @@ enum MLXTextDecisions {
         return MLXDecisionPass(answers: answers, inputTokens: inputTokens)
     }
 
-    static func scoreLFM3D1(_ model: LFM3D1, request: ClefDecisionRequest) throws -> MLXDecisionPass {
+    static func scoreLFM3D1(
+        _ model: LFM3D1, request: ClefDecisionRequest, temperature: Float?
+    ) throws -> MLXDecisionPass {
         let questions = request.questions.map { question in
             var question = question
             question.instructions = question.instructions ?? question.id
             return decisionQuestion(question)
         }
-        let response = try model.decide(DecisionRequest(state: request.state, questions: questions))
+        let response = try model.decide(
+            DecisionRequest(state: request.state, questions: questions),
+            temperature: temperature.map(Double.init))
         return try decisionPass(response, for: request)
     }
 
