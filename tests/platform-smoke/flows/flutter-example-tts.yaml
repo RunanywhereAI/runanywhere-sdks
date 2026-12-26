@@ -1,0 +1,36 @@
+# Text to speech: load the Piper voice and generate speech for a typed sentence.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Select Model"
+    timeout: 300000
+- tapOn: "More.*"
+- tapOn: ".*Text to speech.*"
+- tapOn: "Select a Model"
+- extendedWaitUntil:
+    visible: "Choose a Model"
+    timeout: 60000
+- scrollUntilVisible:
+    element: ".*US English.*"
+    centerElement: true
+- tapOn:
+    text: "Get"
+    rightOf: ".*US English.*"
+- scrollUntilVisible:
+    element: "Use"
+    direction: UP
+    timeout: 900000
+- tapOn: "Use"
+- extendedWaitUntil:
+    visible: "Enter Text"
+    timeout: 600000
+- tapOn: "Type or paste text here.*"
+- inputText: "The quick brown fox jumps over the lazy dog."
+- hideKeyboard
+- tapOn: "Generate"
+# The audio details only appear after speech was synthesized.
+- extendedWaitUntil:
+    visible: ".*Duration.*"
+    timeout: 300000
+- takeScreenshot: 01-generated

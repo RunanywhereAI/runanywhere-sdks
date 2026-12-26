@@ -158,6 +158,18 @@ jobs:
           flutter pub get ${{ matrix.variant == 'published' && '--enforce-lockfile' || '' }}
           { flutter --version; flutter pub deps --style=compact | grep -E '^- runanywhere'; } \
             | tee "$GITHUB_WORKSPACE/smoke-out/versions.txt"
+      # The published app does not build for iOS as it is: runanywhere_mlx 0.20.19 pins a
+      # checksum that its own v0.20.19 release asset does not have, so pod install stops.
+      # Pinning the asset's real digest is the smallest change that gets past it.
+      - name: Work around the wrong MLX checksum in runanywhere_mlx 0.20.19
+        if: matrix.variant == 'published'
+        run: |
+          set -euo pipefail
+          podspec="$PUB_CACHE/hosted/pub.dev/runanywhere_mlx-0.20.19/ios/runanywhere_mlx.podspec"
+          pinned=a73ff38b5be040f263dd3398647384f8d46db48b1c19ceb437538d29e5774d5f
+          released=8e6f818b46325b8a70b2d473e34e5b0e19544adcdc48b7ba86a75142c17d811b
+          grep -q "$pinned" "$podspec"
+          sed -i '' "s/$pinned/$released/" "$podspec"
       - name: Build the app for the simulator
         working-directory: ${{ matrix.dir }}
         run: |

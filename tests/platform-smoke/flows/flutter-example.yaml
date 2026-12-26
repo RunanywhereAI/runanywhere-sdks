@@ -1,0 +1,53 @@
+# Chat: download and load the smallest llama.cpp chat model of the catalog, then ask.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Select Model"
+    timeout: 300000
+- takeScreenshot: 01-launch
+- tapOn: "Select Model"
+- extendedWaitUntil:
+    visible: "Choose a Model"
+    timeout: 60000
+- scrollUntilVisible:
+    element: ".*LFM2\\.5 230M.*"
+    centerElement: true
+    timeout: 120000
+- takeScreenshot: 02-catalog
+- tapOn:
+    text: "Get"
+    rightOf: ".*LFM2\\.5 230M.*"
+# A downloaded model moves to the top of the list, with the only "Use" button.
+- scrollUntilVisible:
+    element: "Use"
+    direction: UP
+    timeout: 900000
+- takeScreenshot: 03-downloaded
+- tapOn: "Use"
+- extendedWaitUntil:
+    visible: "Change"
+    timeout: 600000
+- takeScreenshot: 04-model-loaded
+- tapOn: "Type a message.*"
+- inputText: "What is the capital of France?"
+# On Android the multiline field keeps Enter as a new line, so use the unlabeled send button.
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - tapOn:
+          rightOf: "What is the capital of France\\?.*"
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - pressKey: Enter
+# "Paris" is not in the question, so only the model's reply can match.
+- extendedWaitUntil:
+    visible: ".*Paris.*"
+    timeout: 600000
+# The send arrow comes back when generation ends; give the reply a moment to finish.
+- waitForAnimationToEnd:
+    timeout: 60000
+- takeScreenshot: 05-answer
