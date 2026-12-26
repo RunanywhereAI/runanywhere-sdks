@@ -30,7 +30,6 @@
 #include <vector>
 
 // llama.cpp multimodal support (mtmd)
-#include "clip.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
@@ -819,8 +818,9 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
     if (backend->mtmd_ctx && bitmap) {
         MtmdChunksPtr chunks(mtmd_input_chunks_init());
 
-        mtmd_input_text text;
+        mtmd_input_text text{};
         text.text = full_prompt.c_str();
+        text.text_len = full_prompt.size();
         text.add_special = true;
         text.parse_special = true;
 

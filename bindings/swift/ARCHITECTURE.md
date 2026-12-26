@@ -2376,7 +2376,6 @@ The file at `bindings/swift/Package.swift` is the **local development manifest**
 **External dependencies** (`Package.swift:48-57`):
 - `swift-crypto` ≥ 3.0.0
 - `Files` (JohnSundell) ≥ 4.3.0
-- `DeviceKit` ≥ 5.6.0
 - `swift-protobuf` ≥ 1.44.0
 
 **Targets** (`Package.swift:58-234`):
@@ -2386,7 +2385,7 @@ The file at `bindings/swift/Package.swift` is the **local development manifest**
 | `CRACommons` | regular | `Sources/RunAnywhere/CRACommons` | `RACommonsBinary` |
 | `LlamaCPPBackend` | regular | `Sources/LlamaCPPRuntime/include` | `CRACommons`, `RABackendLlamaCPPBinary` |
 | `ONNXBackend` | regular | `Sources/ONNXRuntime/include` | `CRACommons`, `RABackendONNXBinary`, `RABackendSherpaBinary` |
-| `RunAnywhere` | regular | `Sources/RunAnywhere` | Crypto, Files, DeviceKit, SwiftProtobuf, CRACommons, RACommonsBinary |
+| `RunAnywhere` | regular | `Sources/RunAnywhere` | Crypto, Files, SwiftProtobuf, CRACommons, RACommonsBinary |
 | `LlamaCPPRuntime` | regular | `Sources/LlamaCPPRuntime` | RunAnywhere, LlamaCPPBackend, RABackendLlamaCPPBinary |
 | `ONNXRuntime` | regular | `Sources/ONNXRuntime` | RunAnywhere, ONNXBackend, RABackendONNXBinary, RABackendSherpaBinary |
 | `RunAnywhereTests` | test | `Tests/RunAnywhereTests` | RunAnywhere |

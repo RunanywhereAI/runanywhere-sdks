@@ -1,15 +1,6 @@
 {
-  "originHash" : "aff5fce029be130586dd11ff622350b9857a302eb8a0eee033b437a56764769c",
+  "originHash" : "c219d6b516d3cec107ea5a13614c81127fadb99cfb500d9629255ed94b86521f",
   "pins" : [
-    {
-      "identity" : "devicekit",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/devicekit/DeviceKit.git",
-      "state" : {
-        "revision" : "56b997e8a61707218f9af09f32b2a1d1806fd792",
-        "version" : "5.8.0"
-      }
-    },
     {
       "identity" : "eventsource",
       "kind" : "remoteSourceControl",
