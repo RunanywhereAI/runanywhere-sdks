@@ -28,7 +28,7 @@
     "verify:nodenext": "npm run check:esm-specifiers && npm run build:ts && tsc -p tsconfig.nodenext.json && node tests/types/nodenext-runtime.mjs",
     "lint": "npm run lint -w packages/core && npm run lint -w packages/llamacpp && npm run lint -w packages/onnx && eslint playwright.config.ts tests/browser --max-warnings 0",
     "typecheck": "npm run typecheck -w @runanywhere/proto-ts && npm run typecheck -w packages/core && npm run build -w packages/core && npm run typecheck -w packages/llamacpp && npm run typecheck -w packages/onnx && tsc -p tsconfig.browser.json && npm run verify:nodenext",
-    "test": "npm run test -w packages/core",
+    "test": "npm run test -w packages/core && npm run test -w packages/onnx",
     "test:browser": "playwright test",
     "test:browser:smoke": "playwright test tests/browser/backend-readiness.spec.ts tests/browser/hybrid-stt.spec.ts tests/browser/opfs-reload-persistence.spec.ts",
     "test:browser:release": "RA_RUN_FULL_E2E=1 playwright test tests/browser/release-app.e2e.spec.ts",

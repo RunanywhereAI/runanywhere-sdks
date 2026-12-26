@@ -21,6 +21,17 @@ export function setBackendWorkerHost(
     hosts.delete(backendId);
     return;
   }
+  const previous = hosts.get(backendId);
+  if (previous && previous !== host) {
+    // A replaced host would otherwise keep its Worker (and WASM heap) alive with
+    // nothing left to unload it: lifecycle code only reaches the registered host.
+    // Dispose before registering so its own cleanup cannot touch the successor.
+    try {
+      previous.dispose();
+    } catch {
+      /* ignore */
+    }
+  }
   hosts.set(backendId, host);
 }
 

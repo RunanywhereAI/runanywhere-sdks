@@ -29,6 +29,7 @@
     "lint": "eslint src --max-warnings 0",
     "lint:ts": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "clean": "rm -rf dist",
     "verify:package": "node ../../scripts/verify-package.mjs wasm/racommons-onnx-sherpa.js wasm/racommons-onnx-sherpa.wasm wasm/racommons-onnx-sherpa-webgpu.js wasm/racommons-onnx-sherpa-webgpu.wasm",
     "prepack": "npm run build && npm run verify:package"
@@ -73,6 +74,7 @@
     "@eslint/js": "^9.39.4",
     "eslint": "^9.39.4",
     "typescript": "^5.9.3",
-    "typescript-eslint": "^8.59.3"
+    "typescript-eslint": "^8.59.3",
+    "vitest": "^3.2.4"
   }
 }
