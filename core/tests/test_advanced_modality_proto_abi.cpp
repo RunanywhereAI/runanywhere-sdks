@@ -2206,6 +2206,8 @@ int test_rag_nul_byte_sanitization() {
 
     g_dummy_capture_rag_text.store(false, std::memory_order_release);
     rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
     return 0;
 }
 
