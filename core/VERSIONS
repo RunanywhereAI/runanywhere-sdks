@@ -308,7 +308,7 @@ ABSEIL_VERSION=20260817.0
 # =============================================================================
 # GoogleTest (test framework for commons + RAG unit tests)
 # =============================================================================
-GOOGLETEST_VERSION=v1.17.0
+GOOGLETEST_VERSION=v1.18.0
 
 # =============================================================================
 # libarchive (archive extraction - ZIP, TAR.GZ, TAR.BZ2, TAR.XZ)
