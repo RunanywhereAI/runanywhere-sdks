@@ -461,6 +461,7 @@ extension RunAnywhere {
         output.mode = .validationOnly
         let prepared = try CppBridge.StructuredOutput.preparePrompt(prompt: "", options: output)
         if prepared.hasError { throw SDKException(proto: prepared.error) }
+        guard !options.systemPrompt.contains(prepared.systemPrompt) else { return }
         if !options.systemPrompt.isEmpty { options.systemPrompt += "\n\n" }
         options.systemPrompt += prepared.systemPrompt
     }

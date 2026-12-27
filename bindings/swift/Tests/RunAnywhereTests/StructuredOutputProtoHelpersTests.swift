@@ -43,6 +43,8 @@ final class StructuredOutputProtoHelpersTests: XCTestCase {
                 generation.systemPrompt = "Answer in French"
                 if let toolOutput { generation.structuredOutput = toolOutput }
                 try RunAnywhere.prepareToolSchema(options: &generation)
+                // Reusing a prepared caller prompt must not duplicate the guidance.
+                try RunAnywhere.prepareToolSchema(options: &generation)
                 XCTAssertEqual(generation.systemPrompt, "Answer in French" + (includesSchema ? "\n\n" + guidance : ""))
                 XCTAssertEqual(generation.systemPrompt.components(separatedBy: schema).count, includesSchema ? 2 : 1)
                 let prompt = RunAnywhere.structuredGenerationPrompt(original: "Hello", invalidOutput: invalid)

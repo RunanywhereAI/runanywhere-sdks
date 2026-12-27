@@ -323,10 +323,31 @@ static bool requires_container(const json& schema) {
                                  std::all_of(type->begin(), type->end(), is_container)))) {
         return true;
     }
+    // References are not resolved here. Keep legacy extraction for those schemas.
+    if (schema.contains("$ref")) {
+        return true;
+    }
+    const auto all = schema.find("allOf");
+    if (all != schema.end() && all->is_array() &&
+        std::any_of(all->begin(), all->end(), requires_container)) {
+        return true;
+    }
     for (const auto* key : {"anyOf", "oneOf"}) {
         const auto branches = schema.find(key);
-        if (branches != schema.end() && branches->is_array() && !branches->empty() &&
-            std::all_of(branches->begin(), branches->end(), requires_container)) {
+        if (branches == schema.end() || !branches->is_array()) {
+            continue;
+        }
+        bool containers_only = false;
+        for (const auto& branch : *branches) {
+            if (branch == false) {
+                continue;
+            }
+            containers_only = requires_container(branch);
+            if (!containers_only) {
+                break;
+            }
+        }
+        if (containers_only) {
             return true;
         }
     }
