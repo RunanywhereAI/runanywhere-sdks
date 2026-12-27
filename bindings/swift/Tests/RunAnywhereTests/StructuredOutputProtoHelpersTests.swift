@@ -47,6 +47,12 @@ final class StructuredOutputProtoHelpersTests: XCTestCase {
                 try RunAnywhere.prepareToolSchema(options: &generation)
                 XCTAssertEqual(generation.systemPrompt, "Answer in French" + (includesSchema ? "\n\n" + guidance : ""))
                 XCTAssertEqual(generation.systemPrompt.components(separatedBy: schema).count, includesSchema ? 2 : 1)
+                if includesSchema {
+                    let extended = generation.systemPrompt + "\nReturn plain text instead."
+                    generation.systemPrompt = extended
+                    try RunAnywhere.prepareToolSchema(options: &generation)
+                    XCTAssertEqual(generation.systemPrompt, extended + "\n\n" + guidance)
+                }
                 let prompt = RunAnywhere.structuredGenerationPrompt(original: "Hello", invalidOutput: invalid)
                 XCTAssertFalse(prompt.contains(schema))
                 XCTAssertEqual(prompt.contains("bad output"), invalid != nil)

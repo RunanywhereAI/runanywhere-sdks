@@ -1514,7 +1514,10 @@ rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::
     if (rc != RAC_SUCCESS) {
         return rc;
     }
-    if (prompt.find(instructions) == std::string::npos) {
+    // Earlier mentions are caller content. Only a trailing block completes the prompt.
+    const size_t length = strlen(instructions);
+    if (prompt.size() < length ||
+        prompt.compare(prompt.size() - length, length, instructions) != 0) {
         if (!prompt.empty()) {
             prompt.append("\n\n");
         }

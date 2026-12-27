@@ -739,6 +739,10 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     check_prompt(caller, caller);
     options->set_system_prompt(caller);
     check_prompt(caller, caller);
+    const auto extended = caller + "\nReturn plain text instead.";
+    options->set_system_prompt(extended);
+    const auto final_prompt = extended + "\n\n" + instructions;
+    check_prompt(final_prompt, final_prompt);
     options->set_system_prompt("Caller instructions");
     options->mutable_tool_calling()->set_system_prompt("Tool instructions");
     check_prompt(caller, "Tool instructions\n\n" + instructions);
