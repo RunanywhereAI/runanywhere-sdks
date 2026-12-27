@@ -64,7 +64,10 @@ export interface ReasoningOptions {
 export interface JsonSchema {
   /** The schema, serialized as JSON. */
   json: string;
-  /** Optional parser applied to the model's output. */
+  /**
+   * Optional parser applied to the extracted JSON when available, otherwise
+   * the raw output text. Errors thrown by this parser propagate to the caller.
+   */
   parse?: (text: string) => unknown;
 }
 
