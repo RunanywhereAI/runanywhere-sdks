@@ -1501,8 +1501,7 @@ SDKEvent make_cancellation_event(CancellationEventKind kind, const char* reason,
 }
 
 // Generate and stream build fresh prompts. Context reuse keeps its existing prefix.
-rac_result_t generation_system_prompt(const LLMGenerateRequest& request, std::string& prompt) {
-    prompt = request.options().system_prompt();
+rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::string& prompt) {
     const auto& structured = request.options().structured_output();
     if (!structured.has_schema() || structured.schema().empty() ||
         (structured.has_include_schema_in_prompt() && !structured.include_schema_in_prompt())) {
@@ -2338,8 +2337,8 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    std::string system_prompt;
-    rc = generation_system_prompt(request, system_prompt);
+    std::string system_prompt = request.options().system_prompt();
+    rc = append_schema_instructions(request, system_prompt);
     if (rc != RAC_SUCCESS) {
         rac::llm::release_lifecycle_llm(&ref);
         return rac_proto_buffer_set_error(out_result, rc, "failed to render schema prompt");
@@ -2562,8 +2561,13 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    std::string system_prompt;
-    rc = generation_system_prompt(request, system_prompt);
+    // MLX prefers the tool prompt when present, even if explicitly empty.
+    const auto& tools = request.options().tool_calling();
+    const bool use_tool_prompt = ref.ops->generate_chat_stream && tools.has_system_prompt();
+    const auto& original =
+        use_tool_prompt ? tools.system_prompt() : request.options().system_prompt();
+    std::string system_prompt = original;
+    rc = append_schema_instructions(request, system_prompt);
     if (rc != RAC_SUCCESS) {
         rac::llm::release_lifecycle_llm(&ref);
         return rc;
@@ -2583,8 +2587,12 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     }
     // Chat backends consume the serialized request directly, bypassing options.
     std::string chat_request;
-    if (ref.ops->generate_chat_stream && system_prompt != request.options().system_prompt()) {
-        request.mutable_options()->set_system_prompt(system_prompt);
+    if (ref.ops->generate_chat_stream && system_prompt != original) {
+        if (use_tool_prompt) {
+            request.mutable_options()->mutable_tool_calling()->set_system_prompt(system_prompt);
+        } else {
+            request.mutable_options()->set_system_prompt(system_prompt);
+        }
         if (!request.SerializeToString(&chat_request)) {
             rac::llm::release_lifecycle_llm(&ref);
             return RAC_ERROR_ENCODING_ERROR;

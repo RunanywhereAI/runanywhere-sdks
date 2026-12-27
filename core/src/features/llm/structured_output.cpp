@@ -556,6 +556,19 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
     size_t trimmed_len = trim_end - trim_start;
     const char* trimmed = text + trim_start;
 
+    // Scalars must fill the entire response. Check before scanning for containers
+    // so a string such as "text {}" is preserved instead of extracting its braces.
+    if (*trimmed != '{' && *trimmed != '[' && json::accept(trimmed, trimmed + trimmed_len)) {
+        *out_json = dup_owned_string(std::string(trimmed, trimmed_len));
+        if (!*out_json) {
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
+        if (out_length) {
+            *out_length = trimmed_len;
+        }
+        return RAC_SUCCESS;
+    }
+
     bool saw_candidate = false;
     for (size_t i = 0; i < trimmed_len; ++i) {
         size_t candidate_end = 0;

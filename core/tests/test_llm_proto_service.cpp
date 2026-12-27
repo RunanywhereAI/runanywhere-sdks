@@ -29,6 +29,7 @@
 #include "model_types.pb.h"
 #include "sdk_events.pb.h"
 #include "structured_output.pb.h"
+#include "tool_calling.pb.h"
 #endif
 
 namespace {
@@ -583,6 +584,35 @@ int test_generate_explicit_zero_options(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+void test_scalar_json_responses() {
+    auto check_scalar = [](const char* value, const char* type, bool valid) {
+        runanywhere::v1::StructuredOutputParseRequest parse;
+        parse.mutable_options()->set_schema(std::string(R"({"type":")") + type + R"("})");
+        parse.set_text(std::string("  ") + value + "\n");
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(parse, &bytes), "serialize scalar response");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        runanywhere::v1::StructuredOutputResult parsed;
+        CHECK(rac_structured_output_parse_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
+                  parse_buffer(out, &parsed),
+              "parse scalar response");
+        rac_proto_buffer_free(&out);
+        CHECK(parsed.validation().contains_json() == valid &&
+                  parsed.validation().is_valid() == valid && (!valid || parsed.json() == value),
+              "accept only complete JSON scalars");
+    };
+    check_scalar(R"("abc")", "string", true);
+    check_scalar(R"("text {}")", "string", true);
+    check_scalar("42", "integer", true);
+    check_scalar("-1.5", "number", true);
+    check_scalar("true", "boolean", true);
+    check_scalar("false", "boolean", true);
+    check_scalar("null", "null", true);
+    check_scalar("answer 42", "number", false);
+    check_scalar("true false", "boolean", false);
+}
+
 int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     CHECK(load_mock_model(registry), "mock lifecycle LLM loads for schema prompts");
     runanywhere::v1::LLMGenerateRequest request;
@@ -608,7 +638,7 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     rac_proto_buffer_free(&prepared);
     const auto& instructions = result.system_prompt();
 
-    auto check_prompt = [&](const std::string& expected) {
+    auto check_prompt = [&](const std::string& expected, const std::string& chat_expected) {
         std::vector<uint8_t> bytes;
         CHECK(serialize(request, &bytes), "serialize structured request");
         rac_proto_buffer_t out;
@@ -645,7 +675,9 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
                 !chat.options().has_structured_output())
                 return RAC_ERROR_INVALID_ARGUMENT;
             auto opts = RAC_LLM_OPTIONS_DEFAULT;
-            opts.system_prompt = chat.options().system_prompt().c_str();
+            const auto& tools = chat.options().tool_calling();
+            opts.system_prompt = tools.has_system_prompt() ? tools.system_prompt().c_str()
+                                                           : chat.options().system_prompt().c_str();
             return mock_generate_stream(impl, chat.messages(0).content().c_str(), &opts, cb, user);
         };
         g_last_system_prompt.clear();
@@ -653,17 +685,22 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
         const auto rc =
             rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
         g_mock_ops.generate_chat_stream = nullptr;
-        CHECK(rc == RAC_SUCCESS && g_last_system_prompt == expected,
+        CHECK(rc == RAC_SUCCESS && g_last_system_prompt == chat_expected,
               "chat stream forwards exact system prompt");
     };
 
-    check_prompt("Caller instructions\n\n" + instructions);
+    const auto caller = "Caller instructions\n\n" + instructions;
+    check_prompt(caller, caller);
+    options->mutable_tool_calling()->set_system_prompt("Tool instructions");
+    check_prompt(caller, "Tool instructions\n\n" + instructions);
     structured->set_include_schema_in_prompt(false);
-    check_prompt("Caller instructions");
+    check_prompt("Caller instructions", "Tool instructions");
+    options->clear_tool_calling();
+    check_prompt("Caller instructions", "Caller instructions");
     options->clear_system_prompt();
     structured->set_include_schema_in_prompt(true);
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
-    check_prompt(instructions);
+    check_prompt(instructions, instructions);
     for (const auto* schema :
          {R"({"type":"string"})", R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
         structured->set_schema(schema);
@@ -706,9 +743,9 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     options->set_system_prompt("Unchanged");
     structured->set_grammar(R"(root ::= "ok")");
-    check_prompt("Unchanged");
+    check_prompt("Unchanged", "Unchanged");
     structured->set_regex("ok");
-    check_prompt("Unchanged");
+    check_prompt("Unchanged", "Unchanged");
     cleanup_environment();
     return 0;
 }
@@ -992,6 +1029,7 @@ int main() {
         test_generate_sampler_defaults(registry);
         test_generate_temperature_presence(registry);
         test_generate_explicit_zero_options(registry);
+        test_scalar_json_responses();
         test_schema_system_prompt(registry);
         test_empty_generation_skips_structured_validation(registry);
         test_stream_terminal_once(registry);
