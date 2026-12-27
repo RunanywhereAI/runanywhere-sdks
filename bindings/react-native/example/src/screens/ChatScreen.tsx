@@ -534,14 +534,13 @@ export const ChatScreen: React.FC = () => {
         const supportsThinking = currentModel?.supportsThinking ?? false;
         const wasThinkingMode = supportsThinking && options.thinkingModeEnabled;
         // Thought tokens only surface when reasoning.includeInOutput is set,
-        // so the "show thinking" toggle maps to it. Non-thinking models get no
-        // reasoning message at all — the no-think directive leaks as literal
-        // prompt text on models like Llama.
-        const reasoning: ReasoningOptions | undefined = !supportsThinking
-          ? undefined
-          : options.thinkingModeEnabled
-            ? { mode: 'on', includeInOutput: true }
-            : { mode: 'off' };
+        // so the "show thinking" toggle maps to it. Models without a thinking
+        // switch can still reason, but are never told not to: the no-think
+        // directive leaks as literal prompt text on models like Llama.
+        const reasoning: ReasoningOptions =
+          supportsThinking && !options.thinkingModeEnabled
+            ? { mode: 'off' }
+            : { mode: 'on', includeInOutput: options.thinkingModeEnabled };
         wasStoppedRef.current = false;
 
         const llmOptions: LlmOptions = {
@@ -550,7 +549,7 @@ export const ChatScreen: React.FC = () => {
           ...(options.systemPrompt
             ? { systemPrompt: options.systemPrompt }
             : {}),
-          ...(reasoning ? { reasoning } : {}),
+          reasoning,
           // Tools registered from Settings are picked up automatically, so the
           // chat toggle has to opt out explicitly.
           ...(shouldUseTools ? {} : { toolChoice: 'none' as const }),

@@ -319,19 +319,18 @@ class ChatViewModel extends ChangeNotifier {
 
   // --- Generation paths -----------------------------------------------------
 
-  /// Only thinking-capable models get a reasoning config — the runtime's
-  /// no-think prefill leaks as literal text on non-thinking models. Thought
-  /// tokens only emit when includeInOutput is set, so the "show thinking"
-  /// toggle maps to it (Android/iOS example parity).
-  sdk.ReasoningOptions? _reasoningOptions(bool thinkingModeEnabled) {
-    if (!_loadedModelSupportsThinking) return null;
-    if (!thinkingModeEnabled) {
+  /// Only models with a thinking switch are told not to think — the runtime's
+  /// no-think prefill leaks as literal text on the others, which can still
+  /// reason. Thought tokens only emit when includeInOutput is set, so the
+  /// "show thinking" toggle maps to it (Android/iOS example parity).
+  sdk.ReasoningOptions _reasoningOptions(bool thinkingModeEnabled) {
+    if (_loadedModelSupportsThinking && !thinkingModeEnabled) {
       return const sdk.ReasoningOptions(
         mode: sdk.ReasoningMode.REASONING_MODE_OFF,
       );
     }
     return sdk.ReasoningOptions(
-      includeInOutput: true,
+      includeInOutput: thinkingModeEnabled,
       pattern: _loadedModelThinkingPattern?.openTag,
     );
   }

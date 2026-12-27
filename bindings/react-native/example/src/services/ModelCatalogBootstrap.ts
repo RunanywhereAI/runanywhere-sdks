@@ -197,7 +197,6 @@ export async function registerAll(
         downloadSizeBytes: 730_899_072,
         memoryRequirementBytes: 1_000_000_000,
         // Reasons before most answers, and has no switch to turn that off.
-        supportsThinking: true,
       }),
       registerModel({
         id: 'lfm2.5-1.2b-jp-202606-q4_k_m',
@@ -215,7 +214,6 @@ export async function registerAll(
         downloadSizeBytes: 1_674_455_040,
         memoryRequirementBytes: 2_000_000_000,
         // Reasons before most answers, and has no switch to turn that off.
-        supportsThinking: true,
       }),
       registerModel({
         id: 'lfm3-1.7b-q4_k_m',
