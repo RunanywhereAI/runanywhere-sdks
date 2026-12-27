@@ -61,14 +61,14 @@ const doneResult = <T>(): IteratorResult<T> => ({
 /** Buffers values until read and holds pending reads in invocation order. */
 class ReadBuffer<T> {
   private readonly values: T[] = [];
-  private readonly waiters: Array<() => void> = [];
+  private waiters: Array<{ owner?: object; settle: (withdrawn?: boolean) => void }> = [];
   private notified = false;
   private failure: unknown = null;
   closed = false;
 
   private flush(): void {
     while (this.waiters.length && (this.values.length || this.closed)) {
-      this.waiters.shift()!();
+      this.waiters.shift()!.settle();
     }
   }
 
@@ -82,10 +82,22 @@ class ReadBuffer<T> {
     });
   }
 
-  read(start?: () => void): Promise<IteratorResult<T>> {
+  withdraw(owner: object): void {
+    // Drop only this view's still-pending reads; values and terminal errors
+    // continue to belong to the queue until a live reader takes them.
+    this.waiters = this.waiters.filter(waiter => {
+      if (waiter.owner !== owner) return true;
+      waiter.settle(true);
+      return false;
+    });
+  }
+
+  read(start?: () => void, owner?: object): Promise<IteratorResult<T>> {
     return new Promise((resolve, reject) => {
-      const deliver = (): void => {
-        if (this.values.length) {
+      const deliver = (withdrawn = false): void => {
+        if (withdrawn) {
+          resolve(doneResult<T>());
+        } else if (this.values.length) {
           resolve({ value: this.values.shift() as T, done: false });
         } else if (this.failure !== null) {
           const error = this.failure;
@@ -99,7 +111,7 @@ class ReadBuffer<T> {
         deliver();
         return;
       }
-      this.waiters.push(deliver);
+      this.waiters.push({ owner, settle: deliver });
       if (start) {
         // Reserve the first read before calling user code: a synchronous
         // producer may push immediately or even reenter next().
@@ -399,13 +411,17 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
 
   /** Bridge-safe view that drains this queue's buffer. */
   stream(): AsyncIterableIterator<T> {
+    const owner = {};
     // Walking away stops delivery but does not end the queue: the producer
     // is outside it and may still be pushing. Keep this comment off the
     // argument-list comma — tsc otherwise emits a trailing space that
     // fights the trailing-whitespace pre-commit hook / IDL drift gate.
     return bridgeIterator<T>(
-      () => this.buffer.read(),
-      async (): Promise<IteratorResult<T>> => doneResult<T>(),
+      () => this.buffer.read(undefined, owner),
+      async (): Promise<IteratorResult<T>> => {
+        this.buffer.withdraw(owner);
+        return doneResult<T>();
+      },
     );
   }
 }
