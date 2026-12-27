@@ -927,6 +927,14 @@ describe('splitRAGText separator accounting (#1130)', () => {
     }
   });
 
+  it('trims overlap to leave room for the next unseen run and its separator', () => {
+    const doc = '机器学习模\n'.repeat(3) + '中文'.repeat(5);
+    const chunks = expectRawChunksWithin(doc, 20, 11);
+
+    expect(chunks.map((chunk) => chunk.endOffset)).toEqual([17, doc.length]);
+    expect(overlapsOf(doc, chunks)).toEqual(['机器学习模']);
+  });
+
   it('drops a tail line once its separator pushes the overlap past the budget', () => {
     const doc = Array(10).fill('机器学习模').join('\n');
     const chunks = expectRawChunksWithin(doc, 20, 10);
