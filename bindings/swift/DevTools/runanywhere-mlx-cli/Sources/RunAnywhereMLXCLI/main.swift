@@ -333,6 +333,33 @@ private enum MLXCatalog {
         supportsThinking: false
     )
 
+    private static let museGlimmerBaseURL =
+        "https://huggingface.co/lmstudio-community/Muse-Glimmer-1.5-30B-MLX-4bit/resolve/1b47fc5b30bc9a64650fb3ac3ee30451957fdca4"
+
+    static let museGlimmer = CatalogEntry(
+        id: "mlx-muse-glimmer-1.5-30b-4bit",
+        alias: "mlx-muse",
+        name: "Muse Glimmer 1.5 30B 4-bit (MLX)",
+        category: .multimodal,
+        framework: .mlx,
+        files: [
+            .init("\(museGlimmerBaseURL)/chat_template.jinja", "chat_template.jinja", sizeBytes: 17_034),
+            .init("\(museGlimmerBaseURL)/config.json", "config.json", sizeBytes: 216_810),
+            .init("\(museGlimmerBaseURL)/generation_config.json", "generation_config.json", sizeBytes: 178),
+            .init("\(museGlimmerBaseURL)/model-00001-of-00004.safetensors", "model-00001-of-00004.safetensors", sizeBytes: 5_323_832_600),
+            .init("\(museGlimmerBaseURL)/model-00002-of-00004.safetensors", "model-00002-of-00004.safetensors", sizeBytes: 5_321_452_104),
+            .init("\(museGlimmerBaseURL)/model-00003-of-00004.safetensors", "model-00003-of-00004.safetensors", sizeBytes: 5_368_168_432),
+            .init("\(museGlimmerBaseURL)/model-00004-of-00004.safetensors", "model-00004-of-00004.safetensors", sizeBytes: 1_362_790_488),
+            .init("\(museGlimmerBaseURL)/model.safetensors.index.json", "model.safetensors.index.json", sizeBytes: 258_536),
+            .init("\(museGlimmerBaseURL)/processor_config.json", "processor_config.json", sizeBytes: 1_119),
+            .init("\(museGlimmerBaseURL)/tokenizer.json", "tokenizer.json", sizeBytes: 28_129_897),
+            .init("\(museGlimmerBaseURL)/tokenizer_config.json", "tokenizer_config.json", sizeBytes: 79_967),
+        ],
+        memoryRequirement: 19_145_441_881,
+        contextLength: 8_192,
+        supportsThinking: false
+    )
+
     static let fastVLM = CatalogEntry(
         id: "mlx-fastvlm-0.5b-bf16",
         alias: "mlx-fastvlm",
@@ -682,6 +709,7 @@ private enum MLXCatalog {
         fastVLM,
         qwen2VLM,
         fara15,
+        museGlimmer,
         qwen3Embedding,
         qwen3ASR,
         glmASR,
