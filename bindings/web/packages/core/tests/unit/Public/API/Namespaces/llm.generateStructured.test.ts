@@ -8,6 +8,11 @@ vi.mock('../../../../../src/Public/API/Runtime/Prerequisites', () => ({
   ensureReady: vi.fn(async () => undefined),
   ensureModelForCategory: vi.fn(async () => 'm'),
 }));
+vi.mock('../../../../../src/Public/Extensions/RunAnywhere+ModelLifecycle', () => ({
+  WebModelLifecycle: {
+    modelInfoForCategory: vi.fn(() => null),
+  },
+}));
 vi.mock('../../../../../src/Adapters/ModalityProtoAdapter', () => ({
   LLMProtoAdapter: {
     tryDefault: () => ({
