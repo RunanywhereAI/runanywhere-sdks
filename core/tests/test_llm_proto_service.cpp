@@ -95,7 +95,6 @@ rac_result_t mock_initialize(void* impl, const char* model_path) {
 std::mutex g_prompt_mutex;
 std::string g_last_prompt;
 bool g_last_disable_thinking = false;
-bool g_last_request_thinking = false;
 int32_t g_last_top_k = -1;
 float g_last_min_p = -1.0f;
 float g_last_temperature = -1.0f;
@@ -107,7 +106,6 @@ void record_prompt(const char* prompt, const rac_llm_options_t* options) {
     std::lock_guard<std::mutex> lock(g_prompt_mutex);
     g_last_prompt = prompt != nullptr ? prompt : "";
     g_last_disable_thinking = options != nullptr && options->disable_thinking == RAC_TRUE;
-    g_last_request_thinking = options != nullptr && options->request_thinking == RAC_TRUE;
     g_last_top_k = options != nullptr ? options->top_k : -1;
     g_last_min_p = options != nullptr ? options->min_p : -1.0f;
     g_last_temperature = options != nullptr ? options->temperature : -1.0f;
@@ -279,7 +277,7 @@ void cleanup_environment() {
     reset_mock_stream_state();
 }
 
-runanywhere::v1::ModelInfo build_llm_model(bool supports_thinking) {
+runanywhere::v1::ModelInfo build_llm_model() {
     runanywhere::v1::ModelInfo model;
     model.set_id("lifecycle.llm");
     model.set_name("Lifecycle LLM");
@@ -291,23 +289,22 @@ runanywhere::v1::ModelInfo build_llm_model(bool supports_thinking) {
     // is now the single downloaded-ness signal (idl/model_types.proto).
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
     model.set_is_available(true);
-    model.set_supports_thinking(supports_thinking);
     return model;
 }
 
-bool register_model(rac_model_registry_handle_t registry, bool supports_thinking) {
+bool register_model(rac_model_registry_handle_t registry) {
     std::vector<uint8_t> bytes;
-    runanywhere::v1::ModelInfo model = build_llm_model(supports_thinking);
+    runanywhere::v1::ModelInfo model = build_llm_model();
     return serialize(model, &bytes) &&
            rac_model_registry_register_proto(registry, bytes.data(), bytes.size()) == RAC_SUCCESS;
 }
 
-bool load_mock_model(rac_model_registry_handle_t registry, bool supports_thinking = false) {
+bool load_mock_model(rac_model_registry_handle_t registry) {
     cleanup_environment();
     if (rac_plugin_register(&g_mock_vtable) != RAC_SUCCESS) {
         return false;
     }
-    if (!register_model(registry, supports_thinking)) {
+    if (!register_model(registry)) {
         return false;
     }
 
@@ -446,42 +443,6 @@ bool generate_and_capture_sampler(const runanywhere::v1::LLMGenerateRequest& req
         *temperature = g_last_temperature;
     }
     return rc == RAC_SUCCESS;
-}
-
-// ON and OFF reach the engine as they are; without a mode the model's template decides.
-int test_reasoning_mode_reaches_engine(rac_model_registry_handle_t registry) {
-    using runanywhere::v1::ReasoningMode;
-    struct Case {
-        bool supports_thinking;
-        ReasoningMode mode;
-        bool disable;
-        bool request;
-    };
-    for (const Case& c : {Case{false, runanywhere::v1::REASONING_MODE_UNSPECIFIED, false, false},
-                          Case{false, runanywhere::v1::REASONING_MODE_ON, false, true},
-                          Case{false, runanywhere::v1::REASONING_MODE_OFF, true, false},
-                          Case{true, runanywhere::v1::REASONING_MODE_UNSPECIFIED, false, false},
-                          Case{true, runanywhere::v1::REASONING_MODE_ON, false, true},
-                          Case{true, runanywhere::v1::REASONING_MODE_OFF, true, false}}) {
-        CHECK(load_mock_model(registry, c.supports_thinking), "mock LLM loads for reasoning mode");
-        runanywhere::v1::LLMGenerateRequest request;
-        auto* message = request.add_messages();
-        message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
-        message->set_content("reasoning mode");
-        if (c.mode != runanywhere::v1::REASONING_MODE_UNSPECIFIED) {
-            request.mutable_options()->mutable_reasoning()->set_mode(c.mode);
-        }
-        int32_t top_k = -1;
-        float min_p = -1.0f;
-        CHECK(generate_and_capture_sampler(request, &top_k, &min_p), "generate succeeds");
-        std::lock_guard<std::mutex> lock(g_prompt_mutex);
-        CHECK(g_last_disable_thinking == c.disable, "disable_thinking follows the mode");
-        CHECK(g_last_request_thinking == c.request, "request_thinking follows the mode");
-        CHECK(g_last_prompt.find("/no_think") == std::string::npos,
-              "llama.cpp gets no directive in the prompt");
-    }
-    cleanup_environment();
-    return 0;
 }
 
 int test_generate_sampler_defaults(rac_model_registry_handle_t registry) {
@@ -896,7 +857,6 @@ int main() {
         test_missing_lifecycle_model();
         test_mocked_generation(registry);
         test_generate_sampler_defaults(registry);
-        test_reasoning_mode_reaches_engine(registry);
         test_generate_temperature_presence(registry);
         test_generate_explicit_zero_options(registry);
         test_empty_generation_skips_structured_validation(registry);

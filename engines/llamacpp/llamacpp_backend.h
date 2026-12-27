@@ -50,7 +50,6 @@ struct TextGenerationRequest {
     int n_threads = 0;    // 0 = backend default (model-load thread count)
     std::string grammar;  // GBNF rule text; empty = unconstrained
     bool disable_thinking = false;
-    bool request_thinking = false;
     std::vector<std::string> stop_sequences;
 };
 

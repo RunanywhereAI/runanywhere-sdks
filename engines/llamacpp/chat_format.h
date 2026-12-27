@@ -10,7 +10,7 @@
  *   - Newer models (Muse Glimmer, Inkling 2) ship a template it does not know and
  *     answer in their own message markup.
  *   - Reasoning models (Qwen 3, Qwen 3.5, Nemotron 3) use markup it knows, but turn
- *     thinking on and off with an `enable_thinking` switch inside the template.
+ *     thinking off with an `enable_thinking` switch inside the template.
  *
  * llama.cpp's `common` library renders the template and parses the reply; this unit
  * turns its result into the text the rest of the SDK already reads:
@@ -41,12 +41,6 @@ struct ChatMessage {
     std::string content;
     // Placed before the content when the message carries an image.
     std::string media_marker;
-};
-
-enum class Thinking {
-    kModelDefault,
-    kOn,   // Ignored by a template without a switch.
-    kOff,  // Start in the answer.
 };
 
 /** One request: the prompt to run, and the reply parser that belongs to it. */
@@ -99,12 +93,14 @@ class ChatFormat {
     bool known_to_llama() const { return known_to_llama_; }
 
     /**
+     * @param direct_answer Skip the reasoning phase and start in the answer. Needed when the
+     *        caller turned thinking off, and when a grammar constrains the output: the grammar
+     *        describes the answer, not the model's own markup around it.
      * @return Null when llama_chat_apply_template should render the request instead: the
-     *         template rejects the messages, or it is a known one and the caller has no wish
-     *         about thinking.
+     *         template rejects the messages, or it is a known one and the model may think.
      */
     std::unique_ptr<ChatExchange> start(const std::vector<ChatMessage>& messages,
-                                        Thinking thinking) const;
+                                        bool direct_answer) const;
 
    private:
     ChatFormat(common_chat_templates_ptr templates, const llama_vocab* vocab, bool known_to_llama,

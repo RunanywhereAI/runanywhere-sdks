@@ -37,6 +37,7 @@ static void rac_batch_add(llama_batch& batch, llama_token id, llama_pos pos,
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 
@@ -777,13 +778,18 @@ std::string LlamaCppTextGeneration::start_chat_exchange(
         std::transform(role_lower.begin(), role_lower.end(), role_lower.begin(), ::tolower);
         chat.push_back({std::move(role_lower), content, {}});
     }
-    using llamacpp_internal::Thinking;
-    // A grammar describes the answer, not the reasoning or the markup before it.
-    Thinking thinking = request.request_thinking ? Thinking::kOn : Thinking::kModelDefault;
-    if (request.disable_thinking || !request.grammar.empty()) {
-        thinking = Thinking::kOff;
+    if (request.disable_thinking) {
+        // Commons prepends Qwen's control token for every thinking model. These
+        // formats turn thinking off in the prompt itself and would read it as text.
+        // Typed by a user, the line asks for the same thing.
+        constexpr std::string_view kNoThink = "/no_think\n";
+        std::string& last = chat.back().content;
+        if (last.starts_with(kNoThink)) {
+            last.erase(0, kNoThink.size());
+        }
     }
-    chat_exchange_ = chat_format_->start(chat, thinking);
+    chat_exchange_ =
+        chat_format_->start(chat, request.disable_thinking || !request.grammar.empty());
     return chat_exchange_ ? chat_exchange_->prompt() : std::string();
 }
 

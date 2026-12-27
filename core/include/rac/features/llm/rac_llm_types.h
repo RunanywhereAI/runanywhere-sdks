@@ -132,11 +132,8 @@ typedef struct rac_llm_options {
 
     /**
      * When RAC_TRUE, suppress the model's thinking phase for this generation
-     * (idl/thinking_tag_pattern.proto REASONING_MODE_OFF). An engine that can
-     * do so uses the switch in the model's chat template; for the others
-     * commons prepends the "/no_think" directive. A model without either keeps
-     * thinking, and its reasoning is taken out of the reply.
-     * RAC_FALSE = normal thinking.
+     * (idl/llm_options.proto disable_thinking). Commons prepends the model
+     * no-think directive at the prompt level; RAC_FALSE = normal thinking.
      * Appended at the end of the struct so zero-initialized callers default to
      * RAC_FALSE (thinking enabled).
      */
@@ -152,17 +149,6 @@ typedef struct rac_llm_options {
      */
     const char* const* history;
     int32_t n_history;
-
-    /**
-     * When RAC_TRUE, ask for thinking on a model that can do it but does not by
-     * default, such as Gemma 4 or Qwen 3.5 (REASONING_MODE_ON). RAC_FALSE
-     * leaves the choice to the model. disable_thinking wins over it.
-     *
-     * No RAC_PLUGIN_API_VERSION bump: on 64-bit targets the field sits in what
-     * was tail padding, so neither the size nor any offset changed, and an
-     * engine that does not know it keeps the model's default.
-     */
-    rac_bool_t request_thinking;
 } rac_llm_options_t;
 
 /**
@@ -199,8 +185,7 @@ static const rac_llm_options_t RAC_LLM_OPTIONS_DEFAULT = {
     .n_threads = 0,
     .disable_thinking = RAC_FALSE,
     .history = RAC_NULL,
-    .n_history = 0,
-    .request_thinking = RAC_FALSE};
+    .n_history = 0};
 
 // =============================================================================
 // RESULT - Mirrors Swift's LLMGenerationResult

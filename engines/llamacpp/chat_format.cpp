@@ -171,8 +171,8 @@ std::unique_ptr<ChatFormat> ChatFormat::for_template(const std::string& source) 
 }
 
 std::unique_ptr<ChatExchange> ChatFormat::start(const std::vector<ChatMessage>& messages,
-                                                Thinking thinking) const {
-    if (known_to_llama_ && thinking == Thinking::kModelDefault) {
+                                                bool direct_answer) const {
+    if (known_to_llama_ && !direct_answer) {
         return nullptr;
     }
     common_chat_templates_inputs inputs;
@@ -182,13 +182,13 @@ std::unique_ptr<ChatExchange> ChatFormat::start(const std::vector<ChatMessage>& 
     }
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     if (has_thinking_switch_) {
-        inputs.enable_thinking = thinking != Thinking::kOff;
-        if (thinking == Thinking::kModelDefault) {
+        inputs.enable_thinking = !direct_answer;
+        if (!direct_answer) {
             // llama.cpp would ask every template to think. Null leaves the template's own
             // default in place, which is off for Gemma 4.
             inputs.chat_template_kwargs["enable_thinking"] = "null";
         }
-    } else if (thinking == Thinking::kOff) {
+    } else if (direct_answer) {
         // Continue after a blank reasoning block. The space matters: llama.cpp ignores an
         // empty message here.
         common_chat_msg blank;

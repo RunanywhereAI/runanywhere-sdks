@@ -1648,14 +1648,10 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     // builds its thread pool at model load, not a per-request override.
     // options.n_threads (the C ABI struct field) keeps its
     // RAC_LLM_OPTIONS_DEFAULT value (0 = backend default).
-    // Without a mode the model's own chat template decides.
-    const auto reasoning_mode = has_options && opts.has_reasoning()
-                                    ? opts.reasoning().mode()
-                                    : runanywhere::v1::REASONING_MODE_UNSPECIFIED;
-    options.disable_thinking =
-        reasoning_mode == runanywhere::v1::REASONING_MODE_OFF ? RAC_TRUE : RAC_FALSE;
-    options.request_thinking =
-        reasoning_mode == runanywhere::v1::REASONING_MODE_ON ? RAC_TRUE : RAC_FALSE;
+    options.disable_thinking = (has_options && opts.has_reasoning() &&
+                                opts.reasoning().mode() == runanywhere::v1::REASONING_MODE_OFF)
+                                   ? RAC_TRUE
+                                   : RAC_FALSE;
 
     // Structured-output constraint: honor an explicit grammar arm, otherwise
     // compile the schema arm to GBNF. VALIDATION_ONLY skips decoder constraint.

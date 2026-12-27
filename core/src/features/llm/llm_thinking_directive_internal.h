@@ -28,15 +28,12 @@ namespace rac::llm {
  * for DeepSeek-R1) AND strips a commons-injected "/no_think" from user content,
  * so prepending the token here is redundant double-handling.
  *
- * llama.cpp renders the `enable_thinking` switch of the model's own chat template.
- * Only Qwen 3 reads "/no_think"; Qwen 3.5, Gemma 4 and LFM reason about the word.
- *
  * ALLOWLIST semantics: only the frameworks named here skip the directive on
  * engine grounds; every other engine relies on the Qwen "/no_think" control
  * token, so for them the decision falls to the MODEL gate below.
  */
 inline bool engine_handles_disable_thinking_natively(rac_inference_framework_t framework) {
-    return framework == RAC_FRAMEWORK_QHEXRT || framework == RAC_FRAMEWORK_LLAMACPP;
+    return framework == RAC_FRAMEWORK_QHEXRT;
 }
 
 /**

@@ -582,8 +582,7 @@ std::string build_vlm_prompt(LlamaCppVLMBackend* backend, const std::string& use
             messages.push_back({"system", system_prompt, {}});
         }
         messages.push_back({"user", user_prompt, has_image ? image_marker : ""});
-        backend->chat_exchange =
-            backend->chat_format->start(messages, runanywhere::llamacpp_internal::Thinking::kOff);
+        backend->chat_exchange = backend->chat_format->start(messages, /*direct_answer=*/true);
         if (backend->chat_exchange) {
             return backend->chat_exchange->prompt();
         }
