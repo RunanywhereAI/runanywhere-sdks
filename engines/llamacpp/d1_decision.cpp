@@ -430,8 +430,16 @@ std::vector<float> score_gliner(llama_model* model, llama_context* ctx, const ll
     return softmax(scores, temperature);
 }
 
+// The d3 and Kev references stop here. d3 has trained weights for this many label
+// codes; its vocabulary holds more, but those rows are zero.
+constexpr size_t kMaxOptions = 255;
+
 // Option order of the d3 and Kev references: as given, "false" before "true".
 std::vector<size_t> false_first_order(const rac_decision_question_t& question) {
+    if (question.option_count > kMaxOptions) {
+        throw std::runtime_error("a question can have at most " + std::to_string(kMaxOptions) +
+                                 " options for this model");
+    }
     std::vector<size_t> order(question.option_count);
     std::iota(order.begin(), order.end(), size_t{0});
     if (question.type == RAC_DECISION_QUESTION_NOUL) {
@@ -688,6 +696,9 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
                 probs = score_kev(model, ctx, vocab, state, question, temperature, &n_tokens);
             } else {
                 probs = score_lfm2(model, ctx, vocab, state, question, temperature, &n_tokens);
+            }
+            if (!std::all_of(probs.begin(), probs.end(), [](float p) { return std::isfinite(p); })) {
+                throw std::runtime_error("the model returned a score that is not a number");
             }
             std::memcpy(answer.probabilities, probs.data(), probs.size() * sizeof(float));
             switch (question.type) {
