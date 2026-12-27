@@ -993,6 +993,11 @@ export const WebModelLifecycle = {
         workerRoute,
       );
       if (workerResult) return workerResult;
+      if (workerEligible) {
+        // The worker host disappeared between eligibility check and dispatch;
+        // hydrate the main-thread module before falling back to it.
+        await ensureModelArtifactsReadyForLoad(modelSnapshot, adapter, false);
+      }
 
       const result = await adapter.loadAsync(request);
       if (result && !result.error) {
