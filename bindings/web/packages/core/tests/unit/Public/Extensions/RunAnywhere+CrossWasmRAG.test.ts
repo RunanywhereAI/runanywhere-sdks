@@ -10,7 +10,7 @@ import {
   LLMStreamEvent,
   LLMStreamEventKind,
 } from '@runanywhere/proto-ts/llm_service';
-import { SDKError } from '@runanywhere/proto-ts/errors';
+import { ErrorCode, SDKError } from '@runanywhere/proto-ts/errors';
 import { type RAGSearchResult, type RAGStreamEvent } from '@runanywhere/proto-ts/rag';
 import { FinishReason } from '@runanywhere/proto-ts/finish_reason';
 import { ReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
@@ -435,6 +435,35 @@ describe('CrossWasmRAGProvider', () => {
       clearModelOwnedByBackendWorker('all-minilm-l6-v2', 'onnx');
       clearModelOwnedByBackendWorker('onnx-local-llm', 'onnx');
     }
+  });
+
+  it.each([
+    ['rerankerModelId', { rerankerModelId: 'bge-reranker-v2-m3' }],
+    ['rerankResults', { rerankResults: true }],
+  ])('rejects %s instead of ignoring it (#1498)', async (field, override) => {
+    const { loadModel } = installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      ...override,
+    }))).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      message: expect.stringContaining(field),
+    });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('accepts an empty rerankerModelId (#1498)', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankerModelId: '',
+    }))).resolves.toBeUndefined();
   });
 
   it('rethrows a mid-stream failure from ragQueryStream without leaking an unhandled rejection', async () => {
