@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../src/infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "../src/plugin/plugin_registry_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/plugin/rac_engine_manifest.h"
@@ -25,6 +26,39 @@
 
 #ifndef RAC_TEST_PLUGIN_ALIAS_PATH
 #error "RAC_TEST_PLUGIN_ALIAS_PATH must be set by tests/CMakeLists.txt"
+#endif
+
+#if !defined(RAC_PLUGIN_MODE_STATIC) || !RAC_PLUGIN_MODE_STATIC
+/* A bundle policy lives in the plugin library that registers it, so it must not
+ * outlive a refused plugin. `published` is a vtable the registry serves. */
+static bool policy_follows_its_library(const rac_engine_vtable_t* published) {
+    using rac::infra::bundle_policy::find;
+    rac_bundle_policy_t policy{};
+    policy.struct_size = sizeof(policy);
+    policy.framework = RAC_FRAMEWORK_COREML;
+    int library = 0;
+
+    const auto load = [&](const rac_engine_vtable_t* vtable) {
+        rac_plugin_load_context_t context{&library, nullptr};
+        const bool registered = rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
+                                rac_bundle_policy_register(&policy) == RAC_SUCCESS;
+        (void)rac_plugin_registry_finish_load(&context, vtable);
+        return registered;
+    };
+
+    const bool refused = load(nullptr) && find(policy.framework) == nullptr;
+    const bool accepted = load(published) && find(policy.framework) == &policy;
+    rac::infra::bundle_policy::forget_library(&library);
+    const bool unloaded = find(policy.framework) == nullptr;
+
+    const bool host_owned = rac_bundle_policy_register(&policy) == RAC_SUCCESS && load(nullptr) &&
+                            find(policy.framework) == nullptr &&
+                            rac_bundle_policy_register(&policy) == RAC_SUCCESS;
+    rac::infra::bundle_policy::forget_library(&library);
+    const bool host_kept = host_owned && find(policy.framework) == &policy;
+    (void)rac_bundle_policy_unregister(policy.framework);
+    return refused && accepted && unloaded && host_kept;
+}
 #endif
 
 int main() {
@@ -61,6 +95,10 @@ int main() {
 
     // An attached manifest must survive a reload while the active vtable is leased.
     const auto* active = rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT);
+    if (!policy_follows_its_library(active)) {
+        std::fprintf(stderr, "a bundle policy did not follow its plugin library\n");
+        return 1;
+    }
     const rac_primitive_t primitive = RAC_PRIMITIVE_GENERATE_TEXT;
     rac_engine_manifest_t manifest{};
     manifest.name = active->metadata.name;

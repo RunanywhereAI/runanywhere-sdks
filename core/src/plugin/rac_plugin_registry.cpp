@@ -10,6 +10,7 @@
  * route through `rac_plugin_find` + `vt->ops->create`.
  */
 
+#include "infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "plugin_registry_internal.h"
 
 #include <algorithm>
@@ -237,6 +238,10 @@ rac_result_t rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) 
     }
 }
 
+void* rac_plugin_registry_loading_library(void) noexcept {
+    return current_load_context != nullptr ? current_load_context->handle : nullptr;
+}
+
 rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                                            const rac_engine_vtable_t* vtable) noexcept {
     if (context == nullptr || current_load_context != context) {
@@ -269,7 +274,11 @@ rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                 ++pending;
             }
         }
-        return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE : RAC_FALSE;
+        if (vtable != nullptr && published_or_leased_locked(s, vtable)) {
+            return RAC_FALSE;
+        }
+        rac::infra::bundle_policy::forget_library(context->handle);
+        return RAC_TRUE;
     } catch (...) {
         return RAC_FALSE;
     }
@@ -371,8 +380,8 @@ rac_result_t rac_engine_manifest_attach_vtable(const rac_engine_manifest_t* mani
 
         auto& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
-        s.manifests_by_vtable[vtable] = AttachedManifest{
-            manifest, current_load_context != nullptr ? current_load_context->handle : nullptr};
+        s.manifests_by_vtable[vtable] =
+            AttachedManifest{manifest, rac_plugin_registry_loading_library()};
         return RAC_SUCCESS;
     } catch (const std::bad_alloc&) {
         return RAC_ERROR_OUT_OF_MEMORY;

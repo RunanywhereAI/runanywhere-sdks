@@ -20,6 +20,7 @@
  *   `rac_plugin_entry_*` symbol that matches the suffix).
  */
 
+#include "infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "plugin_registry_internal.h"
 
 #include <cstdio>
@@ -353,11 +354,14 @@ static rac_result_t load_plugin_impl(const char* path, char** out_name) {
 
     // Registration already transferred ownership under the registry lock.
     // Do not touch vt again: unload may have removed and unmapped it meanwhile.
-    (void)guard.release();
+    void* const handle = guard.release();
     // The replaced mapping stayed alive through its final on_unload callback.
     // Same-path dlopen returns the same handle with an extra reference, which
     // still needs this balancing close.
     if (prior != nullptr) {
+        if (prior != handle) {
+            rac::infra::bundle_policy::forget_library(prior);
+        }
         rac_dl_close(static_cast<rac_lib_handle_t>(prior));
     }
     (void)load_guard.finish();
@@ -446,6 +450,7 @@ rac_result_t rac_registry_unload_plugin(const char* name) {
         /* The plugin is now unregistered (removed from every primitive bucket
          * under the registry lock), so no caller can obtain its vtable. Close
          * the dynamic library to unmap the plugin's code and `.rodata`. */
+        rac::infra::bundle_policy::forget_library(handle);
         rac_dl_close(static_cast<rac_lib_handle_t>(handle));
     }
 #endif

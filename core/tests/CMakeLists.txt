@@ -1292,10 +1292,11 @@ if(NOT RAC_STATIC_PLUGINS)
         ../src/plugin/rac_plugin_registry.cpp
         ../src/plugin/plugin_loader.cpp
         ../src/plugin/plugin_availability.cpp
+        ../src/infrastructure/model_management/bundle_policy_registry.cpp
         ../src/core/rac_memory.cpp
         fixtures/rac_test_logger.cpp
     )
-    target_include_directories(test_plugin_loader_double_load PRIVATE ../include)
+    target_include_directories(test_plugin_loader_double_load PRIVATE ../include ../src)
     target_link_libraries(test_plugin_loader_double_load PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_features(test_plugin_loader_double_load PRIVATE cxx_std_20)
     target_compile_definitions(test_plugin_loader_double_load PRIVATE

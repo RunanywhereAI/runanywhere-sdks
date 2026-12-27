@@ -4,8 +4,8 @@
  *
  * Meyers-singleton map + mutex so registration is safe from plugin static
  * initializers (same rationale as the plugin registry). The registry stores
- * caller-owned pointers; policies must outlive the process (plugin
- * .rodata / function-local statics).
+ * caller-owned pointers. A policy registered while a plugin library loads lives
+ * in that library, so it is dropped again before the library closes.
  */
 
 #include "bundle_policy_registry_internal.h"
@@ -13,13 +13,19 @@
 #include <map>
 #include <mutex>
 
+#include "plugin/plugin_registry_internal.h"
 #include "rac/core/rac_error.h"
 
 namespace {
 
+struct Entry {
+    const rac_bundle_policy_t* policy;
+    void* library;  // the plugin library being loaded at registration, or null
+};
+
 struct Registry {
     std::mutex mutex;
-    std::map<rac_inference_framework_t, const rac_bundle_policy_t*> policies;
+    std::map<rac_inference_framework_t, Entry> policies;
 };
 
 Registry& registry() {
@@ -38,7 +44,8 @@ extern "C" rac_result_t rac_bundle_policy_register(const rac_bundle_policy_t* po
     }
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    r.policies[policy->framework] = policy;  // same-framework re-register replaces
+    // same-framework re-register replaces
+    r.policies[policy->framework] = {policy, rac_plugin_registry_loading_library()};
     return RAC_SUCCESS;
 }
 
@@ -55,7 +62,13 @@ const rac_bundle_policy_t* find(rac_inference_framework_t framework) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
     const auto it = r.policies.find(framework);
-    return it == r.policies.end() ? nullptr : it->second;
+    return it == r.policies.end() ? nullptr : it->second.policy;
+}
+
+void forget_library(void* library) {
+    Registry& r = registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    std::erase_if(r.policies, [library](const auto& item) { return item.second.library == library; });
 }
 
 }  // namespace rac::infra::bundle_policy

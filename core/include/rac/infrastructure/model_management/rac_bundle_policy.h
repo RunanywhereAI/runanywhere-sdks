@@ -17,9 +17,10 @@
  * contains only this mechanism — zero framework-specific policy.
  *
  * Lifetime: the registry stores the pointer; the policy (and its predicate)
- * must live for the process lifetime — a function-local static or plugin
- * .rodata/.text, the same contract as plugin vtables. All entry points are
- * thread-safe.
+ * must live as long as the binary that registers it — a function-local static
+ * or plugin .rodata/.text, the same contract as plugin vtables. A policy that a
+ * plugin library registers from its entry point is dropped when that library is
+ * refused or unloaded. All entry points are thread-safe.
  */
 
 #ifndef RAC_INFRASTRUCTURE_MODEL_MANAGEMENT_RAC_BUNDLE_POLICY_H
