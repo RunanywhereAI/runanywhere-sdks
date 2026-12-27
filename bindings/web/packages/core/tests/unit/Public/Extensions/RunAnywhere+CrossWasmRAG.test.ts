@@ -464,6 +464,43 @@ describe('CrossWasmRAGProvider', () => {
     expect(loadModel).not.toHaveBeenCalled();
   });
 
+  it('leaves the facade untouched when it rejects rerankResults (#1498)', async () => {
+    installBackendSpies();
+    const configuration = createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankResults: true,
+    });
+
+    // No provider yet: the rejected one must not be registered.
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(RAG.availability().source).not.toBe('cross-wasm');
+
+    // A live native session must survive.
+    const ragDestroyPipeline = vi.fn(async () => {});
+    RAG.setProvider({
+      providerKind: 'wasm-session',
+      async ragCreatePipeline() {},
+      ragDestroyPipeline,
+      async ragIngest() {},
+      async ragQuery() {
+        return { answer: '', retrievedChunks: [] } as never;
+      },
+      async ragClearDocuments() {},
+      async ragGetDocumentCount() {
+        return 1;
+      },
+    });
+    const before = RAG.pipelineState();
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(ragDestroyPipeline).not.toHaveBeenCalled();
+    expect(RAG.pipelineState()).toEqual(before);
+  });
+
   it('accepts an empty rerankerModelId (#1498)', async () => {
     installBackendSpies();
     const provider = __testing__.createCrossWasmRAGProvider();
