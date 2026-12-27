@@ -1322,15 +1322,14 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
     if (decode_start == 0) {
         prompt_checkpoint_ = {};
     }
-    int checkpoint_at = 0;
-#if !defined(GGML_USE_WEBGPU)
-    // Not on WebGPU: llama.cpp restores state there through a buffer it allocates
-    // in a destructor, so running out of memory would end the process.
+    // Only on CPU and Metal: llama.cpp moves the state in a destructor, and the other
+    // backends allocate there, so running out of memory would end the process.
     constexpr int kReplyOpeningTokens = 32;
-    if (llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_)) {
-        checkpoint_at = prompt_tokens - kReplyOpeningTokens;
-    }
-#endif
+    const DeviceType device = backend_->get_device_type();
+    const bool can_checkpoint = device == DeviceType::CPU || device == DeviceType::METAL;
+    const bool needs_checkpoint = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
+    const int checkpoint_at =
+        can_checkpoint && needs_checkpoint ? prompt_tokens - kReplyOpeningTokens : 0;
 
     const auto prefill_start = std::chrono::steady_clock::now();
     for (int chunk_start = static_cast<int>(decode_start), chunk_end = 0;
