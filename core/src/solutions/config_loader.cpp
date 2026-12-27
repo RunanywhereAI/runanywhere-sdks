@@ -55,12 +55,23 @@ namespace {
 // YAML NODE MODEL
 // ===========================================================================
 
+enum class YamlDocument { Unknown, Pipeline, Solution };
+
+YamlDocument document_for_key(std::string_view key) {
+    if (key == "operators" || key == "edges" || key == "options")
+        return YamlDocument::Pipeline;
+    if (key == "voice_agent" || key == "rag" || key == "agent_loop" || key == "time_series")
+        return YamlDocument::Solution;
+    return YamlDocument::Unknown;
+}
+
 struct YamlNode;
 using YamlNodePtr = std::shared_ptr<YamlNode>;
 
 struct YamlNode {
     enum class Kind { Scalar, Sequence, Mapping };
     Kind kind = Kind::Scalar;
+    YamlDocument document = YamlDocument::Unknown;
 
     std::string scalar;
     std::vector<YamlNodePtr> sequence;
@@ -459,6 +470,11 @@ class YamlParser {
                 break;
             const auto raw_key = strip(trimmed.substr(0, colon));
             std::string key = unquote(raw_key);
+            // Only a plain top-level tag with an adjacent colon selected the C decoder
+            // before key normalization. Preserve the first such tag in mixed documents.
+            if (root && indent == 0 && node->document == YamlDocument::Unknown) {
+                node->document = document_for_key(std::string_view(trimmed).substr(0, colon));
+            }
             // Web selects a capable WASM host from plain solution tags before native parsing.
             if (root && key != raw_key && (key == "rag" || key == "voice_agent")) {
                 if (err)
@@ -700,14 +716,6 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
         rac_error_set_details("YAML root must be a mapping");
         return RAC_ERROR_INVALID_FORMAT;
     }
-    for (const auto* key : {"agent_loop", "time_series"}) {
-        if (root.find(key)) {
-            rac_error_set_details((std::string("Unsupported SolutionConfig YAML key: ") + key +
-                                   "; expected voice_agent or rag")
-                                      .c_str());
-            return RAC_ERROR_INVALID_FORMAT;
-        }
-    }
     if (auto n = root.find("voice_agent"); n && n->kind == YamlNode::Kind::Mapping) {
         populate_voice_agent(*n, cfg->mutable_voice_agent());
         return RAC_SUCCESS;
@@ -715,6 +723,15 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
     if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
         populate_rag(*n, cfg->mutable_rag());
         return RAC_SUCCESS;
+    }
+    // As before, unsupported siblings do not invalidate a supported mapping.
+    for (const auto* key : {"agent_loop", "time_series"}) {
+        if (root.find(key)) {
+            rac_error_set_details((std::string("Unsupported SolutionConfig YAML key: ") + key +
+                                   "; expected voice_agent or rag")
+                                      .c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
     }
     rac_error_set_details("SolutionConfig YAML must declare one of: voice_agent, rag");
     return RAC_ERROR_INVALID_FORMAT;
@@ -742,10 +759,18 @@ rac_result_t load_yaml_config(const std::string& yaml, YamlConfig& config) {
     if (!root)
         return RAC_ERROR_INVALID_FORMAT;
 
-    // Explicit solution wrappers select the same decoder regardless of field order.
-    if (!root->find("voice_agent") && !root->find("rag") && !root->find("agent_loop") &&
-        !root->find("time_series") &&
-        (root->find("operators") || root->find("edges") || root->find("options"))) {
+    // With no plain tag, accept decoded pipeline keys unless a wrapper is present.
+    auto document = root->document;
+    if (document == YamlDocument::Unknown) {
+        for (const auto& entry : root->mapping) {
+            const auto kind = document_for_key(entry.first);
+            if (kind != YamlDocument::Unknown)
+                document = kind;
+            if (document == YamlDocument::Solution)
+                break;
+        }
+    }
+    if (document == YamlDocument::Pipeline) {
         return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
     }
     return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());

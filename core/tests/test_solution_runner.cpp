@@ -14,6 +14,7 @@
 #include "solutions.pb.h"
 #include "voice_events.pb.h"
 
+#include "../src/solutions/yaml_text.hpp"
 #include "rac/core/rac_error.h"
 #include "rac/graph/pipeline_node.hpp"
 #include "rac/solutions/config_loader.hpp"
@@ -1571,24 +1572,76 @@ TEST(yaml_decodes_quoted_mapping_keys) {
     CHECK(op.params().at("a: b") == "value");
 }
 
-TEST(c_abi_yaml_detects_decoded_top_level_keys) {
+TEST(yaml_supported_solution_ignores_unsupported_siblings) {
     for (const auto* key : {"agent_loop", "time_series"}) {
         const std::string unsupported = std::string(key) + ":\n  name: demo\n";
-        for (const auto& yaml : {unsupported, "voice_agent:\n  llm_model_id: demo\n" + unsupported,
-                                 unsupported + "rag:\n  retrieve_k: 3\n"}) {
+        rac_solution_handle_t rejected = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(unsupported.c_str(), &rejected) ==
+              RAC_ERROR_INVALID_FORMAT);
+        CHECK(rejected == nullptr);
+        CHECK(last_error_detail_contains(key));
+
+        const std::string voice = "voice_agent:\n  llm_model_id: demo\n";
+        const std::string rag = "rag:\n  retrieve_k: 3\n";
+        for (const auto& yaml :
+             {voice + unsupported, unsupported + voice, rag + unsupported, unsupported + rag}) {
+            SolutionConfig typed;
+            CHECK(rac::solutions::load_solution_from_yaml(yaml, &typed) == RAC_SUCCESS);
+            if (yaml.find("voice_agent:") != std::string::npos) {
+                CHECK(typed.voice_agent().llm_model_id() == "demo");
+            } else {
+                CHECK(typed.rag().retrieve_k() == 3);
+            }
             rac_solution_handle_t handle = nullptr;
-            rac_error_clear_details();
-            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
-            CHECK(last_error_detail_contains(key));
+            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_SUCCESS);
+            CHECK(handle != nullptr);
+            rac_solution_destroy(handle);
         }
     }
+}
+
+TEST(yaml_plain_pipeline_before_wrapper_keeps_its_graph) {
+    const std::string pipeline = "operators:\n- name: src\n  type: source\n";
+    for (const auto* suffix : {"voice_agent:\n  llm_model_id: demo\n", "voice_agent: ignored\n",
+                               "rag:\n  retrieve_k: 3\n"}) {
+        const auto yaml = pipeline + suffix;
+        rac::solutions::YamlConfig config;
+        CHECK(rac::solutions::load_yaml_config(yaml, config) == RAC_SUCCESS);
+        const auto* spec = std::get_if<PipelineSpec>(&config);
+        CHECK(spec && spec->operators_size() == 1);
+        CHECK(spec->operators(0).name() == "src");
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_SUCCESS);
+        CHECK(handle != nullptr);
+        rac_solution_destroy(handle);
+    }
+}
+
+TEST(c_abi_yaml_detects_decoded_top_level_keys) {
     ScopedSolutionStandins standins;
-    for (const auto* yaml :
-         {"edges : ignored\nvoice_agent:\n  llm_model_id: demo\n",
-          "'operators':\n- name: src\n  type: source\nvoice_agent:\n  llm_model_id: demo\n",
-          "options : ignored\nvoice_agent:\n  llm_model_id: demo\n",
-          "operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
-          "'operators':\n- name: src\n  type: source\n"}) {
+    struct Fixture {
+        const char* yaml;
+        bool expect_voice_agent;
+    };
+    const Fixture fixtures[] = {
+        {"edges : ignored\nvoice_agent:\n  llm_model_id: demo\n", true},
+        {"'operators':\n- name: src\n  type: source\nvoice_agent:\n  llm_model_id: demo\n", true},
+        {"voice_agent:\n  llm_model_id: demo\noperators:\n- name: src\n  type: source\n", true},
+        {"options : ignored\nvoice_agent:\n  llm_model_id: demo\n", true},
+        {"operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n", true},
+        {"'operators':\n- name: src\n  type: source\n", false},
+    };
+    for (const auto& [yaml, expect_voice_agent] : fixtures) {
+        rac::solutions::YamlConfig config;
+        CHECK(rac::solutions::load_yaml_config(yaml, config) == RAC_SUCCESS);
+        if (expect_voice_agent) {
+            const auto* solution = std::get_if<SolutionConfig>(&config);
+            CHECK(solution && solution->has_voice_agent());
+            CHECK(solution->voice_agent().llm_model_id() == "demo");
+        } else {
+            CHECK(std::holds_alternative<PipelineSpec>(config));
+        }
         rac_solution_handle_t handle = nullptr;
         CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
         const auto start = rac_solution_start(handle);
@@ -1861,6 +1914,8 @@ int main() {
     run_test_yaml_inline_scalar_cannot_promote_nested_keys();
     run_test_yaml_solution_discriminators_must_be_plain();
     run_test_yaml_decodes_quoted_mapping_keys();
+    run_test_yaml_supported_solution_ignores_unsupported_siblings();
+    run_test_yaml_plain_pipeline_before_wrapper_keeps_its_graph();
     run_test_c_abi_yaml_detects_decoded_top_level_keys();
     run_test_yaml_pipeline_accepts_colons_in_quoted_mapping_values();
     run_test_retrieve_without_session_handle_fails_honestly();
