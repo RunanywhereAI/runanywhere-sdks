@@ -736,6 +736,21 @@ int test_options_adapter_result_codes() {
               diffusion_raw.prompt == nullptr && diffusion_raw.input_image_data == nullptr,
           "diffusion options adapter reports a mismatched image as DECODING_ERROR");
 
+    runanywhere::v1::DiffusionGenerationOptions mask_only;
+    mask_only.set_prompt("a cat");
+    mask_only.set_width(768);
+    mask_only.set_mask_image("\x89PNG\r\n\x1a\n");
+    const auto& defaults = RAC_DIFFUSION_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_diffusion_options_from_proto(mask_only, &diffusion_raw) ==
+                  RAC_ERROR_DECODING_ERROR &&
+              diffusion_raw.prompt == defaults.prompt &&
+              diffusion_raw.input_image_data == defaults.input_image_data &&
+              diffusion_raw.input_image_size == defaults.input_image_size &&
+              diffusion_raw.mask_data == defaults.mask_data &&
+              diffusion_raw.mask_size == defaults.mask_size &&
+              diffusion_raw.width == defaults.width && diffusion_raw.mode == defaults.mode,
+          "diffusion options adapter rejects a mask without an image and resets out");
+
 #if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
     {
         runanywhere::v1::DiffusionGenerationOptions oom_prompt;
