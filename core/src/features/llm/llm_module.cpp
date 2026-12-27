@@ -1500,13 +1500,27 @@ SDKEvent make_cancellation_event(CancellationEventKind kind, const char* reason,
     return event;
 }
 
-// Pick the system prompt from the sole generation-settings envelope.
-std::string system_prompt_from_request(const LLMGenerateRequest& request) {
-    if (request.has_options() && request.options().has_system_prompt() &&
-        !request.options().system_prompt().empty()) {
-        return request.options().system_prompt();
+// Generate and stream build fresh prompts. Context reuse keeps its existing prefix.
+rac_result_t generation_system_prompt(const LLMGenerateRequest& request, std::string& prompt) {
+    prompt = request.options().system_prompt();
+    const auto& structured = request.options().structured_output();
+    if (!structured.has_schema() || structured.schema().empty() ||
+        (structured.has_include_schema_in_prompt() && !structured.include_schema_in_prompt())) {
+        return RAC_SUCCESS;
     }
-    return {};
+
+    char* instructions = nullptr;
+    const rac_result_t rc =
+        rac_structured_output_get_system_prompt(structured.schema().c_str(), &instructions);
+    if (rc != RAC_SUCCESS) {
+        return rc;
+    }
+    if (!prompt.empty()) {
+        prompt.append("\n\n");
+    }
+    prompt.append(instructions);
+    free(instructions);
+    return RAC_SUCCESS;
 }
 
 // LLMGenerateRequest.prompt and .history were both deleted (idl/llm_service.proto)
@@ -2324,10 +2338,12 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
-                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
-
-    const std::string system_prompt = system_prompt_from_request(request);
+    std::string system_prompt;
+    rc = generation_system_prompt(request, system_prompt);
+    if (rc != RAC_SUCCESS) {
+        rac::llm::release_lifecycle_llm(&ref);
+        return rac_proto_buffer_set_error(out_result, rc, "failed to render schema prompt");
+    }
     std::vector<std::string> stop_storage;
     std::vector<const char*> stop_ptrs;
     std::string grammar_storage;
@@ -2342,6 +2358,9 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }
+    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
+                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
+
     options.streaming_enabled = RAC_FALSE;
 
     rac_llm_result_t raw{};
@@ -2543,10 +2562,12 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
-                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
-
-    const std::string system_prompt = system_prompt_from_request(request);
+    std::string system_prompt;
+    rc = generation_system_prompt(request, system_prompt);
+    if (rc != RAC_SUCCESS) {
+        rac::llm::release_lifecycle_llm(&ref);
+        return rc;
+    }
     std::vector<std::string> stop_storage;
     std::vector<const char*> stop_ptrs;
     std::string grammar_storage;
@@ -2560,6 +2581,9 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
         rac::llm::release_lifecycle_llm(&ref);
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
+                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
+
     options.streaming_enabled = RAC_TRUE;
 
     ProtoStreamContext ctx;
@@ -2802,7 +2826,7 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
     publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, query.c_str(), nullptr,
                              nullptr, nullptr, ref.model_id, 0, 0);
 
-    const std::string system_prompt = system_prompt_from_request(request);
+    const auto& system_prompt = request.options().system_prompt();
     std::vector<std::string> stop_storage;
     std::vector<const char*> stop_ptrs;
     std::string grammar_storage;

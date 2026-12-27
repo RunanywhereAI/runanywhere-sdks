@@ -94,6 +94,7 @@ rac_result_t mock_initialize(void* impl, const char* model_path) {
 // "/no_think" prefix must appear only for a model that speaks it.
 std::mutex g_prompt_mutex;
 std::string g_last_prompt;
+std::string g_last_system_prompt;
 bool g_last_disable_thinking = false;
 int32_t g_last_top_k = -1;
 float g_last_min_p = -1.0f;
@@ -104,6 +105,7 @@ float g_last_repetition_penalty = -1.0f;
 
 void record_prompt(const char* prompt, const rac_llm_options_t* options) {
     std::lock_guard<std::mutex> lock(g_prompt_mutex);
+    g_last_system_prompt = options && options->system_prompt ? options->system_prompt : "";
     g_last_prompt = prompt != nullptr ? prompt : "";
     g_last_disable_thinking = options != nullptr && options->disable_thinking == RAC_TRUE;
     g_last_top_k = options != nullptr ? options->top_k : -1;
@@ -134,11 +136,12 @@ rac_result_t mock_generate(void* impl, const char* prompt, const rac_llm_options
     return RAC_SUCCESS;
 }
 
-rac_result_t mock_generate_stream(void* impl, const char* prompt, const rac_llm_options_t*,
+rac_result_t mock_generate_stream(void* impl, const char* prompt, const rac_llm_options_t* options,
                                   rac_llm_stream_callback_fn callback, void* user_data) {
     if (!impl || !prompt || !callback)
         return RAC_ERROR_NULL_POINTER;
     auto* mock = static_cast<MockLlm*>(impl);
+    record_prompt(prompt, options);
     if (std::strstr(prompt, "hidden-thinking-stream") != nullptr) {
         for (const char* token : {"<think>alpha", "beta", "gamma"}) {
             if (callback(token, RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) != RAC_TRUE) {
@@ -580,6 +583,66 @@ int test_generate_explicit_zero_options(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+int test_schema_system_prompt(rac_model_registry_handle_t registry) {
+    CHECK(load_mock_model(registry), "mock lifecycle LLM loads for schema prompts");
+    runanywhere::v1::LLMGenerateRequest request;
+    auto* message = request.add_messages();
+    message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
+    message->set_content("structured-stream-json");
+    auto* options = request.mutable_options();
+    options->set_system_prompt("Caller instructions");
+    auto* structured = options->mutable_structured_output();
+    structured->set_schema(R"({"type":"object","properties":{"ok":{"type":"boolean"}}})");
+
+    runanywhere::v1::StructuredOutputParseRequest prepare;
+    *prepare.mutable_options() = *structured;
+    std::vector<uint8_t> encoded;
+    CHECK(serialize(prepare, &encoded), "serialize schema");
+    rac_proto_buffer_t prepared;
+    rac_proto_buffer_init(&prepared);
+    runanywhere::v1::StructuredOutputPromptResult result;
+    CHECK(rac_structured_output_prepare_prompt_proto(encoded.data(), encoded.size(), &prepared) ==
+                  RAC_SUCCESS &&
+              parse_buffer(prepared, &result) && !result.system_prompt().empty(),
+          "render schema instructions");
+    rac_proto_buffer_free(&prepared);
+    const auto& instructions = result.system_prompt();
+
+    auto check_prompt = [&](const std::string& expected) {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize structured request");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        g_last_system_prompt.clear();
+        CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
+              "generate structured request");
+        rac_proto_buffer_free(&out);
+        CHECK(g_last_system_prompt == expected, "generate forwards exact system prompt");
+
+        CapturedStream capture;
+        g_last_system_prompt.clear();
+        CHECK(rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback,
+                                            &capture) == RAC_SUCCESS,
+              "stream structured request");
+        CHECK(g_last_system_prompt == expected, "stream forwards exact system prompt");
+    };
+
+    check_prompt("Caller instructions\n\n" + instructions);
+    structured->set_include_schema_in_prompt(false);
+    check_prompt("Caller instructions");
+    options->clear_system_prompt();
+    structured->set_include_schema_in_prompt(true);
+    structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
+    check_prompt(instructions);
+    options->set_system_prompt("Unchanged");
+    structured->set_grammar(R"(root ::= "ok")");
+    check_prompt("Unchanged");
+    structured->set_regex("ok");
+    check_prompt("Unchanged");
+    cleanup_environment();
+    return 0;
+}
+
 int test_empty_generation_skips_structured_validation(rac_model_registry_handle_t registry) {
     CHECK(load_mock_model(registry), "mock lifecycle LLM loads for empty response");
     std::vector<uint8_t> bytes = generate_request_bytes("empty response");
@@ -859,6 +922,7 @@ int main() {
         test_generate_sampler_defaults(registry);
         test_generate_temperature_presence(registry);
         test_generate_explicit_zero_options(registry);
+        test_schema_system_prompt(registry);
         test_empty_generation_skips_structured_validation(registry);
         test_stream_terminal_once(registry);
         test_stream_chunks_are_valid_utf8(registry);
