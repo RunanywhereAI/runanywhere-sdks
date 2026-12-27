@@ -9,6 +9,7 @@
  * Do NOT add features not present in the Swift code.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -311,6 +312,25 @@ static void validate_json_against_schema(const json& value, const json& schema,
                                          path + "[" + std::to_string(i) + "]", errors);
         }
     }
+}
+
+// Preserve a complete scalar unless every alternative requires a container.
+static bool requires_container(const json& schema) {
+    const auto is_container = [](const json& type) { return type == "object" || type == "array"; };
+    const auto type = schema.find("type");
+    if (type != schema.end() &&
+        (is_container(*type) || (type->is_array() && !type->empty() &&
+                                 std::all_of(type->begin(), type->end(), is_container)))) {
+        return true;
+    }
+    for (const auto* key : {"anyOf", "oneOf"}) {
+        const auto branches = schema.find(key);
+        if (branches != schema.end() && branches->is_array() && !branches->empty() &&
+            std::all_of(branches->begin(), branches->end(), requires_container)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static const char* expected_json_root_name(const char* json_schema) {
@@ -886,11 +906,9 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
         (!parse_json_value(config->json_schema, &schema) || !schema.is_object())) {
         errors.emplace_back("JSON schema is invalid");
     }
-    // Keep scanning quoted responses for embedded containers when the schema requires one.
-    const auto type = schema.find("type");
-    const bool container_only = type != schema.end() && (*type == "object" || *type == "array");
     char* extracted = nullptr;
-    const rac_result_t extract_result = extract_json(text, &extracted, nullptr, !container_only);
+    const rac_result_t extract_result =
+        extract_json(text, &extracted, nullptr, !requires_container(schema));
     if (extract_result != RAC_SUCCESS || !extracted) {
         errors.emplace_back(out_result->contains_json == RAC_TRUE
                                 ? "JSON candidate failed to parse"

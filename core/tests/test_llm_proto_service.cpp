@@ -612,7 +612,8 @@ void test_scalar_json_responses() {
     check_scalar("answer 42", "number", false);
     check_scalar("true false", "boolean", false);
 
-    auto check_constraint = [](const char* value, const char* schema, bool valid) {
+    auto check_constraint = [](const char* value, const char* schema, bool valid,
+                               const char* expected = nullptr) {
         runanywhere::v1::StructuredOutputParseRequest request;
         request.set_text(value);
         request.mutable_options()->set_schema(schema);
@@ -623,8 +624,9 @@ void test_scalar_json_responses() {
         runanywhere::v1::StructuredOutputResult result;
         CHECK(rac_structured_output_parse_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
                   parse_buffer(out, &result) && result.validation().contains_json() &&
-                  result.validation().is_valid() == valid,
-              "validate scalar constraints");
+                  result.validation().is_valid() == valid &&
+                  (!expected || result.json() == expected),
+              "validate root constraints and extracted JSON");
         rac_proto_buffer_free(&out);
     };
     check_constraint("42", R"({"const":42})", true);
@@ -639,6 +641,15 @@ void test_scalar_json_responses() {
     check_constraint("null", R"({"anyOf":[false,{"type":"null"}]})", true);
     check_constraint(R"("Result: [1,2]")", R"({"type":"array"})", true);
     check_constraint(R"("Result: {}")", R"({"type":"object"})", true);
+    check_constraint(R"("[1,2]")", R"({"type":["array"]})", true, "[1,2]");
+    check_constraint(R"("Result: {}")", R"({"type":["object","array"]})", true, "{}");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[{"type":"object"},{"type":"array"}]})", true,
+                     "{}");
+    check_constraint(R"("[1,2]")", R"({"oneOf":[{"type":"object"},{"type":["array"]}]})", true,
+                     "[1,2]");
+    check_constraint(R"("[1,2]")", R"({"type":["string","array"]})", true, R"("[1,2]")");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[{"type":"object"},{"type":"string"}]})", true,
+                     R"("Result: {}")");
 }
 
 int test_schema_system_prompt(rac_model_registry_handle_t registry) {
