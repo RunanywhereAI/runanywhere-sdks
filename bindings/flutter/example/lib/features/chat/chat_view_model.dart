@@ -396,17 +396,19 @@ class ChatViewModel extends ChangeNotifier {
         );
       }
 
+      final thinking = _shownReasoning(result.thinkingContent, options);
       final analytics = MessageAnalytics(
         messageId: assistantMessage.id,
         modelName: modelName,
         totalGenerationTime: _elapsedGenerationSeconds(),
         outputTokens: result.usage.outputTokens,
         tokensPerSecond: result.usage.decodeTokensPerSecond,
+        wasThinkingMode: thinking != null,
       );
 
       final finalMessage = _messages[messageIndex].copyWith(
         content: result.text,
-        thinkingContent: _shownReasoning(result.thinkingContent, options),
+        thinkingContent: thinking,
         analytics: analytics,
         toolCallInfo: toolCallInfo,
       );
