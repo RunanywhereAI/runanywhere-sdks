@@ -99,15 +99,15 @@ final class MLXDecisionAdapterTests: XCTestCase {
         }
     }
 
-    func testOnlyYesNoAnswersReportFullConfidence() {
+    func testD12BConfidenceIsTheProbabilityOfTheAnswer() {
         let kinds: [ClefQuestionKind] = [.noul, .choice, .score]
         let questions = kinds.map { kind in
             ClefDecisionQuestion(id: "q", kind: kind, instructions: nil, options: [])
         }
-        let answer = MLXDecisionPass.Answer(optionIds: [], probabilities: [:])
+        let answer = MLXDecisionPass.Answer(optionIds: ["a", "b"], probabilities: ["a": 0.25, "b": 0.75])
         var pass = MLXDecisionPass(answers: kinds.map { _ in answer }, inputTokens: 0)
-        pass.reportFullConfidence(forYesNoIn: questions)
-        XCTAssertEqual(pass.answers.map(\.confidence), [1, nil, nil])
+        pass.useAnswerProbabilityAsConfidence(for: questions)
+        XCTAssertEqual(pass.answers.map(\.confidence), [1, 0.75, 0.75])
     }
 
     func testUndecodableImageIsAnInvalidParameter() {

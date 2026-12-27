@@ -33,11 +33,13 @@ struct MLXDecisionPass {
         inputTokens = result.inputTokens
     }
 
-    /// For checkpoints that give no confidence for a yes/no question. The
-    /// contract (idl/decision.proto) reports 1 in that case.
-    mutating func reportFullConfidence(forYesNoIn questions: [ClefDecisionQuestion]) {
-        for (index, question) in questions.enumerated() where question.kind == .noul {
-            answers[index].confidence = 1
+    /// d1-2B's own confidence (LiquidAI's api.py) is the probability of the
+    /// answer. It gives none for a yes/no question, which the contract
+    /// (idl/decision.proto) reports as 1.
+    mutating func useAnswerProbabilityAsConfidence(for questions: [ClefDecisionQuestion]) {
+        for (index, question) in questions.enumerated() {
+            answers[index].confidence =
+                question.kind == .noul ? 1 : answers[index].probabilities.values.max()
         }
     }
 }
@@ -151,7 +153,7 @@ enum MLXTextDecisions {
             DecisionRequest(state: request.state, questions: questions),
             temperature: temperature.map(Double.init))
         var pass = try decisionPass(response, for: request)
-        pass.reportFullConfidence(forYesNoIn: request.questions)
+        pass.useAnswerProbabilityAsConfidence(for: request.questions)
         return pass
     }
 
