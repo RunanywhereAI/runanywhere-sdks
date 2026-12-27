@@ -1535,13 +1535,12 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     const std::string prompt = build_prompt(request);
 
-    // Templates llama_chat_apply_template knows keep their turn markers as plain
-    // text here. append_context() adds its text outside any turn, and Qwen2.5
-    // ignores that text once the markers are real.
-    const bool real_markers = chat_exchange_ && !chat_format_->known_to_llama();
-    const auto tokens = real_markers
-                            ? chat_exchange_->tokenize(llama_model_get_vocab(model_), false)
-                            : common_tokenize(context_, prompt, false, false);
+    // Templates outside ChatFormat keep their turn markers as plain text here.
+    // append_context() adds its text outside any turn, and Qwen2.5 ignores that
+    // text once the markers are real.
+    const auto tokens =
+        chat_exchange_ ? chat_exchange_->tokenize(llama_model_get_vocab(model_), false)
+                       : common_tokenize(context_, prompt, false, false);
     const int n_prompt = static_cast<int>(tokens.size());
 
     if (n_prompt <= 0) {
