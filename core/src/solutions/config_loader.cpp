@@ -17,7 +17,7 @@
 //   * Comments — from `#` to end of line.
 //
 // Unsupported (and intentionally so, to keep the parser ~250 LoC):
-//   * Flow style, except unquoted [] for empty operators and edges
+//   * Flow style, except inline [] for empty lists and {} for empty settings
 //     (unsupported examples: `{a: 1, b: 2}`, `[1, 2]`)
 //   * Anchors/aliases, folded/literal block scalars, tags.
 //   * Multi-document streams.
@@ -292,8 +292,7 @@ class YamlParser {
         return out;
     }
 
-    // Keep unquoted [] distinct from "[]" so only pipeline lists can accept
-    // the empty sequence. Other scalar consumers still get the raw text.
+    // Distinguish inline [] and {} from quoted scalars before unquoting.
     static YamlNodePtr parse_value(const std::string& value) {
         auto node = YamlNode::make_scalar(unquote(value));
         if (value.starts_with('[') || value.starts_with('{'))
@@ -339,7 +338,13 @@ class YamlParser {
 
     // In block YAML a mapping colon must be followed by whitespace or end of line.
     // Skip the opening quoted token so even ": " inside a scalar stays literal.
-    static size_t mapping_colon(std::string_view text) {
+    static size_t mapping_colon(std::string_view text, std::string* err) {
+        // A colon inside a flow collection cannot introduce a block mapping.
+        if (text.starts_with('{') || text.starts_with('[')) {
+            if (err)
+                *err = "unsupported flow collection, use a block mapping or sequence";
+            return std::string_view::npos;
+        }
         const char quote = text.empty() ? '\0' : text.front();
         bool quoted = quote == '"' || quote == '\'';
         for (size_t i = quoted ? 1 : 0; i < text.size(); ++i) {
@@ -383,7 +388,7 @@ class YamlParser {
             // Three flavours: "- scalar", "- key: value" (inline map
             // starting element), or "-" followed by indented block.
             if (!after.empty()) {
-                const auto colon = mapping_colon(after);
+                const auto colon = mapping_colon(after, err);
                 if (colon != std::string::npos) {
                     // Element is a mapping. Re-emit the current key/value
                     // pair and let parse_mapping handle the remainder.
@@ -410,7 +415,7 @@ class YamlParser {
                             break;
                         }
                         // Sub-key of the same element.
-                        auto cc = mapping_colon(tt);
+                        auto cc = mapping_colon(tt, err);
                         if (cc == std::string::npos)
                             break;
                         std::string k2 = unquote(strip(tt.substr(0, cc)));
@@ -433,7 +438,7 @@ class YamlParser {
                     leading_spaces(lines_[idx]) > indent) {
                     const auto child = strip(lines_[idx]);
                     if (!child.starts_with("- ") && child != "-" &&
-                        mapping_colon(child) == std::string::npos) {
+                        mapping_colon(child, err) == std::string::npos) {
                         node->sequence.push_back(YamlNode::make_scalar(unquote(child)));
                         ++idx;
                     } else {
@@ -474,7 +479,7 @@ class YamlParser {
             const std::string trimmed = strip(lines_[idx]);
             if (trimmed.starts_with("- ") || trimmed == "-")
                 break;
-            auto colon = mapping_colon(trimmed);
+            auto colon = mapping_colon(trimmed, err);
             if (colon == std::string::npos)
                 break;
             const auto raw_key = strip(trimmed.substr(0, colon));
@@ -622,6 +627,8 @@ bool parse_options(const YamlNode& node, runanywhere::v1::PipelineOptions* opts)
 }
 
 bool validate_settings(const YamlNode& settings, const std::string& path) {
+    if (settings.kind == YamlNode::Kind::FlowCollection && settings.scalar == "{}")
+        return true;
     if (settings.kind != YamlNode::Kind::Mapping) {
         rac_error_set_details((path + " must be a block mapping").c_str());
         return false;
