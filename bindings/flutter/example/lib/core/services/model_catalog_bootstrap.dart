@@ -300,6 +300,16 @@ abstract final class ModelCatalogBootstrap {
       memoryRequirement: 2400000000,
     );
 
+    // EmbeddingGemma 2 (Google, Apache-2.0), 768 dimensions. The engine adds its search prefixes.
+    await _registerLLM(
+      id: 'embeddinggemma-2-q4_k_xl',
+      name: 'EmbeddingGemma 2 Q4_K_XL',
+      url:
+          'https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/embeddinggemma-2-UD-Q4_K_XL.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_EMBEDDING,
+      memoryRequirement: 450000000,
+    );
     // Nemotron (NVIDIA) — portable embedding GGUFs on the llama.cpp backend.
     for (final model in portableNvidiaEmbeddingCatalog) {
       await _registerLLM(

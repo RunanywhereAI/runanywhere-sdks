@@ -3,6 +3,9 @@
  * @brief RunAnywhere embeddings operations backed by llama.cpp GGUF models.
  */
 
+#include "embedding_prefix.h"
+#include "llamacpp_logging.h"
+
 #include <llama.h>
 
 #include <algorithm>
@@ -20,7 +23,6 @@
 #include <vector>
 
 #include "core/internal/platform_compat.h"
-#include "llamacpp_logging.h"
 #include "rac/backends/rac_llm_llamacpp.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
@@ -40,6 +42,7 @@ struct LlamaCppEmbeddingsHandle {
     std::mutex mutex;
     std::string model_id;
     std::string model_path;
+    std::string architecture;
     llama_model* model = nullptr;
     llama_context* context = nullptr;
     size_t dimension = 0;
@@ -98,6 +101,7 @@ void release_model(LlamaCppEmbeddingsHandle* handle) {
     }
     handle->dimension = 0;
     handle->model_path.clear();
+    handle->architecture.clear();
 }
 
 void normalize_l2(std::vector<float>* values) {
@@ -269,8 +273,13 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         requested_threads > 0 ? std::min(requested_threads, kMaxThreads) : handle->default_threads;
     llama_set_n_threads(handle->context, threads, threads);
 
+    std::string input(runanywhere::llamacpp_internal::embedding_prefix(
+        handle->architecture,
+        options != nullptr ? options->input_type : RAC_EMBEDDINGS_INPUT_TYPE_UNSPECIFIED));
+    input += text;
     std::vector<llama_token> tokens;
-    const rac_result_t token_rc = tokenize(llama_model_get_vocab(handle->model), text, &tokens);
+    const rac_result_t token_rc =
+        tokenize(llama_model_get_vocab(handle->model), input.c_str(), &tokens);
     if (token_rc != RAC_SUCCESS) {
         return token_rc;
     }
@@ -423,6 +432,11 @@ rac_result_t llamacpp_embeddings_initialize(void* implementation, const char* mo
     }
     handle->dimension = static_cast<size_t>(dimension);
     handle->model_path = resolved_path;
+    char architecture[64] = {};
+    if (llama_model_meta_val_str(handle->model, "general.architecture", architecture,
+                                 sizeof(architecture)) > 0) {
+        handle->architecture = architecture;
+    }
     RAC_LOG_INFO(kLogCategory, "loaded %s (dimension=%zu, max_tokens=%d)", handle->model_id.c_str(),
                  handle->dimension, handle->max_tokens);
     return RAC_SUCCESS;
