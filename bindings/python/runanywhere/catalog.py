@@ -213,6 +213,49 @@ CATALOG: dict[str, CatalogEntry] = {
         1841,
         True,
     ),
+    # Qwen3.5 (Apache-2.0): thinks first, and can be told not to
+    "qwen3.5-0.8b": _llm(
+        "ggml-org/Qwen3.5-0.8B-GGUF",
+        "Qwen3.5-0.8B-Q4_0.gguf",
+        "Qwen3.5 0.8B",
+        "0.8B",
+        537,
+        revision="1c0b5292de5ccd62235595d1557c0d70d46c3d9d",
+    ),
+    "qwen3.5-2b": _llm(
+        "unsloth/Qwen3.5-2B-GGUF",
+        "Qwen3.5-2B-Q4_K_M.gguf",
+        "Qwen3.5 2B",
+        "2B",
+        1222,
+        revision="f6d5376be1edb4d416d56da11e5397a961aca8ae",
+    ),
+    "qwen3.5-4b": _llm(
+        "ggml-org/Qwen3.5-4B-GGUF",
+        "Qwen3.5-4B-Q4_K_M.gguf",
+        "Qwen3.5 4B",
+        "4B",
+        2892,
+        True,
+        revision="8d43d974efc48399cb58957ad49c8b26bf5a109c",
+    ),
+    # Bonsai 2 (PrismML, Apache-2.0): Qwen3.5 with ternary weights
+    "bonsai-2-2b": _llm(
+        "prism-ml/Ternary-Bonsai-2-2B-gguf",
+        "Ternary-Bonsai-2-2B-Q2_0.gguf",
+        "Bonsai 2 2B",
+        "2B",
+        521,
+        revision="a6032a5089ac27e96be3a80c7b42d1ad0bd89887",
+    ),
+    "bonsai-2-4b": _llm(
+        "prism-ml/Ternary-Bonsai-2-4B-gguf",
+        "Ternary-Bonsai-2-4B-Q2_0.gguf",
+        "Bonsai 2 4B",
+        "4B",
+        1156,
+        revision="50ebba61be85e5be07e8083db468ace0fc1bac43",
+    ),
     # NVIDIA. Nemotron 3 Nano uses the NVIDIA Nemotron Open Model License: commercial use is
     # allowed; keep the license and notice when redistributing. Bolt is built on Gemma 4.
     "nemotron-3-nano-4b": _llm(
@@ -512,6 +555,24 @@ CATALOG: dict[str, CatalogEntry] = {
         2815,
         True,
         revision="1cd86afb9a95c410a6038ab3b40d8b578c892266",
+    ),
+    "qwen3.5-0.8b-vl": _vlm(
+        "ggml-org/Qwen3.5-0.8B-GGUF",
+        "Qwen3.5-0.8B-Q4_0.gguf",
+        "mmproj-Qwen3.5-0.8B-BF16.gguf",
+        "Qwen3.5 0.8B with images",
+        "0.8B",
+        735,
+        revision="1c0b5292de5ccd62235595d1557c0d70d46c3d9d",
+    ),
+    "bonsai-2-2b-vl": _vlm(
+        "prism-ml/Ternary-Bonsai-2-2B-gguf",
+        "Ternary-Bonsai-2-2B-Q2_0.gguf",
+        "Ternary-Bonsai-2-2B-mmproj-BF16.gguf",
+        "Bonsai 2 2B with images",
+        "2B",
+        1162,
+        revision="a6032a5089ac27e96be3a80c7b42d1ad0bd89887",
     ),
     "qwen3-vl-8b": _vlm(
         "Qwen/Qwen3-VL-8B-Instruct-GGUF",
