@@ -50,18 +50,34 @@ describe('llm.extractStructured delegation and result mapping', () => {
     expect(result).toEqual({ value: undefined, raw: 'not json', valid: false });
   });
 
-  it('applies the schema parse function to the raw text', async () => {
+  it('applies the schema parse function to the extracted JSON instead of raw prose', async () => {
     extractStructuredOutputAsync.mockResolvedValue({
       json: '{"city":"Paris"}',
-      rawText: '{"city":"Paris"}',
+      rawText: 'Sure: {"city":"Paris"}',
       validation: { isValid: true },
     });
     const parse = vi.fn((text: string) => ({ parsed: text }));
 
-    const result = await llm.extractStructured('{"city":"Paris"}', { ...schema, parse });
+    const result = await llm.extractStructured('Sure: {"city":"Paris"}', { ...schema, parse });
 
     expect(parse).toHaveBeenCalledWith('{"city":"Paris"}');
     expect(result.value).toEqual({ parsed: '{"city":"Paris"}' });
+  });
+
+  it('propagates errors thrown by a custom schema parse function', async () => {
+    const parserError = new Error('invalid city schema');
+    extractStructuredOutputAsync.mockResolvedValue({
+      json: '{"city":123}',
+      rawText: 'Result: {"city":123}',
+      validation: { isValid: true },
+    });
+    const parse = vi.fn(() => {
+      throw parserError;
+    });
+
+    await expect(
+      llm.extractStructured('Result: {"city":123}', { ...schema, parse }),
+    ).rejects.toBe(parserError);
   });
 
   it('passes backend errors through unchanged', async () => {
