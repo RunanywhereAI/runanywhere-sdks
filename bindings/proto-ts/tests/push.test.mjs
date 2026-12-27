@@ -194,11 +194,20 @@ describe('deferStream', () => {
     assert.equal(calls, 1);
   });
 
-  it('rejects the first read when setup fails', async () => {
+  it('rejects the read when setup fails and retries setup on the next read', async () => {
     const failure = new Error('setup failed');
-    const stream = deferStream(async () => { throw failure; });
+    let calls = 0;
+    const stream = deferStream(async () => {
+      calls++;
+      if (calls === 1) throw failure;
+      return streamOf(['ready']);
+    });
 
     await assert.rejects(stream.next(), failure);
+    assert.deepEqual(await stream.next(), { value: 'ready', done: false });
+    assert.equal(calls, 2);
+    assert.equal((await stream.next()).done, true);
+    assert.equal(calls, 2);
   });
 
   it('closes the active inner stream only once', async () => {
