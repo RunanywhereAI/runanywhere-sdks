@@ -29,35 +29,38 @@
 #endif
 
 #if !defined(RAC_PLUGIN_MODE_STATIC) || !RAC_PLUGIN_MODE_STATIC
-/* A bundle policy lives in the plugin library that registers it, so it must not
- * outlive a refused plugin. `published` is a vtable the registry serves. */
-static bool policy_follows_its_library(const rac_engine_vtable_t* published) {
-    using rac::infra::bundle_policy::find;
+static rac_bundle_policy_t coreml_policy() {
     rac_bundle_policy_t policy{};
     policy.struct_size = sizeof(policy);
     policy.framework = RAC_FRAMEWORK_COREML;
+    return policy;
+}
+
+/* Registers `policy` the way a plugin entry does. A null vtable means the plugin is refused. */
+static bool load_with_policy(void* library, const rac_bundle_policy_t* policy,
+                             const rac_engine_vtable_t* vtable) {
+    rac_plugin_load_context_t context{library, nullptr};
+    const bool registered = rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
+                            rac_bundle_policy_register(policy) == RAC_SUCCESS;
+    (void)rac_plugin_registry_finish_load(&context, vtable);
+    return registered;
+}
+
+/* A bundle policy lives in the plugin library that registers it, so a refused
+ * plugin must not leave its policy behind or lose the one that applied before. */
+static bool refused_plugin_leaves_policies_alone() {
+    using rac::infra::bundle_policy::find;
+    const rac_bundle_policy_t plugin_policy = coreml_policy();
+    const rac_bundle_policy_t host_policy = coreml_policy();
     int library = 0;
 
-    const auto load = [&](const rac_engine_vtable_t* vtable) {
-        rac_plugin_load_context_t context{&library, nullptr};
-        const bool registered = rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
-                                rac_bundle_policy_register(&policy) == RAC_SUCCESS;
-        (void)rac_plugin_registry_finish_load(&context, vtable);
-        return registered;
-    };
-
-    const bool refused = load(nullptr) && find(policy.framework) == nullptr;
-    const bool accepted = load(published) && find(policy.framework) == &policy;
-    rac::infra::bundle_policy::forget_library(&library);
-    const bool unloaded = find(policy.framework) == nullptr;
-
-    const bool host_owned = rac_bundle_policy_register(&policy) == RAC_SUCCESS && load(nullptr) &&
-                            find(policy.framework) == nullptr &&
-                            rac_bundle_policy_register(&policy) == RAC_SUCCESS;
-    rac::infra::bundle_policy::forget_library(&library);
-    const bool host_kept = host_owned && find(policy.framework) == &policy;
-    (void)rac_bundle_policy_unregister(policy.framework);
-    return refused && accepted && unloaded && host_kept;
+    const bool dropped = load_with_policy(&library, &plugin_policy, nullptr) &&
+                         find(RAC_FRAMEWORK_COREML) == nullptr;
+    const bool restored = rac_bundle_policy_register(&host_policy) == RAC_SUCCESS &&
+                          load_with_policy(&library, &plugin_policy, nullptr) &&
+                          find(RAC_FRAMEWORK_COREML) == &host_policy;
+    (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
+    return dropped && restored;
 }
 #endif
 
@@ -95,8 +98,8 @@ int main() {
 
     // An attached manifest must survive a reload while the active vtable is leased.
     const auto* active = rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT);
-    if (!policy_follows_its_library(active)) {
-        std::fprintf(stderr, "a bundle policy did not follow its plugin library\n");
+    if (!refused_plugin_leaves_policies_alone()) {
+        std::fprintf(stderr, "a refused plugin changed the bundle policies\n");
         return 1;
     }
     const rac_primitive_t primitive = RAC_PRIMITIVE_GENERATE_TEXT;
@@ -156,10 +159,30 @@ int main() {
     rac_registry_free_unavailable_plugins(unavailable, unavailable_count);
     rac_plugin_registry_release(active);
 
-    /* (3) Single unregister suffices to remove the entry. */
+#if !defined(_WIN32)
+    /* A failed reload keeps the policy of the library that is still serving. */
+    const rac_bundle_policy_t library_policy = coreml_policy();
+    void* library = dlopen(RAC_TEST_PLUGIN_PATH, RTLD_NOLOAD | RTLD_LAZY);
+    const bool kept = library != nullptr && load_with_policy(library, &library_policy, active) &&
+                      load_with_policy(library, &library_policy, nullptr) &&
+                      rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) == &library_policy;
+    if (library != nullptr) {
+        dlclose(library);
+    }
+    if (!kept) {
+        std::fprintf(stderr, "a failed reload dropped the serving plugin's bundle policy\n");
+        return 1;
+    }
+#endif
+
+    /* (3) Single unregister suffices to remove the entry and its bundle policy. */
     rc = rac_registry_unload_plugin("test_plugin");
     if (rc != RAC_SUCCESS) {
         std::fprintf(stderr, "unload failed: %d\n", static_cast<int>(rc));
+        return 1;
+    }
+    if (rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) != nullptr) {
+        std::fprintf(stderr, "unload left the plugin's bundle policy behind\n");
         return 1;
     }
     if (rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != nullptr) {

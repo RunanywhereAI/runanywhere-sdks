@@ -274,11 +274,14 @@ rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                 ++pending;
             }
         }
-        if (vtable != nullptr && published_or_leased_locked(s, vtable)) {
-            return RAC_FALSE;
+        /* A failed reload must keep the policy of the copy that still serves. */
+        const bool serving =
+            std::any_of(s.dl_handles.begin(), s.dl_handles.end(),
+                        [context](const auto& item) { return item.second == context->handle; });
+        if (!serving) {
+            rac::infra::bundle_policy::forget_library(context->handle);
         }
-        rac::infra::bundle_policy::forget_library(context->handle);
-        return RAC_TRUE;
+        return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE : RAC_FALSE;
     } catch (...) {
         return RAC_FALSE;
     }
