@@ -631,6 +631,14 @@ void test_scalar_json_responses() {
     check_constraint("43", R"({"const":42})", false);
     check_constraint("true", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", false);
     check_constraint("1", R"({"type":"integer","minimum":2})", false);
+    check_constraint("42", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", true);
+    check_constraint(R"("abc")", R"({"oneOf":[{"type":"number"},{"type":"string"}]})", true);
+    check_constraint("42", R"({"oneOf":[{"type":"number"},{"type":"integer"}]})", false);
+    check_constraint("42", R"({"anyOf":[{"minimum":1},{"const":42}]})", true);
+    check_constraint("42", R"({"oneOf":[{"minimum":1},{"const":42}]})", false);
+    check_constraint("null", R"({"anyOf":[false,{"type":"null"}]})", true);
+    check_constraint(R"("Result: [1,2]")", R"({"type":"array"})", true);
+    check_constraint(R"("Result: {}")", R"({"type":"object"})", true);
 }
 
 int test_schema_system_prompt(rac_model_registry_handle_t registry) {
@@ -712,6 +720,9 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
 
     const auto caller = "Caller instructions\n\n" + instructions;
     check_prompt(caller, caller);
+    options->set_system_prompt(caller);
+    check_prompt(caller, caller);
+    options->set_system_prompt("Caller instructions");
     options->mutable_tool_calling()->set_system_prompt("Tool instructions");
     check_prompt(caller, "Tool instructions\n\n" + instructions);
     structured->set_include_schema_in_prompt(false);

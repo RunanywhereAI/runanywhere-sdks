@@ -1514,10 +1514,12 @@ rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::
     if (rc != RAC_SUCCESS) {
         return rc;
     }
-    if (!prompt.empty()) {
-        prompt.append("\n\n");
+    if (prompt.find(instructions) == std::string::npos) {
+        if (!prompt.empty()) {
+            prompt.append("\n\n");
+        }
+        prompt.append(instructions);
     }
-    prompt.append(instructions);
     free(instructions);
     return RAC_SUCCESS;
 }

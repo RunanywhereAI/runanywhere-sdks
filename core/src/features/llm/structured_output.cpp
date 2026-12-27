@@ -148,8 +148,8 @@ static bool json_matches_schema_type(const json& value, const std::string& type)
 }
 
 static void validate_json_against_schema(const json& value, const json& schema,
-                                         const std::string& path,
-                                         std::vector<std::string>* errors) {
+                                         const std::string& path, std::vector<std::string>* errors,
+                                         bool* unsupported = nullptr) {
     if (!schema.is_object()) {
         return;
     }
@@ -190,7 +190,44 @@ static void validate_json_against_schema(const json& value, const json& schema,
     if (path == "$" && value.is_primitive()) {
         for (auto it = schema.begin(); it != schema.end(); ++it) {
             const auto& key = it.key();
-            if (key == "const") {
+            if (key == "anyOf" || key == "oneOf") {
+                if (!it->is_array() || it->empty()) {
+                    errors->push_back(key + " requires a nonempty array");
+                    return;
+                }
+                size_t matches = 0;
+                std::string unsupported_branch;
+                for (const auto& branch : *it) {
+                    if (branch.is_boolean()) {
+                        matches += branch.get<bool>();
+                        continue;
+                    }
+                    if (!branch.is_object()) {
+                        errors->push_back("Invalid schema in " + key);
+                        return;
+                    }
+                    std::vector<std::string> branch_errors;
+                    bool unknown = false;
+                    validate_json_against_schema(value, branch, path, &branch_errors, &unknown);
+                    if (unknown) {
+                        unsupported_branch = branch_errors.front();
+                    } else if (branch_errors.empty()) {
+                        ++matches;
+                    }
+                }
+                // One known match proves anyOf, but not exclusivity for oneOf.
+                if (!unsupported_branch.empty() && (key == "oneOf" || matches == 0)) {
+                    if (unsupported) {
+                        *unsupported = true;
+                    }
+                    errors->push_back(unsupported_branch);
+                    return;
+                }
+                if (matches == 0 || (key == "oneOf" && matches != 1)) {
+                    errors->push_back("$ does not satisfy " + key);
+                    return;
+                }
+            } else if (key == "const") {
                 if (value != it.value()) {
                     errors->emplace_back("$ does not match const");
                     return;
@@ -199,6 +236,9 @@ static void validate_json_against_schema(const json& value, const json& schema,
                        key != "default" && key != "examples" && key != "$schema" && key != "$id" &&
                        key != "$comment" && key != "properties" && key != "required" &&
                        key != "additionalProperties" && key != "items") {
+                if (unsupported) {
+                    *unsupported = true;
+                }
                 errors->push_back("Unsupported scalar schema keyword: " + key);
                 return;
             }
@@ -558,8 +598,8 @@ extern "C" rac_bool_t rac_structured_output_find_complete_json(const char* text,
 // EXTRACT JSON - Ported from Swift lines 102-132
 // =============================================================================
 
-extern "C" rac_result_t rac_structured_output_extract_json(const char* text, char** out_json,
-                                                           size_t* out_length) {
+static rac_result_t extract_json(const char* text, char** out_json, size_t* out_length,
+                                 bool allow_scalar) {
     if (!text || !out_json) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -578,7 +618,8 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
 
     // Scalars must fill the entire response. Check before scanning for containers
     // so a string such as "text {}" is preserved instead of extracting its braces.
-    if (*trimmed != '{' && *trimmed != '[' && json::accept(trimmed, trimmed + trimmed_len)) {
+    if (allow_scalar && *trimmed != '{' && *trimmed != '[' &&
+        json::accept(trimmed, trimmed + trimmed_len)) {
         *out_json = dup_owned_string(std::string(trimmed, trimmed_len));
         if (!*out_json) {
             return RAC_ERROR_OUT_OF_MEMORY;
@@ -627,6 +668,11 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
     RAC_LOG_DEBUG("StructuredOutput", saw_candidate ? "JSON candidate failed to parse"
                                                     : "No valid JSON found in the response");
     return RAC_ERROR_INVALID_FORMAT;
+}
+
+extern "C" rac_result_t rac_structured_output_extract_json(const char* text, char** out_json,
+                                                           size_t* out_length) {
+    return extract_json(text, out_json, out_length, true);
 }
 
 // =============================================================================
@@ -835,9 +881,16 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
     }
 
     std::vector<std::string> errors;
+    json schema;
+    if (config && config->json_schema && *config->json_schema &&
+        (!parse_json_value(config->json_schema, &schema) || !schema.is_object())) {
+        errors.emplace_back("JSON schema is invalid");
+    }
+    // Keep scanning quoted responses for embedded containers when the schema requires one.
+    const auto type = schema.find("type");
+    const bool container_only = type != schema.end() && (*type == "object" || *type == "array");
     char* extracted = nullptr;
-    const rac_result_t extract_result =
-        rac_structured_output_extract_json(text, &extracted, nullptr);
+    const rac_result_t extract_result = extract_json(text, &extracted, nullptr, !container_only);
     if (extract_result != RAC_SUCCESS || !extracted) {
         errors.emplace_back(out_result->contains_json == RAC_TRUE
                                 ? "JSON candidate failed to parse"
@@ -862,13 +915,8 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
         return RAC_ERROR_OUT_OF_MEMORY;
     }
 
-    if (config != nullptr && config->json_schema != nullptr && config->json_schema[0] != '\0') {
-        json schema;
-        if (!parse_json_value(config->json_schema, &schema) || !schema.is_object()) {
-            errors.emplace_back("JSON schema is invalid");
-        } else {
-            validate_json_against_schema(parsed, schema, "$", &errors);
-        }
+    if (schema.is_object()) {
+        validate_json_against_schema(parsed, schema, "$", &errors);
     }
 
     out_result->is_valid = errors.empty() ? RAC_TRUE : RAC_FALSE;
