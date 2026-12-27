@@ -1037,6 +1037,11 @@ export const WebModelLifecycle = {
         retryWorkerRoute,
       );
       if (workerResult) return workerResult;
+      if (retryWorkerEligible) {
+        // The worker host disappeared between eligibility check and dispatch;
+        // hydrate the main-thread retry module before falling back to it.
+        await ensureModelArtifactsReadyForLoad(modelSnapshot, retryAdapter, false);
+      }
       const result = await retryAdapter.loadAsync(request);
       if (result && !result.error) {
         void releasePreviousModelOwner(
