@@ -386,7 +386,7 @@ rac_result_t llamacpp_decision_initialize(void* implementation, const char* mode
     context_params.n_seq_max = 1;
     context_params.n_threads = handle->default_threads;
     context_params.n_threads_batch = handle->default_threads;
-    context_params.embeddings = handle->d1_kind != rac_llamacpp_d1_kind::lfm2;
+    context_params.embeddings = !rac_llamacpp_d1_reads_logits(handle->d1_kind);
     context_params.pooling_type = LLAMA_POOLING_TYPE_NONE;
     context_params.no_perf = true;
 
