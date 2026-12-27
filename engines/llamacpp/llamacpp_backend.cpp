@@ -37,7 +37,6 @@ static void rac_batch_add(llama_batch& batch, llama_token id, llama_pos pos,
 #include <fstream>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 
@@ -731,11 +730,13 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
         // below, which collapses the whole conversation into one turn — the model
         // then answers as if it had no history.
         //
-        // None of these belong to a ChatFormat template, so there they are user text.
-        if (!chat_format_ && (request.prompt.find("<|im_start|>") != std::string::npos ||
-                              request.prompt.find("<|begin_of_text|>") != std::string::npos ||
-                              request.prompt.find("<start_of_turn>") != std::string::npos ||
-                              request.prompt.find("[INST]") != std::string::npos)) {
+        // Templates llama_chat_apply_template does not know use none of these, so there
+        // they are user text.
+        const bool may_be_preformatted = !chat_format_ || chat_format_->known_to_llama();
+        if (may_be_preformatted && (request.prompt.find("<|im_start|>") != std::string::npos ||
+                                    request.prompt.find("<|begin_of_text|>") != std::string::npos ||
+                                    request.prompt.find("<start_of_turn>") != std::string::npos ||
+                                    request.prompt.find("[INST]") != std::string::npos)) {
             RAC_LOG_INFO("LLM.LlamaCpp",
                          "Prompt already contains chat template tokens, using as-is (len=%zu)",
                          request.prompt.length());
@@ -776,18 +777,13 @@ std::string LlamaCppTextGeneration::start_chat_exchange(
         std::transform(role_lower.begin(), role_lower.end(), role_lower.begin(), ::tolower);
         chat.push_back({std::move(role_lower), content, {}});
     }
-    if (request.disable_thinking) {
-        // Commons prepends Qwen's control token for every thinking model. These
-        // formats turn thinking off in the prompt itself and would read it as text.
-        // Typed by a user, the line asks for the same thing.
-        constexpr std::string_view kNoThink = "/no_think\n";
-        std::string& last = chat.back().content;
-        if (last.starts_with(kNoThink)) {
-            last.erase(0, kNoThink.size());
-        }
+    using llamacpp_internal::Thinking;
+    // A grammar describes the answer, not the reasoning or the markup before it.
+    Thinking thinking = request.request_thinking ? Thinking::kOn : Thinking::kModelDefault;
+    if (request.disable_thinking || !request.grammar.empty()) {
+        thinking = Thinking::kOff;
     }
-    chat_exchange_ =
-        chat_format_->start(chat, request.disable_thinking || !request.grammar.empty());
+    chat_exchange_ = chat_format_->start(chat, thinking);
     return chat_exchange_ ? chat_exchange_->prompt() : std::string();
 }
 
@@ -1533,12 +1529,13 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     const std::string prompt = build_prompt(request);
 
-    // Templates outside ChatFormat keep their turn markers as plain text here.
-    // append_context() adds its text outside any turn, and Qwen2.5 ignores that
-    // text once the markers are real.
-    const auto tokens =
-        chat_exchange_ ? chat_exchange_->tokenize(llama_model_get_vocab(model_), false)
-                       : common_tokenize(context_, prompt, false, false);
+    // Templates llama_chat_apply_template knows keep their turn markers as plain
+    // text here. append_context() adds its text outside any turn, and Qwen2.5
+    // ignores that text once the markers are real.
+    const bool real_markers = chat_exchange_ && !chat_format_->known_to_llama();
+    const auto tokens = real_markers
+                            ? chat_exchange_->tokenize(llama_model_get_vocab(model_), false)
+                            : common_tokenize(context_, prompt, false, false);
     const int n_prompt = static_cast<int>(tokens.size());
 
     if (n_prompt <= 0) {

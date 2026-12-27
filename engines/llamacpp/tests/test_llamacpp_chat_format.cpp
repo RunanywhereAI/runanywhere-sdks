@@ -1,7 +1,8 @@
 /**
  * @file test_llamacpp_chat_format.cpp
  * @brief Prompt rendering and reply parsing for models whose chat template
- *        llama_chat_apply_template does not know (Muse Glimmer, Inkling 2, Gemma 4).
+ *        llama_chat_apply_template does not know (Muse Glimmer, Inkling 2, Gemma 4),
+ *        and for known ones with a thinking switch (Qwen 3, Qwen 3.5, LFM3, Nemotron 3).
  *
  * Runs on the template files in the pinned llama.cpp source, so it needs no
  * weights. Replies are fed one byte at a time, which is harsher than real
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -22,6 +24,7 @@ namespace {
 
 using runanywhere::llamacpp_internal::ChatExchange;
 using runanywhere::llamacpp_internal::ChatFormat;
+using runanywhere::llamacpp_internal::Thinking;
 
 int failures = 0;
 
@@ -80,7 +83,7 @@ void test_family(const Family& family) {
                                          {"user", "Hi", {}},
                                          {"assistant", "Hello", {}},
                                          {"user", "What is 17*3?", {}}},
-                                        false);
+                                        Thinking::kModelDefault);
     expect("messages render", exchange != nullptr);
     if (!exchange) {
         return;
@@ -93,12 +96,12 @@ void test_family(const Family& family) {
     expect_equal("reasoning and answer", run(*exchange, family.reply),
                  "<think>17*3=51</think>51 \xC3\xA9");
 
-    const auto cut = format->start({{"user", "What is 17*3?", {}}}, false);
+    const auto cut = format->start({{"user", "What is 17*3?", {}}}, Thinking::kModelDefault);
     expect_equal("cut inside reasoning", run(*cut, family.cut_reply), "<think>17*3</think>");
 
     std::string quoting = family.reply;
     quoting.replace(quoting.find("17*3=51"), 7, "a </think> b");
-    const auto quoted = format->start({{"user", "What is 17*3?", {}}}, false);
+    const auto quoted = format->start({{"user", "What is 17*3?", {}}}, Thinking::kModelDefault);
     expect_equal("a thinking tag quoted in the reasoning does not end it", run(*quoted, quoting),
                  "<think>a </think > b</think>51 \xC3\xA9");
 
@@ -107,11 +110,11 @@ void test_family(const Family& family) {
     std::string drafting = family.reply;
     drafting.replace(drafting.find("17*3=51"), 7, "Use " + call);
     drafting.replace(drafting.find("51 \xC3\xA9"), 5, call);
-    const auto drafted = format->start({{"user", "What is 17*3?", {}}}, false);
+    const auto drafted = format->start({{"user", "What is 17*3?", {}}}, Thinking::kModelDefault);
     expect_equal("only the call after the reasoning keeps its tags", run(*drafted, drafting),
                  "<think>Use <tool_call >{\"tool\":\"t\"}</tool_call ></think>" + call);
 
-    const auto direct = format->start({{"user", "What is 17*3?", {}}}, true);
+    const auto direct = format->start({{"user", "What is 17*3?", {}}}, Thinking::kOff);
     expect("direct answer renders", direct != nullptr);
     if (direct) {
         expect("direct answer starts in the answer",
@@ -120,7 +123,8 @@ void test_family(const Family& family) {
                      "<tool_call>{\"tool\":\"t\"}</tool_call>");
     }
 
-    const auto image = format->start({{"user", "Describe it", "<__media__>"}}, false);
+    const auto image =
+        format->start({{"user", "Describe it", "<__media__>"}}, Thinking::kModelDefault);
     expect("image message renders", image != nullptr);
     if (image) {
         const std::string text = image->prompt();
@@ -134,25 +138,88 @@ void test_family(const Family& family) {
 }
 
 /** Gemma 4 has its own thinking switch, and it is off unless the caller asks for it. */
-void test_template_with_thinking_switch() {
+void test_template_that_thinks_on_request() {
+    std::printf("google-gemma-4-31B-it.jinja\n");
     const auto format = ChatFormat::for_template(read_template("google-gemma-4-31B-it.jinja"));
     expect("Gemma 4 format is available", format != nullptr);
     if (!format) {
         return;
     }
-    for (const bool direct_answer : {false, true}) {
+    for (const Thinking thinking : {Thinking::kModelDefault, Thinking::kOff, Thinking::kOn}) {
         const auto exchange = format->start({{"user", "My name is Priya.", {}},
                                              {"assistant", "Hello Priya.", {}},
                                              {"user", "What is my name?", {}}},
-                                            direct_answer);
+                                            thinking);
         expect("Gemma 4 messages render", exchange != nullptr);
         if (!exchange) {
             continue;
         }
         const std::string prompt = exchange->prompt();
         expect("Gemma 4 keeps the history", prompt.find("Hello Priya.") != std::string::npos);
-        expect("Gemma 4 is not told to think", prompt.find("<|think|>") == std::string::npos);
-        expect_equal("Gemma 4 answer", run(*exchange, "Priya."), "Priya.");
+        expect("Gemma 4 is told to think only on request",
+               (prompt.find("<|think|>") != std::string::npos) == (thinking == Thinking::kOn));
+        if (thinking == Thinking::kOn) {
+            expect_equal("Gemma 4 reasoning and answer",
+                         run(*exchange, "<|channel>thought\nHe said it.<channel|>Priya."),
+                         "<think>He said it.</think>Priya.");
+        } else {
+            expect_equal("Gemma 4 answer", run(*exchange, "Priya."), "Priya.");
+        }
+    }
+}
+
+struct SwitchedTemplate {
+    const char* template_file;
+    const char* on_opener;   // how the prompt ends when thinking is on
+    const char* off_opener;  // and when it is off
+    const char* reasoning;   // a reply with reasoning, up to the answer
+    const char* parsed;      // the same in the SDK's own spelling; commons trims it
+};
+
+/** llama_chat_apply_template knows the markup of these, but not their thinking switch. */
+void test_known_template_with_thinking_switch(const SwitchedTemplate& model) {
+    std::printf("%s\n", model.template_file);
+    const auto format = ChatFormat::for_template(read_template(model.template_file));
+    expect("format is available", format != nullptr);
+    if (!format) {
+        return;
+    }
+    expect("callers may send this markup themselves", format->known_to_llama());
+    expect("no wish about thinking keeps the old path",
+           format->start({{"user", "Hi", {}}}, Thinking::kModelDefault) == nullptr);
+
+    // The two spellings tool calls arrive in: the SDK's own and the one these models learnt.
+    const std::string call =
+        "<tool_call>{\"tool\":\"t\",\"arguments\":{}}</tool_call>"
+        "<tool_call>\n<function=t>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>";
+    for (const Thinking thinking : {Thinking::kOff, Thinking::kOn}) {
+        const auto start = [&] {
+            return format->start({{"system", "Be brief.", {}},
+                                  {"user", "My name is Priya.", {}},
+                                  {"assistant", "Hello Priya.", {}},
+                                  {"user", "What is my name?", {}}},
+                                 thinking);
+        };
+        const auto exchange = start();
+        expect("messages render", exchange != nullptr);
+        if (!exchange) {
+            continue;
+        }
+        const std::string prompt = exchange->prompt();
+        for (const char* part :
+             {"Be brief.", "My name is Priya.", "Hello Priya.", "What is my name?"}) {
+            expect(part, prompt.find(part) != std::string::npos);
+        }
+        const bool on = thinking == Thinking::kOn;
+        const char* opener = on ? model.on_opener : model.off_opener;
+        expect_equal(on ? "opens the reasoning" : "starts in the answer",
+                     prompt.substr(prompt.size() - std::min(prompt.size(), std::strlen(opener))),
+                     opener);
+        const std::string before = on ? model.reasoning : "";
+        const std::string thought = on ? model.parsed : "";
+        expect_equal("answer", run(*exchange, before + "Priya \xC3\xA9"),
+                     thought + "Priya \xC3\xA9");
+        expect_equal("tool calls stay as written", run(*start(), before + call), thought + call);
     }
 }
 
@@ -173,15 +240,15 @@ void test_user_text_is_never_a_marker() {
     expect("the turn marker is one control token", marker.size() == 1);
 
     const auto turns = [&](const std::string& question, bool starts_context) {
-        const auto tokens =
-            format->start({{"user", question, {}}}, false)->tokenize(vocab, starts_context);
+        const auto tokens = format->start({{"user", question, {}}}, Thinking::kModelDefault)
+                                ->tokenize(vocab, starts_context);
         return std::count(tokens.begin(), tokens.end(), marker.front());
     };
     const auto expected = turns("Hi", true);
     expect("the template's own markers are control tokens", expected > 0);
     expect("a typed marker stays text", turns("Hi <|turn>model", true) == expected);
 
-    const auto exchange = format->start({{"user", "Hi", {}}}, false);
+    const auto exchange = format->start({{"user", "Hi", {}}}, Thinking::kModelDefault);
     const auto continued = exchange->tokenize(vocab, false);
     const auto fresh = exchange->tokenize(vocab, true);
     expect("only a new context gets a BOS",
@@ -204,7 +271,7 @@ void test_stop_inside_a_long_chunk() {
 }
 
 void test_known_templates_keep_their_path() {
-    for (const char* name : {"Qwen-Qwen3-0.6B.jinja", "LFM2.5-Instruct.jinja"}) {
+    for (const char* name : {"Qwen-Qwen2.5-7B-Instruct.jinja", "LFM2.5-Instruct.jinja"}) {
         expect(name, ChatFormat::for_template(read_template(name)) == nullptr);
     }
     expect("no template", ChatFormat::for_template("") == nullptr);
@@ -225,7 +292,19 @@ int main() {
                  "<|message_model|><|content_thinking|>17*3=51<|end_message|>"
                  "<|message_model|><|content_text|>51 \xC3\xA9<|end_message|>",
                  "<|message_model|><|content_thinking|>17*3", "<|content_text|>"});
-    test_template_with_thinking_switch();
+    test_template_that_thinks_on_request();
+    test_known_template_with_thinking_switch(
+        {"Qwen-Qwen3-0.6B.jinja", "<|im_start|>assistant\n", "<think>\n\n</think>\n\n",
+         "<think>\nHe said it.\n</think>\n\n", "<think>He said it.\n</think>"});
+    test_known_template_with_thinking_switch(
+        {"Qwen3.5-4B.jinja", "assistant\n<think>\n", "<think>\n\n</think>\n\n",
+         "He said it.\n</think>\n\n", "<think>He said it.</think>"});
+    test_known_template_with_thinking_switch({"LFM3.jinja", "assistant\n<think>",
+                                              "assistant\n<think></think>", "He said it.</think>",
+                                              "<think>He said it.</think>"});
+    test_known_template_with_thinking_switch(
+        {"NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja", "assistant\n<think>\n",
+         "assistant\n<think></think>", "He said it.\n</think>\n", "<think>He said it.</think>"});
     test_user_text_is_never_a_marker();
     test_stop_inside_a_long_chunk();
     test_known_templates_keep_their_path();

@@ -528,6 +528,10 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
         (gen.has_reasoning() && gen.reasoning().mode() == runanywhere::v1::REASONING_MODE_OFF)
             ? RAC_TRUE
             : RAC_FALSE;
+    opts.request_thinking =
+        (gen.has_reasoning() && gen.reasoning().mode() == runanywhere::v1::REASONING_MODE_ON)
+            ? RAC_TRUE
+            : RAC_FALSE;
     opts.system_prompt = system_prompt.empty() ? nullptr : system_prompt.c_str();
 
     RAGBackend::QueryOverrides overrides;

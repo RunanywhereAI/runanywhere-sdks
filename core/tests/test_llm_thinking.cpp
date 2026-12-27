@@ -344,7 +344,7 @@ int test_null_inputs_rejected() {
 }
 
 // RUN-81: the no-think directive passes TWO gates. The engine gate is an
-// ALLOWLIST — only QHexRT suppresses natively, so llama.cpp/onnx/cloud still
+// ALLOWLIST — QHexRT and llama.cpp suppress natively, so only onnx/cloud still
 // receive the Qwen "/no_think" token. The model gate is the decisive one: the
 // token is a Qwen control sequence, so a model that does not reason must never
 // see it (LFM2.5-230M answers it with "\n\n" and stops). This locks both at the
@@ -354,7 +354,7 @@ int test_no_think_directive_engine_gated() {
     using rac::llm::engine_handles_disable_thinking_natively;
 
     ASSERT_EQ_INT(engine_handles_disable_thinking_natively(RAC_FRAMEWORK_QHEXRT), true);
-    ASSERT_EQ_INT(engine_handles_disable_thinking_natively(RAC_FRAMEWORK_LLAMACPP), false);
+    ASSERT_EQ_INT(engine_handles_disable_thinking_natively(RAC_FRAMEWORK_LLAMACPP), true);
     ASSERT_EQ_INT(engine_handles_disable_thinking_natively(RAC_FRAMEWORK_ONNX), false);
     ASSERT_EQ_INT(engine_handles_disable_thinking_natively(RAC_FRAMEWORK_MLX), false);
     ASSERT_EQ_INT(engine_handles_disable_thinking_natively(RAC_FRAMEWORK_UNKNOWN), false);
@@ -366,9 +366,9 @@ int test_no_think_directive_engine_gated() {
                   "hi");
 
     // disable=true on a REASONING model: injected for non-native engines,
-    // skipped for QHexRT.
+    // skipped for QHexRT and llama.cpp.
     ASSERT_EQ_STR(apply_no_think_directive("hi", RAC_TRUE, RAC_FRAMEWORK_LLAMACPP, true).c_str(),
-                  "/no_think\nhi");
+                  "hi");
     ASSERT_EQ_STR(apply_no_think_directive("hi", RAC_TRUE, RAC_FRAMEWORK_ONNX, true).c_str(),
                   "/no_think\nhi");
     ASSERT_EQ_STR(apply_no_think_directive("hi", RAC_TRUE, RAC_FRAMEWORK_UNKNOWN, true).c_str(),

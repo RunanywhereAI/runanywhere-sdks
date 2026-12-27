@@ -157,8 +157,8 @@ struct LlamaCppVLMBackend {
     // Detected model type for chat template
     VLMModelType model_type = VLMModelType::Unknown;
 
-    // Set at load for models whose chat template llama_chat_apply_template does
-    // not know. chat_exchange belongs to the most recent prepare and is null
+    // Set at load for models whose chat template has to be rendered itself, see
+    // chat_format.h. chat_exchange belongs to the most recent prepare and is null
     // when its prompt came from anywhere else.
     std::unique_ptr<runanywhere::llamacpp_internal::ChatFormat> chat_format;
     std::unique_ptr<runanywhere::llamacpp_internal::ChatExchange> chat_exchange;
@@ -582,7 +582,8 @@ std::string build_vlm_prompt(LlamaCppVLMBackend* backend, const std::string& use
             messages.push_back({"system", system_prompt, {}});
         }
         messages.push_back({"user", user_prompt, has_image ? image_marker : ""});
-        backend->chat_exchange = backend->chat_format->start(messages, /*direct_answer=*/true);
+        backend->chat_exchange =
+            backend->chat_format->start(messages, runanywhere::llamacpp_internal::Thinking::kOff);
         if (backend->chat_exchange) {
             return backend->chat_exchange->prompt();
         }

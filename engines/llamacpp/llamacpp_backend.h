@@ -50,6 +50,7 @@ struct TextGenerationRequest {
     int n_threads = 0;    // 0 = backend default (model-load thread count)
     std::string grammar;  // GBNF rule text; empty = unconstrained
     bool disable_thinking = false;
+    bool request_thinking = false;
     std::vector<std::string> stop_sequences;
 };
 
@@ -222,7 +223,7 @@ class LlamaCppTextGeneration {
                         const std::string& system_prompt, bool add_assistant_token);
     // Tokens for a new context, from the prompt build_prompt() just returned.
     std::vector<llama_token> tokenize_prompt(const std::string& prompt) const;
-    // Prompt from chat_format_; empty when the template rejects the messages.
+    // Prompt from chat_format_; empty when apply_chat_template() should make it.
     std::string
     start_chat_exchange(const std::vector<std::pair<std::string, std::string>>& messages,
                         const TextGenerationRequest& request);
@@ -258,8 +259,8 @@ class LlamaCppTextGeneration {
     // run_decode_loop, all under mutex_ within one generate call.
     bool prompt_used_fallback_format_ = false;
 
-    // Set at load for models whose chat template llama_chat_apply_template does
-    // not know. chat_exchange_ belongs to the prompt build_prompt last made and
+    // Set at load for models whose chat template has to be rendered itself, see
+    // chat_format.h. chat_exchange_ belongs to the prompt build_prompt last made and
     // is null when that prompt did not come from chat_format_.
     std::unique_ptr<llamacpp_internal::ChatFormat> chat_format_;
     std::unique_ptr<llamacpp_internal::ChatExchange> chat_exchange_;
