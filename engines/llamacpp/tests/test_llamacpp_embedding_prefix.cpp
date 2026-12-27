@@ -1,14 +1,136 @@
 /**
  * @file test_llamacpp_embedding_prefix.cpp
  * @brief The task prefixes the llama.cpp engine puts in front of texts to embed, and how a long
- *        text keeps its prefix and end token in every window.
+ *        text keeps its prefix in every window.
  */
 
 #include "embedding_prefix.h"
+#include "embedding_windows.h"
 
+#include <cstdint>
 #include <cstdio>
+#include <string>
 #include <string_view>
 #include <vector>
+
+namespace {
+
+using runanywhere::llamacpp_internal::embedding_windows;
+using runanywhere::llamacpp_internal::tokenize_for_embedding;
+
+constexpr size_t kWindowSize = 24;
+
+/** The tokens as text, with the start and end tokens spelled out. */
+std::string spell(const llama_vocab* vocabulary, const std::vector<llama_token>& tokens) {
+    std::string text(4096, '\0');
+    const int32_t length =
+        llama_detokenize(vocabulary, tokens.data(), static_cast<int32_t>(tokens.size()),
+                         text.data(), static_cast<int32_t>(text.size()), false, true);
+    text.resize(length > 0 ? static_cast<size_t>(length) : 0);
+    return text;
+}
+
+/** Every window must read "<bos>" + prefix + piece + "<eos>", and the pieces must give the text. */
+bool keeps_prefix(const llama_vocab* vocabulary, const std::string& prefix,
+                  const std::string& text) {
+    std::vector<llama_token> tokens;
+    std::vector<std::vector<llama_token>> windows;
+    if (tokenize_for_embedding(vocabulary, prefix + text, &tokens) != RAC_SUCCESS ||
+        embedding_windows(vocabulary, prefix, tokens, kWindowSize, SIZE_MAX, &windows) !=
+            RAC_SUCCESS ||
+        windows.size() < 2) {
+        return false;
+    }
+    const std::string head = "<bos>" + prefix;
+    const std::string end = "<eos>";
+    std::string joined;
+    for (const std::vector<llama_token>& window : windows) {
+        const std::string spelled = spell(vocabulary, window);
+        if (window.size() > kWindowSize || !spelled.starts_with(head) || !spelled.ends_with(end) ||
+            spelled.size() <= head.size() + end.size() || spelled[head.size()] == ' ') {
+            std::fprintf(stderr, "  window: \"%s\"\n", spelled.c_str());
+            return false;
+        }
+        joined += spelled.substr(head.size(), spelled.size() - head.size() - end.size());
+    }
+    // The space between two pieces belongs to the prefix of the second one.
+    std::erase(joined, ' ');
+    std::string spaceless_text = text;
+    std::erase(spaceless_text, ' ');
+    return joined == spaceless_text;
+}
+
+/** Uses the tokenizer of Gemma 4, which splits these texts like EmbeddingGemma 2. */
+int check_windows() {
+    llama_model_kv_override overrides[2] = {};
+    std::snprintf(overrides[0].key, sizeof(overrides[0].key), "tokenizer.ggml.add_eos_token");
+    overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_BOOL;
+    overrides[0].val_bool = true;
+    llama_model_params params = llama_model_default_params();
+    params.vocab_only = true;
+    params.kv_overrides = overrides;
+    llama_model* model =
+        llama_model_load_from_file(RAC_LLAMACPP_MODELS_DIR "/ggml-vocab-gemma-4.gguf", params);
+    if (model == nullptr) {
+        std::fprintf(stderr, "FAIL cannot load the Gemma 4 vocabulary\n");
+        return 1;
+    }
+    const llama_vocab* vocabulary = llama_model_get_vocab(model);
+    const std::string prefix = "title: none | text: ";
+    int failures = 0;
+
+    // Digits are one token each and have no space of their own; words carry theirs. One more
+    // unit each time moves the end of the text over every place in the window.
+    for (const std::string& unit :
+         {std::string("7"), std::string("word "), std::string("ab 12 ")}) {
+        std::string text;
+        for (size_t repeat = 0; repeat < 60; ++repeat) {
+            text += unit;
+            std::vector<llama_token> tokens;
+            if (tokenize_for_embedding(vocabulary, prefix + text + "end", &tokens) == RAC_SUCCESS &&
+                tokens.size() > kWindowSize && !keeps_prefix(vocabulary, prefix, text + "end")) {
+                std::fprintf(stderr, "FAIL windows: \"%s\" x %zu\n", unit.c_str(), repeat + 1);
+                ++failures;
+            }
+        }
+    }
+
+    std::vector<llama_token> tokens;
+    std::vector<std::vector<llama_token>> windows;
+    const std::string digits(100, '7');
+    const auto split = [&](const std::string& used_prefix, size_t window_size, size_t max_windows) {
+        return tokenize_for_embedding(vocabulary, used_prefix + digits, &tokens) == RAC_SUCCESS &&
+               embedding_windows(vocabulary, used_prefix, tokens, window_size, max_windows,
+                                 &windows) == RAC_SUCCESS;
+    };
+    const auto joined = [&] {
+        std::vector<llama_token> all;
+        for (const std::vector<llama_token>& window : windows) {
+            all.insert(all.end(), window.begin(), window.end());
+        }
+        return all;
+    };
+    if (!split(prefix, kWindowSize, 1) || windows.size() != 1) {
+        std::fprintf(stderr, "FAIL truncating must give one window\n");
+        ++failures;
+    }
+    if (!split(prefix, 1000, SIZE_MAX) || windows.size() != 1 || windows[0] != tokens) {
+        std::fprintf(stderr, "FAIL a text that fits must not change\n");
+        ++failures;
+    }
+    if (!split("", kWindowSize, SIZE_MAX) || windows.size() < 2 || joined() != tokens) {
+        std::fprintf(stderr, "FAIL without a prefix the tokens must be split as they are\n");
+        ++failures;
+    }
+    if (!split(prefix, 4, SIZE_MAX) || joined() != tokens) {
+        std::fprintf(stderr, "FAIL a prefix that fills the window must not be repeated\n");
+        ++failures;
+    }
+    llama_model_free(model);
+    return failures;
+}
+
+}  // namespace
 
 int main() {
     struct Case {
@@ -38,36 +160,7 @@ int main() {
             ++failures;
         }
     }
-
-    using Windows = std::vector<std::vector<int32_t>>;
-    struct WindowCase {
-        const char* name;
-        std::vector<int32_t> tokens;
-        size_t lead;
-        size_t trail;
-        size_t window_size;
-        Windows expected;
-    };
-    for (const WindowCase& c : {
-             WindowCase{"fits exactly", {1, 2, 3, 4, 9}, 2, 1, 5, {{1, 2, 3, 4, 9}}},
-             WindowCase{
-                 "one token over", {1, 2, 3, 4, 5, 9}, 2, 1, 5, {{1, 2, 3, 4, 9}, {1, 2, 5, 9}}},
-             WindowCase{"text fills two windows",
-                        {1, 2, 3, 4, 5, 6, 9},
-                        2,
-                        1,
-                        5,
-                        {{1, 2, 3, 4, 9}, {1, 2, 5, 6, 9}}},
-             WindowCase{"no prefix", {1, 2, 3, 4, 5}, 0, 0, 2, {{1, 2}, {3, 4}, {5}}},
-             WindowCase{"no room for text", {1, 2, 3, 9}, 2, 1, 3, {{1, 2, 3}, {9}}},
-             WindowCase{"no tokens", {}, 0, 0, 4, {}},
-         }) {
-        if (runanywhere::llamacpp_internal::embedding_windows(c.tokens, c.lead, c.trail,
-                                                              c.window_size) != c.expected) {
-            std::fprintf(stderr, "FAIL windows: %s\n", c.name);
-            ++failures;
-        }
-    }
+    failures += check_windows();
     std::printf("test_llamacpp_embedding_prefix: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
