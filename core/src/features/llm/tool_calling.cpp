@@ -28,6 +28,7 @@
 #include <new>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -84,8 +85,7 @@ static int64_t next_tool_call_id() {
 }
 
 // Standard keys for tool name and for arguments (case-insensitive matching).
-// The tables live in tool_calling_key_repair_internal.h so the key-collision
-// scan reads the same aliases, in the same order, as this parser.
+// The tables live in tool_calling_key_repair_internal.h.
 static const char* const* const TOOL_NAME_KEYS = rac::llm::tool_calling::kToolNameKeys;
 static const char* const* const ARGUMENT_KEYS = rac::llm::tool_calling::kArgumentKeys;
 
@@ -341,7 +341,14 @@ static size_t skip_whitespace(const char* str, size_t pos, size_t len) {
     return pos;
 }
 
-enum class ToolParseStatus { kNoMatch, kSuccess, kOutOfMemory, kInternalError };
+enum class ToolParseStatus {
+    kNoMatch,
+    kSuccess,
+    kOutOfMemory,
+    kInternalError,
+    // The call the parser selected has argument keys that only UTF-8 repair made equal.
+    kAmbiguousKeys,
+};
 
 struct OwnedToolParseResult {
     char* tool_name = nullptr;
@@ -923,6 +930,90 @@ static std::string validation_errors_to_json(const std::vector<std::string>& err
 // JSON NORMALIZATION
 // =============================================================================
 
+// How far extract_tool_name_and_args has descended.
+enum class ToolCallNesting {
+    kTopLevel,
+    kArrayElement,  // inside tool_calls: 1, 2 and the envelope, never 3 or 4
+    kEnvelope,      // inside an envelope: 1 and 2 only
+};
+
+// A call after the first in a multi-element {"tool_calls": [...]} array.
+struct ExtraToolCall {
+    std::string tool_name;
+    std::string arguments_json;
+};
+
+// Receives the calls after the first in a multi-element array. Only `limit` of
+// them are kept (the caller's remaining max_tool_calls budget), so a huge array
+// cannot balloon memory; every element is still resolved, so whether the array
+// unwraps at all does not depend on the budget.
+struct ExtraToolCallSink {
+    std::vector<ExtraToolCall> calls;
+    size_t limit = 0;
+};
+
+// True when two of @p keys differ only in their repair tags. Values are looked up
+// by key, so both would get the first one's value.
+static bool repair_made_keys_equal(const std::vector<std::string>& keys) {
+    std::unordered_map<std::string, std::string> tagged;
+    for (const std::string& key : keys) {
+        const auto [entry, inserted] = tagged.emplace(rac::llm::strip_utf8_repair_tags(key), key);
+        if (!inserted && entry->second != key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static ToolParseStatus
+extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** out_args_json,
+                           ToolCallNesting nesting = ToolCallNesting::kTopLevel,
+                           ExtraToolCallSink* out_extra_calls = nullptr);
+
+// Run the parser itself over @p tagged, so the scan can never follow different
+// nesting or precedence rules from the call that would be executed.
+static ToolParseStatus check_selected_call(const char* tagged) {
+    // A sink makes a multi-element tool_calls array unwrap, as under
+    // parallel_tool_calls; every element is resolved even with no room to keep it.
+    // Without one the parser reads the same text differently, so check both.
+    ExtraToolCallSink extra_calls;
+    ToolParseStatus status = ToolParseStatus::kNoMatch;
+    for (ExtraToolCallSink* sink : {&extra_calls, static_cast<ExtraToolCallSink*>(nullptr)}) {
+        char* tool_name = nullptr;
+        char* args_json = nullptr;
+        status = extract_tool_name_and_args(tagged, &tool_name, &args_json,
+                                            ToolCallNesting::kTopLevel, sink);
+        free(tool_name);
+        free(args_json);
+        if (status == ToolParseStatus::kAmbiguousKeys || status == ToolParseStatus::kOutOfMemory) {
+            break;
+        }
+    }
+    return status;
+}
+
+// Hand back @p tagged without its repair tags, unless repair made it ambiguous.
+static rac_result_t finish_normalized_json(const std::string& tagged, size_t repairs,
+                                           char** out_normalized) {
+    if (repairs > 0) {
+        // Again on the repaired text, where unquoted keys are now visible.
+        if (rac::llm::tool_calling::has_repaired_key_collision(tagged)) {
+            return RAC_ERROR_INVALID_ARGUMENT;
+        }
+        const ToolParseStatus status = check_selected_call(tagged.c_str());
+        if (status == ToolParseStatus::kAmbiguousKeys) {
+            return RAC_ERROR_INVALID_ARGUMENT;
+        }
+        if (status == ToolParseStatus::kOutOfMemory) {
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
+    }
+    // Untouched input carries no tags, and must come back byte for byte.
+    *out_normalized =
+        dup_owned_string(repairs > 0 ? rac::llm::strip_utf8_repair_tags(tagged) : tagged);
+    return *out_normalized ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+}
+
 /**
  * @brief Normalize a tool-call JSON payload, repairing malformed UTF-8.
  *
@@ -945,22 +1036,21 @@ extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
     }
     *out_normalized = nullptr;
 
-    if (rac::llm::tool_calling::has_repaired_key_collision(json_str)) {
-        return RAC_ERROR_INVALID_ARGUMENT;
-    }
-
     // Repair before the fast parse as well as unquoted-key normalization, so
     // malformed model bytes do not make otherwise valid JSON take the scanner path.
-    const std::string sanitized = rac::llm::sanitize_utf8(json_str);
+    size_t repairs = 0;
+    const std::string sanitized = rac::llm::sanitize_utf8(json_str, &repairs);
     json_str = sanitized.c_str();
+    if (repairs > 0 && rac::llm::tool_calling::has_repaired_key_collision(sanitized)) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
 
     // Valid JSON needs no repair. Parsing and re-serializing it first avoids
     // the permissive unquoted-key scanner ever mistaking array elements after
     // a comma for candidate object keys (which could otherwise drop values).
     json parsed = json::parse(json_str, nullptr, false);
     if (!parsed.is_discarded()) {
-        *out_normalized = dup_owned_string(parsed.dump());
-        return *out_normalized ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+        return finish_normalized_json(parsed.dump(), repairs, out_normalized);
     }
 
     size_t len = strlen(json_str);
@@ -1030,13 +1120,7 @@ extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
         result += c;
     }
 
-    *out_normalized = static_cast<char*>(malloc(result.size() + 1));
-    if (!*out_normalized) {
-        return RAC_ERROR_OUT_OF_MEMORY;
-    }
-    memcpy(*out_normalized, result.c_str(), result.size() + 1);
-
-    return RAC_SUCCESS;
+    return finish_normalized_json(result, repairs, out_normalized);
 } catch (const std::bad_alloc&) {
     if (out_normalized) {
         *out_normalized = nullptr;
@@ -1072,31 +1156,9 @@ extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
  * array keeps the name-as-key reading, so a single-call caller never drops
  * calls silently.
  */
-enum class ToolCallNesting {
-    kTopLevel,
-    kArrayElement,  // inside tool_calls: 1, 2 and the envelope, never 3 or 4
-    kEnvelope,      // inside an envelope: 1 and 2 only
-};
-
-// A call after the first in a multi-element {"tool_calls": [...]} array.
-struct ExtraToolCall {
-    std::string tool_name;
-    std::string arguments_json;
-};
-
-// Receives the calls after the first in a multi-element array. Only `limit` of
-// them are kept (the caller's remaining max_tool_calls budget), so a huge array
-// cannot balloon memory; every element is still resolved, so whether the array
-// unwraps at all does not depend on the budget.
-struct ExtraToolCallSink {
-    std::vector<ExtraToolCall> calls;
-    size_t limit = 0;
-};
-
-static ToolParseStatus
-extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** out_args_json,
-                           ToolCallNesting nesting = ToolCallNesting::kTopLevel,
-                           ExtraToolCallSink* out_extra_calls = nullptr) {
+static ToolParseStatus extract_tool_name_and_args(const char* json_obj, char** out_tool_name,
+                                                  char** out_args_json, ToolCallNesting nesting,
+                                                  ExtraToolCallSink* out_extra_calls) {
     *out_tool_name = nullptr;
     *out_args_json = nullptr;
 
@@ -1135,6 +1197,16 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
                         json decoded_args;
                         if (args_kind == JSON_VALUE_OBJECT) {
                             *out_args_json = owned_args_value.release();
+                        } else if (nesting != ToolCallNesting::kTopLevel &&
+                                   args_kind == JSON_VALUE_STRING &&
+                                   rac::llm::tool_calling::
+                                       encoded_object_has_repaired_key_collision(
+                                           owned_args_value.get())) {
+                            // Checked before the strict parse below: a colliding object
+                            // that is not strict JSON is rejected, not wrapped whole.
+                            free(*out_tool_name);
+                            *out_tool_name = nullptr;
+                            return ToolParseStatus::kAmbiguousKeys;
                         } else if (nesting != ToolCallNesting::kTopLevel &&
                                    args_kind == JSON_VALUE_STRING &&
                                    parse_json_value(owned_args_value.get(), &decoded_args) &&
@@ -1179,6 +1251,11 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
                         free(*out_tool_name);
                         *out_tool_name = nullptr;
                         return keys_status;
+                    }
+                    if (repair_made_keys_equal(all_keys)) {
+                        free(*out_tool_name);
+                        *out_tool_name = nullptr;
+                        return ToolParseStatus::kAmbiguousKeys;
                     }
                     std::string flat_args = "{";
                     bool first = true;
@@ -1313,6 +1390,7 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
             std::vector<ExtraToolCall> resolved;
             resolved.reserve(keep);
             ToolParseStatus array_status = ToolParseStatus::kSuccess;
+            bool ambiguous = false;
             for (const auto& element : calls) {
                 if (!element.is_object()) {
                     array_status = ToolParseStatus::kNoMatch;
@@ -1325,6 +1403,13 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
                                                           ToolCallNesting::kArrayElement);
                 const std::unique_ptr<char, decltype(&std::free)> owned_name(name, &std::free);
                 const std::unique_ptr<char, decltype(&std::free)> owned_args(args, &std::free);
+                if (array_status == ToolParseStatus::kAmbiguousKeys) {
+                    // Keep going: a later element that is no call means the array
+                    // is not unwrapped, and then nothing in it is decoded.
+                    ambiguous = true;
+                    array_status = ToolParseStatus::kSuccess;
+                    continue;
+                }
                 if (array_status != ToolParseStatus::kSuccess) {
                     break;
                 }
@@ -1335,6 +1420,9 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
                 if (resolved.size() < keep) {
                     resolved.push_back({owned_name.get(), owned_args.get()});
                 }
+            }
+            if (array_status == ToolParseStatus::kSuccess && ambiguous) {
+                return ToolParseStatus::kAmbiguousKeys;
             }
             if (array_status == ToolParseStatus::kSuccess) {
                 *out_tool_name = dup_owned_string(resolved.front().tool_name);
@@ -1362,6 +1450,9 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
     const ToolParseStatus keys_status = get_json_keys(json_obj, &keys);
     if (keys_status == ToolParseStatus::kOutOfMemory) {
         return keys_status;
+    }
+    if (repair_made_keys_equal(keys)) {
+        return ToolParseStatus::kAmbiguousKeys;
     }
     for (const auto& key : keys) {
         if (!is_standard_key(key.c_str())) {
