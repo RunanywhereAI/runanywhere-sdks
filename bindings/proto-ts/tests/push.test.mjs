@@ -185,3 +185,95 @@ describe('deferStream cancellation', () => {
     assert.deepEqual([calls, reads, closes], [1, 0, 1]);
   });
 });
+
+const done = { value: undefined, done: true };
+const item = value => ({ value, done: false });
+
+// No producer or timer runs in the background: each test drives both sides.
+for (const kind of ['pushStream', 'AsyncQueue']) {
+  function makeStream() {
+    if (kind === 'AsyncQueue') {
+      const queue = new AsyncQueue();
+      return { stream: queue.stream(), other: queue.stream(), sink: queue, end: () => queue.complete() };
+    }
+    let sink;
+    const stream = pushStream(s => { sink = s; });
+    return { stream, other: stream, get sink() { return sink; }, end: () => sink.end() };
+  }
+
+  describe(kind + ' overlapping reads', () => {
+    it('reserves each value for the earliest read, even before its promise resumes', async () => {
+      const s = makeStream();
+      const first = s.stream.next();
+      s.sink.push(1);
+      const second = s.other.next();
+      s.sink.push(2);
+      s.end();
+      assert.deepEqual(await Promise.all([first, second]), [item(1), item(2)]);
+    });
+
+    it('delivers a final value and settles all remaining readers on end', async () => {
+      const s = makeStream();
+      const reads = [s.stream.next(), s.other.next(), s.stream.next()];
+      s.sink.push('last');
+      s.end();
+      assert.deepEqual(await Promise.all(reads), [item('last'), done, done]);
+    });
+
+    it('reports failure once to the earliest pending read', async () => {
+      const s = makeStream();
+      const first = s.stream.next();
+      const rest = [s.other.next(), s.stream.next()];
+      const error = new Error('producer failed');
+      s.sink.fail(error);
+      await assert.rejects(first, reason => reason === error);
+      assert.deepEqual(await Promise.all(rest), [done, done]);
+    });
+  });
+}
+
+it('pushStream cancellation releases all waiting reads before cleanup finishes', async () => {
+  let release;
+  let cancels = 0;
+  const stream = pushStream(() => {}, () => {
+    cancels++;
+    return new Promise(resolve => { release = resolve; });
+  });
+  const reads = [stream.next(), stream.next()];
+  const closing = stream.return();
+  assert.deepEqual(await Promise.all(reads), [done, done]);
+  release();
+  await closing;
+  await stream.return();
+  assert.equal(cancels, 1);
+});
+
+it('deferStream preserves call order across the end of shared setup', async () => {
+  let start;
+  const ready = new Promise(resolve => { start = resolve; });
+  let calls = 0;
+  const stream = deferStream(() => { calls++; return ready; });
+  let count = 0;
+  const first = stream.next();
+  const second = stream.next();
+  // This callback sees the inner iterator as soon as the factory resolves.
+  const third = ready.then(() => stream.next());
+  start({
+    [Symbol.asyncIterator]() { return this; },
+    async next() { return item(++count); },
+  });
+  assert.deepEqual(await Promise.all([first, second, third]), [item(1), item(2), item(3)]);
+  assert.equal(calls, 1);
+});
+
+it('deferStream forwards a read immediately once startup reads have been forwarded', async () => {
+  let count = 0;
+  const stream = deferStream(async () => ({
+    [Symbol.asyncIterator]() { return this; },
+    async next() { return item(++count); },
+  }));
+  assert.deepEqual(await stream.next(), item(1));
+  const reading = stream.next();
+  await stream.return();
+  assert.deepEqual(await reading, item(2));
+});
