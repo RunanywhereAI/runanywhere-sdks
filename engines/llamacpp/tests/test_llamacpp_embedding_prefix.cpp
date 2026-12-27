@@ -1,7 +1,7 @@
 /**
  * @file test_llamacpp_embedding_prefix.cpp
  * @brief The task prefixes the llama.cpp engine puts in front of texts to embed, and how a long
- *        text keeps its prefix in every window.
+ *        text keeps its prefix and end token in every window.
  */
 
 #include "embedding_prefix.h"
@@ -44,19 +44,26 @@ int main() {
         const char* name;
         std::vector<int32_t> tokens;
         size_t lead;
+        size_t trail;
         size_t window_size;
         Windows expected;
     };
     for (const WindowCase& c : {
-             WindowCase{"fits in one window", {1, 2, 3, 4}, 2, 4, {{1, 2, 3, 4}}},
-             WindowCase{"repeats the prefix", {1, 2, 3, 4, 5, 6, 7}, 2, 4,
-                        {{1, 2, 3, 4}, {1, 2, 5, 6}, {1, 2, 7}}},
-             WindowCase{"no prefix", {1, 2, 3, 4, 5}, 0, 2, {{1, 2}, {3, 4}, {5}}},
-             WindowCase{"prefix fills the window", {1, 2, 3, 4}, 2, 2, {{1, 2}, {3, 4}}},
-             WindowCase{"no tokens", {}, 0, 4, {}},
+             WindowCase{"fits exactly", {1, 2, 3, 4, 9}, 2, 1, 5, {{1, 2, 3, 4, 9}}},
+             WindowCase{
+                 "one token over", {1, 2, 3, 4, 5, 9}, 2, 1, 5, {{1, 2, 3, 4, 9}, {1, 2, 5, 9}}},
+             WindowCase{"text fills two windows",
+                        {1, 2, 3, 4, 5, 6, 9},
+                        2,
+                        1,
+                        5,
+                        {{1, 2, 3, 4, 9}, {1, 2, 5, 6, 9}}},
+             WindowCase{"no prefix", {1, 2, 3, 4, 5}, 0, 0, 2, {{1, 2}, {3, 4}, {5}}},
+             WindowCase{"no room for text", {1, 2, 3, 9}, 2, 1, 3, {{1, 2, 3}, {9}}},
+             WindowCase{"no tokens", {}, 0, 0, 4, {}},
          }) {
-        if (runanywhere::llamacpp_internal::embedding_windows(c.tokens, c.lead, c.window_size) !=
-            c.expected) {
+        if (runanywhere::llamacpp_internal::embedding_windows(c.tokens, c.lead, c.trail,
+                                                              c.window_size) != c.expected) {
             std::fprintf(stderr, "FAIL windows: %s\n", c.name);
             ++failures;
         }
