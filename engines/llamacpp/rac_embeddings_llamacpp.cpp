@@ -4,6 +4,7 @@
  */
 
 #include "embedding_prefix.h"
+#include "embedding_windows.h"
 #include "llamacpp_logging.h"
 
 #include <llama.h>
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -129,34 +131,6 @@ enum llama_pooling_type llama_pooling_from_rac(int32_t pooling) {
         default:
             return LLAMA_POOLING_TYPE_UNSPECIFIED;
     }
-}
-
-rac_result_t tokenize(const llama_vocab* vocabulary, const char* text,
-                      std::vector<llama_token>* output) {
-    const size_t text_length = std::strlen(text);
-    if (text_length > static_cast<size_t>(INT32_MAX)) {
-        return RAC_ERROR_TEXT_TOO_LONG;
-    }
-    int32_t token_count =
-        llama_tokenize(vocabulary, text, static_cast<int32_t>(text_length), nullptr, 0, true, true);
-    if (token_count == INT32_MIN) {
-        return RAC_ERROR_TEXT_TOO_LONG;
-    }
-    if (token_count < 0) {
-        token_count = -token_count;
-    }
-    if (token_count <= 0) {
-        return RAC_ERROR_INVALID_ARGUMENT;
-    }
-    output->resize(static_cast<size_t>(token_count));
-    const int32_t written = llama_tokenize(vocabulary, text, static_cast<int32_t>(text_length),
-                                           output->data(), token_count, true, true);
-    if (written <= 0 || written > token_count) {
-        output->clear();
-        return RAC_ERROR_INFERENCE_FAILED;
-    }
-    output->resize(static_cast<size_t>(written));
-    return RAC_SUCCESS;
 }
 
 rac_result_t decode_token_window(LlamaCppEmbeddingsHandle* handle,
@@ -279,27 +253,10 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         handle->architecture,
         options != nullptr ? options->input_type : RAC_EMBEDDINGS_INPUT_TYPE_UNSPECIFIED));
     std::vector<llama_token> tokens;
-    const rac_result_t token_rc = tokenize(vocabulary, (prefix + text).c_str(), &tokens);
+    const rac_result_t token_rc =
+        runanywhere::llamacpp_internal::tokenize_for_embedding(vocabulary, prefix + text, &tokens);
     if (token_rc != RAC_SUCCESS) {
         return token_rc;
-    }
-
-    // The prefix's last token can merge with the text, so count the tokens both really share.
-    size_t lead = 0;
-    size_t trail = 0;
-    if (!prefix.empty()) {
-        std::vector<llama_token> prefix_tokens;
-        const rac_result_t prefix_rc = tokenize(vocabulary, prefix.c_str(), &prefix_tokens);
-        if (prefix_rc != RAC_SUCCESS) {
-            return prefix_rc;
-        }
-        lead = static_cast<size_t>(std::mismatch(prefix_tokens.begin(), prefix_tokens.end(),
-                                                 tokens.begin(), tokens.end())
-                                       .first -
-                                   prefix_tokens.begin());
-        trail = llama_vocab_get_add_eos(vocabulary) && tokens.back() == llama_vocab_eos(vocabulary)
-                    ? 1
-                    : 0;
     }
 
     const int32_t truncate_policy = options != nullptr ? options->truncate : -1;
@@ -311,11 +268,14 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         return RAC_ERROR_TEXT_TOO_LONG;
     }
 
-    std::vector<std::vector<llama_token>> windows =
-        runanywhere::llamacpp_internal::embedding_windows(tokens, lead, trail, window_size);
-    if (truncate_policy == 1 && windows.size() > 1) {
-        windows.resize(1);
+    const size_t max_windows = truncate_policy == 1 ? 1 : SIZE_MAX;
+    std::vector<std::vector<llama_token>> windows;
+    const rac_result_t windows_rc = runanywhere::llamacpp_internal::embedding_windows(
+        vocabulary, prefix, tokens, window_size, max_windows, &windows);
+    if (windows_rc != RAC_SUCCESS) {
+        return windows_rc;
     }
+
     size_t processed_tokens = 0;
     output->assign(handle->dimension, 0.0f);
     for (const std::vector<llama_token>& window : windows) {
