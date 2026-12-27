@@ -239,7 +239,8 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         // directly, which takes precedence over any envelope or tool_calls.
         bool names_call = false;
         // The lowest-ranked argument alias present (the one the parser reads),
-        // and whether it is a string decoding to an object whose keys collide.
+        // and whether it is a string starting with '{' (after whitespace) whose
+        // keys collide, whether or not it parses strictly.
         int args_alias = kAbsent;
         bool args_collide = false;
         // The lowest-ranked envelope that names a call, and its verdict.
@@ -462,15 +463,22 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                 frame.names_call = true;
             }
             // Only the argument alias the parser reads, inside an object whose
-            // string arguments it decodes, carries keys of its own, and only
-            // when the string decodes to a JSON object.
+            // string arguments it decodes, carries keys of its own. Scan whenever
+            // the decoded text starts with '{' (after whitespace), whether or not
+            // it parses strictly: extract_json_string tolerates escapes such as \b
+            // or \f that nlohmann rejects, so skipping on parse failure can miss a
+            // collision the parser later executes (fail closed).
             const int rank = alias_rank(kArgumentKeys, last_key);
             if ((frame.nesting == Nesting::kEnvelope || frame.nesting == Nesting::kArrayElement) &&
                 rank >= 0 && rank == frame.args_alias) {
                 const std::string decoded = decode_json_string_token(raw);
-                const auto args =
-                    nlohmann::json::parse(rac::llm::sanitize_utf8(decoded), nullptr, false);
-                if (args.is_object() && scan_repaired_key_collision(decoded, false, true)) {
+                size_t first = 0;
+                while (first < decoded.size() &&
+                       std::isspace(static_cast<unsigned char>(decoded[first]))) {
+                    ++first;
+                }
+                if (first < decoded.size() && decoded[first] == '{' &&
+                    scan_repaired_key_collision(decoded, false, true)) {
                     frame.args_collide = true;
                 }
             }
@@ -501,7 +509,8 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
  * A string value is scanned recursively only where the parser itself decodes
  * one, following extract_tool_name_and_args: the argument alias it reads (the
  * lowest-ranked one present) in an envelope or lone `tool_calls` element that
- * names its tool directly, when that string decodes to a JSON object. A direct
+ * names its tool directly, when the decoded text starts with '{' (after
+ * whitespace), whether or not it parses strictly. A direct
  * name takes precedence over an envelope, an envelope over `tool_calls`, so each
  * object is settled when it closes. The decoded arguments are data: their own
  * keys are checked, but nothing inside them is unwrapped. Object-valued

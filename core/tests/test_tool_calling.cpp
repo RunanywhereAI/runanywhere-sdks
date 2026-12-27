@@ -145,6 +145,10 @@ int test_default_repaired_key_collisions() {
         "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
         "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
+        // Under-escaped \b fails strict JSON parsing in the scan but passes
+        // extract_json_string, so scan decoded text starting with '{' fail-closed.
+        "{\"function\":{\"name\":\"grep\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"pattern\\\":\\\"\\bfoo\\\"}\"}}",
     };
     for (const char* input : normalize_collisions) {
         char* normalized = nullptr;
@@ -160,6 +164,10 @@ int test_default_repaired_key_collisions() {
         "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
         "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
+        // Under-escaped \b fails strict JSON parsing in the scan but passes
+        // extract_json_string, so scan decoded text starting with '{' fail-closed.
+        "{\"function\":{\"name\":\"grep\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"pattern\\\":\\\"\\bfoo\\\"}\"}}",
     };
     for (const char* input : call_collisions) {
         const std::string call_text = std::string("<tool_call>") + input + "</tool_call>";
