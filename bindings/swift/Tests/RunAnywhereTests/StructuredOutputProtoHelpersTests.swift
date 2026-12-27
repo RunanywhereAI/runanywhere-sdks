@@ -44,11 +44,20 @@ final class StructuredOutputProtoHelpersTests: XCTestCase {
                 if let toolOutput { generation.structuredOutput = toolOutput }
                 try RunAnywhere.prepareToolSchema(options: &generation)
                 XCTAssertEqual(generation.systemPrompt, "Answer in French" + (includesSchema ? "\n\n" + guidance : ""))
+                XCTAssertEqual(generation.systemPrompt.components(separatedBy: schema).count, includesSchema ? 2 : 1)
                 let prompt = RunAnywhere.structuredGenerationPrompt(original: "Hello", invalidOutput: invalid)
                 XCTAssertFalse(prompt.contains(schema))
                 XCTAssertEqual(prompt.contains("bad output"), invalid != nil)
             }
         }
+    }
+
+    func testToolGuidanceDoesNotRequireGrammarCompilation() throws {
+        let schema = #"{"type":"object","properties":{"name":{"type":["string","null"]}}}"#
+        var generation = RALLMGenerationOptions()
+        generation.structuredOutput = .defaults(schema: schema)
+        try RunAnywhere.prepareToolSchema(options: &generation)
+        XCTAssertEqual(generation.systemPrompt.components(separatedBy: schema).count, 2)
     }
 
     func testEmptyToolTurnStaysEmptyEvenOnRepair() {

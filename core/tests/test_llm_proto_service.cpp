@@ -611,6 +611,26 @@ void test_scalar_json_responses() {
     check_scalar("null", "null", true);
     check_scalar("answer 42", "number", false);
     check_scalar("true false", "boolean", false);
+
+    auto check_constraint = [](const char* value, const char* schema, bool valid) {
+        runanywhere::v1::StructuredOutputParseRequest request;
+        request.set_text(value);
+        request.mutable_options()->set_schema(schema);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize constrained scalar");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        runanywhere::v1::StructuredOutputResult result;
+        CHECK(rac_structured_output_parse_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
+                  parse_buffer(out, &result) && result.validation().contains_json() &&
+                  result.validation().is_valid() == valid,
+              "validate scalar constraints");
+        rac_proto_buffer_free(&out);
+    };
+    check_constraint("42", R"({"const":42})", true);
+    check_constraint("43", R"({"const":42})", false);
+    check_constraint("true", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", false);
+    check_constraint("1", R"({"type":"integer","minimum":2})", false);
 }
 
 int test_schema_system_prompt(rac_model_registry_handle_t registry) {
@@ -659,12 +679,13 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
         CHECK(rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback,
                                             &capture) == RAC_SUCCESS,
               "stream structured request");
-        CHECK(g_last_system_prompt == expected, "stream forwards exact system prompt");
+        CHECK(g_last_system_prompt == chat_expected, "stream forwards exact system prompt");
         runanywhere::v1::LLMStreamEvent terminal;
         CHECK(!capture.events.empty() &&
                   terminal.ParseFromArray(capture.events.back().data(),
                                           capture.events.back().size()) &&
-                  terminal.result().usage().input_tokens() == estimate,
+                  terminal.result().usage().input_tokens() ==
+                      static_cast<int>((chat_expected.size() + message->content().size() + 3) / 4),
               "stream estimate includes system prompt");
 
         g_mock_ops.generate_chat_stream = [](void* impl, const uint8_t* data, size_t len,

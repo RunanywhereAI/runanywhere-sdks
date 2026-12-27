@@ -2563,7 +2563,7 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     rac::llm::clear_lifecycle_llm_cancel(&ref);
     // MLX prefers the tool prompt when present, even if explicitly empty.
     const auto& tools = request.options().tool_calling();
-    const bool use_tool_prompt = ref.ops->generate_chat_stream && tools.has_system_prompt();
+    const bool use_tool_prompt = tools.has_system_prompt();
     const auto& original =
         use_tool_prompt ? tools.system_prompt() : request.options().system_prompt();
     std::string system_prompt = original;

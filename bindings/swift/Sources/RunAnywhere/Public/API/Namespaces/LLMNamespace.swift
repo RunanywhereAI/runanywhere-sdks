@@ -454,9 +454,11 @@ extension RunAnywhere {
 
     // Tool sessions forward the system prompt but have no structured-output field.
     internal static func prepareToolSchema(options: inout RALLMGenerationOptions) throws {
-        let output = options.structuredOutput
+        var output = options.structuredOutput
         guard !output.schema.isEmpty,
               !output.hasIncludeSchemaInPrompt || output.includeSchemaInPrompt else { return }
+        // Tool sessions need instructions only, even for schemas without a GBNF equivalent.
+        output.mode = .validationOnly
         let prepared = try CppBridge.StructuredOutput.preparePrompt(prompt: "", options: output)
         if prepared.hasError { throw SDKException(proto: prepared.error) }
         if !options.systemPrompt.isEmpty { options.systemPrompt += "\n\n" }
