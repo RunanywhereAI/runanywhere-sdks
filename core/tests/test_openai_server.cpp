@@ -395,7 +395,11 @@ void test_null_nested_optional_fields() {
     stream["stream_options"] = {{"include_usage", nullptr}};
     const auto response = fixture.post(stream);
     check(response->status == 200, "null include_usage accepted");
-    check(!events(response->body).back().contains("usage"), "null include_usage sends no usage");
+    const auto chunks = events(response->body);
+    check(!chunks.empty() && !chunks.back().contains("error") &&
+              chunks.back()["choices"][0]["finish_reason"] == "stop",
+          "null include_usage stream completes");
+    check(!chunks.back().contains("usage"), "null include_usage sends no usage");
 
     auto empty = base();
     empty["messages"].push_back(
