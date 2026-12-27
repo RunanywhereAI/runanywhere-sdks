@@ -61,8 +61,11 @@ extern "C" rac_result_t rac_bundle_policy_register(const rac_bundle_policy_t* po
 extern "C" rac_result_t rac_bundle_policy_unregister(rac_inference_framework_t framework) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    std::erase_if(r.entries,
-                  [&](const Entry& entry) { return entry.policy->framework == framework; });
+    // A plugin that is loading can only take back what this load registered.
+    const rac_plugin_load_context_t* const load = rac_plugin_registry_current_load();
+    std::erase_if(r.entries, [&](const Entry& entry) {
+        return entry.policy->framework == framework && entry.load == load;
+    });
     return RAC_SUCCESS;
 }
 

@@ -60,12 +60,14 @@ static bool refused_plugin_leaves_policies_alone() {
                           find(RAC_FRAMEWORK_COREML) == &host_policy;
     (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
 
-    /* A load that ends while another load of the same library is in flight drops its own. */
+    /* A load that ends while another load of the same library is open drops its own. */
     rac_plugin_load_context_t other{&library, nullptr};
     const bool isolated = rac_plugin_registry_begin_load(&other) == RAC_SUCCESS &&
                           rac_bundle_policy_register(&host_policy) == RAC_SUCCESS &&
                           refused_load(&library, &plugin_policy);
     rac::infra::bundle_policy::accept_load(&other);
+    /* A plugin that is loading cannot unregister a policy that already applies. */
+    (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
     const bool own_policy = find(RAC_FRAMEWORK_COREML) == &host_policy;
     (void)rac_plugin_registry_finish_load(&other, nullptr);
     (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
