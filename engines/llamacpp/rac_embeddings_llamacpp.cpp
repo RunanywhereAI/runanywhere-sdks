@@ -160,9 +160,10 @@ rac_result_t tokenize(const llama_vocab* vocabulary, const char* text,
 }
 
 rac_result_t decode_token_window(LlamaCppEmbeddingsHandle* handle,
-                                 const std::vector<llama_token>& tokens, size_t offset,
-                                 size_t count, const rac_embeddings_options_t* options,
+                                 const std::vector<llama_token>& tokens,
+                                 const rac_embeddings_options_t* options,
                                  std::vector<float>* output) {
+    const size_t count = tokens.size();
     if (count == 0 || count > static_cast<size_t>(INT32_MAX)) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -175,7 +176,7 @@ rac_result_t decode_token_window(LlamaCppEmbeddingsHandle* handle,
     }
     batch.n_tokens = static_cast<int32_t>(count);
     for (int32_t index = 0; index < batch.n_tokens; ++index) {
-        batch.token[index] = tokens[offset + static_cast<size_t>(index)];
+        batch.token[index] = tokens[static_cast<size_t>(index)];
         batch.pos[index] = index;
         batch.n_seq_id[index] = 1;
         batch.seq_id[index][0] = 0;
@@ -273,15 +274,28 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         requested_threads > 0 ? std::min(requested_threads, kMaxThreads) : handle->default_threads;
     llama_set_n_threads(handle->context, threads, threads);
 
-    std::string input(runanywhere::llamacpp_internal::embedding_prefix(
+    const llama_vocab* vocabulary = llama_model_get_vocab(handle->model);
+    const std::string prefix(runanywhere::llamacpp_internal::embedding_prefix(
         handle->architecture,
         options != nullptr ? options->input_type : RAC_EMBEDDINGS_INPUT_TYPE_UNSPECIFIED));
-    input += text;
     std::vector<llama_token> tokens;
-    const rac_result_t token_rc =
-        tokenize(llama_model_get_vocab(handle->model), input.c_str(), &tokens);
+    const rac_result_t token_rc = tokenize(vocabulary, (prefix + text).c_str(), &tokens);
     if (token_rc != RAC_SUCCESS) {
         return token_rc;
+    }
+
+    // The prefix's last token can merge with the text, so count the tokens both really share.
+    size_t lead = 0;
+    if (!prefix.empty()) {
+        std::vector<llama_token> prefix_tokens;
+        const rac_result_t prefix_rc = tokenize(vocabulary, prefix.c_str(), &prefix_tokens);
+        if (prefix_rc != RAC_SUCCESS) {
+            return prefix_rc;
+        }
+        lead = static_cast<size_t>(std::mismatch(prefix_tokens.begin(), prefix_tokens.end(),
+                                                 tokens.begin(), tokens.end())
+                                       .first -
+                                   prefix_tokens.begin());
     }
 
     const int32_t truncate_policy = options != nullptr ? options->truncate : -1;
@@ -295,14 +309,14 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
 
     const bool truncate = tokens.size() > window_size && truncate_policy == 1;
     const size_t processed_tokens = truncate ? window_size : tokens.size();
-    const size_t window_count = (processed_tokens + window_size - 1) / window_size;
+    tokens.resize(processed_tokens);
+    const std::vector<std::vector<llama_token>> windows =
+        runanywhere::llamacpp_internal::embedding_windows(tokens, lead, window_size);
     output->assign(handle->dimension, 0.0f);
-    for (size_t window = 0; window < window_count; ++window) {
-        const size_t offset = window * window_size;
-        const size_t count = std::min(window_size, processed_tokens - offset);
+    for (const std::vector<llama_token>& window : windows) {
         std::vector<float> window_embedding;
         const rac_result_t decode_rc =
-            decode_token_window(handle, tokens, offset, count, options, &window_embedding);
+            decode_token_window(handle, window, options, &window_embedding);
         if (decode_rc != RAC_SUCCESS) {
             return decode_rc;
         }
@@ -310,8 +324,8 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
             (*output)[dimension] += window_embedding[dimension];
         }
     }
-    if (window_count > 1) {
-        const float inverse_windows = 1.0f / static_cast<float>(window_count);
+    if (windows.size() > 1) {
+        const float inverse_windows = 1.0f / static_cast<float>(windows.size());
         for (float& value : *output) {
             value *= inverse_windows;
         }
