@@ -12,6 +12,8 @@ struct MLXDecisionPass {
     struct Answer {
         var optionIds: [String]
         var probabilities: [String: Float]
+        /// `nil` = the engine derives it from the probabilities.
+        var confidence: Float?
     }
 
     var answers: [Answer]
@@ -29,6 +31,14 @@ struct MLXDecisionPass {
             Answer(optionIds: $0.optionIds, probabilities: $0.probabilities)
         }
         inputTokens = result.inputTokens
+    }
+
+    /// For checkpoints that give no confidence for a yes/no question. The
+    /// contract (idl/decision.proto) reports 1 in that case.
+    mutating func reportFullConfidence(forYesNoIn questions: [ClefDecisionQuestion]) {
+        for (index, question) in questions.enumerated() where question.kind == .noul {
+            answers[index].confidence = 1
+        }
     }
 }
 
@@ -140,7 +150,9 @@ enum MLXTextDecisions {
         let response = try model.decide(
             DecisionRequest(state: request.state, questions: questions),
             temperature: temperature.map(Double.init))
-        return try decisionPass(response, for: request)
+        var pass = try decisionPass(response, for: request)
+        pass.reportFullConfidence(forYesNoIn: request.questions)
+        return pass
     }
 
     static func scoreOmni(

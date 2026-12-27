@@ -793,7 +793,12 @@ rac_result_t decision_decide(void* impl, const char* state,
         }
         const std::vector<float> probabilities(answer.probabilities,
                                                answer.probabilities + question.option_count);
+        // Set by Swift only when the checkpoint has its own value; 0 = derive it.
+        const float reported_confidence = answer.confidence;
         decision_fill_answer(question, probabilities, answer);
+        if (reported_confidence > 0.0f) {
+            answer.confidence = reported_confidence;
+        }
         if (question.type == RAC_DECISION_QUESTION_SCORE && answer.legend == nullptr) {
             answer.legend = static_cast<char**>(std::calloc(question.option_count, sizeof(char*)));
             if (answer.legend != nullptr) {

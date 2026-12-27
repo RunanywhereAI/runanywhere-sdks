@@ -99,6 +99,17 @@ final class MLXDecisionAdapterTests: XCTestCase {
         }
     }
 
+    func testOnlyYesNoAnswersReportFullConfidence() {
+        let kinds: [ClefQuestionKind] = [.noul, .choice, .score]
+        let questions = kinds.map { kind in
+            ClefDecisionQuestion(id: "q", kind: kind, instructions: nil, options: [])
+        }
+        let answer = MLXDecisionPass.Answer(optionIds: [], probabilities: [:])
+        var pass = MLXDecisionPass(answers: kinds.map { _ in answer }, inputTokens: 0)
+        pass.reportFullConfidence(forYesNoIn: questions)
+        XCTAssertEqual(pass.answers.map(\.confidence), [1, nil, nil])
+    }
+
     func testUndecodableImageIsAnInvalidParameter() {
         let image = MLXDecisionControls.Image(data: Data([1, 2, 3]), mimeType: "image/png")
         XCTAssertThrowsError(try image.decoded()) { error in

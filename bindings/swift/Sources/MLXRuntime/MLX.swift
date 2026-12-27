@@ -2939,6 +2939,7 @@ private func fillDecisionResult(
         }
         var cAnswer = answersRaw[index]
         cAnswer.probabilities = probabilities
+        cAnswer.confidence = answer.confidence ?? 0
         cAnswer.probability_count = keys.count
         answersRaw[index] = cAnswer
     }
