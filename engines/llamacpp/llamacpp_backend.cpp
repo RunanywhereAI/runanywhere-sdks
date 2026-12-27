@@ -1319,14 +1319,18 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
     // The next turn repeats this prompt except for its last few tokens, which
     // open the reply and are rendered differently once the reply is history.
     // A checkpoint the prompt already starts from stays valid.
-    constexpr int kReplyOpeningTokens = 32;
     if (decode_start == 0) {
         prompt_checkpoint_ = {};
     }
-    const int checkpoint_at =
-        llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_)
-            ? prompt_tokens - kReplyOpeningTokens
-            : 0;
+    int checkpoint_at = 0;
+#if !defined(GGML_USE_WEBGPU)
+    // Not on WebGPU: llama.cpp restores state there through a buffer it allocates
+    // in a destructor, so running out of memory would end the process.
+    constexpr int kReplyOpeningTokens = 32;
+    if (llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_)) {
+        checkpoint_at = prompt_tokens - kReplyOpeningTokens;
+    }
+#endif
 
     const auto prefill_start = std::chrono::steady_clock::now();
     for (int chunk_start = static_cast<int>(decode_start), chunk_end = 0;
@@ -1730,6 +1734,7 @@ nlohmann::json LlamaCppTextGeneration::get_model_info() const {
 bool LlamaCppTextGeneration::recreate_context() {
     RAC_LOG_INFO("LLM.LlamaCpp", "Recreating context to accommodate LoRA adapters");
     cached_prompt_tokens_.clear();
+    prompt_checkpoint_ = {};
 
     // Free existing sampler and context
     if (sampler_) {
