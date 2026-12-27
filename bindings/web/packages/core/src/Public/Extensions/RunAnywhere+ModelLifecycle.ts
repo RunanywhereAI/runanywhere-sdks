@@ -846,6 +846,51 @@ function isIncompleteDownloadError(err: unknown): boolean {
   );
 }
 
+async function ensureModelArtifactsReadyForLoad(
+  modelSnapshot: ModelInfo | null,
+  adapter: ModelLifecycleAdapter,
+  workerEligible: boolean,
+): Promise<void> {
+  if (!modelSnapshot?.localPath) return;
+  try {
+    await assertDownloadedArtifactReady(modelSnapshot);
+    if (!workerEligible) {
+      const loadModule = lifecycleModuleAsEmscripten(adapter);
+      const modules = [loadModule];
+      // Multi-file models (VLM = primary GGUF + mmproj sidecar,
+      // embeddings = model.onnx + vocab.txt) store every file inside the
+      // model folder; `localPath` is the folder. OPFS `getFileHandle` on
+      // a directory throws DOMException, so restoring the path as a
+      // single file silently produces zero bytes — the C++ engine then
+      // fails with "No such file or directory" (e.g. SmolVLM2 load).
+      // Iterate each file under the folder and restore individually.
+      const files = modelSnapshot.multiFile?.files ?? [];
+      if (files.length > 1) {
+        for (const file of files) {
+          if (!file.filename) continue;
+          const filePath = `${modelSnapshot.localPath}/${file.filename}`;
+          await OPFSBridge.ensureModelPathReadyForLoad(modules, filePath);
+        }
+      } else {
+        await OPFSBridge.ensureModelPathReadyForLoad(modules, modelSnapshot.localPath);
+      }
+    }
+  } catch (err) {
+    // Incomplete OPFS after a mid-download refresh: clear the registry
+    // flag so the UI swaps "Use" back to "Retry".
+    if (modelSnapshot.id && isIncompleteDownloadError(err)) {
+      try {
+        ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
+      } catch { /* ignore */ }
+    }
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+      err instanceof Error ? err.message : String(err),
+      'loadModel',
+    );
+  }
+}
+
 // Web-internal lifecycle namespace. The cross-SDK canonical contract lives on
 // `RunAnywhere.{loadModel,unloadModel,currentModel,componentLifecycleSnapshot}`
 // (top-level, mirroring Swift's source-of-truth surface). The extras exposed
@@ -927,58 +972,7 @@ export const WebModelLifecycle = {
     const workerEligible = Boolean(
       workerRoute && getActiveBackendWorkerHost(workerRoute.backendId),
     );
-    if (modelSnapshot?.localPath && !workerEligible) {
-      const loadModule = lifecycleModuleAsEmscripten(adapter);
-      const modules = [loadModule];
-      try {
-        await assertDownloadedArtifactReady(modelSnapshot);
-        // Multi-file models (VLM = primary GGUF + mmproj sidecar,
-        // embeddings = model.onnx + vocab.txt) store every file inside the
-        // model folder; `localPath` is the folder. OPFS `getFileHandle` on
-        // a directory throws DOMException, so restoring the path as a
-        // single file silently produces zero bytes — the C++ engine then
-        // fails with "No such file or directory" (e.g. SmolVLM2 load).
-        // Iterate each file under the folder and restore individually.
-        const files = modelSnapshot.multiFile?.files ?? [];
-        if (files.length > 1) {
-          for (const file of files) {
-            if (!file.filename) continue;
-            const filePath = `${modelSnapshot.localPath}/${file.filename}`;
-            await OPFSBridge.ensureModelPathReadyForLoad(modules, filePath);
-          }
-        } else {
-          await OPFSBridge.ensureModelPathReadyForLoad(modules, modelSnapshot.localPath);
-        }
-      } catch (err) {
-        // Incomplete OPFS after a mid-download refresh: clear the registry
-        // flag so the UI swaps "Use" back to "Retry".
-        if (modelSnapshot.id && isIncompleteDownloadError(err)) {
-          try {
-            ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
-          } catch { /* ignore */ }
-        }
-        throw SDKException.fromCode(
-          -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
-          err instanceof Error ? err.message : String(err),
-          'loadModel',
-        );
-      }
-    } else if (modelSnapshot?.localPath && workerEligible) {
-      try {
-        await assertDownloadedArtifactReady(modelSnapshot);
-      } catch (err) {
-        if (modelSnapshot.id && isIncompleteDownloadError(err)) {
-          try {
-            ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
-          } catch { /* ignore */ }
-        }
-        throw SDKException.fromCode(
-          -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
-          err instanceof Error ? err.message : String(err),
-          'loadModel',
-        );
-      }
-    }
+    await ensureModelArtifactsReadyForLoad(modelSnapshot, adapter, workerEligible);
 
     try {
       const workerResult = await loadModelViaBackendWorker(
