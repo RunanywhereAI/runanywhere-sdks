@@ -127,7 +127,7 @@ rac_result_t mock_generate(void* impl, const char* prompt, const rac_llm_options
     out_result->text = dup_cstr(text);
     if (!out_result->text)
         return RAC_ERROR_OUT_OF_MEMORY;
-    out_result->prompt_tokens = 3;
+    out_result->prompt_tokens = std::strstr(prompt, "structured-stream-json") ? 0 : 3;
     out_result->completion_tokens = options && options->max_tokens > 0 ? 12 : 10;
     out_result->total_tokens = out_result->prompt_tokens + out_result->completion_tokens;
     out_result->time_to_first_token_ms = 7;
@@ -616,7 +616,12 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
         g_last_system_prompt.clear();
         CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
               "generate structured request");
+        runanywhere::v1::LLMGenerationResult generated;
+        CHECK(parse_buffer(out, &generated), "parse generation usage");
         rac_proto_buffer_free(&out);
+        const auto estimate =
+            static_cast<int>((expected.size() + message->content().size() + 3) / 4);
+        CHECK(generated.usage().input_tokens() == estimate, "estimate includes system prompt");
         CHECK(g_last_system_prompt == expected, "generate forwards exact system prompt");
 
         CapturedStream capture;
@@ -625,6 +630,31 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
                                             &capture) == RAC_SUCCESS,
               "stream structured request");
         CHECK(g_last_system_prompt == expected, "stream forwards exact system prompt");
+        runanywhere::v1::LLMStreamEvent terminal;
+        CHECK(!capture.events.empty() &&
+                  terminal.ParseFromArray(capture.events.back().data(),
+                                          capture.events.back().size()) &&
+                  terminal.result().usage().input_tokens() == estimate,
+              "stream estimate includes system prompt");
+
+        g_mock_ops.generate_chat_stream = [](void* impl, const uint8_t* data, size_t len,
+                                             rac_llm_stream_callback_fn cb,
+                                             void* user) -> rac_result_t {
+            runanywhere::v1::LLMGenerateRequest chat;
+            if (!chat.ParseFromArray(data, len) || chat.messages_size() != 1 ||
+                !chat.options().has_structured_output())
+                return RAC_ERROR_INVALID_ARGUMENT;
+            auto opts = RAC_LLM_OPTIONS_DEFAULT;
+            opts.system_prompt = chat.options().system_prompt().c_str();
+            return mock_generate_stream(impl, chat.messages(0).content().c_str(), &opts, cb, user);
+        };
+        g_last_system_prompt.clear();
+        capture.events.clear();
+        const auto rc =
+            rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
+        g_mock_ops.generate_chat_stream = nullptr;
+        CHECK(rc == RAC_SUCCESS && g_last_system_prompt == expected,
+              "chat stream forwards exact system prompt");
     };
 
     check_prompt("Caller instructions\n\n" + instructions);
@@ -634,6 +664,46 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_include_schema_in_prompt(true);
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     check_prompt(instructions);
+    for (const auto* schema :
+         {R"({"type":"string"})", R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
+        structured->set_schema(schema);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize non-object schema");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
+              "generate non-object schema");
+        rac_proto_buffer_free(&out);
+        CHECK(g_last_system_prompt.find(schema) != std::string::npos &&
+                  g_last_system_prompt.find("character {") == std::string::npos &&
+                  g_last_system_prompt.find("Start with {") == std::string::npos,
+              "scalar and mixed roots do not require braces");
+    }
+    structured->set_schema(
+        R"({"type":"object","required":["missing"],"properties":{"missing":{"type":"string"}}})");
+    structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_REPAIR);
+    for (bool include : {true, false}) {
+        structured->set_include_schema_in_prompt(include);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize repair request");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
+              "generate with repair");
+        runanywhere::v1::LLMGenerationResult repaired;
+        CHECK(
+            parse_buffer(out, &repaired) && repaired.usage().counts_estimated() &&
+                repaired.usage().input_tokens() ==
+                    static_cast<int>((g_last_prompt.size() + g_last_system_prompt.size() + 3) / 4),
+            "repair estimate counts both prompts");
+        rac_proto_buffer_free(&out);
+        CHECK(g_last_prompt.find("Previous invalid answer") != std::string::npos,
+              "invalid answer triggers repair");
+        CHECK((g_last_prompt.find(structured->schema()) != std::string::npos) == !include,
+              "repair includes schema only when absent from system prompt");
+    }
+    structured->set_include_schema_in_prompt(true);
+    structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     options->set_system_prompt("Unchanged");
     structured->set_grammar(R"(root ::= "ok")");
     check_prompt("Unchanged");

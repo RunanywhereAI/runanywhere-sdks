@@ -27,6 +27,26 @@ final class StructuredOutputProtoHelpersTests: XCTestCase {
     "score":{"type":"number","minimum":0,"maximum":1}},"required":["answer"],"additionalProperties":false}
     """
 
+    func testSchemaAppearsOnceOnlyForToolTurns() {
+        let schema = Self.objectSchemaWithAnswerAndScore
+        var options = RAStructuredOutputOptions()
+        options.schema = schema
+        for invalid in [nil, "bad output"] as [String?] {
+            let cases: [(RAStructuredOutputOptions?, Bool)] = [
+                (options, true), (.defaults(schema: schema), true),
+                (.defaults(schema: schema, includeSchemaInPrompt: false), false), (nil, false)
+            ]
+            for (toolOutput, includesSchema) in cases {
+                let prompt = RunAnywhere.structuredGenerationPrompt(
+                    original: "Answer in French", invalidOutput: invalid, toolOutput: toolOutput
+                )
+                XCTAssertEqual(prompt.components(separatedBy: schema).count, includesSchema ? 2 : 1)
+                XCTAssertTrue(prompt.hasPrefix("Answer in French"))
+                XCTAssertEqual(prompt.contains("bad output"), invalid != nil)
+            }
+        }
+    }
+
     func testStructuredOutputOptionsCarrySchemaStringForCABI() throws {
         let schema = #"{"type":"array"}"#
         let options = RAStructuredOutputOptions.defaults(schema: schema)
