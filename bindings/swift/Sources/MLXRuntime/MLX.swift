@@ -1565,6 +1565,10 @@ private final class MLXSession: @unchecked Sendable {
         controls: MLXDecisionControls
     ) async throws -> (MLXDecisionPass, Int) {
         if isCancelled { throw CancellationError() }
+        // Only Clef's wording is versioned; the other checkpoints have their own prompts.
+        let isClef = modelLock.withLock { $0.decisionModel != nil }
+        let promptFormatVersion = isClef ? rac_decision_default_prompt_format_version() : 0
+        try controls.requirePromptFormat(promptFormatVersion)
         let request = ClefDecisionRequest(state: state, questions: questions)
         let temperature = controls.temperature
         // The joint decider honours every control. The other checkpoints carry
@@ -1611,7 +1615,8 @@ private final class MLXSession: @unchecked Sendable {
         guard let decisionModel = modelLock.withLock({ $0.decisionModel }) else {
             throw MLXRuntimeError.notLoaded(modelID)
         }
-        let pass = MLXDecisionPass(try decisionModel.decide(request, temperature: temperature))
+        var pass = MLXDecisionPass(try decisionModel.decide(request, temperature: temperature))
+        pass.promptFormatVersion = promptFormatVersion
         return (pass, pass.inputTokens)
     }
 
@@ -2899,6 +2904,7 @@ private func fillDecisionResult(
     outResult.pointee.answers = answersRaw
     outResult.pointee.answer_count = requestKeys.count
     outResult.pointee.input_tokens = Int32(inputTokens)
+    outResult.pointee.prompt_format_version = result.promptFormatVersion
 
     var failed = false
     for (index, answer) in result.answers.enumerated() {

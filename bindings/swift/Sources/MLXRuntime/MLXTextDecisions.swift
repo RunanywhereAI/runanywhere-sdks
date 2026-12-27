@@ -16,6 +16,8 @@ struct MLXDecisionPass {
 
     var answers: [Answer]
     var inputTokens: Int
+    /// The prompt wording the checkpoint serves; 0 when it has no version.
+    var promptFormatVersion: UInt32 = 0
 
     init(answers: [Answer], inputTokens: Int) {
         self.answers = answers
@@ -365,6 +367,8 @@ struct MLXDecisionControls: Sendable {
 
     /// `nil` = the model's calibrated value.
     var temperature: Float?
+    /// `nil` = whatever wording the model serves.
+    var promptFormatVersion: UInt32?
     var grouping: rac_decision_grouping_t = RAC_DECISION_GROUPING_UNSPECIFIED
     var maxLength: Int?
     var maxPixels: Int?
@@ -374,6 +378,7 @@ struct MLXDecisionControls: Sendable {
     init(_ options: rac_decision_options_t?) {
         guard let options else { return }
         temperature = options.temperature > 0 ? options.temperature : nil
+        promptFormatVersion = options.prompt_format_version > 0 ? options.prompt_format_version : nil
         grouping = options.grouping
         maxLength = options.max_length > 0 ? Int(options.max_length) : nil
         maxPixels = options.max_pixels > 0 ? Int(options.max_pixels) : nil
@@ -402,6 +407,15 @@ struct MLXDecisionControls: Sendable {
         default: break
         }
         return options
+    }
+
+    /// A pinned version must be the one the checkpoint serves (0 = none), so a
+    /// caller never gets probabilities from wording it did not expect.
+    func requirePromptFormat(_ served: UInt32) throws {
+        guard let pinned = promptFormatVersion, pinned != served else { return }
+        let actual = served == 0 ? "has no prompt version" : "serves prompt version \(served)"
+        throw MLXDecisionUnsupported(
+            "the request asks for prompt version \(pinned), but this decision model \(actual)")
     }
 
     /// Checkpoints with one fixed layout and no image input accept only the

@@ -13,6 +13,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "rac/core/rac_logger.h"
@@ -463,6 +464,18 @@ std::string template_key(const rac_decision_question_t& question, size_t index) 
     return key != nullptr ? key : "";
 }
 
+// The d3 and Kev templates write a score level by its description only, so a level
+// without one is described by its key.
+const char* template_description(const rac_decision_question_t& question, size_t index) {
+    const rac_decision_option_t& option = question.options[index];
+    if (question.type != RAC_DECISION_QUESTION_SCORE) {
+        return option.description;
+    }
+    const std::string_view text = option.description != nullptr ? option.description : "";
+    return text.find_first_not_of(" \t\r\n") == std::string_view::npos ? option.key
+                                                                       : option.description;
+}
+
 std::vector<float> in_request_order(const std::vector<float>& probs,
                                     const std::vector<size_t>& order) {
     std::vector<float> out(probs.size());
@@ -507,7 +520,7 @@ std::vector<float> score_d3(llama_model* model, llama_context* ctx, const llama_
     const std::vector<LabelCode> codes = label_codes(vocab, order.size());
     common_json options = common_json::array();
     for (size_t slot = 0; slot < order.size(); ++slot) {
-        const char* description = question.options[order[slot]].description;
+        const char* description = template_description(question, order[slot]);
         common_json row = common_json::object();
         row["key"] = template_key(question, order[slot]);
         row["description"] = description != nullptr ? common_json(description) : common_json(nullptr);
@@ -567,7 +580,7 @@ std::vector<float> score_kev(llama_model* model, llama_context* ctx, const llama
     const std::vector<size_t> order = false_first_order(question);
     common_json options = common_json::array();
     for (const size_t index : order) {
-        const char* description = question.options[index].description;
+        const char* description = template_description(question, index);
         common_json row = common_json::object();
         row["key"] = escape_special_tokens(template_key(question, index));
         row["description"] = description != nullptr

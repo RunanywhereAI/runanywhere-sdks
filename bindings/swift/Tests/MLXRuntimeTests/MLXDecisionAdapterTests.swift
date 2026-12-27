@@ -86,6 +86,19 @@ final class MLXDecisionAdapterTests: XCTestCase {
         XCTAssertNoThrow(try MLXDecisionControls(temperatureOnly).requireBasic())
     }
 
+    func testAPinnedPromptVersionMustBeTheServedOne() {
+        var options = RAC_DECISION_OPTIONS_DEFAULT
+        XCTAssertNoThrow(try MLXDecisionControls(options).requirePromptFormat(0))
+        XCTAssertNoThrow(try MLXDecisionControls(options).requirePromptFormat(3))
+        options.prompt_format_version = 3
+        XCTAssertNoThrow(try MLXDecisionControls(options).requirePromptFormat(3))
+        for served: UInt32 in [0, 4] {
+            XCTAssertThrowsError(try MLXDecisionControls(options).requirePromptFormat(served)) { error in
+                XCTAssertEqual(decisionResultCode(for: error), RAC_ERROR_NOT_SUPPORTED)
+            }
+        }
+    }
+
     func testUndecodableImageIsAnInvalidParameter() {
         let image = MLXDecisionControls.Image(data: Data([1, 2, 3]), mimeType: "image/png")
         XCTAssertThrowsError(try image.decoded()) { error in
