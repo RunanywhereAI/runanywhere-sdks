@@ -228,6 +228,9 @@ enum MLXTextDecisions {
     private static func decisionPass(
         _ response: DecisionResponse, for request: ClefDecisionRequest
     ) throws -> MLXDecisionPass {
+        guard response.answers.count == request.questions.count else {
+            throw MLXTextDecisionError("the model returned a different number of answers than questions")
+        }
         let answers = try zip(request.questions, response.answers).map { question, answer in
             let values = answer.probabilities.map(Float.init)
             // `DecisionAnswer` orders a yes/no answer false then true.

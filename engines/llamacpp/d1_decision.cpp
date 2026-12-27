@@ -464,6 +464,15 @@ std::string template_key(const rac_decision_question_t& question, size_t index) 
     return key != nullptr ? key : "";
 }
 
+// The id stands in for missing instructions, as in the other families. These two
+// templates never see the id, so without it such questions would look the same.
+std::string template_instructions(const rac_decision_question_t& question) {
+    if (question.instructions != nullptr && question.instructions[0] != '\0') {
+        return question.instructions;
+    }
+    return question.id != nullptr ? question.id : "";
+}
+
 // The d3 and Kev templates write a score level by its description only, so a level
 // without one is described by its key.
 const char* template_description(const rac_decision_question_t& question, size_t index) {
@@ -529,7 +538,7 @@ std::vector<float> score_d3(llama_model* model, llama_context* ctx, const llama_
     }
     common_json input = common_json::object();
     input["type"] = type_name(question.type);
-    input["instructions"] = question.instructions != nullptr ? question.instructions : "";
+    input["instructions"] = template_instructions(question);
     input["state"] = state != nullptr ? state : "";
     input["options"] = std::move(options);
     input["images"] = common_json::array();
@@ -591,7 +600,7 @@ std::vector<float> score_kev(llama_model* model, llama_context* ctx, const llama
     common_json input = common_json::object();
     input["type"] = type_name(question.type);
     input["instructions"] =
-        escape_special_tokens(question.instructions != nullptr ? question.instructions : "");
+        escape_special_tokens(template_instructions(question));
     input["state"] = escape_special_tokens(state != nullptr ? state : "");
     input["options"] = std::move(options);
 
