@@ -676,7 +676,10 @@ export const ChatScreen: React.FC = () => {
 
         const wasStopped = wasStoppedRef.current;
         const finalContent = result?.text || streamedText;
-        const thinkingContent = result?.thinkingText || streamedThoughts;
+        // The final result carries reasoning even when includeInOutput is off.
+        const thinkingContent = options.thinkingModeEnabled
+          ? result?.thinkingText || streamedThoughts
+          : '';
 
         // Build the final message with analytics and persist to disk once
         // (mirrors iOS finalizeGeneration / updateConversation).

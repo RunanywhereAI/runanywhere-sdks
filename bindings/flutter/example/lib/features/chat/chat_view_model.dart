@@ -335,6 +335,13 @@ class ChatViewModel extends ChangeNotifier {
     );
   }
 
+  /// The reasoning to keep from a finished reply. The final result carries it
+  /// even when includeInOutput is off, so the user's choice is applied here.
+  String? _shownReasoning(String? reasoning, sdk.LlmOptions options) {
+    final show = options.reasoning?.includeInOutput ?? false;
+    return show && reasoning != null && reasoning.isNotEmpty ? reasoning : null;
+  }
+
   Future<void> _generateWithToolCalling(
     String prompt,
     sdk.LlmOptions options,
@@ -399,10 +406,7 @@ class ChatViewModel extends ChangeNotifier {
 
       final finalMessage = _messages[messageIndex].copyWith(
         content: result.text,
-        thinkingContent:
-            result.hasThinkingContent() && result.thinkingContent.isNotEmpty
-            ? result.thinkingContent
-            : null,
+        thinkingContent: _shownReasoning(result.thinkingContent, options),
         analytics: analytics,
         toolCallInfo: toolCallInfo,
       );
@@ -480,6 +484,10 @@ class ChatViewModel extends ChangeNotifier {
         }
       }
 
+      final thinking = _shownReasoning(
+        result?.thinkingText ?? thoughts.toString(),
+        options,
+      );
       final analytics = MessageAnalytics(
         messageId: assistantMessage.id,
         modelName: modelName,
@@ -489,11 +497,9 @@ class ChatViewModel extends ChangeNotifier {
         totalGenerationTime: _elapsedGenerationSeconds(),
         outputTokens: result?.outputTokens ?? 0,
         tokensPerSecond: result?.tokensPerSecond ?? 0,
-        wasThinkingMode: thoughts.isNotEmpty,
+        wasThinkingMode: thinking != null,
       );
 
-      final thinking = result?.thinkingText ??
-          (thoughts.isEmpty ? null : thoughts.toString());
       final finalMessage = _messages[messageIndex].copyWith(
         content: result?.text ?? answer.toString(),
         thinkingContent: thinking,
@@ -519,6 +525,7 @@ class ChatViewModel extends ChangeNotifier {
 
     try {
       final result = await sdk.RunAnywhere.llm.generate(prompt, options: options);
+      final thinking = _shownReasoning(result.thinkingText, options);
 
       final analytics = MessageAnalytics(
         messageId: DateTime.now().millisecondsSinceEpoch.toString(),
@@ -529,14 +536,14 @@ class ChatViewModel extends ChangeNotifier {
         totalGenerationTime: _elapsedGenerationSeconds(),
         outputTokens: result.outputTokens,
         tokensPerSecond: result.tokensPerSecond,
-        wasThinkingMode: result.thinkingText != null,
+        wasThinkingMode: thinking != null,
       );
 
       final assistantMessage = ChatMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: sdk.MessageRole.MESSAGE_ROLE_ASSISTANT,
         content: result.text,
-        thinkingContent: result.thinkingText,
+        thinkingContent: thinking,
         timestamp: DateTime.now(),
         analytics: analytics,
       );
