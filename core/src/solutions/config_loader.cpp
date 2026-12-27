@@ -313,19 +313,23 @@ class YamlParser {
         return YamlNode::make_mapping();
     }
 
-    // A sequence item can start with a quoted scalar or a quoted mapping key.
-    // Only a colon outside the opening quoted token can start a mapping.
-    static size_t sequence_mapping_colon(std::string_view item) {
-        if (item.empty() || (item.front() != '"' && item.front() != '\''))
-            return item.find(':');
-
-        const char quote = item.front();
-        for (size_t i = 1; i < item.size(); ++i) {
-            if ((quote == '"' && item[i] == '\\') ||
-                (quote == '\'' && item[i] == '\'' && i + 1 < item.size() && item[i + 1] == '\'')) {
-                ++i;
-            } else if (item[i] == quote) {
-                return item.find(':', i + 1);
+    // In block YAML a mapping colon must be followed by whitespace or end of line.
+    // Skip the opening quoted token so even ": " inside a scalar stays literal.
+    static size_t mapping_colon(std::string_view text) {
+        const char quote = text.empty() ? '\0' : text.front();
+        bool quoted = quote == '"' || quote == '\'';
+        for (size_t i = quoted ? 1 : 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (quoted) {
+                if ((quote == '"' && c == '\\') ||
+                    (quote == '\'' && c == '\'' && i + 1 < text.size() && text[i + 1] == '\'')) {
+                    ++i;
+                } else if (c == quote) {
+                    quoted = false;
+                }
+            } else if (c == ':' &&
+                       (i + 1 == text.size() || text[i + 1] == ' ' || text[i + 1] == '\t')) {
+                return i;
             }
         }
         return std::string_view::npos;
@@ -354,7 +358,7 @@ class YamlParser {
             // Three flavours: "- scalar", "- key: value" (inline map
             // starting element), or "-" followed by indented block.
             if (!after.empty()) {
-                const auto colon = sequence_mapping_colon(after);
+                const auto colon = mapping_colon(after);
                 if (colon != std::string::npos) {
                     // Element is a mapping. Re-emit the current key/value
                     // pair and let parse_mapping handle the remainder.
@@ -382,7 +386,7 @@ class YamlParser {
                             break;
                         }
                         // Sub-key of the same element.
-                        auto cc = tt.find(':');
+                        auto cc = mapping_colon(tt);
                         if (cc == std::string::npos)
                             break;
                         std::string k2 = strip(tt.substr(0, cc));
@@ -403,7 +407,15 @@ class YamlParser {
                 // Bare "-"; child block below.
                 if (idx < lines_.size() && !is_blank(lines_[idx]) &&
                     leading_spaces(lines_[idx]) > indent) {
-                    node->sequence.push_back(parse_block(idx, leading_spaces(lines_[idx]), err));
+                    const auto child = strip(lines_[idx]);
+                    if (!child.starts_with("- ") && child != "-" &&
+                        mapping_colon(child) == std::string::npos) {
+                        node->sequence.push_back(YamlNode::make_scalar(unquote(child)));
+                        ++idx;
+                    } else {
+                        node->sequence.push_back(
+                            parse_block(idx, leading_spaces(lines_[idx]), err));
+                    }
                 } else {
                     node->sequence.push_back(YamlNode::make_scalar(""));
                 }
@@ -431,7 +443,7 @@ class YamlParser {
             const std::string trimmed = strip(lines_[idx]);
             if (trimmed.starts_with("- ") || trimmed == "-")
                 break;
-            auto colon = trimmed.find(':');
+            auto colon = mapping_colon(trimmed);
             if (colon == std::string::npos)
                 break;
             std::string key = strip(trimmed.substr(0, colon));

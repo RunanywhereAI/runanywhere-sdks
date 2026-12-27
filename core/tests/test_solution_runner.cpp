@@ -1486,18 +1486,36 @@ TEST(yaml_pipeline_list_items_must_be_mappings) {
     CHECK(spec.operators_size() == 0);
 }
 
-TEST(yaml_pipeline_rejects_quoted_scalars_with_colons) {
-    for (const auto* item : {R"("a:b")", R"("note: invalid")", "'note: invalid'",
-                             R"("say \"hi: there\"")", "'it''s: invalid'"}) {
+TEST(yaml_pipeline_rejects_scalar_items_with_colons) {
+    for (const auto* item : {"a:b", "https://example.com", R"("a:b")", R"("note: invalid")",
+                             "'note: invalid'", R"("say \"hi: there\"")", "'it''s: invalid'"}) {
         for (const auto* key : {"operators", "edges"}) {
-            const std::string yaml = std::string(key) + ":\n  - " + item + "\n";
-            rac_solution_handle_t handle = nullptr;
-            rac_error_clear_details();
-            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
-            CHECK(last_error_detail_contains(std::string(key) + "[0]"));
-            CHECK(handle == nullptr);
+            for (const auto* dash : {"- ", "-\n    "}) {
+                const std::string yaml = std::string(key) + ":\n  " + dash + item + "\n";
+                rac_solution_handle_t handle = nullptr;
+                rac_error_clear_details();
+                CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) ==
+                      RAC_ERROR_INVALID_FORMAT);
+                CHECK(last_error_detail_contains(std::string(key) + "[0]"));
+                CHECK(handle == nullptr);
+            }
         }
     }
+}
+
+TEST(yaml_mapping_colon_requires_separation) {
+    PipelineSpec spec;
+    for (const auto* yaml : {"name:demo\n", "operators:\n- name: src\n  type:source\n",
+                             "edges:\n- from: src.out\n  'note: invalid'\n"}) {
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+    }
+    const char* yaml = "operators:\n- name:\tsrc\n  params:\n    a:b: https://example.com\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src");
+    const auto& params = spec.operators(0).params();
+    CHECK(params.contains("a:b"));
+    CHECK(params.at("a:b") == "https://example.com");
 }
 
 TEST(yaml_pipeline_accepts_colons_in_quoted_mapping_values) {
@@ -1756,7 +1774,8 @@ int main() {
     run_test_yaml_rejects_missing_mapping_colons();
     run_test_yaml_pipeline_lists_require_block_sequences();
     run_test_yaml_pipeline_list_items_must_be_mappings();
-    run_test_yaml_pipeline_rejects_quoted_scalars_with_colons();
+    run_test_yaml_pipeline_rejects_scalar_items_with_colons();
+    run_test_yaml_mapping_colon_requires_separation();
     run_test_yaml_pipeline_accepts_colons_in_quoted_mapping_values();
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_retrieve_pgvector_is_rejected();

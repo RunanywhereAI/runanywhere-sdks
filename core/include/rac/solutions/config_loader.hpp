@@ -13,6 +13,8 @@
 //      every field declared in pipeline.proto and solutions.proto. A
 //      full yaml-cpp dependency is deliberately avoided; the required
 //      expressiveness is small and purely declarative.
+//      Write mappings as `key: value` or `key:` followed by a child block.
+//      Without whitespace after the colon, `key:value` is a scalar.
 //   3. Protobuf text format — intentionally omitted here. Callers that
 //      need it should serialize the bytes and go via (1).
 //
