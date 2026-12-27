@@ -38,26 +38,35 @@ inline std::string_view embedding_prefix(std::string_view architecture, int32_t 
 /**
  * Splits the tokens of one text into windows that are embedded on their own.
  *
- * Every window after the first starts with the first `lead` tokens again, so a long text keeps
- * its prefix throughout. A lead that would leave no room for text is not repeated.
+ * Every window starts with the text's first `lead` tokens and ends with its last `trail` tokens, so
+ * each piece of a long text has the prefix and the end token the model expects. If they would leave
+ * no room for text, the tokens are split as they are.
  */
 inline std::vector<std::vector<int32_t>> embedding_windows(const std::vector<int32_t>& tokens,
-                                                           size_t lead, size_t window_size) {
-    std::vector<std::vector<int32_t>> windows;
-    if (window_size == 0) {
-        return windows;
+                                                           size_t lead, size_t trail,
+                                                           size_t window_size) {
+    if (tokens.empty() || window_size == 0) {
+        return {};
     }
-    const size_t repeated = lead < window_size && lead <= tokens.size() ? lead : 0;
-    for (size_t offset = 0; offset < tokens.size();) {
-        std::vector<int32_t> window;
-        if (offset > 0) {
-            window.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(repeated));
-        }
-        const size_t count = std::min(window_size - window.size(), tokens.size() - offset);
-        const auto first = tokens.begin() + static_cast<std::ptrdiff_t>(offset);
-        window.insert(window.end(), first, first + static_cast<std::ptrdiff_t>(count));
+    if (tokens.size() <= window_size) {
+        return {tokens};
+    }
+    if (lead + trail >= window_size) {
+        lead = 0;
+        trail = 0;
+    }
+    const auto text_begin = tokens.begin() + static_cast<std::ptrdiff_t>(lead);
+    const auto text_end = tokens.end() - static_cast<std::ptrdiff_t>(trail);
+    const auto room = static_cast<std::ptrdiff_t>(window_size - lead - trail);
+
+    std::vector<std::vector<int32_t>> windows;
+    for (auto piece = text_begin; piece != text_end;) {
+        const auto piece_end = piece + std::min(room, text_end - piece);
+        std::vector<int32_t> window(tokens.begin(), text_begin);
+        window.insert(window.end(), piece, piece_end);
+        window.insert(window.end(), text_end, tokens.end());
         windows.push_back(std::move(window));
-        offset += count;
+        piece = piece_end;
     }
     return windows;
 }

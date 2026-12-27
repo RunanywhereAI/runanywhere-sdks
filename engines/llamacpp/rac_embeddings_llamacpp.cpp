@@ -286,6 +286,7 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
 
     // The prefix's last token can merge with the text, so count the tokens both really share.
     size_t lead = 0;
+    size_t trail = 0;
     if (!prefix.empty()) {
         std::vector<llama_token> prefix_tokens;
         const rac_result_t prefix_rc = tokenize(vocabulary, prefix.c_str(), &prefix_tokens);
@@ -296,6 +297,9 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
                                                  tokens.begin(), tokens.end())
                                        .first -
                                    prefix_tokens.begin());
+        trail = llama_vocab_get_add_eos(vocabulary) && tokens.back() == llama_vocab_eos(vocabulary)
+                    ? 1
+                    : 0;
     }
 
     const int32_t truncate_policy = options != nullptr ? options->truncate : -1;
@@ -307,13 +311,15 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         return RAC_ERROR_TEXT_TOO_LONG;
     }
 
-    const bool truncate = tokens.size() > window_size && truncate_policy == 1;
-    const size_t processed_tokens = truncate ? window_size : tokens.size();
-    tokens.resize(processed_tokens);
-    const std::vector<std::vector<llama_token>> windows =
-        runanywhere::llamacpp_internal::embedding_windows(tokens, lead, window_size);
+    std::vector<std::vector<llama_token>> windows =
+        runanywhere::llamacpp_internal::embedding_windows(tokens, lead, trail, window_size);
+    if (truncate_policy == 1 && windows.size() > 1) {
+        windows.resize(1);
+    }
+    size_t processed_tokens = 0;
     output->assign(handle->dimension, 0.0f);
     for (const std::vector<llama_token>& window : windows) {
+        processed_tokens += window.size();
         std::vector<float> window_embedding;
         const rac_result_t decode_rc =
             decode_token_window(handle, window, options, &window_embedding);
