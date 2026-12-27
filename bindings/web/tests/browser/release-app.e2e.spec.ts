@@ -1434,17 +1434,15 @@ test.describe('RunAnywhere Web example — full Chromium release gate', () => {
   });
 
   test('40 — indexes a real document and returns a grounded RAG answer', async ({ appPage }) => {
-    // Reinstantiate the llama.cpp artifact after ONNX registration. This is a
-    // production path (explicit acceleration changes and Qwen VLM fallback).
-    // Both llama.cpp and ONNX now expose embeddings, so RAG below proves that
-    // framework-aware routing preserves the ONNX lifecycle regardless of
-    // registration order.
+    // Changing the runtime acceleration while a llama.cpp BackendWorker owns
+    // the model records a preference only: the worker keeps its mode and no
+    // second WASM artifact is instantiated. Both llama.cpp and ONNX expose
+    // embeddings, so RAG below proves framework-aware routing preserves the
+    // ONNX lifecycle regardless of registration order.
     const accelerationSwitch = await switchToOppositeAcceleration(appPage);
-    expect(accelerationSwitch.active).toBe(accelerationSwitch.requested);
-    expect(accelerationSwitch.active).not.toBe(accelerationSwitch.previous);
-    expect(accelerationSwitch.badge).toBe(
-      accelerationSwitch.requested === 'webgpu' ? 'WebGPU' : 'CPU',
-    );
+    expect(accelerationSwitch.preferred).toBe(accelerationSwitch.requested);
+    expect(accelerationSwitch.active).toBe(accelerationSwitch.previous);
+    expect(accelerationSwitch.badge).toBe(accelerationSwitch.previousBadge);
 
     await navigateTo(appPage, 'documents');
     await appPage.locator('#docs-embedding-model').selectOption(RELEASE_MODELS.embedding.id);
@@ -1488,14 +1486,13 @@ test.describe('RunAnywhere Web example — full Chromium release gate', () => {
     await expect(appPage.locator('#docs-answer .docs-sources')).toContainText('MERIDIAN-742');
     await expect(appPage.locator('#docs-answer .docs-sources')).toContainText('cobalt blue');
 
-    // Replace llama.cpp again after the pipeline owns a real vector index.
-    // The next query must self-heal the configured LLM without clearing the
-    // indexed document from the TypeScript cross-WASM provider.
+    // Change the acceleration preference again after the pipeline owns a real
+    // vector index; the worker retains its device and the next query must
+    // self-heal the configured LLM without clearing the indexed document.
     const postIndexSwitch = await switchToOppositeAcceleration(appPage);
-    expect(postIndexSwitch.active).toBe(postIndexSwitch.requested);
-    expect(postIndexSwitch.badge).toBe(
-      postIndexSwitch.requested === 'webgpu' ? 'WebGPU' : 'CPU',
-    );
+    expect(postIndexSwitch.preferred).toBe(postIndexSwitch.requested);
+    expect(postIndexSwitch.active).toBe(postIndexSwitch.previous);
+    expect(postIndexSwitch.badge).toBe(postIndexSwitch.previousBadge);
     await appPage.locator('#docs-query').fill(
       'Return one exact fact from the document: either the project codename or the launch color.',
     );
@@ -1951,15 +1948,26 @@ async function chooseChatAttachmentViaMenu(
 
 async function switchToOppositeAcceleration(page: Page): Promise<{
   previous: 'cpu' | 'webgpu';
+  previousBadge: 'CPU' | 'WebGPU';
   requested: 'cpu' | 'webgpu';
+  preferred: string | undefined;
   active: string | null | undefined;
-  badge: string | undefined;
+  badge: 'CPU' | 'WebGPU';
 }> {
   return page.evaluate(async () => {
     interface ReleaseRuntime {
       active?: string | null;
+      preferred?: string;
       setAcceleration?: (mode: 'cpu' | 'webgpu') => Promise<void>;
     }
+    type ValidBadge = 'CPU' | 'WebGPU';
+    const validBadge = (): ValidBadge => {
+      const badge = document.querySelector('#accel-badge')?.textContent?.trim();
+      if (badge !== 'CPU' && badge !== 'WebGPU') {
+        throw new Error(`Release RAG gate requires a valid acceleration badge, got '${badge ?? ''}'.`);
+      }
+      return badge;
+    };
     const runtime = (window as Window & {
       __RUNANYWHERE_SDK__?: { runtime?: ReleaseRuntime };
     }).__RUNANYWHERE_SDK__?.runtime;
@@ -1967,6 +1975,7 @@ async function switchToOppositeAcceleration(page: Page): Promise<{
       throw new Error('Release RAG gate requires an active acceleration switcher.');
     }
     const previous = runtime.active;
+    const previousBadge = validBadge();
     const requested = previous === 'webgpu' ? 'cpu' : 'webgpu';
     let timeoutId = 0;
     try {
@@ -1981,11 +1990,14 @@ async function switchToOppositeAcceleration(page: Page): Promise<{
     } finally {
       window.clearTimeout(timeoutId);
     }
+    const badge = validBadge();
     return {
       previous,
+      previousBadge,
       requested,
+      preferred: runtime.preferred,
       active: runtime.active,
-      badge: document.querySelector('#accel-badge')?.textContent?.trim(),
+      badge,
     };
   });
 }
