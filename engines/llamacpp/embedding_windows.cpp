@@ -13,60 +13,88 @@
 namespace runanywhere::llamacpp_internal {
 namespace {
 
-/** What each window has around its piece of the text. */
-struct WindowFrame {
-    /** The start token and the prefix without its last space. */
-    std::vector<llama_token> lead;
-    /** The prefix's last space, for a piece that does not start with one. */
-    std::vector<llama_token> space;
-    std::vector<llama_token> end;
+constexpr const char* kWhitespace = " \t\r\n";
 
-    size_t size() const { return lead.size() + space.size() + end.size(); }
-};
-
-bool starts_with_space(const llama_vocab* vocabulary, llama_token token) {
+std::string token_text(const llama_vocab* vocabulary, llama_token token) {
     // A negative result is the size of a longer piece. The buffer is then not filled, so ask again.
     std::string piece(16, '\0');
     int32_t length = llama_token_to_piece(vocabulary, token, piece.data(),
-                                          static_cast<int32_t>(piece.size()), 0, false);
+                                          static_cast<int32_t>(piece.size()), 0, true);
     if (length < 0) {
         piece.resize(static_cast<size_t>(-length));
         length = llama_token_to_piece(vocabulary, token, piece.data(),
-                                      static_cast<int32_t>(piece.size()), 0, false);
+                                      static_cast<int32_t>(piece.size()), 0, true);
     }
-    return length > 0 && piece.front() == ' ';
+    piece.resize(static_cast<size_t>(std::max(length, 0)));
+    return piece;
 }
 
-rac_result_t make_frame(const llama_vocab* vocabulary, const std::string& prefix,
-                        const std::vector<llama_token>& tokens, WindowFrame* frame) {
-    if (prefix.empty()) {
-        return RAC_SUCCESS;
-    }
-    // The space at the end of the prefix becomes part of the first word, or a token of its own in
-    // front of a digit. The prefix without it always has the same tokens.
-    const std::string trimmed = prefix.substr(0, prefix.find_last_not_of(' ') + 1);
-    const rac_result_t lead_rc = tokenize_for_embedding(vocabulary, trimmed, &frame->lead);
-    if (lead_rc != RAC_SUCCESS) {
-        return lead_rc;
-    }
-    std::vector<llama_token> whole;
-    const rac_result_t whole_rc = tokenize_for_embedding(vocabulary, prefix, &whole);
-    if (whole_rc != RAC_SUCCESS) {
-        return whole_rc;
-    }
-    if (llama_vocab_get_add_eos(vocabulary)) {
-        frame->end = {llama_vocab_eos(vocabulary)};
-        frame->lead.pop_back();
-        whole.pop_back();
-    }
-    const auto starts_with_lead = [&](const std::vector<llama_token>& other) {
-        return other.size() >= frame->lead.size() &&
-               std::equal(frame->lead.begin(), frame->lead.end(), other.begin());
+/**
+ * Where `text` can be cut, one place per token: the last end of a character up to the end of that
+ * token. Empty if the tokens do not spell the text.
+ */
+std::vector<size_t> cuts_between_tokens(const llama_vocab* vocabulary, const std::string& prefix,
+                                        const std::string& text,
+                                        const std::vector<llama_token>& tokens) {
+    const std::string whole = prefix + text;
+    const auto splits_character = [&](size_t end) {
+        return end < whole.size() && (static_cast<unsigned char>(whole[end]) & 0xC0) == 0x80;
     };
-    if (!starts_with_lead(whole) || !starts_with_lead(tokens)) {
-        return RAC_ERROR_INFERENCE_FAILED;
+    std::vector<size_t> cuts;
+    size_t cut = 0;
+    std::string spelled;
+    const auto first = tokens.begin() + (llama_vocab_get_add_bos(vocabulary) ? 1 : 0);
+    const auto last = tokens.end() - (llama_vocab_get_add_eos(vocabulary) ? 1 : 0);
+    for (auto token = first; token < last; ++token) {
+        spelled += token_text(vocabulary, *token);
+        if (spelled.size() > prefix.size() && !splits_character(spelled.size())) {
+            cut = spelled.size() - prefix.size();
+        }
+        cuts.push_back(cut);
     }
-    frame->space.assign(whole.begin() + std::ssize(frame->lead), whole.end());
+    return spelled == whole ? cuts : std::vector<size_t>{};
+}
+
+/**
+ * Tokenizes the prefix together with each piece of the text, so a window has the tokens that its
+ * piece would have as a text of its own. Gives no windows if the prefix leaves no room for text.
+ */
+rac_result_t prefixed_windows(const llama_vocab* vocabulary, const std::string& prefix,
+                              const std::string& text, const std::vector<llama_token>& tokens,
+                              size_t window_size, size_t max_windows,
+                              std::vector<std::vector<llama_token>>* output) {
+    const std::vector<size_t> cuts = cuts_between_tokens(vocabulary, prefix, text, tokens);
+    size_t begin = 0;
+    auto next_cut = std::upper_bound(cuts.begin(), cuts.end(), begin);
+    while (next_cut != cuts.end() && output->size() < max_windows) {
+        auto cut = next_cut +
+                   std::min(std::ssize(cuts) - (next_cut - cuts.begin()),
+                            static_cast<std::ptrdiff_t>(window_size)) -
+                   1;
+        std::vector<llama_token> window;
+        while (true) {
+            const rac_result_t rc = tokenize_for_embedding(
+                vocabulary, prefix + text.substr(begin, *cut - begin), &window);
+            if (rc != RAC_SUCCESS) {
+                return rc;
+            }
+            if (window.size() <= window_size) {
+                break;
+            }
+            const auto excess = static_cast<std::ptrdiff_t>(window.size() - window_size);
+            if (cut - next_cut < excess) {
+                output->clear();
+                return RAC_SUCCESS;
+            }
+            cut -= excess;
+        }
+        output->push_back(std::move(window));
+        // The prefix ends with a space, so the next piece must not start with one. If only
+        // whitespace is left, there is nothing to embed.
+        begin = text.find_first_not_of(kWhitespace, *cut);
+        next_cut =
+            begin == std::string::npos ? cuts.end() : std::upper_bound(cut, cuts.end(), begin);
+    }
     return RAC_SUCCESS;
 }
 
@@ -101,8 +129,9 @@ rac_result_t tokenize_for_embedding(const llama_vocab* vocabulary, const std::st
 }
 
 rac_result_t embedding_windows(const llama_vocab* vocabulary, const std::string& prefix,
-                               const std::vector<llama_token>& tokens, size_t window_size,
-                               size_t max_windows, std::vector<std::vector<llama_token>>* output) {
+                               const std::string& text, const std::vector<llama_token>& tokens,
+                               size_t window_size, size_t max_windows,
+                               std::vector<std::vector<llama_token>>* output) {
     output->clear();
     if (tokens.empty() || window_size == 0 || max_windows == 0) {
         return RAC_ERROR_INVALID_ARGUMENT;
@@ -111,29 +140,17 @@ rac_result_t embedding_windows(const llama_vocab* vocabulary, const std::string&
         output->push_back(tokens);
         return RAC_SUCCESS;
     }
-
-    WindowFrame frame;
-    const rac_result_t frame_rc = make_frame(vocabulary, prefix, tokens, &frame);
-    if (frame_rc != RAC_SUCCESS) {
-        return frame_rc;
-    }
-    if (frame.size() >= window_size) {
-        frame = {};
-    }
-
-    auto piece = tokens.begin() + std::ssize(frame.lead);
-    const auto text_end = tokens.end() - std::ssize(frame.end);
-    while (piece != text_end && output->size() < max_windows) {
-        std::vector<llama_token> window = frame.lead;
-        if (!frame.space.empty() && !starts_with_space(vocabulary, *piece)) {
-            window.insert(window.end(), frame.space.begin(), frame.space.end());
+    if (!prefix.empty()) {
+        const rac_result_t rc =
+            prefixed_windows(vocabulary, prefix, text, tokens, window_size, max_windows, output);
+        if (rc != RAC_SUCCESS || !output->empty()) {
+            return rc;
         }
-        const auto room =
-            static_cast<std::ptrdiff_t>(window_size - window.size()) - std::ssize(frame.end);
-        const auto piece_end = piece + std::min<std::ptrdiff_t>(room, text_end - piece);
-        window.insert(window.end(), piece, piece_end);
-        window.insert(window.end(), frame.end.begin(), frame.end.end());
-        output->push_back(std::move(window));
+    }
+    for (auto piece = tokens.begin(); piece != tokens.end() && output->size() < max_windows;) {
+        const auto piece_end =
+            piece + std::min(static_cast<std::ptrdiff_t>(window_size), tokens.end() - piece);
+        output->emplace_back(piece, piece_end);
         piece = piece_end;
     }
     return RAC_SUCCESS;

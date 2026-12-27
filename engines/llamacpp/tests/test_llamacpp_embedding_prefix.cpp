@@ -30,34 +30,47 @@ std::string spell(const llama_vocab* vocabulary, const std::vector<llama_token>&
     return text;
 }
 
-/** Every window must read "<bos>" + prefix + piece + "<eos>", and the pieces must give the text. */
-bool keeps_prefix(const llama_vocab* vocabulary, const std::string& prefix,
-                  const std::string& text) {
+std::string without_whitespace(std::string text) {
+    std::erase_if(text, [](char c) { return c == ' ' || c == '\n'; });
+    return text;
+}
+
+/**
+ * Every window must have the tokens of prefix + piece as a text of its own, no piece may be empty,
+ * and the pieces must give the text.
+ */
+bool keeps_prefix(const llama_vocab* vocabulary, const std::string& prefix, const std::string& text,
+                  size_t window_size, size_t expected_windows = 0) {
     std::vector<llama_token> tokens;
     std::vector<std::vector<llama_token>> windows;
     if (tokenize_for_embedding(vocabulary, prefix + text, &tokens) != RAC_SUCCESS ||
-        embedding_windows(vocabulary, prefix, tokens, kWindowSize, SIZE_MAX, &windows) !=
+        embedding_windows(vocabulary, prefix, text, tokens, window_size, SIZE_MAX, &windows) !=
             RAC_SUCCESS ||
-        windows.size() < 2) {
+        (expected_windows != 0 && windows.size() != expected_windows)) {
         return false;
     }
-    const std::string head = "<bos>" + prefix;
+    const std::string start = "<bos>";
     const std::string end = "<eos>";
     std::string joined;
     for (const std::vector<llama_token>& window : windows) {
         const std::string spelled = spell(vocabulary, window);
-        if (window.size() > kWindowSize || !spelled.starts_with(head) || !spelled.ends_with(end) ||
-            spelled.size() <= head.size() + end.size() || spelled[head.size()] == ' ') {
+        if (window.size() > window_size || !spelled.starts_with(start + prefix) ||
+            !spelled.ends_with(end)) {
             std::fprintf(stderr, "  window: \"%s\"\n", spelled.c_str());
             return false;
         }
-        joined += spelled.substr(head.size(), spelled.size() - head.size() - end.size());
+        const std::string content =
+            spelled.substr(start.size(), spelled.size() - start.size() - end.size());
+        const std::string piece = content.substr(prefix.size());
+        std::vector<llama_token> alone;
+        if (without_whitespace(piece).empty() ||
+            tokenize_for_embedding(vocabulary, content, &alone) != RAC_SUCCESS || alone != window) {
+            std::fprintf(stderr, "  not the tokens of its own text: \"%s\"\n", spelled.c_str());
+            return false;
+        }
+        joined += piece;
     }
-    // The space between two pieces belongs to the prefix of the second one.
-    std::erase(joined, ' ');
-    std::string spaceless_text = text;
-    std::erase(spaceless_text, ' ');
-    return joined == spaceless_text;
+    return without_whitespace(joined) == without_whitespace(text);
 }
 
 /** Uses the tokenizer of Gemma 4, which splits these texts like EmbeddingGemma 2. */
@@ -79,20 +92,30 @@ int check_windows() {
     const std::string prefix = "title: none | text: ";
     int failures = 0;
 
-    // Digits are one token each and have no space of their own; words carry theirs. One more
-    // unit each time moves the end of the text over every place in the window.
-    for (const std::string& unit :
-         {std::string("7"), std::string("word "), std::string("ab 12 ")}) {
+    // Digits are one token each and have no space of their own, words carry theirs, and the last
+    // unit has characters of several tokens. One more unit each time moves the end of the text over
+    // every place in the window.
+    for (const std::string& unit : {std::string("7"), std::string("word "), std::string("ab 12 "),
+                                    std::string("7 \n "), std::string("\U0001FAE8\u4F60")}) {
         std::string text;
-        for (size_t repeat = 0; repeat < 60; ++repeat) {
+        for (size_t repeat = 1; repeat <= 60; ++repeat) {
             text += unit;
-            std::vector<llama_token> tokens;
-            if (tokenize_for_embedding(vocabulary, prefix + text + "end", &tokens) == RAC_SUCCESS &&
-                tokens.size() > kWindowSize && !keeps_prefix(vocabulary, prefix, text + "end")) {
-                std::fprintf(stderr, "FAIL windows: \"%s\" x %zu\n", unit.c_str(), repeat + 1);
-                ++failures;
+            for (const char* ending : {"", " ", "end"}) {
+                if (!keeps_prefix(vocabulary, prefix, text + ending, kWindowSize)) {
+                    std::fprintf(stderr, "FAIL windows: \"%s\" x %zu + \"%s\"\n", unit.c_str(),
+                                 repeat, ending);
+                    ++failures;
+                }
             }
         }
+    }
+    // Digits that fill the first window, then a word that must join the space of the prefix, or
+    // only a space, which must not become a window.
+    const std::string full(503, '7');
+    if (!keeps_prefix(vocabulary, prefix, full + "hello", 512, 2) ||
+        !keeps_prefix(vocabulary, prefix, full + " ", 512, 1)) {
+        std::fprintf(stderr, "FAIL the text after a full window\n");
+        ++failures;
     }
 
     std::vector<llama_token> tokens;
@@ -100,7 +123,7 @@ int check_windows() {
     const std::string digits(100, '7');
     const auto split = [&](const std::string& used_prefix, size_t window_size, size_t max_windows) {
         return tokenize_for_embedding(vocabulary, used_prefix + digits, &tokens) == RAC_SUCCESS &&
-               embedding_windows(vocabulary, used_prefix, tokens, window_size, max_windows,
+               embedding_windows(vocabulary, used_prefix, digits, tokens, window_size, max_windows,
                                  &windows) == RAC_SUCCESS;
     };
     const auto joined = [&] {

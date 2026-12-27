@@ -271,7 +271,7 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
     const size_t max_windows = truncate_policy == 1 ? 1 : SIZE_MAX;
     std::vector<std::vector<llama_token>> windows;
     const rac_result_t windows_rc = runanywhere::llamacpp_internal::embedding_windows(
-        vocabulary, prefix, tokens, window_size, max_windows, &windows);
+        vocabulary, prefix, text, tokens, window_size, max_windows, &windows);
     if (windows_rc != RAC_SUCCESS) {
         return windows_rc;
     }

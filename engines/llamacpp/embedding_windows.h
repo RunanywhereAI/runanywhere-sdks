@@ -21,16 +21,17 @@ rac_result_t tokenize_for_embedding(const llama_vocab* vocabulary, const std::st
                                     std::vector<llama_token>* output);
 
 /**
- * Splits `tokens`, the tokens of `prefix` followed by a text, into windows of at most
- * `window_size` tokens. Stops after `max_windows` windows.
+ * Splits a text into windows of at most `window_size` tokens. `tokens` are the tokens of `prefix`
+ * followed by `text`. Stops after `max_windows` windows.
  *
- * With a prefix, every window reads as the start token, the whole prefix, a piece of the text and
- * the end token. Without one, or if the prefix leaves no room for text, the tokens are split as
- * they are.
+ * With a prefix, every window has the tokens of the prefix followed by a piece of the text, with
+ * the start and end tokens. Whitespace between two pieces is left out. Without a prefix, or if the
+ * prefix leaves no room for text, the tokens are split as they are.
  */
 rac_result_t embedding_windows(const llama_vocab* vocabulary, const std::string& prefix,
-                               const std::vector<llama_token>& tokens, size_t window_size,
-                               size_t max_windows, std::vector<std::vector<llama_token>>* output);
+                               const std::string& text, const std::vector<llama_token>& tokens,
+                               size_t window_size, size_t max_windows,
+                               std::vector<std::vector<llama_token>>* output);
 
 }  // namespace runanywhere::llamacpp_internal
 
