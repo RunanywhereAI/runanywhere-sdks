@@ -288,6 +288,7 @@ set(LLAMACPP_BACKEND_SOURCES
 
 set(LLAMACPP_BACKEND_HEADERS
     chat_format.h
+    embedding_prefix.h
     llamacpp_backend.h
     llamacpp_logging.h
     llamacpp_stop_helpers.h
