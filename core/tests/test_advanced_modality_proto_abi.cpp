@@ -1426,18 +1426,23 @@ int test_rag_ingest_query_mocked_path() {
           "RAG query keeps the default seed when it is unset");
     CHECK(g_dummy_llm_last_stop_sequences.empty(), "RAG query invents no stop sequences");
 
-    // 0 is a legal explicit value for both of these, so a value-based sentinel
-    // (`> 0`) that rewrote it to the RAG default would satisfy the unset case
-    // above while discarding the caller's request.
+    // 0 is a legal explicit top_p, so a value-based sentinel (`> 0`) that
+    // rewrote it to the RAG default would satisfy the unset case above while
+    // discarding the caller's request. max_output_tokens and repeat_penalty
+    // have no usable zero, so 0 keeps the default there (idl/llm_options.proto).
     runanywhere::v1::RAGQueryOptions explicit_zero_knobs;
     explicit_zero_knobs.set_query("Where does RAG live?");
     explicit_zero_knobs.mutable_generation()->set_max_output_tokens(0);
     explicit_zero_knobs.mutable_generation()->set_top_p(0.0f);
+    explicit_zero_knobs.mutable_generation()->set_repeat_penalty(0.0f);
     reset_answer_captures();
     CHECK(run_query(session, explicit_zero_knobs) == RAC_SUCCESS,
           "RAG query with explicit zero knobs succeeds");
-    CHECK(g_dummy_llm_last_max_tokens == 0, "RAG query honours an explicit max_output_tokens of 0");
+    CHECK(g_dummy_llm_last_max_tokens == 512,
+          "RAG query keeps the 512-token default for max_output_tokens 0");
     CHECK(g_dummy_llm_last_top_p == 0.0f, "RAG query honours an explicit top_p of 0");
+    CHECK(g_dummy_llm_last_repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "RAG query keeps the default repeat_penalty for 0");
 
     // Knobs that had no route into the RAG answer call now reach it.
     runanywhere::v1::RAGQueryOptions forwarded_knobs;
