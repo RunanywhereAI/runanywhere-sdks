@@ -17,7 +17,8 @@
 //   * Comments — from `#` to end of line.
 //
 // Unsupported (and intentionally so, to keep the parser ~250 LoC):
-//   * Flow style (`{a: 1, b: 2}`, `[1, 2]`)
+//   * Flow style, except unquoted [] for empty operators and edges
+//     (unsupported examples: `{a: 1, b: 2}`, `[1, 2]`)
 //   * Anchors/aliases, folded/literal block scalars, tags.
 //   * Multi-document streams.
 //
@@ -36,10 +37,11 @@
 #include <charconv>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -279,8 +281,8 @@ class YamlParser {
         return out;
     }
 
-    // Preserve the distinction between unsupported flow collections and quoted
-    // strings such as "[]". Keep the raw text for other scalar consumers.
+    // Keep unquoted [] distinct from "[]" so only pipeline lists can accept
+    // the empty sequence. Other scalar consumers still get the raw text.
     static YamlNodePtr parse_value(const std::string& value) {
         auto node = YamlNode::make_scalar(unquote(value));
         if (value.starts_with('[') || value.starts_with('{'))
@@ -472,12 +474,20 @@ static float to_float(const std::string& s, float fallback = 0.0f) {
         return fallback;
     }
 }
-static bool to_bool(const std::string& s) {
+static std::optional<bool> parse_bool(const std::string& s) {
     std::string lower;
     lower.reserve(s.size());
-    for (char c : s)
+    for (unsigned char c : s)
         lower.push_back(static_cast<char>(std::tolower(c)));
-    return lower == "true" || lower == "yes" || lower == "1" || lower == "on";
+    if (lower == "true" || lower == "yes" || lower == "1" || lower == "on")
+        return true;
+    if (lower == "false" || lower == "no" || lower == "0" || lower == "off")
+        return false;
+    return std::nullopt;
+}
+
+static bool to_bool(const std::string& s) {
+    return parse_bool(s).value_or(false);
 }
 
 runanywhere::v1::DeviceAffinity parse_device(const std::string& s) {
@@ -535,16 +545,34 @@ void populate_edge(const YamlNode& node, runanywhere::v1::EdgeSpec* edge) {
         edge->set_policy(parse_policy(n->scalar));
 }
 
-void populate_options(const YamlNode& node, runanywhere::v1::PipelineOptions* opts) {
-    if (auto n = node.find("latency_budget_ms")) {
-        opts->set_latency_budget_ms(to_int(n->scalar));
+bool parse_options(const YamlNode& node, runanywhere::v1::PipelineOptions* opts) {
+    for (const auto& [key, value] : node.mapping) {
+        const auto& text = value->scalar;
+        if (key == "latency_budget_ms") {
+            int32_t budget = 0;
+            const char* end = text.data() + text.size();
+            const char* begin = text.data();
+            if (text.starts_with('+') && text.size() > 1 && text[1] != '-')
+                ++begin;
+            const auto result = std::from_chars(begin, end, budget);
+            if (result.ec != std::errc{} || result.ptr != end || budget < 0) {
+                rac_error_set_details("options.latency_budget_ms must be a non-negative integer");
+                return false;
+            }
+            opts->set_latency_budget_ms(budget);
+        } else if (key == "emit_metrics" || key == "strict_validation") {
+            const auto flag = parse_bool(text);
+            if (!flag) {
+                rac_error_set_details(("options." + key + " must be a boolean").c_str());
+                return false;
+            }
+            if (key == "emit_metrics")
+                opts->set_emit_metrics(*flag);
+            else
+                opts->set_strict_validation(*flag);
+        }
     }
-    if (auto n = node.find("emit_metrics")) {
-        opts->set_emit_metrics(to_bool(n->scalar));
-    }
-    if (auto n = node.find("strict_validation")) {
-        opts->set_strict_validation(to_bool(n->scalar));
-    }
+    return true;
 }
 
 bool validate_settings(const YamlNode& settings, const std::string& path) {
@@ -552,7 +580,12 @@ bool validate_settings(const YamlNode& settings, const std::string& path) {
         rac_error_set_details((path + " must be a block mapping").c_str());
         return false;
     }
+    std::unordered_set<std::string_view> seen;
     for (const auto& [key, value] : settings.mapping) {
+        if (!seen.insert(key).second) {
+            rac_error_set_details(("duplicate setting: " + path + "." + key).c_str());
+            return false;
+        }
         if (value->kind != YamlNode::Kind::Scalar) {
             rac_error_set_details((path + "." + key + " must be a scalar").c_str());
             return false;
@@ -567,9 +600,18 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
         return RAC_ERROR_INVALID_FORMAT;
     }
     // Validate all structured fields before writing any part of the pipeline.
+    std::unordered_set<std::string_view> seen;
+    runanywhere::v1::PipelineOptions options;
     for (const auto& [key, list] : root.mapping) {
-        if (key == "options" && !validate_settings(*list, key))
+        if (!seen.insert(key).second) {
+            rac_error_set_details(("duplicate pipeline key: " + key).c_str());
             return RAC_ERROR_INVALID_FORMAT;
+        }
+        if (key == "options") {
+            if (!validate_settings(*list, key) || !parse_options(*list, &options))
+                return RAC_ERROR_INVALID_FORMAT;
+            continue;
+        }
         if (key != "operators" && key != "edges")
             continue;
         if (list->kind == YamlNode::Kind::FlowCollection && list->scalar == "[]")
@@ -586,10 +628,18 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
                 return RAC_ERROR_INVALID_FORMAT;
             }
             if (key == "operators") {
+                bool has_params = false;
                 for (const auto& [field, value] : item->mapping) {
-                    if (field == "params" &&
-                        !validate_settings(*value, "operators[" + std::to_string(i) + "].params"))
+                    if (field != "params")
+                        continue;
+                    const std::string path = "operators[" + std::to_string(i) + "].params";
+                    if (has_params) {
+                        rac_error_set_details(("duplicate setting: " + path).c_str());
                         return RAC_ERROR_INVALID_FORMAT;
+                    }
+                    if (!validate_settings(*value, path))
+                        return RAC_ERROR_INVALID_FORMAT;
+                    has_params = true;
                 }
             }
         }
@@ -604,9 +654,8 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
         for (const auto& item : edges->sequence)
             populate_edge(*item, spec->add_edges());
     }
-    if (auto opts = root.find("options")) {
-        populate_options(*opts, spec->mutable_options());
-    }
+    if (seen.contains("options"))
+        *spec->mutable_options() = std::move(options);
     return RAC_SUCCESS;
 }
 
