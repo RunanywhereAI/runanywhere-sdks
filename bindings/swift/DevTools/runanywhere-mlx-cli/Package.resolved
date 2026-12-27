@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-audio-swift.git",
       "state" : {
-        "revision" : "ae61e716c162abccd7b6a91ba2939180899fad4c",
-        "version" : "0.2.100"
+        "revision" : "d66ef2b59c1de1c27165921538adea215205b68e",
+        "version" : "0.2.101"
       }
     },
     {
@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-swift.git",
       "state" : {
-        "revision" : "835e6148dc2edbbd203a4e70caee500f0d055fe2",
-        "version" : "0.33.100"
+        "revision" : "bc14311e61612b126be18239a27e14c22fd75eef",
+        "version" : "0.33.101"
       }
     },
     {
@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/RunanywhereAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "19c59ee5fabcaf1cac31b6f0ce194827ec053ae3",
-        "version" : "3.33.102"
+        "revision" : "8925a4c85e4bb01ddec976c2ce774d66452414e0",
+        "version" : "3.33.105"
       }
     },
     {

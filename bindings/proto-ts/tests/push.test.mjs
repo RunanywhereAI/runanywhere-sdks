@@ -12,6 +12,7 @@ import { describe, it } from 'node:test';
 
 import {
   AsyncQueue,
+  deferStream,
   forEachStream,
   iterableFromSubscription,
   pushStream,
@@ -144,5 +145,43 @@ describe('iterableFromSubscription', () => {
     await iterator.return();
     assert.deepEqual(await pending, { value: undefined, done: true });
     assert.equal(unsubscriptions, 1);
+  });
+});
+
+describe('deferStream cancellation', () => {
+  it('does not call the factory after return before the first read', async () => {
+    let calls = 0;
+    const stream = deferStream(async () => {
+      calls++;
+      return pushStream((sink) => sink.push(1));
+    });
+
+    await stream.return();
+    assert.deepEqual(await stream.next(), { done: true, value: undefined });
+    assert.equal(calls, 0);
+  });
+
+  it('closes pending setup once without reading the resulting iterator', async () => {
+    let resolve;
+    let calls = 0;
+    let reads = 0;
+    let closes = 0;
+    const stream = deferStream(() => {
+      calls++;
+      return new Promise(r => { resolve = r; });
+    });
+
+    const first = stream.next();
+    await stream.return();
+    resolve({
+      [Symbol.asyncIterator]() { return this; },
+      async next() { reads++; return { done: false, value: 1 }; },
+      async return() { closes++; return { done: true }; },
+    });
+
+    assert.deepEqual(await first, { done: true, value: undefined });
+    await stream.return();
+    assert.deepEqual(await stream.next(), { done: true, value: undefined });
+    assert.deepEqual([calls, reads, closes], [1, 0, 1]);
   });
 });

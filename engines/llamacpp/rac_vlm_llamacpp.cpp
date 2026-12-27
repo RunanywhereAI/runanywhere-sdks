@@ -157,8 +157,8 @@ struct LlamaCppVLMBackend {
     // Detected model type for chat template
     VLMModelType model_type = VLMModelType::Unknown;
 
-    // Set at load for models whose chat template llama_chat_apply_template does
-    // not know. chat_exchange belongs to the most recent prepare and is null
+    // Set at load for models whose chat template has to be rendered itself, see
+    // chat_format.h. chat_exchange belongs to the most recent prepare and is null
     // when its prompt came from anywhere else.
     std::unique_ptr<runanywhere::llamacpp_internal::ChatFormat> chat_format;
     std::unique_ptr<runanywhere::llamacpp_internal::ChatExchange> chat_exchange;
@@ -681,7 +681,8 @@ void configure_sampler(LlamaCppVLMBackend* backend, const rac_vlm_options_t* opt
         if (options->temperature >= 0.0f) {
             temperature = options->temperature;
         }
-        if (options->top_p > 0.0f && options->top_p <= 1.0f) {
+        // 0 is a valid top_p: it keeps only the most likely token.
+        if (options->top_p >= 0.0f && options->top_p <= 1.0f) {
             top_p = options->top_p;
         }
         if (options->top_k > 0) {

@@ -195,7 +195,7 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         downloadSizeBytes: 1_099_627_808,
         memoryRequirementBytes: 1_400_000_000,
-        // Reasons before most answers, and has no switch to turn that off.
+        // Reasons before most answers unless the request turns it off.
         supportsThinking: true,
       }),
       // Same ONE-quantization-per-model rule as the 350M row above: the Q8_0

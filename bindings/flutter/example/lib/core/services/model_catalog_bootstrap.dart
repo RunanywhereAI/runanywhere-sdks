@@ -201,7 +201,7 @@ abstract final class ModelCatalogBootstrap {
           'https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-Q4_K_M.gguf',
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 1400000000,
-      // Reasons before most answers, and has no switch to turn that off.
+      // Reasons before most answers unless the request turns it off.
       supportsThinking: true,
     );
     // Same one-quant-per-model rule: the Q8_0 sibling of this row was removed
