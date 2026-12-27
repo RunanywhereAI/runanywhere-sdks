@@ -15,15 +15,14 @@
 #include <mutex>
 #include <vector>
 
-#include "plugin/plugin_registry_internal.h"
 #include "rac/core/rac_error.h"
 
 namespace {
 
 struct Entry {
     const rac_bundle_policy_t* policy;
-    void* library;  // the plugin library that was loading at registration, or null
-    bool waiting;   // that plugin is not accepted yet
+    const rac_plugin_load_context_t* load;  // the load that has not accepted it yet, or null
+    void* library;                          // the plugin library it lives in, or null
 };
 
 struct Registry {
@@ -47,15 +46,15 @@ extern "C" rac_result_t rac_bundle_policy_register(const rac_bundle_policy_t* po
     }
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    void* const library = rac_plugin_registry_loading_library();
-    const bool waiting = library != nullptr;
+    const rac_plugin_load_context_t* const load = rac_plugin_registry_current_load();
+    void* const library = load != nullptr ? load->handle : nullptr;
     r.entries.reserve(r.entries.size() + 1);
     // Registering again from the same place replaces.
     std::erase_if(r.entries, [&](const Entry& entry) {
-        return entry.policy->framework == policy->framework && entry.library == library &&
-               entry.waiting == waiting;
+        return entry.policy->framework == policy->framework && entry.load == load &&
+               entry.library == library;
     });
-    r.entries.push_back({policy, library, waiting});
+    r.entries.push_back({policy, load, library});
     return RAC_SUCCESS;
 }
 
@@ -73,41 +72,40 @@ const rac_bundle_policy_t* find(rac_inference_framework_t framework) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
     const auto it = std::find_if(r.entries.rbegin(), r.entries.rend(), [&](const Entry& entry) {
-        return entry.policy->framework == framework && !entry.waiting;
+        return entry.policy->framework == framework && entry.load == nullptr;
     });
     return it == r.entries.rend() ? nullptr : it->policy;
 }
 
-void accept_library(void* library) {
+void accept_load(const rac_plugin_load_context_t* load) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    const auto is_new = [&](const Entry& entry) {
-        return entry.library == library && entry.waiting;
-    };
-    if (std::none_of(r.entries.begin(), r.entries.end(), is_new)) {
+    if (std::none_of(r.entries.begin(), r.entries.end(),
+                     [&](const Entry& entry) { return entry.load == load; })) {
         return;
     }
-    std::erase_if(r.entries,
-                  [&](const Entry& entry) { return entry.library == library && !entry.waiting; });
+    std::erase_if(r.entries, [&](const Entry& entry) {
+        return entry.load == nullptr && entry.library == load->handle;
+    });
     for (Entry& entry : r.entries) {
-        if (is_new(entry)) {
-            entry.waiting = false;
+        if (entry.load == load) {
+            entry.load = nullptr;
         }
     }
 }
 
-void refuse_library(void* library) {
+void end_load(const rac_plugin_load_context_t* load) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    std::erase_if(r.entries,
-                  [&](const Entry& entry) { return entry.library == library && entry.waiting; });
+    std::erase_if(r.entries, [&](const Entry& entry) { return entry.load == load; });
 }
 
 void forget_library(void* library) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    std::erase_if(r.entries,
-                  [&](const Entry& entry) { return entry.library == library && !entry.waiting; });
+    std::erase_if(r.entries, [&](const Entry& entry) {
+        return entry.load == nullptr && entry.library == library;
+    });
 }
 
 }  // namespace rac::infra::bundle_policy

@@ -238,8 +238,8 @@ rac_result_t rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) 
     }
 }
 
-void* rac_plugin_registry_loading_library(void) noexcept {
-    return current_load_context != nullptr ? current_load_context->handle : nullptr;
+const rac_plugin_load_context_t* rac_plugin_registry_current_load(void) noexcept {
+    return current_load_context;
 }
 
 rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
@@ -251,6 +251,8 @@ rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
     try {
         auto& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
+
+        rac::infra::bundle_policy::end_load(context);
 
         const auto inflight = s.pending_loads.find(context->handle);
         if (inflight == s.pending_loads.end()) {
@@ -274,7 +276,6 @@ rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                 ++pending;
             }
         }
-        rac::infra::bundle_policy::refuse_library(context->handle);
         return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE : RAC_FALSE;
     } catch (...) {
         return RAC_FALSE;
@@ -377,8 +378,8 @@ rac_result_t rac_engine_manifest_attach_vtable(const rac_engine_manifest_t* mani
 
         auto& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
-        s.manifests_by_vtable[vtable] =
-            AttachedManifest{manifest, rac_plugin_registry_loading_library()};
+        s.manifests_by_vtable[vtable] = AttachedManifest{
+            manifest, current_load_context != nullptr ? current_load_context->handle : nullptr};
         return RAC_SUCCESS;
     } catch (const std::bad_alloc&) {
         return RAC_ERROR_OUT_OF_MEMORY;
@@ -659,9 +660,16 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
             if (dl_handle) {
                 *out_previous_handle = dl_entry->second;
                 dl_entry->second = dl_handle;
-                rac::infra::bundle_policy::accept_library(dl_handle);
+                if (current_load_context != nullptr) {
+                    rac::infra::bundle_policy::accept_load(current_load_context);
+                }
                 if (*out_previous_handle != nullptr && *out_previous_handle != dl_handle) {
                     rac::infra::bundle_policy::forget_library(*out_previous_handle);
+                }
+            } else if (evicted_vtable != nullptr && evicted_vtable != vtable) {
+                // A static engine replaces a loaded plugin, whose library stays mapped.
+                if (const auto owner = s.dl_handles.find(name); owner != s.dl_handles.end()) {
+                    rac::infra::bundle_policy::forget_library(owner->second);
                 }
             }
 

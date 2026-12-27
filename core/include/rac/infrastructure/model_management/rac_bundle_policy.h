@@ -20,7 +20,7 @@
  * must live as long as the binary that registers it — a function-local static
  * or plugin .rodata/.text, the same contract as plugin vtables. A policy that a
  * plugin library registers from its entry point applies once the plugin is
- * accepted, and is dropped when that library is unloaded. All entry points are
+ * accepted, and is dropped when that plugin is unloaded. All entry points are
  * thread-safe, but do not unload an engine while registering a model for it.
  */
 
