@@ -152,7 +152,7 @@ public class LlmNamespace internal constructor() {
         var parsed = parseStructuredOutput(generation, structuredOutput)
 
         if (mode == StructuredOutputMode.REPAIR && parsed.validation?.is_valid != true) {
-            val repairPrompt = structuredRepairPrompt(prompt, generation.text, schema)
+            val repairPrompt = structuredRepairPrompt(prompt, generation.text)
             generation = generateStructuredUnary(repairPrompt, opts, structuredOutput)
             parsed = parseStructuredOutput(generation, structuredOutput)
         }
@@ -263,13 +263,12 @@ public class LlmNamespace internal constructor() {
 private fun newRequestId(): String = UUID.randomUUID().toString()
 
 /** The one retry prompt `generateStructured(mode = REPAIR)` sends when the first pass did not validate. */
-private fun structuredRepairPrompt(original: String, invalidOutput: String, schema: JsonSchema): String =
+private fun structuredRepairPrompt(original: String, invalidOutput: String): String =
     """
     $original
 
     Your previous answer did not match the required JSON schema. Reply again with ONLY JSON that satisfies this schema.
 
-    Schema: ${schema.rawJson}
     Previous invalid answer: $invalidOutput
     """.trimIndent()
 

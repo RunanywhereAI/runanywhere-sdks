@@ -107,12 +107,9 @@ public extension RunAnywhere {
 
             let isValid = parsed.hasValidation ? parsed.validation.isValid : false
             if mode == .repair, !isValid {
-                let repairPrompt = RunAnywhere.structuredRepairPrompt(
-                    original: prompt,
-                    invalidOutput: generation.text,
-                    schema: schema
+                generation = try await generate(
+                    prompt: prompt, history: [], options: effective, invalidOutput: generation.text
                 )
-                generation = try await generate(prompt: repairPrompt, history: [], options: effective)
                 parsed = try RunAnywhere.parseStructuredOutput(text: generation.text, schema: schema)
             }
 
@@ -122,9 +119,10 @@ public extension RunAnywhere {
         // MARK: - Shared implementation
 
         private func generate(
-            prompt: String,
+            prompt original: String,
             history: [RAChatMessage],
-            options: LlmOptions?
+            options: LlmOptions?,
+            invalidOutput: String? = nil
         ) async throws -> GenerationResult {
             let effective = options ?? LlmOptions()
             let model = try await RunAnywhere.ensureLoaded(
@@ -134,7 +132,14 @@ public extension RunAnywhere {
 
             let registered = await ToolRegistry.shared.getAll()
             let activeTools = effective.tools.isEmpty ? registered : effective.tools
-            if !activeTools.isEmpty, !LLM.isToolChoiceNone(effective.toolChoice) {
+            let useTools = !activeTools.isEmpty && !LLM.isToolChoiceNone(effective.toolChoice)
+            // Only the tool loop bypasses commons' structured generation options.
+            let prompt = invalidOutput.map {
+                RunAnywhere.structuredRepairPrompt(
+                    original: original, invalidOutput: $0, schema: useTools ? effective.structuredOutput?.schema : nil
+                )
+            } ?? original
+            if useTools {
                 // idl/tool_calling.proto deleted RAToolCallingResult's
                 // conversation-id-bearing predecessor outright; the result
                 // carries no correlation id at all now, so mint one locally
@@ -455,15 +460,15 @@ extension RunAnywhere {
     internal static func structuredRepairPrompt(
         original: String,
         invalidOutput: String,
-        schema: JsonSchema
+        schema: JsonSchema?
     ) -> String {
-        """
+        let schemaLine = schema.map { "Schema: \($0)\n" } ?? ""
+        return """
         \(original)
 
         Your previous answer did not match the required JSON schema. Reply again with ONLY JSON that satisfies this schema.
 
-        Schema: \(schema)
-        Previous invalid answer: \(invalidOutput)
+        \(schemaLine)Previous invalid answer: \(invalidOutput)
         """
     }
 }
