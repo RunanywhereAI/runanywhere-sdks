@@ -122,6 +122,112 @@ int test_parse_default_invalid_utf8() {
     return 0;
 }
 
+/** @brief Collisions are rejected at normalization and parse level; valid
+ *         duplicates and non-key JSON text stay accepted. */
+int test_default_repaired_key_collisions() {
+    // Normalization-level rejections. Bare objects carry no tool name, so a
+    // parse-level assertion on them would hold with or without the guard; the
+    // parse contract is covered by `call_collisions` below.
+    const char* normalize_collisions[] = {
+        "{\"x\xFF\":1,\"x\xFE\":2}",
+        "{\"nested\":{\"x\xFF\":1,\"x\xFE\":2}}",
+        "{\"items\":[{\"x\xFF\":1,\"x\xFE\":2}]}",
+        "{\"x\xFF\":1,\"x\uFFFD\":2}",
+        "{\"x\uFFFD\":1,\"x\xFF\":2}",
+        "{\"x\\uFFFD\":1,\"x\xFF\":2}",
+        "{\"\\u0078\xFF\":1,\"x\xFE\":2}",
+        "{nested:{\"x\xFF\":1,\"x\xFE\":2}}",
+        "{\"tool\":\"lookup\",\"arguments\":{\"x\xFF\":1,\"x\xFE\":2}}",
+        // Wrapper shapes whose string-encoded arguments the parser decodes.
+        "{\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        "{\"function\":{\"name\":\"lookup\",\"Arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        "{\"function\":{\"name\":\"lookup\",\"arguments\":"
+        "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
+        "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
+    };
+    for (const char* input : normalize_collisions) {
+        char* normalized = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_normalize_json(input, &normalized), RAC_ERROR_INVALID_ARGUMENT);
+        ASSERT_TRUE(normalized == nullptr);
+    }
+    // The same ambiguity through a full default call must parse to no call.
+    const char* call_collisions[] = {
+        "{\"tool\":\"lookup\",\"arguments\":{\"x\xFF\":1,\"x\xFE\":2}}",
+        "{\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        "{\"function\":{\"name\":\"lookup\",\"Arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        "{\"function\":{\"name\":\"lookup\",\"arguments\":"
+        "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
+        "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
+    };
+    for (const char* input : call_collisions) {
+        const std::string call_text = std::string("<tool_call>") + input + "</tool_call>";
+        rac_tool_call_t call{};
+        ASSERT_EQ_INT(rac_tool_call_parse(call_text.c_str(), &call), RAC_SUCCESS);
+        ASSERT_EQ_INT(call.has_tool_call, RAC_FALSE);
+        ASSERT_TRUE(call.arguments_json == nullptr);
+        rac_tool_call_free(&call);
+    }
+    // Each allowed case pins its exact normalized output, so a silently wrong
+    // value cannot pass by only proving normalization succeeded.
+    struct AllowedCase {
+        const char* input;
+        const char* expected;
+    };
+    const AllowedCase allowed[] = {
+        {"{\"x\":1,\"x\":2,\"value\":\"\xFF\"}", "{\"x\":2,\"value\":\"\xEF\xBF\xBD\"}"},
+        {"{\"x\uFFFD\":1,\"x\uFFFD\":2}", "{\"x\uFFFD\":2}"},
+        {"{\"a\":{\"x\xFF\":1},\"b\":{\"x\xFE\":2}}",
+         "{\"a\":{\"x\uFFFD\":1},\"b\":{\"x\uFFFD\":2}}"},
+        {"{\"items\":[{\"x\xFF\":1},{\"x\xFE\":2}]}",
+         "{\"items\":[{\"x\uFFFD\":1},{\"x\uFFFD\":2}]}"},
+        {"{\"x\xFF\":1,\"y\xFE\":2}", "{\"x\uFFFD\":1,\"y\uFFFD\":2}"},
+        {"{\"path\":\"C:\\\\\",\"x\xFF\":1,\"text\":\"{}\\\"x:\"}",
+         "{\"path\":\"C:\\\\\",\"x\uFFFD\":1,\"text\":\"{}\\\"x:\"}"},
+        // Valid duplicate keys keep last-wins, including inside a decoded
+        // arguments string.
+        {"{\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"x\\\":1,\\\"x\\\":2}\"}}",
+         "{\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"x\\\":1,\\\"x\\\":2}\"}}"},
+        // A non-arguments string value is data, not keys: never rejected, and
+        // its bytes are repaired like any other value.
+        {"{\"note\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}",
+         "{\"note\":\"{\\\"x\xEF\xBF\xBD\\\":1,\\\"x\xEF\xBF\xBD\\\":2}\"}"},
+        // The parser wraps top-level string arguments as {"input": ...}; it
+        // never expands them into keys, so this is not ambiguous.
+        {"{\"tool\":\"lookup\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}",
+         "{\"tool\":\"lookup\",\"arguments\":\"{\\\"x\xEF\xBF\xBD\\\":1,"
+         "\\\"x\xEF\xBF\xBD\\\":2}\"}"},
+        // Object-valued arguments are passed through unchanged, so JSON text in
+        // ordinary tool data is data, not keys.
+        {"{\"tool\":\"lookup\",\"arguments\":{\"metadata\":{\"arguments\":"
+         "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}}",
+         "{\"tool\":\"lookup\",\"arguments\":{\"metadata\":{\"arguments\":"
+         "\"{\\\"x\xEF\xBF\xBD\\\":1,\\\"x\xEF\xBF\xBD\\\":2}\"}}}"},
+        // A tool-alias object nested in tool data is not an envelope the parser
+        // unwraps, so its `arguments` string stays data.
+        {"{\"tool\":\"lookup\",\"arguments\":{\"tool\":{\"arguments\":"
+         "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}}",
+         "{\"tool\":\"lookup\",\"arguments\":{\"tool\":{\"arguments\":"
+         "\"{\\\"x\xEF\xBF\xBD\\\":1,\\\"x\xEF\xBF\xBD\\\":2}\"}}}"},
+        // Same for a `tool_calls` array nested in tool data.
+        {"{\"tool\":\"lookup\",\"arguments\":{\"tool_calls\":[{\"type\":\"function\","
+         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}]}}",
+         "{\"tool\":\"lookup\",\"arguments\":{\"tool_calls\":[{\"type\":\"function\","
+         "\"arguments\":\"{\\\"x\xEF\xBF\xBD\\\":1,\\\"x\xEF\xBF\xBD\\\":2}\"}]}}"},
+    };
+    for (const AllowedCase& test : allowed) {
+        char* normalized = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_normalize_json(test.input, &normalized), RAC_SUCCESS);
+        ASSERT_TRUE(normalized != nullptr);
+        const auto parsed = nlohmann::json::parse(normalized, nullptr, false);
+        ASSERT_TRUE(parsed.is_object());
+        ASSERT_TRUE(parsed == nlohmann::json::parse(test.expected, nullptr, false));
+        rac_free(normalized);
+    }
+    return 0;
+}
+
 int test_normalize_json_utf8_preserves_values() {
     struct Case {
         const char* input;
@@ -193,7 +299,8 @@ int test_parse_default_nested_keys_stay_arguments() {
         {R"(<tool_call>{"tool_calls":[]}</tool_call>)", "tool_calls", R"({"input":"[]"})"},
         {R"(<tool_call>{"tool_calls":[{"city":"Paris"}]}</tool_call>)", "tool_calls",
          R"({"input":"[{\"city\":\"Paris\"}]"})"},
-        // two calls are not collapsed into the first one
+        // two calls are not collapsed into the first one (the single-call C API has
+        // nowhere to put the second; the proto ABI returns both under parallel_tool_calls)
         {R"(<tool_call>{"tool_calls":[{"name":"a"},{"name":"b"}]}</tool_call>)", "tool_calls",
          R"({"input":"[{\"name\":\"a\"},{\"name\":\"b\"}]"})"},
         // an array argument of a name-as-key tool is not read as a call
@@ -1045,6 +1152,109 @@ int test_parse_proto_round_trip() {
 #endif
 }
 
+#if defined(RAC_HAVE_PROTOBUF)
+static bool parse_proto_text(const char* text, bool parallel, int32_t max_tool_calls,
+                             runanywhere::v1::ToolParseResult* out) {
+    runanywhere::v1::ToolParseRequest request;
+    request.set_text(text);
+    request.mutable_options()->set_format(runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON);
+    request.mutable_options()->set_parallel_tool_calls(parallel);
+    if (max_tool_calls > 0) {
+        request.mutable_options()->set_max_tool_calls(max_tool_calls);
+    }
+
+    std::string request_bytes;
+    if (!request.SerializeToString(&request_bytes)) {
+        return false;
+    }
+    rac_proto_buffer_t result_bytes{};
+    rac_proto_buffer_init(&result_bytes);
+    const rac_result_t rc =
+        rac_tool_call_parse_proto(reinterpret_cast<const uint8_t*>(request_bytes.data()),
+                                  request_bytes.size(), &result_bytes);
+    const bool ok = rc == RAC_SUCCESS && result_bytes.status == RAC_SUCCESS &&
+                    result_bytes.data != nullptr &&
+                    out->ParseFromArray(result_bytes.data, static_cast<int>(result_bytes.size));
+    rac_proto_buffer_free(&result_bytes);
+    return ok;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 13b. proto ABI: every call in a multi-element OpenAI tool_calls array
+// ---------------------------------------------------------------------------
+int test_parse_proto_multi_element_tool_calls() {
+#if !defined(RAC_HAVE_PROTOBUF)
+    return 0;
+#else
+    const char* two_calls = R"(<tool_call>{"tool_calls":[{"name":"a"},{"name":"b"}]}</tool_call>)";
+
+    // parallel_tool_calls: both calls, in order
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(two_calls, true, 0, &result));
+        ASSERT_EQ_INT(result.has_tool_call(), true);
+        ASSERT_EQ_INT(result.tool_calls_size(), 2);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "a");
+        ASSERT_EQ_STR(result.tool_calls(1).name().c_str(), "b");
+        ASSERT_TRUE(result.tool_calls(0).id() != result.tool_calls(1).id());
+    }
+    // ...with OpenAI's own element shape and string arguments, after a lone envelope
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(
+            R"(<tool_call>{"tool_calls":[)"
+            R"({"id":"call_1","type":"function","function":{"name":"get_weather",)"
+            R"("arguments":"{\"city\":\"Paris\"}"}},)"
+            R"({"id":"call_2","type":"function","function":{"name":"get_time",)"
+            R"("arguments":"{\"zone\":\"CET\"}"}}]}</tool_call>)"
+            R"( <tool_call>{"tool":"echo","arguments":{"text":"hi"}}</tool_call>)",
+            true, 0, &result));
+        ASSERT_EQ_INT(result.tool_calls_size(), 3);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "get_weather");
+        ASSERT_EQ_STR(result.tool_calls(0).arguments_json().c_str(), R"({"city":"Paris"})");
+        ASSERT_EQ_STR(result.tool_calls(1).name().c_str(), "get_time");
+        ASSERT_EQ_STR(result.tool_calls(1).arguments_json().c_str(), R"({"zone":"CET"})");
+        ASSERT_EQ_STR(result.tool_calls(2).name().c_str(), "echo");
+    }
+    // the max_tool_calls budget bounds the array
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(
+            R"(<tool_call>{"tool_calls":[{"name":"a"},{"name":"b"},{"name":"c"}]}</tool_call>)",
+            true, 2, &result));
+        ASSERT_EQ_INT(result.tool_calls_size(), 2);
+        ASSERT_EQ_STR(result.tool_calls(1).name().c_str(), "b");
+    }
+    // the repeat guard stops at a call that repeats the one before it
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(
+            R"(<tool_call>{"tool_calls":[{"name":"a"},{"name":"a"},{"name":"b"}]}</tool_call>)",
+            true, 0, &result));
+        ASSERT_EQ_INT(result.tool_calls_size(), 1);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "a");
+    }
+    // elements that do not all resolve to a call keep the old reading
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(
+            R"(<tool_call>{"tool_calls":[{"name":"a"},{"city":"Paris"}]}</tool_call>)", true, 0,
+            &result));
+        ASSERT_EQ_INT(result.tool_calls_size(), 1);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "tool_calls");
+    }
+    // without parallel_tool_calls only one call can be returned, so none is dropped
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(two_calls, false, 0, &result));
+        ASSERT_EQ_INT(result.tool_calls_size(), 1);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "tool_calls");
+    }
+    return 0;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // 14. generated proto ABI: format ToolPromptFormatRequest -> Result
 // ---------------------------------------------------------------------------
@@ -1382,6 +1592,7 @@ int main(int argc, char** argv) {
     (void)argv;
 
     TestCase cases[] = {
+        {.name = "default_repaired_key_collisions", .fn = test_default_repaired_key_collisions},
         {.name = "parse_default_structured", .fn = test_parse_default_structured},
         {.name = "parse_default_invalid_utf8", .fn = test_parse_default_invalid_utf8},
         {.name = "normalize_json_utf8_preserves_values",
@@ -1422,6 +1633,8 @@ int main(int argc, char** argv) {
         {.name = "validate_tool_call_json_definitions",
          .fn = test_validate_tool_call_json_definitions},
         {.name = "parse_proto_round_trip", .fn = test_parse_proto_round_trip},
+        {.name = "parse_proto_multi_element_tool_calls",
+         .fn = test_parse_proto_multi_element_tool_calls},
         {.name = "format_prompt_proto_round_trip", .fn = test_format_prompt_proto_round_trip},
         {.name = "format_specific_zero_parameter_prompt",
          .fn = test_format_specific_zero_parameter_prompt},

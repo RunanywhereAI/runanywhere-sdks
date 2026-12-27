@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../src/plugin/plugin_registry_internal.h"
 #include "rac/core/rac_error.h"
+#include "rac/plugin/rac_engine_manifest.h"
 #include "rac/plugin/rac_plugin_entry.h"
 #include "rac/plugin/rac_plugin_loader.h"
 #include "rac/plugin/rac_primitive.h"
@@ -19,6 +21,10 @@
 
 #ifndef RAC_TEST_PLUGIN_PATH
 #error "RAC_TEST_PLUGIN_PATH must be set by tests/CMakeLists.txt"
+#endif
+
+#ifndef RAC_TEST_PLUGIN_ALIAS_PATH
+#error "RAC_TEST_PLUGIN_ALIAS_PATH must be set by tests/CMakeLists.txt"
 #endif
 
 int main() {
@@ -52,6 +58,65 @@ int main() {
                      count_after_first, count_after_second);
         return 1;
     }
+
+    // An attached manifest must survive a reload while the active vtable is leased.
+    const auto* active = rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT);
+    const rac_primitive_t primitive = RAC_PRIMITIVE_GENERATE_TEXT;
+    rac_engine_manifest_t manifest{};
+    manifest.name = active->metadata.name;
+    manifest.display_name = active->metadata.display_name;
+    manifest.version = active->metadata.engine_version;
+    manifest.package_owner = "tests";
+    manifest.package_name = "test_plugin";
+    manifest.availability = RAC_ENGINE_AVAILABILITY_PUBLIC;
+    manifest.priority = active->metadata.priority;
+    manifest.primitives = &primitive;
+    manifest.primitives_count = 1;
+    const rac_engine_manifest_t* leased_manifest = nullptr;
+    if (rac_engine_manifest_attach_vtable(&manifest, active) != RAC_SUCCESS ||
+        rac_registry_load_plugin(RAC_TEST_PLUGIN_PATH) != RAC_SUCCESS ||
+        rac_plugin_registry_acquire(active, &leased_manifest) != RAC_SUCCESS ||
+        leased_manifest != &manifest) {
+        std::fprintf(stderr, "could not attach/acquire fixture manifest\n");
+        return 1;
+    }
+    // Low-level load/unload still expose BUSY; only registration consumers normalize it.
+    if (rac_registry_load_plugin(RAC_TEST_PLUGIN_PATH) != RAC_ERROR_PLUGIN_BUSY ||
+        rac_registry_unload_plugin("test_plugin") != RAC_ERROR_PLUGIN_BUSY) {
+        std::fprintf(stderr, "leased plugin did not refuse replacement/unload\n");
+        return 1;
+    }
+    const char* paths[] = {nullptr, "", RAC_TEST_PLUGIN_PATH, RAC_TEST_PLUGIN_PATH};
+    size_t loaded = 0;
+    if (rac_registry_load_plugins(paths, 4, &loaded) != RAC_SUCCESS || loaded != 2 ||
+        rac_registry_plugin_count() != count_after_first ||
+        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != active ||
+        rac_engine_manifest_find("test_plugin") != &manifest) {
+        std::fprintf(stderr, "busy batch did not preserve availability, count or manifest\n");
+        return 1;
+    }
+    rac_plugin_unavailable_t* unavailable = nullptr;
+    size_t unavailable_count = 0;
+    if (rac_registry_list_unavailable_plugins(&unavailable, &unavailable_count) != RAC_SUCCESS ||
+        unavailable_count != 0) {
+        std::fprintf(stderr, "busy backend was recorded as unavailable\n");
+        return 1;
+    }
+    rac_registry_free_unavailable_plugins(unavailable, unavailable_count);
+    // A genuinely missing plugin is still isolated, counted as a failure and reported.
+    const char* mixed_paths[] = {"runanywhere_registration_missing_backend.invalid",
+                                 RAC_TEST_PLUGIN_PATH};
+    if (rac_registry_load_plugins(mixed_paths, 2, &loaded) != RAC_SUCCESS || loaded != 1 ||
+        rac_registry_list_unavailable_plugins(&unavailable, &unavailable_count) != RAC_SUCCESS ||
+        unavailable_count != 1 ||
+        std::strcmp(unavailable[0].name, "registration_missing_backend") != 0 ||
+        unavailable[0].status != RAC_ERROR_PLUGIN_LOAD_FAILED ||
+        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != active) {
+        std::fprintf(stderr, "mixed batch swallowed failure or lost busy backend\n");
+        return 1;
+    }
+    rac_registry_free_unavailable_plugins(unavailable, unavailable_count);
+    rac_plugin_registry_release(active);
 
     /* (3) Single unregister suffices to remove the entry. */
     rc = rac_registry_unload_plugin("test_plugin");
@@ -90,7 +155,116 @@ int main() {
         return 1;
     }
 
-    std::fprintf(stdout, "  ok: double-load deduped, single unload sufficient\n");
+    const size_t count_before_alias = rac_plugin_count();
+
+    /* (5) Missing library: named loader returns an error and leaves the output
+     * name NULL even when the caller supplied a non-NULL sentinel. */
+    char sentinel = 0;
+    char* named = &sentinel;
+    rc = rac_registry_load_plugin_named("runanywhere_test_missing_named_backend.invalid", &named);
+    if (rc != RAC_ERROR_PLUGIN_LOAD_FAILED || named != nullptr) {
+        std::fprintf(stderr, "missing named load returned %d, name=%p\n", static_cast<int>(rc),
+                     static_cast<void*>(named));
+        return 1;
+    }
+
+    /* (6) First and repeat named loads return the alias fixture's exact
+     * metadata.name registry key, not its file stem / entry symbol. */
+    const char* const alias_key = "test_plugin_alias_registry_key";
+    rc = rac_registry_load_plugin_named(RAC_TEST_PLUGIN_ALIAS_PATH, &named);
+    if (rc != RAC_SUCCESS || named == nullptr || std::strcmp(named, alias_key) != 0 ||
+        std::strcmp(named, "test_plugin_alias") == 0 ||
+        rac_plugin_count() != count_before_alias + 1) {
+        std::fprintf(stderr, "first named load failed or returned wrong key: %d '%s'\n",
+                     static_cast<int>(rc), named != nullptr ? named : "(null)");
+        rac_free(named);
+        return 1;
+    }
+    const rac_engine_vtable_t* alias_active = rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT);
+    if (alias_active == nullptr || alias_active->metadata.name == nullptr ||
+        std::strcmp(alias_active->metadata.name, alias_key) != 0) {
+        std::fprintf(stderr, "alias fixture not found under metadata registry key\n");
+        rac_free(named);
+        return 1;
+    }
+    rac_free(named);
+    named = nullptr;
+
+    const rac_primitive_t alias_primitive = RAC_PRIMITIVE_GENERATE_TEXT;
+    rac_engine_manifest_t alias_manifest{};
+    alias_manifest.name = alias_active->metadata.name;
+    alias_manifest.display_name = alias_active->metadata.display_name;
+    alias_manifest.version = alias_active->metadata.engine_version;
+    alias_manifest.package_owner = "tests";
+    alias_manifest.package_name = "test_plugin_alias";
+    alias_manifest.availability = RAC_ENGINE_AVAILABILITY_PUBLIC;
+    alias_manifest.priority = alias_active->metadata.priority;
+    alias_manifest.primitives = &alias_primitive;
+    alias_manifest.primitives_count = 1;
+    const rac_result_t attach_rc = rac_engine_manifest_attach_vtable(&alias_manifest, alias_active);
+    if (attach_rc != RAC_SUCCESS) {
+        std::fprintf(stderr, "could not attach alias fixture manifest: %d\n",
+                     static_cast<int>(attach_rc));
+        return 1;
+    }
+    if (rac_registry_load_plugin_named(RAC_TEST_PLUGIN_ALIAS_PATH, &named) != RAC_SUCCESS ||
+        named == nullptr || std::strcmp(named, alias_key) != 0 ||
+        rac_plugin_count() != count_before_alias + 1 ||
+        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != alias_active ||
+        rac_engine_manifest_find(alias_key) != &alias_manifest) {
+        std::fprintf(stderr, "repeat named load did not keep registry key and manifest\n");
+        rac_free(named);
+        return 1;
+    }
+    rac_free(named);
+    named = nullptr;
+
+    /* (7) Under an active model lease, the named loader still reports the
+     * active key while the raw loader exposes BUSY. */
+    const rac_engine_manifest_t* alias_leased_manifest = nullptr;
+    if (rac_plugin_registry_acquire(alias_active, &alias_leased_manifest) != RAC_SUCCESS ||
+        alias_leased_manifest != &alias_manifest) {
+        std::fprintf(stderr, "could not acquire alias fixture lease/manifest\n");
+        return 1;
+    }
+    if (rac_registry_load_plugin_named(RAC_TEST_PLUGIN_ALIAS_PATH, &named) != RAC_SUCCESS ||
+        named == nullptr || std::strcmp(named, alias_key) != 0 ||
+        rac_registry_load_plugin(RAC_TEST_PLUGIN_ALIAS_PATH) != RAC_ERROR_PLUGIN_BUSY ||
+        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != alias_active ||
+        rac_engine_manifest_find(alias_key) != &alias_manifest) {
+        std::fprintf(stderr, "leased named load did not match active key or raw BUSY\n");
+        rac_free(named);
+        return 1;
+    }
+    rac_plugin_registry_release(alias_active);
+
+    /* (8) The key returned by the named loader unloads the alias fixture and
+     * clears plugin lookup and manifest state. */
+    rc = rac_registry_unload_plugin(named);
+    if (rc != RAC_SUCCESS) {
+        std::fprintf(stderr, "unload via named key failed: %d\n", static_cast<int>(rc));
+        rac_free(named);
+        return 1;
+    }
+    rac_free(named);
+    named = nullptr;
+    if (rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != nullptr ||
+        rac_plugin_count() != count_before_alias ||
+        rac_engine_manifest_find(alias_key) != nullptr ||
+        rac_registry_unload_plugin(alias_key) != RAC_ERROR_NOT_FOUND) {
+        std::fprintf(stderr, "alias fixture cleanup left registry or manifest state\n");
+        return 1;
+    }
+#if !defined(_WIN32)
+    void* alias_probe = dlopen(RAC_TEST_PLUGIN_ALIAS_PATH, RTLD_NOLOAD | RTLD_LAZY);
+    if (alias_probe != nullptr) {
+        std::fprintf(stderr, "leak detected: alias fixture still mapped after unload\n");
+        dlclose(alias_probe);
+        return 1;
+    }
+#endif
+
+    std::fprintf(stdout, "  ok: double-load deduped, named keys and alias cleanup clean\n");
     return 0;
 #endif
 }

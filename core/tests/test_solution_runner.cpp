@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <locale>
+#include <sstream>
 #include <string>
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -1163,14 +1165,22 @@ TEST(rag_retrieval_params_reach_the_retrieve_operator) {
     CHECK(store != params.end());
     CHECK(store->second == "VECTOR_STORE_USEARCH");
     // Values, not just presence: a converter that forwarded the wrong number
-    // would satisfy a presence-only check. Compared against std::to_string so
-    // the assertion tracks the converter's own float formatting.
+    // would satisfy a presence-only check. Floats travel as classic-locale text
+    // that round-trips exactly, which is what the retrieve operator parses.
+    const auto parse_float = [](const std::string& text) {
+        std::istringstream stream(text);
+        stream.imbue(std::locale::classic());
+        float value = -1.0f;
+        stream >> value;
+        return value;
+    };
     const auto bm25_k1 = params.find("bm25_k1");
     CHECK(bm25_k1 != params.end());
-    CHECK(bm25_k1->second == std::to_string(1.5f));
+    CHECK(bm25_k1->second == "1.5");
     const auto bm25_b = params.find("bm25_b");
     CHECK(bm25_b != params.end());
-    CHECK(bm25_b->second == std::to_string(0.6f));
+    CHECK(bm25_b->second.find(',') == std::string::npos);
+    CHECK(parse_float(bm25_b->second) == 0.6f);
     const auto rrf = params.find("rrf_k");
     CHECK(rrf != params.end());
     CHECK(rrf->second == "30");
@@ -1260,6 +1270,33 @@ TEST(voice_agent_barge_in_params_reach_the_vad_operator) {
     runner.wait();
 }
 
+TEST(yaml_accepts_leading_utf8_bom) {
+    for (const char* first_line : {"", "# example\n", "---\n"}) {
+        for (const char* bom : {"", "\xEF\xBB\xBF"}) {
+            const std::string prefix = std::string(bom) + first_line;
+            // Only the first key identifies this document as a pipeline.
+            const std::string pipeline = prefix + "operators:\n  - name: src\n    type: source\n";
+            const std::string solution = prefix + "voice_agent:\n  llm_model_id: demo\n";
+
+            for (const auto* yaml : {pipeline.c_str(), solution.c_str()}) {
+                rac_solution_handle_t h = nullptr;
+                CHECK(rac_solution_create_from_yaml(yaml, &h) == RAC_SUCCESS);
+                CHECK(h != nullptr);
+                rac_solution_destroy(h);
+            }
+
+            PipelineSpec spec;
+            CHECK(rac::solutions::load_pipeline_from_yaml(pipeline, &spec) == RAC_SUCCESS);
+            CHECK(spec.operators_size() == 1);
+            CHECK(spec.operators(0).name() == "src");
+
+            SolutionConfig config;
+            CHECK(rac::solutions::load_solution_from_yaml(solution, &config) == RAC_SUCCESS);
+            CHECK(config.voice_agent().llm_model_id() == "demo");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 12. C ABI end-to-end: YAML path (SolutionConfig shape).
 // ---------------------------------------------------------------------------
@@ -1321,13 +1358,23 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     const char* yaml =
         "name: \"inline\"\n"
         "operators:\n"
-        "  - name: \"src\"\n"
-        "    type: \"source\"\n"
+        "  -   params:\n"
+        "      # This operator has no parameters.\n"
+        "      name: \"src\"\n"
+        "      type: \"source\"\n"
         "  - name: \"snk\"\n"
         "    type: \"sink\"\n"
         "edges:\n"
         "  - from: \"src.out\"\n"
         "    to: \"snk.in\"\n";
+
+    runanywhere::v1::PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 2);
+    const auto& source = spec.operators(0);
+    CHECK(source.name() == "src");
+    CHECK(source.type() == "source");
+    CHECK(source.params_size() == 0);
 
     rac_solution_handle_t h = nullptr;
     rac_result_t st = rac_solution_create_from_yaml(yaml, &h);
@@ -1338,9 +1385,137 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(yaml_sequences_at_mapping_key_indent) {
+    const char* yaml =
+        "operators:\n"
+        "# No extra indentation before the list.\n"
+        "- name: src\n"
+        "  type: source\n"
+        "- name: snk\n"
+        "  type: sink\n"
+        "edges:\n"
+        "-\n"
+        "  from: src.out\n"
+        "  to: snk.in\n"
+        "name: demo\n";
+
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 2);
+    CHECK(spec.operators(0).name() == "src");
+    CHECK(spec.operators(1).name() == "snk");
+    CHECK(spec.edges_size() == 1);
+    CHECK(spec.edges(0).from() == "src.out");
+    CHECK(spec.edges(0).to() == "snk.in");
+    CHECK(spec.name() == "demo");
+}
+
+TEST(yaml_sequence_at_later_key_indent_preserves_siblings) {
+    // The loader ignores metadata, but must consume its list before reading type.
+    const char* yaml =
+        "operators:\n"
+        "  - name: src\n"
+        "    metadata:\n"
+        "    - first\n"
+        "    - second\n"
+        "    type: source\n";
+
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).type() == "source");
+}
+
+TEST(yaml_rejects_unread_sequence_after_scalar) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\n- stray\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("unexpected trailing content"));
+    CHECK(spec.name().empty());
+}
+
+TEST(yaml_document_markers_bound_a_single_mapping) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("  name: demo\n... # end\n", &spec) ==
+          RAC_SUCCESS);
+    CHECK(spec.name() == "demo");
+    CHECK(rac::solutions::load_pipeline_from_yaml("---\nname: demo\n...\nname: extra\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("unexpected trailing content"));
+}
+
+TEST(yaml_rejects_missing_mapping_colons) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\nbroken\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(rac::solutions::load_pipeline_from_yaml("operators:\n- name: src\n  broken\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+}
+
+TEST(yaml_pipeline_lists_require_block_sequences) {
+    PipelineSpec spec;
+    for (const auto* key : {"operators", "edges"}) {
+        for (const auto* value : {" [{name: src, type: source}]", " scalar", "\n  name: src", ""}) {
+            const std::string yaml = std::string(key) + ":" + value + "\n";
+            rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
+            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+            CHECK(last_error_detail_contains(key));
+            CHECK(handle == nullptr);
+        }
+    }
+    // Omit an unused list rather than giving it an empty value.
+    CHECK(rac::solutions::load_pipeline_from_yaml("name: demo\n", &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 0);
+    CHECK(spec.edges_size() == 0);
+}
+
+TEST(yaml_pipeline_list_items_must_be_mappings) {
+    PipelineSpec spec;
+    const std::string pipeline = "name: demo\noperators:\n- name: src\n  type: source\n";
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_pipeline_from_yaml(pipeline + "- invalid\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("operators[1]"));
+    CHECK(spec.operators_size() == 0);
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_pipeline_from_yaml(pipeline + "edges:\n- invalid\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+    CHECK(last_error_detail_contains("edges[0]"));
+    CHECK(spec.name().empty());
+    CHECK(spec.operators_size() == 0);
+}
+
+TEST(yaml_pipeline_rejects_quoted_scalars_with_colons) {
+    for (const auto* item : {R"("a:b")", R"("note: invalid")", "'note: invalid'",
+                             R"("say \"hi: there\"")", "'it''s: invalid'"}) {
+        for (const auto* key : {"operators", "edges"}) {
+            const std::string yaml = std::string(key) + ":\n  - " + item + "\n";
+            rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
+            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+            CHECK(last_error_detail_contains(std::string(key) + "[0]"));
+            CHECK(handle == nullptr);
+        }
+    }
+}
+
+TEST(yaml_pipeline_accepts_colons_in_quoted_mapping_values) {
+    PipelineSpec spec;
+    const char* yaml =
+        "operators:\n- name: 'src: one'\n  type: source\n"
+        "edges:\n- from: \"src: one.out\"\n  to: snk.in\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src: one");
+    CHECK(spec.edges_size() == 1);
+    CHECK(spec.edges(0).from() == "src: one.out");
+}
+
 TEST(yaml_quoted_scalars_decode_escapes) {
     runanywhere::v1::SolutionConfig single;
     CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
+                                                  "  # Model selection.\n"
                                                   "  llm_model_id: qwen3-4b\n"
                                                   "  system_prompt: 'Don''t use markdown'\n",
                                                   &single) == RAC_SUCCESS);
@@ -1348,7 +1523,7 @@ TEST(yaml_quoted_scalars_decode_escapes) {
 
     runanywhere::v1::SolutionConfig dbl;
     CHECK(rac::solutions::load_solution_from_yaml(
-              "voice_agent:\n"
+              "voice_agent:\n\n"
               "  llm_model_id: qwen3-4b\n"
               "  system_prompt: \"say \\\"hi\\\"\\nthen caf\\u00e9 \\\\ \\q\"\n",
               &dbl) == RAC_SUCCESS);
@@ -1422,6 +1597,110 @@ TEST(retrieve_without_session_handle_fails_honestly) {
 }
 
 // ---------------------------------------------------------------------------
+// 13b. RetrieveNode rejects VECTOR_STORE_PGVECTOR honestly.
+// ---------------------------------------------------------------------------
+TEST(retrieve_pgvector_is_rejected) {
+    // Needs the engine-backed retrieve factory registered, so the PGVECTOR
+    // guard it exercises is the one RetrieveNode actually installs. Same call
+    // as test 13 above, which is the only registration entry point here.
+    auto& registry = OperatorRegistry::instance();
+    static_cast<void>(rac::solutions::register_engine_backed_operators(registry));
+
+    PipelineSpec spec;
+    spec.set_name("retrieve_pgvector_rejection");
+    auto* src = spec.add_operators();
+    src->set_name("query");
+    src->set_type("source");
+    auto* retrieve = spec.add_operators();
+    retrieve->set_name("retrieve");
+    retrieve->set_type("retrieve");
+    (*retrieve->mutable_params())["session_handle_id"] = "12345";
+    (*retrieve->mutable_params())["vector_store"] = "VECTOR_STORE_PGVECTOR";
+    auto* sink = spec.add_operators();
+    sink->set_name("ctx");
+    sink->set_type("sink");
+    auto* e1 = spec.add_edges();
+    e1->set_from("query.out");
+    e1->set_to("retrieve.in");
+    auto* e2 = spec.add_edges();
+    e2->set_from("retrieve.results");
+    e2->set_to("ctx.in");
+
+    SolutionRunner runner(spec);
+    CHECK(runner.start() == RAC_SUCCESS);
+    CHECK(runner.feed(Item::text("why is the sky blue?")) == RAC_SUCCESS);
+    runner.wait();
+    const char* details = rac_error_get_details();
+    CHECK(details != nullptr);
+    CHECK(std::string(details).find("VECTOR_STORE_PGVECTOR is not supported on-device") !=
+          std::string::npos);
+
+    registry.unregister_factory("retrieve");
+    rac::solutions::register_builtin_operators(registry);
+}
+
+// ---------------------------------------------------------------------------
+// 13c. RetrieveNode rejects malformed numeric params and unknown vector stores
+//      instead of falling back to defaults.
+// ---------------------------------------------------------------------------
+TEST(retrieve_rejects_malformed_params) {
+    auto& registry = OperatorRegistry::instance();
+    static_cast<void>(rac::solutions::register_engine_backed_operators(registry));
+
+    struct Case {
+        const char* key;
+        const char* value;
+        const char* expected;
+    };
+    const Case cases[] = {
+        {"k", "30junk", "fully-numeric"},
+        {"bm25_k1", "0,8", "fully-numeric"},
+        {"bm25_k1", "inf", "fully-numeric"},
+        {"bm25_b", "100", "0.0...1.0"},
+        {"rrf_k", "-5", "rrf_k"},
+        {"bm25_b", "-0.5", "0.0...1.0"},
+        {"k", "0", "'k' must be >= 1"},
+        {"similarity_threshold", "1.5", "similarity_threshold"},
+        {"vector_store", "PGVECTOR", "unknown vector_store"},
+        {"vector_store", "usearch ", "unknown vector_store"},
+    };
+    for (const Case& c : cases) {
+        // A case that records no detail must not pass on the previous case's message.
+        rac_error_clear_details();
+        PipelineSpec spec;
+        spec.set_name("retrieve_param_rejection");
+        auto* src = spec.add_operators();
+        src->set_name("query");
+        src->set_type("source");
+        auto* retrieve = spec.add_operators();
+        retrieve->set_name("retrieve");
+        retrieve->set_type("retrieve");
+        (*retrieve->mutable_params())["session_handle_id"] = "12345";
+        (*retrieve->mutable_params())[c.key] = c.value;
+        auto* sink = spec.add_operators();
+        sink->set_name("ctx");
+        sink->set_type("sink");
+        auto* e1 = spec.add_edges();
+        e1->set_from("query.out");
+        e1->set_to("retrieve.in");
+        auto* e2 = spec.add_edges();
+        e2->set_from("retrieve.results");
+        e2->set_to("ctx.in");
+
+        SolutionRunner runner(spec);
+        CHECK(runner.start() == RAC_SUCCESS);
+        CHECK(runner.feed(Item::text("why is the sky blue?")) == RAC_SUCCESS);
+        runner.wait();
+        const char* details = rac_error_get_details();
+        CHECK(details != nullptr);
+        CHECK(std::string(details).find(c.expected) != std::string::npos);
+    }
+
+    registry.unregister_factory("retrieve");
+    rac::solutions::register_builtin_operators(registry);
+}
+
+// ---------------------------------------------------------------------------
 // 14. Null / invalid handle paths.
 // ---------------------------------------------------------------------------
 TEST(null_handle_paths) {
@@ -1466,10 +1745,22 @@ int main() {
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
+    run_test_yaml_accepts_leading_utf8_bom();
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
+    run_test_yaml_sequences_at_mapping_key_indent();
+    run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
+    run_test_yaml_rejects_unread_sequence_after_scalar();
+    run_test_yaml_document_markers_bound_a_single_mapping();
+    run_test_yaml_rejects_missing_mapping_colons();
+    run_test_yaml_pipeline_lists_require_block_sequences();
+    run_test_yaml_pipeline_list_items_must_be_mappings();
+    run_test_yaml_pipeline_rejects_quoted_scalars_with_colons();
+    run_test_yaml_pipeline_accepts_colons_in_quoted_mapping_values();
     run_test_retrieve_without_session_handle_fails_honestly();
+    run_test_retrieve_pgvector_is_rejected();
+    run_test_retrieve_rejects_malformed_params();
     run_test_yaml_quoted_scalars_decode_escapes();
     run_test_null_handle_paths();
 

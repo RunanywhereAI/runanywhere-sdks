@@ -37,11 +37,15 @@ export interface GenerationResult extends GenerationMetrics {
   actualDevice?: string;
 }
 
-/** Completed structured generation, with the parsed value alongside the raw text. */
-export interface StructuredResult extends GenerationMetrics {
+/** A schema-checked value parsed out of text, with the raw text alongside it. */
+export interface StructuredExtraction {
   value: unknown;
   raw: string;
   valid: boolean;
+}
+
+/** Completed structured generation, with the parsed value alongside the raw text. */
+export interface StructuredResult extends StructuredExtraction, GenerationMetrics {
   mode: StructuredOutputMode;
 }
 
@@ -222,6 +226,10 @@ export interface LoadedModel {
   /** The backend preference that was requested, when one was given. */
   readonly requestedBackend?: BackendPreference;
   readonly actualBackend: Backend;
+  /**
+   * Hardware class the serving backend reports: `'cpu'`, `'gpu'` (WebGPU), or
+   * `'unknown'` when the owner exposes no device diagnostics.
+   */
   readonly actualDevice: string;
   readonly runtimeVersion?: string;
   readonly abiVersion?: string;

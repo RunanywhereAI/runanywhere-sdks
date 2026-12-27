@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1074,7 +1075,7 @@ int test_embeddings_options_mapping() {
     options.set_batch_size(32);
 
     rac_embeddings_options_t raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions maps to the C ABI");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2,
           "normalize_mode maps exactly");
@@ -1089,7 +1090,7 @@ int test_embeddings_options_mapping() {
     runanywhere::v1::EmbeddingsOptions no_normalize;
     no_normalize.set_normalize(false);
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(no_normalize, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(no_normalize, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions with normalize=false maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_NONE,
           "an explicit normalize=false reaches the C ABI as NONE");
@@ -1097,22 +1098,57 @@ int test_embeddings_options_mapping() {
     runanywhere::v1::EmbeddingsOptions yes_normalize;
     yes_normalize.set_normalize(true);
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(yes_normalize, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(yes_normalize, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions with normalize=true maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2,
           "an explicit normalize=true stays L2");
 
     runanywhere::v1::EmbeddingsOptions defaults;
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(defaults, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(defaults, &raw) == RAC_SUCCESS,
           "default EmbeddingsOptions maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2 && raw.pooling == -1 && raw.n_threads == 0 &&
               raw.truncate == -1 && raw.batch_size == 0,
           "unset exact overrides retain backend defaults");
 
     options.set_n_threads(-1);
-    CHECK(!rac::foundation::rac_embeddings_options_from_proto(options, &raw),
-          "negative embedding thread override is rejected");
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw) ==
+              RAC_ERROR_DECODING_ERROR,
+          "negative embedding thread override is rejected as a decoding error");
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, nullptr) ==
+              RAC_ERROR_NULL_POINTER,
+          "null embeddings options destination is rejected");
+    return 0;
+}
+
+int test_embeddings_vector_mapping() {
+    runanywhere::v1::EmbeddingVector proto;
+    proto.add_values(1.5f);
+    CHECK(!rac::foundation::rac_embedding_vector_from_proto(proto, nullptr),
+          "null destination rejected for embedding vector adapter");
+
+    runanywhere::v1::EmbeddingVector empty_proto;
+    rac_embedding_vector_t empty_vec{};
+    empty_vec.dimension = 42;
+    CHECK(rac::foundation::rac_embedding_vector_from_proto(empty_proto, &empty_vec),
+          "empty embedding vector maps successfully");
+    CHECK(empty_vec.dimension == 0 && empty_vec.data == nullptr,
+          "empty embedding vector sets zero dimension and null data");
+
+    runanywhere::v1::EmbeddingVector non_empty_proto;
+    non_empty_proto.add_values(0.5f);
+    non_empty_proto.add_values(-1.25f);
+    non_empty_proto.add_values(2.0f);
+    rac_embedding_vector_t vec{};
+    CHECK(rac::foundation::rac_embedding_vector_from_proto(non_empty_proto, &vec),
+          "non-empty embedding vector maps successfully");
+    CHECK(vec.dimension == 3 && vec.data != nullptr,
+          "non-empty embedding vector preserves dimension and allocates data");
+    if (vec.data) {
+        CHECK(vec.data[0] == 0.5f && vec.data[1] == -1.25f && vec.data[2] == 2.0f,
+              "embedding vector values match proto");
+        rac_free(vec.data);
+    }
     return 0;
 }
 
@@ -1390,18 +1426,23 @@ int test_rag_ingest_query_mocked_path() {
           "RAG query keeps the default seed when it is unset");
     CHECK(g_dummy_llm_last_stop_sequences.empty(), "RAG query invents no stop sequences");
 
-    // 0 is a legal explicit value for both of these, so a value-based sentinel
-    // (`> 0`) that rewrote it to the RAG default would satisfy the unset case
-    // above while discarding the caller's request.
+    // 0 is a legal explicit top_p, so a value-based sentinel (`> 0`) that
+    // rewrote it to the RAG default would satisfy the unset case above while
+    // discarding the caller's request. max_output_tokens and repeat_penalty
+    // have no usable zero, so 0 keeps the default there (idl/llm_options.proto).
     runanywhere::v1::RAGQueryOptions explicit_zero_knobs;
     explicit_zero_knobs.set_query("Where does RAG live?");
     explicit_zero_knobs.mutable_generation()->set_max_output_tokens(0);
     explicit_zero_knobs.mutable_generation()->set_top_p(0.0f);
+    explicit_zero_knobs.mutable_generation()->set_repeat_penalty(0.0f);
     reset_answer_captures();
     CHECK(run_query(session, explicit_zero_knobs) == RAC_SUCCESS,
           "RAG query with explicit zero knobs succeeds");
-    CHECK(g_dummy_llm_last_max_tokens == 0, "RAG query honours an explicit max_output_tokens of 0");
+    CHECK(g_dummy_llm_last_max_tokens == 512,
+          "RAG query keeps the 512-token default for max_output_tokens 0");
     CHECK(g_dummy_llm_last_top_p == 0.0f, "RAG query honours an explicit top_p of 0");
+    CHECK(g_dummy_llm_last_repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "RAG query keeps the default repeat_penalty for 0");
 
     // Knobs that had no route into the RAG answer call now reach it.
     runanywhere::v1::RAGQueryOptions forwarded_knobs;
@@ -2176,6 +2217,125 @@ int test_rag_search_retrieval_only() {
     CHECK(query_result.answer() == "mock answer", "rag.query still invokes the LLM");
     rac_proto_buffer_free(&out);
 
+    // VECTOR_STORE_PGVECTOR rejection check at session create and search
+    runanywhere::v1::RAGConfiguration pgvector_config = full_config;
+    pgvector_config.set_vector_store(runanywhere::v1::VECTOR_STORE_PGVECTOR);
+    std::vector<uint8_t> pgv_bytes;
+    CHECK(serialize(pgvector_config, &pgv_bytes), "pgvector RAGConfiguration serializes");
+    rac_handle_t pgv_session = nullptr;
+    rc = rac_rag_session_create_proto(pgv_bytes.data(), pgv_bytes.size(), &pgv_session);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "VECTOR_STORE_PGVECTOR is rejected at session creation");
+
+    runanywhere::v1::RAGSearchRequest pgv_search;
+    pgv_search.set_query("Where does RAG live?");
+    pgv_search.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_PGVECTOR);
+    std::vector<uint8_t> pgv_search_bytes;
+    CHECK(serialize(pgv_search, &pgv_search_bytes), "pgvector search request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, pgv_search_bytes.data(), pgv_search_bytes.size(), &out);
+    CHECK(rc == RAC_ERROR_NOT_SUPPORTED, "VECTOR_STORE_PGVECTOR is rejected in rag.search");
+    rac_proto_buffer_free(&out);
+
+    // proto3 keeps unknown enum numbers; they must be rejected, not run against USearch.
+    runanywhere::v1::RAGSearchRequest unknown_store_search = pgv_search;
+    unknown_store_search.mutable_retrieval()->set_vector_store(
+        static_cast<runanywhere::v1::VectorStore>(42));
+    std::vector<uint8_t> unknown_store_bytes;
+    CHECK(serialize(unknown_store_search, &unknown_store_bytes),
+          "unknown vector_store search request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, unknown_store_bytes.data(), unknown_store_bytes.size(),
+                              &out);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "unknown vector_store value is rejected in rag.search");
+    rac_proto_buffer_free(&out);
+
+    // BM25 and RRF retrieval tuning options are accepted on RAGSearchRequest
+    runanywhere::v1::RAGSearchRequest tuned_search;
+    tuned_search.set_query("Where does RAG live?");
+    tuned_search.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_USEARCH);
+    tuned_search.mutable_retrieval()->set_bm25_k1(1.5f);
+    tuned_search.mutable_retrieval()->set_bm25_b(0.8f);
+    tuned_search.mutable_retrieval()->set_rrf_k(30);
+    std::vector<uint8_t> tuned_search_bytes;
+    CHECK(serialize(tuned_search, &tuned_search_bytes), "tuned RAGSearchRequest serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, tuned_search_bytes.data(), tuned_search_bytes.size(), &out);
+    CHECK(rc == RAC_SUCCESS, "rag.search with custom BM25/RRF params succeeds");
+    rac_proto_buffer_free(&out);
+
+    // The knobs must measurably change retrieval, not only be accepted. Two more chunks that
+    // match the query term: "tune/long" repeats it in a long chunk, "tune/short" is the bare
+    // term. Turning off BM25 length normalization (bm25_b = 0) moves the long chunk to the top
+    // of the BM25 ranking, and a small rrf_k reshapes every fused score.
+    for (const auto& [doc_id, doc_text] : std::vector<std::pair<std::string, std::string>>{
+             {"tune/long",
+              "RAG RAG one two three four five six seven eight nine ten eleven twelve thirteen "
+              "fourteen fifteen sixteen seventeen eighteen"},
+             {"tune/short", "RAG"}}) {
+        runanywhere::v1::RAGDocument tuning_doc;
+        tuning_doc.set_id(doc_id);
+        tuning_doc.set_text(doc_text);
+        std::vector<uint8_t> tuning_doc_bytes;
+        CHECK(serialize(tuning_doc, &tuning_doc_bytes), "tuning corpus document serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_rag_ingest_proto(full_session, tuning_doc_bytes.data(), tuning_doc_bytes.size(),
+                                   &out) == RAC_SUCCESS,
+              "tuning corpus document ingests");
+        rac_proto_buffer_free(&out);
+    }
+    const auto fused_scores = [&](const runanywhere::v1::RAGRetrievalOptions& retrieval) {
+        runanywhere::v1::RAGSearchRequest request;
+        request.set_query("Where does RAG live?");
+        *request.mutable_retrieval() = retrieval;
+        request.mutable_retrieval()->set_top_k(4);
+        std::map<std::string, float> scores;
+        std::vector<uint8_t> request_bytes;
+        if (!serialize(request, &request_bytes))
+            return scores;
+        rac_proto_buffer_t response_buffer;
+        rac_proto_buffer_init(&response_buffer);
+        runanywhere::v1::RAGSearchResponse response;
+        if (rac_rag_search_proto(full_session, request_bytes.data(), request_bytes.size(),
+                                 &response_buffer) == RAC_SUCCESS &&
+            parse_buffer(response_buffer, &response)) {
+            for (const auto& chunk : response.chunks())
+                scores[chunk.text()] = chunk.score();
+        }
+        rac_proto_buffer_free(&response_buffer);
+        return scores;
+    };
+    const auto default_scores = fused_scores(runanywhere::v1::RAGRetrievalOptions());
+    runanywhere::v1::RAGRetrievalOptions small_rrf_k;
+    small_rrf_k.set_rrf_k(1);
+    runanywhere::v1::RAGRetrievalOptions no_length_norm;
+    no_length_norm.set_bm25_b(0.0f);
+    const auto small_rrf_k_scores = fused_scores(small_rrf_k);
+    const auto no_length_norm_scores = fused_scores(no_length_norm);
+    CHECK(default_scores.size() == 3 && small_rrf_k_scores.size() == 3 &&
+              no_length_norm_scores.size() == 3,
+          "tuning searches return the three matching chunks");
+    CHECK(small_rrf_k_scores != default_scores, "rrf_k = 1 changes the fused scores");
+    CHECK(no_length_norm_scores != default_scores, "bm25_b = 0 changes the fused scores");
+
+    // Out-of-range / non-finite BM25 tuning is rejected, not silently dropped at scoring.
+    runanywhere::v1::RAGSearchRequest bad_b_search = tuned_search;
+    bad_b_search.mutable_retrieval()->set_bm25_b(100.0f);
+    std::vector<uint8_t> bad_b_bytes;
+    CHECK(serialize(bad_b_search, &bad_b_bytes), "bm25_b out-of-range request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, bad_b_bytes.data(), bad_b_bytes.size(), &out);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rag.search rejects bm25_b outside [0, 1]");
+    rac_proto_buffer_free(&out);
+
+    runanywhere::v1::RAGSearchRequest inf_k1_search = tuned_search;
+    inf_k1_search.mutable_retrieval()->set_bm25_k1(std::numeric_limits<float>::infinity());
+    std::vector<uint8_t> inf_k1_bytes;
+    CHECK(serialize(inf_k1_search, &inf_k1_bytes), "bm25_k1 infinite request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, inf_k1_bytes.data(), inf_k1_bytes.size(), &out);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rag.search rejects non-finite bm25_k1");
+    rac_proto_buffer_free(&out);
+
     rac_rag_session_destroy_proto(full_session);
     (void)rac_plugin_unregister("onnx");
     (void)rac_plugin_unregister("llamacpp");
@@ -2389,6 +2549,7 @@ int main() {
         test_vlm_companion_resolution();
         test_embeddings_mocked_result();
         test_embeddings_options_mapping();
+        test_embeddings_vector_mapping();
         test_diffusion_progress_cancel_and_unsupported();
         test_rag_ingest_query_mocked_path();
         test_rag_search_retrieval_only();
