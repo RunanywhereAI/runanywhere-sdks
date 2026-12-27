@@ -1015,6 +1015,10 @@ export const WebModelLifecycle = {
         request,
         retryRoute.framework,
       );
+      const retryWorkerEligible = Boolean(
+        retryWorkerRoute && getActiveBackendWorkerHost(retryWorkerRoute.backendId),
+      );
+      await ensureModelArtifactsReadyForLoad(modelSnapshot, retryAdapter, retryWorkerEligible);
       const workerResult = await loadModelViaBackendWorker(
         request,
         modelSnapshot,
