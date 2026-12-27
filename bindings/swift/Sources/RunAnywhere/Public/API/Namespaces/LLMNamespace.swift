@@ -133,12 +133,10 @@ public extension RunAnywhere {
             let registered = await ToolRegistry.shared.getAll()
             let activeTools = effective.tools.isEmpty ? registered : effective.tools
             let useTools = !activeTools.isEmpty && !LLM.isToolChoiceNone(effective.toolChoice)
-            let generationOptions = effective.toProto()
-            let prompt = RunAnywhere.structuredGenerationPrompt(
-                original: original, invalidOutput: invalidOutput,
-                toolOutput: useTools ? generationOptions.structuredOutput : nil
-            )
+            var generationOptions = effective.toProto()
+            let prompt = RunAnywhere.structuredGenerationPrompt(original: original, invalidOutput: invalidOutput)
             if useTools {
+                try RunAnywhere.prepareToolSchema(options: &generationOptions)
                 // idl/tool_calling.proto deleted RAToolCallingResult's
                 // conversation-id-bearing predecessor outright; the result
                 // carries no correlation id at all now, so mint one locally
@@ -454,25 +452,21 @@ extension RunAnywhere {
         )
     }
 
-    // The tool loop has no structured-output field. Only that path needs
-    // schema guidance in the user turn, on both the initial call and retry.
-    internal static func structuredGenerationPrompt(
-        original: String,
-        invalidOutput: String?,
-        toolOutput: RAStructuredOutputOptions?
-    ) -> String {
-        var prompt = original
-        if invalidOutput != nil {
-            prompt += "\n\nYour previous answer did not match the required JSON schema. "
-            prompt += "Reply again with ONLY JSON that satisfies this schema."
-        }
-        if let toolOutput, !toolOutput.schema.isEmpty,
-           !toolOutput.hasIncludeSchemaInPrompt || toolOutput.includeSchemaInPrompt {
-            prompt += "\n\nReturn the final answer as JSON matching this schema:\n\(toolOutput.schema)"
-        }
-        if let invalidOutput {
-            prompt += "\n\nPrevious invalid answer: \(invalidOutput)"
-        }
-        return prompt
+    // Tool sessions forward the system prompt but have no structured-output field.
+    internal static func prepareToolSchema(options: inout RALLMGenerationOptions) throws {
+        let output = options.structuredOutput
+        guard !output.schema.isEmpty,
+              !output.hasIncludeSchemaInPrompt || output.includeSchemaInPrompt else { return }
+        let prepared = try CppBridge.StructuredOutput.preparePrompt(prompt: "", options: output)
+        if prepared.hasError { throw SDKException(proto: prepared.error) }
+        if !options.systemPrompt.isEmpty { options.systemPrompt += "\n\n" }
+        options.systemPrompt += prepared.systemPrompt
+    }
+
+    internal static func structuredGenerationPrompt(original: String, invalidOutput: String?) -> String {
+        // Keep an empty caller turn empty so Commons rejects it before executing tools.
+        guard !original.isEmpty, let invalidOutput else { return original }
+        return original + "\n\nYour previous answer did not match the required JSON schema. " +
+            "Reply again with ONLY JSON that satisfies this schema.\n\nPrevious invalid answer: " + invalidOutput
     }
 }

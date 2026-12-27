@@ -27,23 +27,33 @@ final class StructuredOutputProtoHelpersTests: XCTestCase {
     "score":{"type":"number","minimum":0,"maximum":1}},"required":["answer"],"additionalProperties":false}
     """
 
-    func testSchemaAppearsOnceOnlyForToolTurns() {
+    func testToolSchemaUsesCommonsWithoutChangingTheUserTurn() throws {
         let schema = Self.objectSchemaWithAnswerAndScore
         var options = RAStructuredOutputOptions()
         options.schema = schema
+        let guidance = try CppBridge.StructuredOutput.preparePrompt(prompt: "", options: options).systemPrompt
+        XCTAssertTrue(guidance.contains(schema))
         for invalid in [nil, "bad output"] as [String?] {
             let cases: [(RAStructuredOutputOptions?, Bool)] = [
                 (options, true), (.defaults(schema: schema), true),
                 (.defaults(schema: schema, includeSchemaInPrompt: false), false), (nil, false)
             ]
             for (toolOutput, includesSchema) in cases {
-                let prompt = RunAnywhere.structuredGenerationPrompt(
-                    original: "Answer in French", invalidOutput: invalid, toolOutput: toolOutput
-                )
-                XCTAssertEqual(prompt.components(separatedBy: schema).count, includesSchema ? 2 : 1)
-                XCTAssertTrue(prompt.hasPrefix("Answer in French"))
+                var generation = RALLMGenerationOptions()
+                generation.systemPrompt = "Answer in French"
+                if let toolOutput { generation.structuredOutput = toolOutput }
+                try RunAnywhere.prepareToolSchema(options: &generation)
+                XCTAssertEqual(generation.systemPrompt, "Answer in French" + (includesSchema ? "\n\n" + guidance : ""))
+                let prompt = RunAnywhere.structuredGenerationPrompt(original: "Hello", invalidOutput: invalid)
+                XCTAssertFalse(prompt.contains(schema))
                 XCTAssertEqual(prompt.contains("bad output"), invalid != nil)
             }
+        }
+    }
+
+    func testEmptyToolTurnStaysEmptyEvenOnRepair() {
+        for invalid in [nil, "bad output"] as [String?] {
+            XCTAssertEqual(RunAnywhere.structuredGenerationPrompt(original: "", invalidOutput: invalid), "")
         }
     }
 
