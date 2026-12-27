@@ -1322,8 +1322,9 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
     if (decode_start == 0) {
         prompt_checkpoint_ = {};
     }
-    // Only on CPU and Metal: llama.cpp moves the state in a destructor, and the other
-    // backends allocate there, so running out of memory would end the process.
+    // Only on CPU and Metal: llama.cpp moves the state in a destructor, where a failed
+    // allocation ends the process. These two need only a few kilobytes of lists there;
+    // the other backends allocate staging buffers for the tensors themselves.
     constexpr int kReplyOpeningTokens = 32;
     const DeviceType device = backend_->get_device_type();
     const bool can_checkpoint = device == DeviceType::CPU || device == DeviceType::METAL;
