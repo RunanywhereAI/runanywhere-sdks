@@ -12,10 +12,14 @@ struct MLXDecisionPass {
     struct Answer {
         var optionIds: [String]
         var probabilities: [String: Float]
+        /// `nil` = the engine derives it from the probabilities.
+        var confidence: Float?
     }
 
     var answers: [Answer]
     var inputTokens: Int
+    /// The prompt wording the checkpoint serves; 0 when it has no version.
+    var promptFormatVersion: UInt32 = 0
 
     init(answers: [Answer], inputTokens: Int) {
         self.answers = answers
@@ -28,12 +32,23 @@ struct MLXDecisionPass {
         }
         inputTokens = result.inputTokens
     }
+
+    /// d1-2B's own confidence (LiquidAI's api.py) is the probability of the
+    /// answer. It gives none for a yes/no question, which the contract
+    /// (idl/decision.proto) reports as 1.
+    mutating func useAnswerProbabilityAsConfidence(for questions: [ClefDecisionQuestion]) {
+        for (index, question) in questions.enumerated() {
+            answers[index].confidence =
+                question.kind == .noul ? 1 : answers[index].probabilities.values.max()
+        }
+    }
 }
 
 enum MLXTextDecisionKind {
     case jointDecider
     case decider
     case d1
+    case lfm3D1
     case omni
     case gliner
 }
@@ -88,6 +103,8 @@ enum MLXTextDecisionCheckpoint {
             return .gliner
         case "lfm2_vl":
             return config.autoModel == "modeling_d1.D1Model" ? .d1 : nil
+        case "lfm3_vl":
+            return config.autoModel == "modeling_d1_lfm3_vl.D1Model" ? .lfm3D1 : nil
         default:
             return nil
         }
@@ -122,6 +139,22 @@ enum MLXTextDecisions {
                     probabilities: try keyed(question, values: values, trueFirst: question.kind == .noul)))
         }
         return MLXDecisionPass(answers: answers, inputTokens: inputTokens)
+    }
+
+    static func scoreLFM3D1(
+        _ model: LFM3D1, request: ClefDecisionRequest, temperature: Float?
+    ) throws -> MLXDecisionPass {
+        let questions = request.questions.map { question in
+            var question = question
+            question.instructions = question.instructions ?? question.id
+            return decisionQuestion(question)
+        }
+        let response = try model.decide(
+            DecisionRequest(state: request.state, questions: questions),
+            temperature: temperature.map(Double.init))
+        var pass = try decisionPass(response, for: request)
+        pass.useAnswerProbabilityAsConfidence(for: request.questions)
+        return pass
     }
 
     static func scoreOmni(
@@ -187,13 +220,22 @@ enum MLXTextDecisions {
         }
         let jointRequest = DecisionRequest(
             state: request.state,
-            questions: request.questions.map(jointQuestion),
+            questions: request.questions.map(decisionQuestion),
             images: images
         )
         let response = try model.decide(jointRequest, options: controls.jointOptions)
+        return try decisionPass(response, for: request)
+    }
+
+    private static func decisionPass(
+        _ response: DecisionResponse, for request: ClefDecisionRequest
+    ) throws -> MLXDecisionPass {
+        guard response.answers.count == request.questions.count else {
+            throw MLXTextDecisionError("the model returned a different number of answers than questions")
+        }
         let answers = try zip(request.questions, response.answers).map { question, answer in
             let values = answer.probabilities.map(Float.init)
-            // The joint runtime orders a yes/no answer false then true.
+            // `DecisionAnswer` orders a yes/no answer false then true.
             let ordered = question.kind == .noul ? values.reversed() : values
             return MLXDecisionPass.Answer(
                 optionIds: question.options.map(\.key),
@@ -202,7 +244,7 @@ enum MLXTextDecisions {
         return MLXDecisionPass(answers: answers, inputTokens: response.usage.inputTokens)
     }
 
-    private static func jointQuestion(_ question: ClefDecisionQuestion) -> DecisionQuestion {
+    private static func decisionQuestion(_ question: ClefDecisionQuestion) -> DecisionQuestion {
         let criteria: DecisionCriteria
         switch question.kind {
         case .noul:
@@ -342,6 +384,8 @@ struct MLXDecisionControls: Sendable {
 
     /// `nil` = the model's calibrated value.
     var temperature: Float?
+    /// `nil` = whatever wording the model serves.
+    var promptFormatVersion: UInt32?
     var grouping: rac_decision_grouping_t = RAC_DECISION_GROUPING_UNSPECIFIED
     var maxLength: Int?
     var maxPixels: Int?
@@ -351,6 +395,7 @@ struct MLXDecisionControls: Sendable {
     init(_ options: rac_decision_options_t?) {
         guard let options else { return }
         temperature = options.temperature > 0 ? options.temperature : nil
+        promptFormatVersion = options.prompt_format_version > 0 ? options.prompt_format_version : nil
         grouping = options.grouping
         maxLength = options.max_length > 0 ? Int(options.max_length) : nil
         maxPixels = options.max_pixels > 0 ? Int(options.max_pixels) : nil
@@ -379,6 +424,15 @@ struct MLXDecisionControls: Sendable {
         default: break
         }
         return options
+    }
+
+    /// A pinned version must be the one the checkpoint serves (0 = none), so a
+    /// caller never gets probabilities from wording it did not expect.
+    func requirePromptFormat(_ served: UInt32) throws {
+        guard let pinned = promptFormatVersion, pinned != served else { return }
+        let actual = served == 0 ? "has no prompt version" : "serves prompt version \(served)"
+        throw MLXDecisionUnsupported(
+            "the request asks for prompt version \(pinned), but this decision model \(actual)")
     }
 
     /// Checkpoints with one fixed layout and no image input accept only the

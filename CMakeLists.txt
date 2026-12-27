@@ -364,6 +364,7 @@ if(RAC_BUILD_TESTS)
         endfunction()
         rac_add_llamacpp_unit_test(llamacpp_chat_format engines/llamacpp/chat_format.cpp)
         rac_add_llamacpp_unit_test(llamacpp_decision_prompt)
+        rac_add_llamacpp_unit_test(llamacpp_embedding_prefix engines/llamacpp/embedding_windows.cpp)
     endif()
     # Reranking primitive (RAC_PRIMITIVE_RERANK, ABI v8) contract test. Backend-
     # neutral: it registers an in-test fake rerank engine, so it needs only

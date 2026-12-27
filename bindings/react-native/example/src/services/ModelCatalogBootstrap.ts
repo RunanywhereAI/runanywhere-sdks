@@ -195,7 +195,7 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         downloadSizeBytes: 1_099_627_808,
         memoryRequirementBytes: 1_400_000_000,
-        // Reasons before most answers, and has no switch to turn that off.
+        // Reasons before most answers unless the request turns it off.
         supportsThinking: true,
       }),
       // Same ONE-quantization-per-model rule as the 350M row above: the Q8_0
@@ -291,6 +291,16 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         memoryRequirementBytes: 3_803_452_480,
         supportsThinking: true,
+      }),
+      // EmbeddingGemma 2 (Google, Apache-2.0), 768 dimensions. The engine adds its search prefixes.
+      registerModel({
+        id: 'embeddinggemma-2-q4_k_xl',
+        name: 'EmbeddingGemma 2 Q4_K_XL',
+        url: 'https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/embeddinggemma-2-UD-Q4_K_XL.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_EMBEDDING,
+        downloadSizeBytes: 175_673_856,
+        memoryRequirementBytes: 450_000_000,
       }),
       // Nemotron (NVIDIA) — portable llama.cpp GGUFs shared with the other
       // example apps. These three rows are EMBEDDING-modality (see

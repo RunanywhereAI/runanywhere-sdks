@@ -201,7 +201,7 @@ abstract final class ModelCatalogBootstrap {
           'https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-Q4_K_M.gguf',
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 1400000000,
-      // Reasons before most answers, and has no switch to turn that off.
+      // Reasons before most answers unless the request turns it off.
       supportsThinking: true,
     );
     // Same one-quant-per-model rule: the Q8_0 sibling of this row was removed
@@ -300,6 +300,16 @@ abstract final class ModelCatalogBootstrap {
       memoryRequirement: 2400000000,
     );
 
+    // EmbeddingGemma 2 (Google, Apache-2.0), 768 dimensions. The engine adds its search prefixes.
+    await _registerLLM(
+      id: 'embeddinggemma-2-q4_k_xl',
+      name: 'EmbeddingGemma 2 Q4_K_XL',
+      url:
+          'https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/embeddinggemma-2-UD-Q4_K_XL.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_EMBEDDING,
+      memoryRequirement: 450000000,
+    );
     // Nemotron (NVIDIA) — portable embedding GGUFs on the llama.cpp backend.
     for (final model in portableNvidiaEmbeddingCatalog) {
       await _registerLLM(
