@@ -651,6 +651,13 @@ class CrossWasmRAGProvider implements RAGProvider {
 
   async ragCreatePipeline(config: RAGConfiguration): Promise<void> {
     validateNativeRAGConfiguration(config, 'RAG.createPipeline');
+    if (config.rerankResults) {
+      throw SDKException.fromCode(
+        -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+        'The cross-WASM Web RAG provider does not support RAGConfiguration.rerankResults.',
+        'RAG.createPipeline',
+      );
+    }
     if (!config.llmModelId.trim()) {
       throw SDKException.backendNotAvailable(
         'RAG.createPipeline',
@@ -1528,6 +1535,15 @@ function validateNativeRAGConfiguration(config: RAGConfiguration, feature: strin
     throw SDKException.backendNotAvailable(
       feature,
       'Native Web RAG session creation requires RAGConfiguration.embeddingModelId or an explicit RAG.setSessionHandle(...).',
+    );
+  }
+  // Commons rejects this too (rac_rag_proto_abi.cpp), but the cross-WASM
+  // provider never calls native session create.
+  if (config.rerankerModelId) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'RAGConfiguration.rerankerModelId is not supported yet. Leave it empty.',
+      feature,
     );
   }
 }
