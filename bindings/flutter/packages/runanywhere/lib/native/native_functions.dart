@@ -12,6 +12,7 @@ import 'dart:ffi';
 import 'package:ffi/ffi.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
+import 'package:runanywhere/native/types/memory_platform_types.dart';
 
 /// Cached native function pointers for the RACommons library.
 ///
@@ -151,6 +152,27 @@ abstract class NativeFunctions {
   static final void Function(Pointer<Void>) racFree = _lib.lookupFunction<
       Void Function(Pointer<Void>),
       void Function(Pointer<Void>)>('rac_free');
+
+  // ---------------------------------------------------------------------------
+  // Platform adapter directory probe (rac_directory_probe.h)
+  // ---------------------------------------------------------------------------
+
+  static final int Function(Pointer<Utf8>) classifyNullDirectoryListing = _lib
+      .lookupFunction<RacClassifyNullDirectoryListingNative,
+          RacClassifyNullDirectoryListingDart>(
+      'rac_classify_null_directory_listing');
+
+  // ---------------------------------------------------------------------------
+  // Logging (rac_logger.h)
+  // ---------------------------------------------------------------------------
+
+  static final void Function(int) loggerSetMinLevel = _lib.lookupFunction<
+      Void Function(Int32),
+      void Function(int)>('rac_logger_set_min_level');
+
+  static final int Function() loggerGetMinLevel = _lib.lookupFunction<
+      Int32 Function(),
+      int Function()>('rac_logger_get_min_level');
 
   // ---------------------------------------------------------------------------
   // Solutions runtime (rac/solutions/rac_solution.h).

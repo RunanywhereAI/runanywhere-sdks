@@ -220,7 +220,7 @@ strict-raw-types, error-level `dead_code`/`unused_import`/`unused_local_variable
 |---|---|
 | `runanywhere`, `runanywhere_llamacpp`, `runanywhere_mlx`, `runanywhere_onnx`, `runanywhere_qhexrt` | 0.20.37 (all 5, confirmed identical) |
 | `RACommons` native | 0.1.6 |
-| llama.cpp engine | runanywhere-b10453.4 |
+| llama.cpp engine | runanywhere-v1.2.0.1 |
 | ONNX Runtime | 1.28.0 |
 | Canonical version source | `core/VERSION` |
 

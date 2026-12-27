@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <memory>
 #include <sstream>
@@ -44,6 +45,7 @@
 #include <vector>
 
 #include "rac/core/rac_error.h"
+#include "yaml_text.hpp"
 
 namespace rac::solutions {
 
@@ -101,24 +103,50 @@ class YamlParser {
     explicit YamlParser(const std::string& text) {
         // Split into raw lines, stripping comments and trailing WS.
         std::istringstream in(text);
+        in.ignore(yaml_content_offset(text));
         std::string line;
         while (std::getline(in, line)) {
             // Strip comments (outside of quotes). Tracking quote state
             // keeps us honest for strings containing '#'.
             std::string clean;
             bool in_sq = false, in_dq = false;
-            for (char c : line) {
+            char last_token_char = '\0';
+            size_t last_token_pos = 0;
+            const size_t first_token_pos = line.find_first_not_of(" \t");
+            bool after_ws = true;
+            for (size_t i = 0; i < line.size(); ++i) {
+                const char c = line[i];
+                if (i > 0) {
+                    const char prev = line[i - 1];
+                    after_ws = prev == ' ' || prev == '\t';
+                    if (!after_ws) {
+                        last_token_char = prev;
+                        last_token_pos = i - 1;
+                    }
+                }
+                const bool can_open =
+                    last_token_char == '\0' ||
+                    (after_ws && (last_token_char == ':' ||
+                                  (last_token_char == '-' && last_token_pos == first_token_pos)));
+                if ((in_sq && c == '\'' && i + 1 < line.size() && line[i + 1] == '\'') ||
+                    (in_dq && c == '\\' && i + 1 < line.size())) {
+                    clean.push_back(c);
+                    clean.push_back(line[++i]);
+                    continue;
+                }
                 if (!in_dq && c == '\'') {
-                    in_sq = !in_sq;
+                    if (in_sq || can_open)
+                        in_sq = !in_sq;
                     clean.push_back(c);
                     continue;
                 }
                 if (!in_sq && c == '"') {
-                    in_dq = !in_dq;
+                    if (in_dq || can_open)
+                        in_dq = !in_dq;
                     clean.push_back(c);
                     continue;
                 }
-                if (!in_sq && !in_dq && c == '#')
+                if (!in_sq && !in_dq && c == '#' && after_ws)
                     break;
                 clean.push_back(c);
             }
@@ -127,19 +155,27 @@ class YamlParser {
                    (clean.back() == ' ' || clean.back() == '\t' || clean.back() == '\r')) {
                 clean.pop_back();
             }
-            lines_.push_back(std::move(clean));
+            // Child lookahead needs the next content line to determine indentation.
+            if (!clean.empty())
+                lines_.push_back(std::move(clean));
         }
     }
 
     YamlNodePtr parse(std::string* err) {
         size_t idx = 0;
-        // Skip leading blanks.
-        while (idx < lines_.size() && is_blank(lines_[idx]))
+        // Blanks and comments have already been removed. Accept one YAML document.
+        if (idx < lines_.size() && lines_[idx] == "---")
             ++idx;
         if (idx >= lines_.size())
             return YamlNode::make_mapping();
         const int base_indent = leading_spaces(lines_[idx]);
-        return parse_block(idx, base_indent, err);
+        auto root = parse_block(idx, base_indent, err);
+        if (idx < lines_.size() && lines_[idx] == "...")
+            ++idx;
+        if (idx < lines_.size() && err && err->empty()) {
+            *err = "unexpected trailing content after YAML root block";
+        }
+        return root;
     }
 
    private:
@@ -176,51 +212,72 @@ class YamlParser {
         return s.substr(a, b - a);
     }
 
-    static std::string unquote(const std::string& s) {
-        if (s.size() >= 2 &&
-            (s.front() == '"' && s.back() == '"') || (s.front() == 39 && s.back() == 39)) {
-            char quote = s.front();
-            std::string content = s.substr(1, s.size() - 2);
-            if (quote == 39) {
-                // Single-quoted: only '' -> ' is special
-                std::string out;
-                for (size_t i = 0; i < content.size(); ++i) {
-                    if (content[i] == 39 && i + 1 < content.size() && content[i + 1] == 39 ) {
-                        out.push_back(39);
-                        ++i;
-                    } else {
-                        out.push_back(content[i]);
-                    }
-                }
-                return out;
-            } else {
-                // Double-quoted: handle YAML escape sequences
-                std::string out;
-                for (size_t i = 0; i < content.size(); ++i) {
-                    if (content[i] == '\\' && i + 1 < content.size()) {
-                        char next = content[i + 1];
-                        switch (next) {
-                            case '"':  out.push_back('"'); break;
-                            case '\\': out.push_back('\\'); break;
-                            case '/':  out.push_back('/'); break;
-                            case 'n':  out.push_back('\n'); break;
-                            case 't':  out.push_back('\t'); break;
-                            case 'r':  out.push_back('\r'); break;
-                            case 'b':  out.push_back('\b'); break;
-                            case 'f':  out.push_back('\f'); break;
-                            default:   out.push_back(next); break;
-                        }
-                        ++i;
-                    } else {
-                        out.push_back(content[i]);
-                    }
-                }
-                return out;
-            }
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
-        return s;
     }
 
+    static std::string unquote(const std::string& s) {
+        if (s.size() < 2 || s.front() != s.back() || (s.front() != '"' && s.front() != '\'')) {
+            return s;
+        }
+        const std::string_view body(s.data() + 1, s.size() - 2);
+        std::string out;
+        out.reserve(body.size());
+        if (s.front() == '\'') {
+            for (size_t i = 0; i < body.size(); ++i) {
+                out.push_back(body[i]);
+                if (body[i] == '\'' && i + 1 < body.size() && body[i + 1] == '\'')
+                    ++i;
+            }
+            return out;
+        }
+        constexpr std::string_view kEscapes = "0abt\tnvfre \"/\\";
+        constexpr std::string_view kDecoded("\0\a\b\t\t\n\v\f\r\x1b \"/\\", kEscapes.size());
+        constexpr std::string_view kNamed = "N_LP";
+        constexpr uint32_t kNamedCodePoints[] = {0x85, 0xA0, 0x2028, 0x2029};
+        for (size_t i = 0; i < body.size(); ++i) {
+            if (body[i] != '\\' || i + 1 == body.size()) {
+                out.push_back(body[i]);
+                continue;
+            }
+            const char e = body[++i];
+            if (const size_t k = kEscapes.find(e); k != std::string_view::npos) {
+                out.push_back(kDecoded[k]);
+                continue;
+            }
+            if (const size_t k = kNamed.find(e); k != std::string_view::npos) {
+                append_utf8(out, kNamedCodePoints[k]);
+                continue;
+            }
+            const size_t digits = e == 'x' ? 2 : (e == 'u' ? 4 : (e == 'U' ? 8 : 0));
+            uint32_t cp = 0;
+            const char* first = body.data() + i + 1;
+            if (digits != 0 && i + digits < body.size() &&
+                std::from_chars(first, first + digits, cp, 16).ptr == first + digits &&
+                cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF)) {
+                append_utf8(out, cp);
+                i += digits;
+                continue;
+            }
+            out.push_back('\\');
+            out.push_back(e);
+        }
+        return out;
+    }
 
     /// Parse the block starting at `idx` whose first line has indent
     /// >= base_indent. Advances idx past the consumed region.
@@ -241,6 +298,37 @@ class YamlParser {
             return parse_sequence(idx, indent, err);
         }
         return parse_mapping(idx, indent, err);
+    }
+
+    // A sequence can start at its key's column. A mapping there is a sibling.
+    YamlNodePtr parse_key_child(size_t& idx, int key_indent, std::string* err) {
+        if (idx < lines_.size()) {
+            const int indent = leading_spaces(lines_[idx]);
+            const auto next = strip(lines_[idx]);
+            if (indent > key_indent ||
+                (indent == key_indent && (next.starts_with("- ") || next == "-"))) {
+                return parse_block(idx, indent, err);
+            }
+        }
+        return YamlNode::make_mapping();
+    }
+
+    // A sequence item can start with a quoted scalar or a quoted mapping key.
+    // Only a colon outside the opening quoted token can start a mapping.
+    static size_t sequence_mapping_colon(std::string_view item) {
+        if (item.empty() || (item.front() != '"' && item.front() != '\''))
+            return item.find(':');
+
+        const char quote = item.front();
+        for (size_t i = 1; i < item.size(); ++i) {
+            if ((quote == '"' && item[i] == '\\') ||
+                (quote == '\'' && item[i] == '\'' && i + 1 < item.size() && item[i + 1] == '\'')) {
+                ++i;
+            } else if (item[i] == quote) {
+                return item.find(':', i + 1);
+            }
+        }
+        return std::string_view::npos;
     }
 
     YamlNodePtr parse_sequence(size_t& idx, int indent, std::string* err) {
@@ -266,7 +354,7 @@ class YamlParser {
             // Three flavours: "- scalar", "- key: value" (inline map
             // starting element), or "-" followed by indented block.
             if (!after.empty()) {
-                auto colon = after.find(':');
+                const auto colon = sequence_mapping_colon(after);
                 if (colon != std::string::npos) {
                     // Element is a mapping. Re-emit the current key/value
                     // pair and let parse_mapping handle the remainder.
@@ -274,15 +362,9 @@ class YamlParser {
                     std::string key = strip(after.substr(0, colon));
                     std::string val = strip(after.substr(colon + 1));
                     if (val.empty()) {
-                        // Nested block: child lines belong to this key.
-                        YamlNodePtr child;
-                        if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                            leading_spaces(lines_[idx]) > indent) {
-                            child = parse_block(idx, leading_spaces(lines_[idx]), err);
-                        } else {
-                            child = YamlNode::make_mapping();
-                        }
-                        map->mapping.emplace_back(std::move(key), std::move(child));
+                        const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
+                        map->mapping.emplace_back(std::move(key),
+                                                  parse_key_child(idx, key_indent, err));
                     } else {
                         map->mapping.emplace_back(std::move(key),
                                                   YamlNode::make_scalar(unquote(val)));
@@ -301,22 +383,13 @@ class YamlParser {
                         }
                         // Sub-key of the same element.
                         auto cc = tt.find(':');
-                        if (cc == std::string::npos) {
-                            ++idx;
-                            continue;
-                        }
+                        if (cc == std::string::npos)
+                            break;
                         std::string k2 = strip(tt.substr(0, cc));
                         std::string v2 = strip(tt.substr(cc + 1));
                         ++idx;
                         if (v2.empty()) {
-                            YamlNodePtr child;
-                            if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                                leading_spaces(lines_[idx]) > ii) {
-                                child = parse_block(idx, leading_spaces(lines_[idx]), err);
-                            } else {
-                                child = YamlNode::make_mapping();
-                            }
-                            map->mapping.emplace_back(std::move(k2), std::move(child));
+                            map->mapping.emplace_back(std::move(k2), parse_key_child(idx, ii, err));
                         } else {
                             map->mapping.emplace_back(std::move(k2),
                                                       YamlNode::make_scalar(unquote(v2)));
@@ -359,25 +432,15 @@ class YamlParser {
             if (trimmed.starts_with("- ") || trimmed == "-")
                 break;
             auto colon = trimmed.find(':');
-            if (colon == std::string::npos) {
-                ++idx;
-                continue;
-            }
+            if (colon == std::string::npos)
+                break;
             std::string key = strip(trimmed.substr(0, colon));
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;
             if (!val.empty()) {
                 node->mapping.emplace_back(std::move(key), YamlNode::make_scalar(unquote(val)));
             } else {
-                // Child block.
-                YamlNodePtr child;
-                if (idx < lines_.size() && !is_blank(lines_[idx]) &&
-                    leading_spaces(lines_[idx]) > indent) {
-                    child = parse_block(idx, leading_spaces(lines_[idx]), err);
-                } else {
-                    child = YamlNode::make_mapping();
-                }
-                node->mapping.emplace_back(std::move(key), std::move(child));
+                node->mapping.emplace_back(std::move(key), parse_key_child(idx, indent, err));
             }
         }
         return node;
@@ -485,22 +548,32 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
         rac_error_set_details("YAML root must be a mapping");
         return RAC_ERROR_INVALID_FORMAT;
     }
-    if (auto n = root.find("name"))
-        spec->set_name(n->scalar);
-    if (auto operators = root.find("operators");
-        operators && operators->kind == YamlNode::Kind::Sequence) {
-        for (const auto& item : operators->sequence) {
-            if (!item || item->kind != YamlNode::Kind::Mapping)
-                continue;
-            populate_operator(*item, spec->add_operators());
+    // Validate both lists before writing any part of the pipeline. Omitted lists are empty.
+    for (const auto& [key, list] : root.mapping) {
+        if (key != "operators" && key != "edges")
+            continue;
+        if (list->kind != YamlNode::Kind::Sequence) {
+            rac_error_set_details((key + " must be a block sequence of mappings").c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+        for (size_t i = 0; i < list->sequence.size(); ++i) {
+            const auto& item = list->sequence[i];
+            if (!item || item->kind != YamlNode::Kind::Mapping) {
+                rac_error_set_details(
+                    (key + "[" + std::to_string(i) + "] must be a mapping").c_str());
+                return RAC_ERROR_INVALID_FORMAT;
+            }
         }
     }
-    if (auto edges = root.find("edges"); edges && edges->kind == YamlNode::Kind::Sequence) {
-        for (const auto& item : edges->sequence) {
-            if (!item || item->kind != YamlNode::Kind::Mapping)
-                continue;
+    if (auto n = root.find("name"))
+        spec->set_name(n->scalar);
+    if (auto operators = root.find("operators")) {
+        for (const auto& item : operators->sequence)
+            populate_operator(*item, spec->add_operators());
+    }
+    if (auto edges = root.find("edges")) {
+        for (const auto& item : edges->sequence)
             populate_edge(*item, spec->add_edges());
-        }
     }
     if (auto opts = root.find("options"); opts && opts->kind == YamlNode::Kind::Mapping) {
         populate_options(*opts, spec->mutable_options());

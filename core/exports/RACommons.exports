@@ -255,6 +255,8 @@ _rac_sdk_event_publish_failure
 _rac_sdk_event_clear_queue
 
 # Model registry and lifecycle proto ABI
+_rac_model_artifact_write_begin
+_rac_model_artifact_write_end
 _rac_model_registry_register_proto
 _rac_model_registry_update_proto
 _rac_model_registry_get_proto
@@ -427,6 +429,7 @@ _rac_registry_free_unavailable_plugins
 _rac_registry_list_plugins
 _rac_registry_list_unavailable_plugins
 _rac_registry_load_plugin
+_rac_registry_load_plugin_named
 _rac_registry_load_plugins
 _rac_registry_record_plugin_unavailable
 _rac_registry_plugin_count
@@ -748,6 +751,9 @@ _rac_file_manager_delete_model
 _rac_file_manager_get_storage_info
 _rac_file_manager_model_folder_exists
 _rac_file_manager_models_storage_used
+
+# Directory probe — shared null-listing classifier (Kotlin JNI, RN Android bridge).
+_rac_classify_null_directory_listing
 
 # Storage analyzer non-proto entry points (used by CppBridge+Storage.swift).
 _rac_storage_analyzer_analyze
