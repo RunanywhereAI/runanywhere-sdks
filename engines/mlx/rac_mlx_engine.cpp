@@ -767,6 +767,16 @@ rac_result_t decision_decide(void* impl, const char* state,
         return RAC_ERROR_INFERENCE_FAILED;
     }
 
+    // Swift refuses a pin before it runs the model. An older Swift runtime does
+    // not, and reports no version, so the pin is checked here as well.
+    if (options != nullptr && options->prompt_format_version != 0 &&
+        options->prompt_format_version != out_result->prompt_format_version) {
+        RAC_LOG_ERROR(LOG_CAT, "request pins prompt format %u, model serves %u",
+                      options->prompt_format_version, out_result->prompt_format_version);
+        rac_decision_result_free(out_result);
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
+
     // The Swift frontend fills the plain per-option probabilities; the shared
     // answer fields (id / type / choice / noul / score / confidence / legend)
     // are derived here so MLX and llamacpp cannot drift on the wire contract.
