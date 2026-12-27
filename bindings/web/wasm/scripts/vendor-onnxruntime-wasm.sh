@@ -88,10 +88,10 @@ sha256_file() {
 }
 
 SCRIPT_SHA256="$(sha256_file "${BASH_SOURCE[0]}")"
-# Sherpa-ONNX 1.13.5 creates its WASM Ort::Env through
+# The RACommons ONNX runtime (runtimes/onnxrt) creates the WASM Ort::Env through
 # CreateEnvWithGlobalThreadPools. Keep ORT's matching upstream
-# DEFAULT_USE_PER_SESSION_THREADS=false behavior; the legacy per-session patch
-# predated that Sherpa fix and would bypass the validated global pools.
+# DEFAULT_USE_PER_SESSION_THREADS=false behavior; a per-session patch would
+# bypass the validated global pools.
 PATCH_SHA256="absent"
 
 provenance_has() {

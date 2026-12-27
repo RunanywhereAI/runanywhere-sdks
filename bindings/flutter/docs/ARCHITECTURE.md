@@ -55,7 +55,7 @@ Backend packages depend on `runanywhere ^0.20.37`. Source checkouts prefer
 package-owned XCFramework/JNI staging, while public pub archives omit those
 large binaries and resolve versioned, checksum-verified release archives through
 CocoaPods/SwiftPM on iOS and Gradle on Android. MLX is CocoaPods-only because
-its precompiled Hub/Crypto accessors require app-root resource bundles.
+its precompiled Audio/Crypto/Hub accessors require app-root resource bundles.
 
 ### 2.2 Layer Stack
 

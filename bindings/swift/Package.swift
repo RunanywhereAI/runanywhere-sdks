@@ -19,13 +19,9 @@ import Foundation
 // Min platforms: iOS 17.5 / macOS 14.5 (matches the root package).
 // =============================================================================
 
-// Keep all MLX package identities on the canonical-first RunAnywhere forks.
-// The exact versions match the published root manifest and prevent transitive
-// audio dependencies from replacing the Bonsai/Maple-capable MLX runtime.
+// The MLX pins match the published root manifest, which explains them.
 let mlxAudioPackageDependencies: [Package.Dependency] = [
-    // 0.1.9 carries mlx-swift-lm 3.31.11. The tag is what the distribution
-    // repo can consume (it refuses revision pins).
-    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.1.9"),
+    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.2.101"),
 ]
 let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
@@ -33,8 +29,8 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
 ]
 
-let runAnywhereMLXSwiftVersion: Version = "0.31.8"
-let runAnywhereMLXSwiftLMVersion: Version = "3.31.11"
+let mlxSwiftVersion: Version = "0.33.101"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.105"
 
 let package = Package(
     name: "RunAnywhere",
@@ -74,8 +70,9 @@ let package = Package(
         // a Package.swift edit. Version floors are mirrored in
         // Sources/RunAnywhere/Generated/Versions.swift (RAVersions) — keep
         // both in sync via scripts/release/sync-versions.sh.
-        // Floor bumped 3.0.0 → 3.15.1 (latest stable 3.x at bump time).
-        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "3.15.1")),
+        // Newest 4.x. 5.x cannot resolve: swift-transformers (through 1.4.0)
+        // requires swift-crypto "3.0.0"..<"5.0.0".
+        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "4.5.2")),
         .package(url: "https://github.com/JohnSundell/Files.git", .upToNextMinor(from: "4.3.0")),
         // swift-protobuf is consumed by the pb.swift files generated from
         // idl/*.proto in Sources/RunAnywhere/Generated/.
@@ -85,14 +82,13 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.44.0")),
         .package(
             url: "https://github.com/RunanywhereAI/mlx-swift.git",
-            exact: runAnywhereMLXSwiftVersion
+            exact: mlxSwiftVersion
         ),
         .package(
             url: "https://github.com/RunanywhereAI/mlx-swift-lm.git",
             exact: runAnywhereMLXSwiftLMVersion
         ),
-        // mlx-audio-swift requires Swift 6.2+ and enables MLX STT/TTS/VAD/diarization.
-        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.3.0")),
+        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.4.0")),
     ] + mlxAudioPackageDependencies,
     targets: [
         // -------------------------------------------------------------------

@@ -3,12 +3,17 @@
  * @brief RunAnywhere embeddings operations backed by llama.cpp GGUF models.
  */
 
+#include "embedding_prefix.h"
+#include "embedding_windows.h"
+#include "llamacpp_logging.h"
+
 #include <llama.h>
 
 #include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -20,7 +25,6 @@
 #include <vector>
 
 #include "core/internal/platform_compat.h"
-#include "llamacpp_logging.h"
 #include "rac/backends/rac_llm_llamacpp.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
@@ -40,6 +44,7 @@ struct LlamaCppEmbeddingsHandle {
     std::mutex mutex;
     std::string model_id;
     std::string model_path;
+    std::string architecture;
     llama_model* model = nullptr;
     llama_context* context = nullptr;
     size_t dimension = 0;
@@ -98,6 +103,7 @@ void release_model(LlamaCppEmbeddingsHandle* handle) {
     }
     handle->dimension = 0;
     handle->model_path.clear();
+    handle->architecture.clear();
 }
 
 void normalize_l2(std::vector<float>* values) {
@@ -127,38 +133,11 @@ enum llama_pooling_type llama_pooling_from_rac(int32_t pooling) {
     }
 }
 
-rac_result_t tokenize(const llama_vocab* vocabulary, const char* text,
-                      std::vector<llama_token>* output) {
-    const size_t text_length = std::strlen(text);
-    if (text_length > static_cast<size_t>(INT32_MAX)) {
-        return RAC_ERROR_TEXT_TOO_LONG;
-    }
-    int32_t token_count =
-        llama_tokenize(vocabulary, text, static_cast<int32_t>(text_length), nullptr, 0, true, true);
-    if (token_count == INT32_MIN) {
-        return RAC_ERROR_TEXT_TOO_LONG;
-    }
-    if (token_count < 0) {
-        token_count = -token_count;
-    }
-    if (token_count <= 0) {
-        return RAC_ERROR_INVALID_ARGUMENT;
-    }
-    output->resize(static_cast<size_t>(token_count));
-    const int32_t written = llama_tokenize(vocabulary, text, static_cast<int32_t>(text_length),
-                                           output->data(), token_count, true, true);
-    if (written <= 0 || written > token_count) {
-        output->clear();
-        return RAC_ERROR_INFERENCE_FAILED;
-    }
-    output->resize(static_cast<size_t>(written));
-    return RAC_SUCCESS;
-}
-
 rac_result_t decode_token_window(LlamaCppEmbeddingsHandle* handle,
-                                 const std::vector<llama_token>& tokens, size_t offset,
-                                 size_t count, const rac_embeddings_options_t* options,
+                                 const std::vector<llama_token>& tokens,
+                                 const rac_embeddings_options_t* options,
                                  std::vector<float>* output) {
+    const size_t count = tokens.size();
     if (count == 0 || count > static_cast<size_t>(INT32_MAX)) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -171,7 +150,7 @@ rac_result_t decode_token_window(LlamaCppEmbeddingsHandle* handle,
     }
     batch.n_tokens = static_cast<int32_t>(count);
     for (int32_t index = 0; index < batch.n_tokens; ++index) {
-        batch.token[index] = tokens[offset + static_cast<size_t>(index)];
+        batch.token[index] = tokens[static_cast<size_t>(index)];
         batch.pos[index] = index;
         batch.n_seq_id[index] = 1;
         batch.seq_id[index][0] = 0;
@@ -269,8 +248,13 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         requested_threads > 0 ? std::min(requested_threads, kMaxThreads) : handle->default_threads;
     llama_set_n_threads(handle->context, threads, threads);
 
+    const llama_vocab* vocabulary = llama_model_get_vocab(handle->model);
+    const std::string prefix(runanywhere::llamacpp_internal::embedding_prefix(
+        handle->architecture,
+        options != nullptr ? options->input_type : RAC_EMBEDDINGS_INPUT_TYPE_UNSPECIFIED));
     std::vector<llama_token> tokens;
-    const rac_result_t token_rc = tokenize(llama_model_get_vocab(handle->model), text, &tokens);
+    const rac_result_t token_rc =
+        runanywhere::llamacpp_internal::tokenize_for_embedding(vocabulary, prefix + text, &tokens);
     if (token_rc != RAC_SUCCESS) {
         return token_rc;
     }
@@ -284,16 +268,21 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
         return RAC_ERROR_TEXT_TOO_LONG;
     }
 
-    const bool truncate = tokens.size() > window_size && truncate_policy == 1;
-    const size_t processed_tokens = truncate ? window_size : tokens.size();
-    const size_t window_count = (processed_tokens + window_size - 1) / window_size;
+    const size_t max_windows = truncate_policy == 1 ? 1 : SIZE_MAX;
+    std::vector<std::vector<llama_token>> windows;
+    const rac_result_t windows_rc = runanywhere::llamacpp_internal::embedding_windows(
+        vocabulary, prefix, text, tokens, window_size, max_windows, &windows);
+    if (windows_rc != RAC_SUCCESS) {
+        return windows_rc;
+    }
+
+    size_t processed_tokens = 0;
     output->assign(handle->dimension, 0.0f);
-    for (size_t window = 0; window < window_count; ++window) {
-        const size_t offset = window * window_size;
-        const size_t count = std::min(window_size, processed_tokens - offset);
+    for (const std::vector<llama_token>& window : windows) {
+        processed_tokens += window.size();
         std::vector<float> window_embedding;
         const rac_result_t decode_rc =
-            decode_token_window(handle, tokens, offset, count, options, &window_embedding);
+            decode_token_window(handle, window, options, &window_embedding);
         if (decode_rc != RAC_SUCCESS) {
             return decode_rc;
         }
@@ -301,8 +290,8 @@ rac_result_t compute_embedding(LlamaCppEmbeddingsHandle* handle, const char* tex
             (*output)[dimension] += window_embedding[dimension];
         }
     }
-    if (window_count > 1) {
-        const float inverse_windows = 1.0f / static_cast<float>(window_count);
+    if (windows.size() > 1) {
+        const float inverse_windows = 1.0f / static_cast<float>(windows.size());
         for (float& value : *output) {
             value *= inverse_windows;
         }
@@ -423,6 +412,11 @@ rac_result_t llamacpp_embeddings_initialize(void* implementation, const char* mo
     }
     handle->dimension = static_cast<size_t>(dimension);
     handle->model_path = resolved_path;
+    char architecture[64] = {};
+    if (llama_model_meta_val_str(handle->model, "general.architecture", architecture,
+                                 sizeof(architecture)) > 0) {
+        handle->architecture = architecture;
+    }
     RAC_LOG_INFO(kLogCategory, "loaded %s (dimension=%zu, max_tokens=%d)", handle->model_id.c_str(),
                  handle->dimension, handle->max_tokens);
     return RAC_SUCCESS;

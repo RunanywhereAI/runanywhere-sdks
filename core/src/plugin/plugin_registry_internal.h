@@ -68,9 +68,14 @@ typedef struct rac_plugin_load_context {
 rac_result_t
 rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) RAC_PLUGIN_REGISTRY_NOEXCEPT;
 
+/** The load whose entry runs on this thread, or null outside a load. */
+const rac_plugin_load_context_t* rac_plugin_registry_current_load(void)
+    RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
 /** Restore the previous attachment context and finish this load. The final
  * load for a mapping removes all of its unpublished manifests, even when an
- * entry threw before returning its vtable. Published/leased entries are kept.
+ * entry threw before returning its vtable, and the bundle policies of a refused
+ * plugin. Published/leased entries are kept.
  * Returns RAC_FALSE when another load for this mapping is still in flight or
  * `vtable` is published/leased; otherwise RAC_TRUE. Cleanup never dereferences
  * plugin memory and also runs when the last concurrent load succeeds. */

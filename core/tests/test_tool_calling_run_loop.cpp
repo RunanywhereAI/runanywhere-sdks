@@ -792,6 +792,46 @@ int test_default_invalid_utf8_reaches_executor() {
     return 0;
 }
 
+/** @brief Malformed UTF-8 in a bare-Pythonic argument is repaired before parsing. */
+int test_pythonic_invalid_utf8_reaches_executor() {
+    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+        return 1;
+    set_responses({
+        "[get_weather(location=\"\xC3\x28\")]",
+        "The weather lookup completed.",
+    });
+    auto request = make_request("Look up the weather.");
+    request.mutable_options()->set_validate_calls(true);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "Pythonic UTF-8 request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS,
+          "malformed Pythonic model output returns a successful run-loop result");
+    runanywhere::v1::ToolCallingResult result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
+          "repaired Pythonic UTF-8 result decodes");
+    CHECK(result.is_complete(), "repaired Pythonic call completes");
+    CHECK(result.error_code() == RAC_SUCCESS, "repaired Pythonic call has no validation error");
+    CHECK(result.tool_calls_size() == 1, "one repaired Pythonic call recorded");
+    CHECK(result.tool_results_size() == 1, "one repaired Pythonic call result recorded");
+    CHECK(exec.invocation_count == 1,
+          "validation permits repaired Pythonic argument to execute once");
+    if (!exec.received_calls.empty()) {
+        CHECK(exec.received_calls[0].name() == "get_weather",
+              "executor receives correct Pythonic tool");
+        CHECK(exec.received_calls[0].arguments_json().find("\xEF\xBF\xBD(") != std::string::npos,
+              "executor receives repaired Pythonic value containing U+FFFD");
+    }
+    CHECK(generate_calls() == 2, "repaired Pythonic call proceeds to final synthesis");
+    CHECK(result.text() == "The weather lookup completed.", "Pythonic synthesis is returned");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
 int test_forced_tool_name_only_is_narrowed_and_independently_budgeted() {
     if (!load_mock_llm())
         return 1;
@@ -2457,6 +2497,7 @@ int main() {
         test_no_tool_call_completes_immediately();
         test_one_tool_call_then_final_text();
         test_default_invalid_utf8_reaches_executor();
+        test_pythonic_invalid_utf8_reaches_executor();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();
         test_envelope_string_arguments_collision_never_executes();

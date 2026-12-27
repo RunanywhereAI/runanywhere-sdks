@@ -404,6 +404,7 @@ FetchContent_Declare(
 # Disable everything except the static library and the formats we need
 set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
 set(ENABLE_NETTLE OFF CACHE BOOL "" FORCE)
+set(ENABLE_MD OFF CACHE BOOL "" FORCE)
 set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
 set(ENABLE_LIBB2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_LZ4 OFF CACHE BOOL "" FORCE)
@@ -414,6 +415,7 @@ set(ENABLE_ZLIB ON CACHE BOOL "" FORCE)      # Needed for tar.gz and zip
 set(ENABLE_BZip2 ON CACHE BOOL "" FORCE)     # Needed for tar.bz2 (k2-fsa models)
 set(ENABLE_LIBXML2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_EXPAT OFF CACHE BOOL "" FORCE)
+set(ENABLE_BSDXML OFF CACHE BOOL "" FORCE)
 set(ENABLE_PCREPOSIX OFF CACHE BOOL "" FORCE)
 set(ENABLE_PCRE2POSIX OFF CACHE BOOL "" FORCE)
 # MSVC has no libc regcomp, so libarchive's POSIX_REGEX_LIB=AUTO falls through to
@@ -563,14 +565,14 @@ endif()
 # archive to a known directory and add it to the linker search path so the
 # `-l` lookup succeeds.
 if(MSVC)
-    # zlib's own CMake gives the static target OUTPUT_NAME `zs` on Windows, but
+    # zlib's own CMake gives the static target ARCHIVE_OUTPUT_NAME `libzs` on Windows, but
     # commons + libarchive reference it by the bare string `zlibstatic`
     # (ZLIB_LIBRARIES=zlibstatic), so the link line looks for `zlibstatic.lib` —
     # which never exists, producing LNK1181 the first time an executable links the
     # chain. We build static-only (no shared zlib.lib to disambiguate from), so
     # force the output name back to match the reference.
     if(TARGET zlibstatic)
-        set_target_properties(zlibstatic PROPERTIES OUTPUT_NAME zlibstatic)
+        set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlibstatic)
     endif()
     foreach(_cfg Release Debug RelWithDebInfo MinSizeRel)
         string(TOUPPER "${_cfg}" _CFG)
