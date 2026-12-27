@@ -19,6 +19,7 @@ import { EmbeddingsResult } from '@runanywhere/proto-ts/embeddings_options';
 import { ModelRegistry } from '../../../../src/Public/Extensions/RunAnywhere+ModelRegistry';
 import { RunAnywhere } from '../../../../src/Public/API/RunAnywhere';
 import { WebModelLifecycle } from '../../../../src/Public/Extensions/RunAnywhere+ModelLifecycle';
+import { OPFSBridge } from '../../../../src/Infrastructure/OPFSBridge';
 import { Embeddings } from '../../../../src/Public/Extensions/RunAnywhere+Embeddings';
 import {
   clearRunanywhereModule,
@@ -457,6 +458,128 @@ describe('WebModelLifecycle multi-WASM routing', () => {
       await switches;
     },
   );
+
+  it('restores a single-file OPFS model into the replacement module on main-thread retry', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    const localPath = '/opfs/models/llm/model.gguf';
+    const initial = fakeLifecycleRuntime([], { framework: llamaFramework, failLoadAttempts: 1 });
+    const replacement = fakeLifecycleRuntime([], { framework: llamaFramework });
+    registerWasmModule(['llm'], initial.module, ['llamacpp']);
+    installRegistrySnapshots([
+      ModelInfo.create({ id: 'model', name: 'model', category, framework: llamaFramework, localPath }),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
+    vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
+    vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockResolvedValue(undefined);
+    vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
+
+    setModelLoadFailureRecovery(async () => {
+      unregisterWasmModule(initial.module);
+      registerWasmModule(['llm'], replacement.module, ['llamacpp']);
+      return true;
+    });
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'model', category, framework: llamaFramework,
+    }))).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+
+    expect(restore).toHaveBeenNthCalledWith(1, [initial.module], localPath);
+    expect(restore).toHaveBeenNthCalledWith(2, [replacement.module], localPath);
+    expect(restore).toHaveBeenCalledTimes(2);
+    expect(initial.loadRequests).toHaveLength(1);
+    expect(replacement.loadRequests).toHaveLength(1);
+  });
+
+  it('restores each file of a multi-file OPFS model into the replacement module on retry', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_VISION;
+    const localPath = '/opfs/models/vlm/smolvlm';
+    const initial = fakeLifecycleRuntime([], { framework: llamaFramework, failLoadAttempts: 1 });
+    const replacement = fakeLifecycleRuntime([], { framework: llamaFramework });
+    registerWasmModule(['llm', 'vlm'], initial.module, ['llamacpp']);
+    installRegistrySnapshots([
+      ModelInfo.create({
+        id: 'vlm-model',
+        name: 'vlm-model',
+        category,
+        framework: llamaFramework,
+        localPath,
+        multiFile: {
+          files: [
+            { filename: 'model.gguf', sizeBytes: 10 },
+            { filename: 'mmproj.gguf', sizeBytes: 5 },
+          ],
+        },
+      }),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
+    vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockResolvedValue(undefined);
+    vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
+
+    setModelLoadFailureRecovery(async () => {
+      unregisterWasmModule(initial.module);
+      registerWasmModule(['llm', 'vlm'], replacement.module, ['llamacpp']);
+      return true;
+    });
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'vlm-model', category, framework: llamaFramework,
+    }))).resolves.toMatchObject({ modelId: 'vlm-model', framework: llamaFramework });
+
+    expect(restore.mock.calls).toEqual([
+      [[initial.module], `${localPath}/model.gguf`],
+      [[initial.module], `${localPath}/mmproj.gguf`],
+      [[replacement.module], `${localPath}/model.gguf`],
+      [[replacement.module], `${localPath}/mmproj.gguf`],
+    ]);
+    expect(initial.loadRequests).toHaveLength(1);
+    expect(replacement.loadRequests).toHaveLength(1);
+  });
+
+  it('skips main-thread OPFS restore when retry is served by a BackendWorker', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    const localPath = '/opfs/models/llm/model.gguf';
+    const initial = fakeLifecycleRuntime([], { framework: llamaFramework, failLoadAttempts: 1 });
+    registerWasmModule(['llm'], initial.module, ['llamacpp']);
+    installRegistrySnapshots([
+      ModelInfo.create({ id: 'model', name: 'model', category, framework: llamaFramework, localPath }),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
+    const exists = vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
+    vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockResolvedValue(undefined);
+
+    const resultBytes = ModelLoadResult.encode(ModelLoadResult.create({
+      modelId: 'model', category, framework: llamaFramework,
+    })).finish();
+    const host = { loadModel: vi.fn(async () => ({ resultBytes })) } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
+
+    setModelLoadFailureRecovery(async () => {
+      vi.mocked(getActiveBackendWorkerHost).mockImplementation((id) => (
+        id === 'llamacpp' ? host : null
+      ));
+      return true;
+    });
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'model', category, framework: llamaFramework,
+    }))).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+
+    // Only the initial main-thread attempt hydrated MEMFS; the worker retry
+    // checked OPFS completeness without copying files onto the main thread.
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith([initial.module], localPath);
+    expect(exists).toHaveBeenCalledTimes(2);
+    expect(host.loadModel).toHaveBeenCalledTimes(1);
+  });
 
   it('keeps a llama.cpp embedding load on the llama BackendWorker', async () => {
     const llama = fakeLifecycleRuntime([], {
