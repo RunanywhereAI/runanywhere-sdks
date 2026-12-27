@@ -102,6 +102,9 @@ std::atomic<int> g_dummy_llm_post_cancel_result{RAC_ERROR_CANCELLED};
 std::atomic<int> g_dummy_llm_consumer_stop_result{RAC_ERROR_CANCELLED};
 std::atomic<bool> g_dummy_llm_callback_after_consumer_stop{false};
 std::atomic<bool> g_dummy_embeddings_block{false};
+// What RAG said the texts of its last embed and embed_batch calls are for.
+std::atomic<int32_t> g_dummy_embed_input_type{-1};
+std::atomic<int32_t> g_dummy_embed_batch_input_type{-1};
 std::atomic<bool> g_dummy_embeddings_started{false};
 std::atomic<bool> g_dummy_embeddings_release{false};
 float g_dummy_llm_last_temperature = -1.0f;
@@ -417,9 +420,11 @@ rac_result_t dummy_embeddings_initialize(void*, const char*) {
     return RAC_SUCCESS;
 }
 
-rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embeddings_options_t*,
+rac_result_t dummy_embeddings_embed(void* impl, const char* text,
+                                    const rac_embeddings_options_t* options,
                                     rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
+    g_dummy_embed_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += 1;
     if (g_dummy_embeddings_block.load(std::memory_order_acquire)) {
         g_dummy_embeddings_started.store(true, std::memory_order_release);
@@ -432,9 +437,10 @@ rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embe
 }
 
 rac_result_t dummy_embeddings_embed_batch(void* impl, const char* const* texts, size_t count,
-                                          const rac_embeddings_options_t*,
+                                          const rac_embeddings_options_t* options,
                                           rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
+    g_dummy_embed_batch_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += static_cast<int>(count);
     return fill_embeddings(texts, count, embeddings->output_dimension, out_result);
 }
@@ -1292,6 +1298,8 @@ int test_rag_ingest_query_mocked_path() {
     runanywhere::v1::RAGStatistics stats;
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &stats), "RAG ingest returns statistics");
     CHECK(stats.indexed_chunks() >= 1, "RAG ingest indexes chunks");
+    CHECK(g_dummy_embed_batch_input_type == RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT,
+          "RAG embeds chunks as documents");
     rac_proto_buffer_free(&out);
     // Bespoke RAG ingestion publishes the canonical SDKEvent
     // capability lifecycle (matches what an L5 solution composing
@@ -1316,6 +1324,8 @@ int test_rag_ingest_query_mocked_path() {
     runanywhere::v1::RAGResult result;
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result), "RAG query returns RAGResult");
     CHECK(result.answer() == "mock answer", "RAG query uses mocked LLM path");
+    CHECK(g_dummy_embed_input_type == RAC_EMBEDDINGS_INPUT_TYPE_QUERY,
+          "RAG embeds the question as a query");
     CHECK(g_dummy_llm_last_max_tokens == 32, "RAG query preserves bounded token budget");
     CHECK(g_dummy_llm_last_temperature == 0.0f, "RAG query preserves greedy temperature");
     CHECK(g_dummy_llm_last_disable_thinking == RAC_TRUE, "RAG query forwards thinking suppression");
