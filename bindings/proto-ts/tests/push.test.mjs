@@ -277,3 +277,52 @@ it('deferStream forwards a read immediately once startup reads have been forward
   await stream.return();
   assert.deepEqual(await reading, item(2));
 });
+
+describe('AsyncQueue stream views', () => {
+  it('returns only the abandoned reads before a scheduled delivery', async () => {
+    const queue = new AsyncQueue();
+    const a = queue.stream();
+    const b = queue.stream();
+    const c = queue.stream();
+    const reads = [a.next(), b.next(), a.next(), c.next(), b.next()];
+    queue.push(1);
+    await a.return();
+    queue.push(2);
+    queue.push(3);
+    queue.complete();
+
+    const done = { value: undefined, done: true };
+    assert.deepEqual(await Promise.all(reads), [
+      done, { value: 1, done: false }, done,
+      { value: 2, done: false }, { value: 3, done: false },
+    ]);
+  });
+
+  it('keeps the terminal error for a live view when another throws', async () => {
+    const queue = new AsyncQueue();
+    const a = queue.stream();
+    const b = queue.stream();
+    const abandoned = a.next();
+    const live = b.next();
+    const after = b.next();
+    const consumerError = new Error('consumer');
+    const producerError = new Error('producer');
+    await assert.rejects(a.throw(consumerError), e => e === consumerError);
+    queue.fail(producerError);
+
+    const results = await Promise.allSettled([abandoned, live, after]);
+    const done = { status: 'fulfilled', value: { value: undefined, done: true } };
+    assert.deepEqual(results, [done, { status: 'rejected', reason: producerError }, done]);
+  });
+
+  it('preserves a selected value and allows another explicit read after return', async () => {
+    const queue = new AsyncQueue();
+    const view = queue.stream();
+    queue.push(1);
+    const selected = view.next();
+    await view.return();
+    queue.push(2);
+    assert.deepEqual(await selected, { value: 1, done: false });
+    assert.deepEqual(await view.next(), { value: 2, done: false });
+  });
+});
