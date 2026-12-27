@@ -731,11 +731,13 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
         // below, which collapses the whole conversation into one turn — the model
         // then answers as if it had no history.
         //
-        // None of these belong to a ChatFormat template, so there they are user text.
-        if (!chat_format_ && (request.prompt.find("<|im_start|>") != std::string::npos ||
-                              request.prompt.find("<|begin_of_text|>") != std::string::npos ||
-                              request.prompt.find("<start_of_turn>") != std::string::npos ||
-                              request.prompt.find("[INST]") != std::string::npos)) {
+        // Templates llama_chat_apply_template does not know use none of these, so there
+        // they are user text.
+        const bool may_be_preformatted = !chat_format_ || chat_format_->known_to_llama();
+        if (may_be_preformatted && (request.prompt.find("<|im_start|>") != std::string::npos ||
+                                    request.prompt.find("<|begin_of_text|>") != std::string::npos ||
+                                    request.prompt.find("<start_of_turn>") != std::string::npos ||
+                                    request.prompt.find("[INST]") != std::string::npos)) {
             RAC_LOG_INFO("LLM.LlamaCpp",
                          "Prompt already contains chat template tokens, using as-is (len=%zu)",
                          request.prompt.length());

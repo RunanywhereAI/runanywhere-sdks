@@ -139,40 +139,42 @@ std::string ChatExchange::finish() {
 }
 
 ChatFormat::ChatFormat(common_chat_templates_ptr templates, const llama_vocab* vocab,
-                       bool has_thinking_switch)
-    : templates_(std::move(templates)), vocab_(vocab), has_thinking_switch_(has_thinking_switch) {}
+                       bool known_to_llama, bool has_thinking_switch)
+    : templates_(std::move(templates)),
+      vocab_(vocab),
+      known_to_llama_(known_to_llama),
+      has_thinking_switch_(has_thinking_switch) {}
 
-std::unique_ptr<ChatFormat> ChatFormat::for_model(const llama_model* model) {
-    const char* source = llama_model_chat_template(model, nullptr);
-    if (source == nullptr || known_to_llama_chat_apply_template(source)) {
+std::unique_ptr<ChatFormat> ChatFormat::create(const llama_model* model, const char* source) {
+    const bool known = known_to_llama_chat_apply_template(source);
+    const bool thinking_switch = has_thinking_switch(source);
+    if (known && !thinking_switch) {
         return nullptr;
     }
     try {
         return std::unique_ptr<ChatFormat>(
-            new ChatFormat(common_chat_templates_init(model, ""), llama_model_get_vocab(model),
-                           has_thinking_switch(source)));
+            new ChatFormat(common_chat_templates_init(model, model ? "" : source),
+                           model ? llama_model_get_vocab(model) : nullptr, known, thinking_switch));
     } catch (const std::exception& e) {
         RAC_LOG_WARNING(kLogCategory, "chat template did not load: %s", e.what());
         return nullptr;
     }
 }
 
+std::unique_ptr<ChatFormat> ChatFormat::for_model(const llama_model* model) {
+    const char* source = llama_model_chat_template(model, nullptr);
+    return source ? create(model, source) : nullptr;
+}
+
 std::unique_ptr<ChatFormat> ChatFormat::for_template(const std::string& source) {
-    if (source.empty() || known_to_llama_chat_apply_template(source.c_str())) {
-        return nullptr;
-    }
-    try {
-        return std::unique_ptr<ChatFormat>(
-            new ChatFormat(common_chat_templates_init(nullptr, source), nullptr,
-                           has_thinking_switch(source)));
-    } catch (const std::exception& e) {
-        RAC_LOG_WARNING(kLogCategory, "chat template did not load: %s", e.what());
-        return nullptr;
-    }
+    return source.empty() ? nullptr : create(nullptr, source.c_str());
 }
 
 std::unique_ptr<ChatExchange> ChatFormat::start(const std::vector<ChatMessage>& messages,
                                                 bool direct_answer) const {
+    if (known_to_llama_ && !direct_answer) {
+        return nullptr;
+    }
     common_chat_templates_inputs inputs;
     inputs.messages.reserve(messages.size() + 1);
     for (const auto& message : messages) {
