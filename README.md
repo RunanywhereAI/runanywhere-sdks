@@ -97,11 +97,10 @@ The fastest way to feel it. Install, load, generate, all local:
 ```bash
 git clone https://github.com/RunanywhereAI/runanywhere-sdks.git
 cd runanywhere-sdks
-./idl/codegen/generate_all.sh --only python   # needs grpcio-tools; fetches the pinned protoc and protobuf
-pip install ./bindings/python
+# Follow the Install section in bindings/python/README.md (code generation, Sherpa-ONNX, wheel repair)
 ```
 
-`runanywhere` is not on PyPI yet, so this builds the native runtime from source (CMake and a C++ toolchain required). The IDL bindings are generated, not checked in. The codegen script fetches the pinned `protoc` and `protobuf` itself and needs `grpcio-tools` (`./scripts/setup/setup-toolchain.sh` installs it on macOS and Ubuntu); without it, the script skips the Python protobuf step and the install stops with a message saying what is missing. See the [Python SDK README](bindings/python/).
+`runanywhere` is not on PyPI yet, so install from source by following the [Python SDK README](bindings/python/README.md#install) (CMake, a C++ toolchain, generated IDL bindings, Sherpa-ONNX, and wheel repair on Windows/Linux).
 
 ```python
 import runanywhere as ra
@@ -375,12 +374,7 @@ print(result.text, result.tokens_per_second)   # "Paris" 41.2
 
 Namespaces per modality (`llm`, `vlm`, `stt`, `tts`, `vad`, `embeddings`, `rag`, `models`), an `a`-prefixed async twin for every blocking verb, structured output and tool calling. There are no prebuilt wheels yet, so install from source as below; CUDA is an opt-in source build.
 
-Install from the root of a clone of this repo (`runanywhere` is not on PyPI yet, so there is no wheel to download), generating the IDL bindings first as in the quick start above:
-
-```bash
-./idl/codegen/generate_all.sh --only python
-pip install ./bindings/python
-```
+Install from the root of a clone of this repo (`runanywhere` is not on PyPI yet, so there is no wheel to download) by following the [Python SDK README](bindings/python/README.md#install) — including IDL codegen, Sherpa-ONNX, and wheel repair on Windows/Linux.
 
 [Source](bindings/python/)
 
@@ -538,7 +532,11 @@ Available on the Kotlin, Flutter, and React Native SDKs. Snapdragon (Android arm
 The Python SDK and wally both expose the local runtime as a drop-in OpenAI API, so anything that speaks the OpenAI client works against models running on your machine:
 
 ```bash
-pip install "./bindings/python[server]"   # from the root of a clone, after the IDL codegen step
+# See bindings/python/README.md#install first (Windows and Linux require a repaired wheel)
+# macOS (Apple Silicon):
+python3 -m pip install "./bindings/python[server]"
+# Windows (use python) and Linux:
+# python3 -m pip install "<repaired wheel>[server]"
 runanywhere serve        # http://127.0.0.1:8000
 ```
 
