@@ -48,8 +48,10 @@ rac_result_t load_solution_from_proto_bytes(const void* data, size_t len,
                                             runanywhere::v1::SolutionConfig* out_config);
 
 /// Parse a YAML document describing a PipelineSpec (top-level fields:
-/// `name`, `operators`, `edges`, `options`). Returns
-/// RAC_ERROR_INVALID_FORMAT on a syntax or structural error.
+/// `name`, `operators`, `edges`, `options`). Omit empty operator and edge
+/// lists or write an unquoted `[]`. Options and operator params must be
+/// block mappings with scalar values. A blank `params:` means no parameters.
+/// Returns RAC_ERROR_INVALID_FORMAT on a syntax or structural error.
 rac_result_t load_pipeline_from_yaml(const std::string& yaml,
                                      runanywhere::v1::PipelineSpec* out_spec);
 

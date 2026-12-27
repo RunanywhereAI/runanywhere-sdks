@@ -59,7 +59,7 @@ struct YamlNode;
 using YamlNodePtr = std::shared_ptr<YamlNode>;
 
 struct YamlNode {
-    enum class Kind { Scalar, Sequence, Mapping };
+    enum class Kind { Scalar, Sequence, Mapping, FlowCollection };
     Kind kind = Kind::Scalar;
 
     std::string scalar;
@@ -279,6 +279,15 @@ class YamlParser {
         return out;
     }
 
+    // Preserve the distinction between unsupported flow collections and quoted
+    // strings such as "[]". Keep the raw text for other scalar consumers.
+    static YamlNodePtr parse_value(const std::string& value) {
+        auto node = YamlNode::make_scalar(unquote(value));
+        if (value.starts_with('[') || value.starts_with('{'))
+            node->kind = YamlNode::Kind::FlowCollection;
+        return node;
+    }
+
     /// Parse the block starting at `idx` whose first line has indent
     /// >= base_indent. Advances idx past the consumed region.
     YamlNodePtr parse_block(size_t& idx, int base_indent, std::string* err) {
@@ -366,8 +375,7 @@ class YamlParser {
                         map->mapping.emplace_back(std::move(key),
                                                   parse_key_child(idx, key_indent, err));
                     } else {
-                        map->mapping.emplace_back(std::move(key),
-                                                  YamlNode::make_scalar(unquote(val)));
+                        map->mapping.emplace_back(std::move(key), parse_value(val));
                     }
                     // Continue parsing additional keys that belong to
                     // the same sequence element (indent > list indent).
@@ -391,8 +399,7 @@ class YamlParser {
                         if (v2.empty()) {
                             map->mapping.emplace_back(std::move(k2), parse_key_child(idx, ii, err));
                         } else {
-                            map->mapping.emplace_back(std::move(k2),
-                                                      YamlNode::make_scalar(unquote(v2)));
+                            map->mapping.emplace_back(std::move(k2), parse_value(v2));
                         }
                     }
                     node->sequence.push_back(std::move(map));
@@ -438,7 +445,7 @@ class YamlParser {
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;
             if (!val.empty()) {
-                node->mapping.emplace_back(std::move(key), YamlNode::make_scalar(unquote(val)));
+                node->mapping.emplace_back(std::move(key), parse_value(val));
             } else {
                 node->mapping.emplace_back(std::move(key), parse_key_child(idx, indent, err));
             }
@@ -511,12 +518,9 @@ void populate_operator(const YamlNode& node, runanywhere::v1::OperatorSpec* op) 
         op->set_model_id(n->scalar);
     if (auto n = node.find("device"))
         op->set_device(parse_device(n->scalar));
-    if (auto params = node.find("params"); params && params->kind == YamlNode::Kind::Mapping) {
-        for (const auto& [k, v] : params->mapping) {
-            if (v && v->kind == YamlNode::Kind::Scalar) {
-                (*op->mutable_params())[k] = v->scalar;
-            }
-        }
+    if (auto params = node.find("params")) {
+        for (const auto& [k, v] : params->mapping)
+            (*op->mutable_params())[k] = v->scalar;
     }
 }
 
@@ -543,14 +547,32 @@ void populate_options(const YamlNode& node, runanywhere::v1::PipelineOptions* op
     }
 }
 
+bool validate_settings(const YamlNode& settings, const std::string& path) {
+    if (settings.kind != YamlNode::Kind::Mapping) {
+        rac_error_set_details((path + " must be a block mapping").c_str());
+        return false;
+    }
+    for (const auto& [key, value] : settings.mapping) {
+        if (value->kind != YamlNode::Kind::Scalar) {
+            rac_error_set_details((path + "." + key + " must be a scalar").c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSpec* spec) {
     if (root.kind != YamlNode::Kind::Mapping) {
         rac_error_set_details("YAML root must be a mapping");
         return RAC_ERROR_INVALID_FORMAT;
     }
-    // Validate both lists before writing any part of the pipeline. Omitted lists are empty.
+    // Validate all structured fields before writing any part of the pipeline.
     for (const auto& [key, list] : root.mapping) {
+        if (key == "options" && !validate_settings(*list, key))
+            return RAC_ERROR_INVALID_FORMAT;
         if (key != "operators" && key != "edges")
+            continue;
+        if (list->kind == YamlNode::Kind::FlowCollection && list->scalar == "[]")
             continue;
         if (list->kind != YamlNode::Kind::Sequence) {
             rac_error_set_details((key + " must be a block sequence of mappings").c_str());
@@ -562,6 +584,13 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
                 rac_error_set_details(
                     (key + "[" + std::to_string(i) + "] must be a mapping").c_str());
                 return RAC_ERROR_INVALID_FORMAT;
+            }
+            if (key == "operators") {
+                for (const auto& [field, value] : item->mapping) {
+                    if (field == "params" &&
+                        !validate_settings(*value, "operators[" + std::to_string(i) + "].params"))
+                        return RAC_ERROR_INVALID_FORMAT;
+                }
             }
         }
     }
@@ -575,7 +604,7 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
         for (const auto& item : edges->sequence)
             populate_edge(*item, spec->add_edges());
     }
-    if (auto opts = root.find("options"); opts && opts->kind == YamlNode::Kind::Mapping) {
+    if (auto opts = root.find("options")) {
         populate_options(*opts, spec->mutable_options());
     }
     return RAC_SUCCESS;

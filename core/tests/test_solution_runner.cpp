@@ -1385,6 +1385,57 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(yaml_pipeline_rejects_malformed_settings) {
+    const struct {
+        const char* settings;
+        const char* path;
+    } cases[] = {
+        {"options: {strict_validation: true}", "options"},
+        {"options:\n- invalid", "options"},
+        {"options:\n  strict_validation:\n    - true", "options.strict_validation"},
+        {"  params: {size: 3}", "operators[1].params"},
+        {"  params:\n    - invalid", "operators[1].params"},
+        {"  params:\n    size:\n      depth: 3", "operators[1].params.size"},
+        {"  params:\n    size: [3]", "operators[1].params.size"},
+    };
+    for (const auto& c : cases) {
+        const std::string yaml =
+            std::string("name: demo\noperators:\n- name: src\n- name: mid\n") + c.settings + "\n";
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(c.path));
+        CHECK(spec.name().empty());
+        CHECK(spec.operators_size() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(c.path));
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(yaml_pipeline_accepts_explicit_empty_lists) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml("operators: []\nedges: [] # unused\n", &spec) ==
+          RAC_SUCCESS);
+    CHECK(spec.operators_size() == 0);
+    CHECK(spec.edges_size() == 0);
+    for (const auto* yaml : {"operators: '[]'", "edges: \"[]\""}) {
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+    }
+
+    const char* yaml =
+        "operators:\n- name: src\n  params:\n    text: '[]'\n"
+        "edges: []\noptions:\n  strict_validation: true\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().contains("text"));
+    CHECK(spec.operators(0).params().at("text") == "[]");
+    CHECK(spec.options().strict_validation());
+}
+
 TEST(yaml_sequences_at_mapping_key_indent) {
     const char* yaml =
         "operators:\n"
@@ -1749,6 +1800,8 @@ int main() {
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
+    run_test_yaml_pipeline_rejects_malformed_settings();
+    run_test_yaml_pipeline_accepts_explicit_empty_lists();
     run_test_yaml_sequences_at_mapping_key_indent();
     run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
     run_test_yaml_rejects_unread_sequence_after_scalar();
