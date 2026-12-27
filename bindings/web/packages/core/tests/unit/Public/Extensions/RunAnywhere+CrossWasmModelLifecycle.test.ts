@@ -581,7 +581,7 @@ describe('WebModelLifecycle multi-WASM routing', () => {
       ModelInfo.create({ id: 'model', name: 'model', category, framework: llamaFramework, localPath }),
     ]);
     vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
-    const updateDownloadStatus = vi.spyOn(ModelRegistry, 'updateDownloadStatus').mockImplementation(() => undefined);
+    const updateDownloadStatus = vi.spyOn(ModelRegistry, 'updateDownloadStatus').mockReturnValue(true);
     vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
     vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
     vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
