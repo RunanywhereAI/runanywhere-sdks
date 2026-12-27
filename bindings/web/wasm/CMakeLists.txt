@@ -804,6 +804,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     # `rac_solution_create_from_proto` consumes a serialized
     # `runanywhere.v1.SolutionConfig` (or PipelineSpec) message; the
     # lifecycle verbs operate on the returned opaque handle.
+    "_rac_solution_classify_yaml"
     "_rac_solution_create_from_proto"
     "_rac_solution_create_from_yaml"
     "_rac_solution_start"

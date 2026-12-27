@@ -15,7 +15,7 @@
 //      expressiveness is small and purely declarative.
 //      Write mappings as `key: value` or `key:` followed by a child block.
 //      Without whitespace after the colon, `key:value` is a scalar.
-//      Use plain top-level voice_agent and rag keys for Web backend selection.
+//      Web selects its backend through the same YAML loader as native callers.
 //   3. Protobuf text format — intentionally omitted here. Callers that
 //      need it should serialize the bytes and go via (1).
 //

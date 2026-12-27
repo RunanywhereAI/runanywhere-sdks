@@ -543,6 +543,9 @@ export interface EmscriptenRunanywhereModule {
     outHandlePtr: number,
   ): number;
 
+  /** Parse YAML into a rac_solution_kind_t without creating a runner. */
+  _rac_solution_classify_yaml(yamlPtr: number, outKindPtr: number): number;
+
   /**
    * `rac_result_t rac_solution_create_from_yaml(
    *    const char* yaml_text,

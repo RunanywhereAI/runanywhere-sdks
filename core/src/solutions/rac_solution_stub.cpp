@@ -11,7 +11,7 @@
 // Web exports) still reference the rac_solution_* symbols.
 //
 // To keep those bindings linkable, this TU is added to RAC_COMMONS_SOURCES
-// unconditionally and provides minimal stubs for all nine functions in
+// unconditionally and provides minimal stubs for all functions in
 // include/rac/solutions/rac_solution.h. Each stub returns
 // RAC_ERROR_FEATURE_NOT_AVAILABLE (which the SDK-side wrappers already
 // surface to callers) so a runtime call into RunAnywhere.solutions on a
@@ -36,6 +36,13 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* /*proto_bytes*/,
                                                     rac_solution_handle_t* out_handle) {
     if (out_handle)
         *out_handle = nullptr;
+    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+}
+
+RAC_API rac_result_t rac_solution_classify_yaml(const char* /*yaml_text*/,
+                                                rac_solution_kind_t* out_kind) {
+    if (out_kind)
+        *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 }
 
