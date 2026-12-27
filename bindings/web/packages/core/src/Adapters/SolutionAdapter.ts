@@ -377,9 +377,10 @@ function createFromYaml(
   }
 
   const yamlLen = m.lengthBytesUTF8(yaml) + 1;
-  const yamlPtr = m._malloc(yamlLen);
-  const outHandlePtr = m._malloc(4);
+  const outHandlePtr = m._malloc(4 + yamlLen);
+  if (!outHandlePtr) throw new Error('Failed to allocate solution YAML');
   try {
+    const yamlPtr = outHandlePtr + 4;
     m.stringToUTF8(yaml, yamlPtr, yamlLen);
     heapU32(m)[outHandlePtr >>> 2] = 0;
 
@@ -394,7 +395,6 @@ function createFromYaml(
     }
     return new SolutionHandle(handle, m);
   } finally {
-    m._free(yamlPtr);
     m._free(outHandlePtr);
   }
 }

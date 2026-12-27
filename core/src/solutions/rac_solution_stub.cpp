@@ -39,11 +39,12 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* /*proto_bytes*/,
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 }
 
-RAC_API rac_result_t rac_solution_classify_yaml(const char* /*yaml_text*/,
+RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
                                                 rac_solution_kind_t* out_kind) {
-    if (out_kind)
-        *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
-    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+    if (!out_kind)
+        return RAC_ERROR_INVALID_ARGUMENT;
+    *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
+    return yaml_text ? RAC_ERROR_FEATURE_NOT_AVAILABLE : RAC_ERROR_INVALID_ARGUMENT;
 }
 
 RAC_API rac_result_t rac_solution_create_from_yaml(const char* /*yaml_text*/,

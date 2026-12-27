@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <variant>
@@ -101,7 +102,7 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, siz
 }
 
 RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
-                                                rac_solution_kind_t* out_kind) {
+                                                rac_solution_kind_t* out_kind) try {
     if (!out_kind)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
@@ -124,10 +125,14 @@ RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
         *out_kind = RAC_SOLUTION_KIND_PIPELINE;
     }
     return RAC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return RAC_ERROR_OUT_OF_MEMORY;
+} catch (...) {
+    return RAC_ERROR_INTERNAL;
 }
 
 RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
-                                                   rac_solution_handle_t* out_handle) {
+                                                   rac_solution_handle_t* out_handle) try {
     if (!out_handle)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_handle = nullptr;
@@ -143,6 +148,10 @@ RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
         [](auto& spec) { return std::make_unique<SolutionRunner>(std::move(spec)); }, config);
     *out_handle = runner.release();
     return RAC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return RAC_ERROR_OUT_OF_MEMORY;
+} catch (...) {
+    return RAC_ERROR_INTERNAL;
 }
 
 RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handle,

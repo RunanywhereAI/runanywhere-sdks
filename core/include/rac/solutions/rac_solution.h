@@ -67,6 +67,8 @@ typedef enum {
  * Parse a NUL-terminated document as in rac_solution_create_from_yaml, without
  * creating a runner. On failure, return the loader error and set out_kind to
  * RAC_SOLUTION_KIND_UNKNOWN. Null arguments return RAC_ERROR_INVALID_ARGUMENT.
+ * Both YAML entry points return RAC_ERROR_OUT_OF_MEMORY on allocation failure
+ * or RAC_ERROR_INTERNAL for other unexpected exceptions.
  */
 RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
                                                 rac_solution_kind_t* out_kind);
@@ -74,10 +76,10 @@ RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
 /**
  * Construct a solution from YAML. The first recognized plain root key with
  * an adjacent colon selects a pipeline (`operators`, `edges`, `options`) or a
- * solution (`voice_agent`, `rag`, `agent_loop`, `time_series`). With no such
- * key, decoded keys count and solution wrappers take precedence. Within a
- * solution, a voice_agent mapping wins over rag. Other wrappers alone are
- * unsupported.
+ * solution (`voice_agent`, `rag`, `agent_loop`, `time_series`). Quoted `rag`
+ * and `voice_agent` count like plain keys. With no such tag, decoded keys
+ * count and solution wrappers take precedence. Within a solution, a
+ * voice_agent mapping wins over rag. Other wrappers alone are unsupported.
  *
  * @param yaml_text    NUL-terminated YAML document.
  * @param out_handle   Receives the new solution handle on success.

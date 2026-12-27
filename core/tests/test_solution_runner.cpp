@@ -1638,11 +1638,17 @@ TEST(yaml_solution_kind_follows_native_selection) {
     };
     const Fixture fixtures[] = {
         {"'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG},
+        {"'rag':\n  retrieve_k: 3\noperators:\n- name: src\n  type: source\n",
+         RAC_SOLUTION_KIND_RAG},
+        {"\"voice_agent\":\n  llm_model_id: demo\noperators: []\n", RAC_SOLUTION_KIND_VOICE_AGENT},
         {"\"voice_agent\":\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT},
         {"\"r\\x61g\":\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG},
         {"  operators:\n  - name: src\n    type: source\n  voice_agent:\n    llm_model_id: demo\n",
          RAC_SOLUTION_KIND_PIPELINE},
         {"operators: []\n'rag': ignored\n", RAC_SOLUTION_KIND_PIPELINE},
+        {"'time_series': ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE},
+        {"rag : ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE},
+        {"'operators': []\n'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG},
         {"operators: []\nmetadata:\n  rag: ignored\n", RAC_SOLUTION_KIND_PIPELINE},
         {"rag:metadata: x\nvoice_agent:\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT},
         {"rag:\n  retrieve_k: 3\nvoice_agent:\n  llm_model_id: demo\n",
@@ -1654,7 +1660,18 @@ TEST(yaml_solution_kind_follows_native_selection) {
         CHECK(kind == expected);
         rac_solution_handle_t handle = nullptr;
         CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
+        CHECK(handle != nullptr);
+        const auto spec = static_cast<const SolutionRunner*>(handle)->spec();
         rac_solution_destroy(handle);
+        if (expected == RAC_SOLUTION_KIND_RAG) {
+            CHECK(spec.operators_size() == 4);
+            CHECK(spec.operators(1).type() == "retrieve");
+        } else if (expected == RAC_SOLUTION_KIND_VOICE_AGENT) {
+            CHECK(spec.operators_size() == 4);
+            CHECK(spec.operators(1).type() == "transcribe");
+        } else {
+            CHECK(spec.operators_size() <= 1);
+        }
     }
 
     rac_solution_kind_t kind = RAC_SOLUTION_KIND_RAG;

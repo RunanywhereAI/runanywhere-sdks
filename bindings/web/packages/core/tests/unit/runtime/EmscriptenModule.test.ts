@@ -126,6 +126,19 @@ describe('Emscripten module capability wiring', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it.each([0, 1])('stops when YAML allocation %i fails', (successfulAllocations) => {
+    const commons = fakeModule();
+    registerWasmModule(['commons'], commons);
+    const allocate = commons._malloc;
+    const free = vi.spyOn(commons, '_free');
+    const create = vi.spyOn(commons, '_rac_solution_create_from_yaml');
+    let remaining = successfulAllocations;
+    commons._malloc = (size) => remaining-- > 0 ? allocate(size) : 0;
+    expect(() => SolutionAdapter.run({ yaml: 'operators: []' })).toThrow(/allocate solution YAML/);
+    expect(free).toHaveBeenCalledTimes(successfulAllocations);
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('pins RAG and voice handles to their own hosts after classification in commons', () => {
     const commonsCalls: SolutionCallCounters = { creates: 0, starts: 0, destroys: 0 };
     const ragCalls: SolutionCallCounters = { creates: 0, starts: 0, destroys: 0 };
@@ -146,7 +159,7 @@ describe('Emscripten module capability wiring', () => {
       ['onnx'],
     );
 
-    const ragYaml = "'rag':\n  embed_model_id: minilm";
+    const ragYaml = "'rag':\n  embed_model_id: minilm\noperators: []";
     const voiceYaml = 'rag:metadata: x\nvoice_agent:\n  llm_model_id: qwen';
     const voiceModule = fakeModule();
     registerWasmModule(['voice-agent'], voiceModule);

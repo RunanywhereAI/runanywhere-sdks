@@ -478,9 +478,13 @@ class YamlParser {
             if (colon == std::string::npos)
                 break;
             std::string key = unquote(strip(trimmed.substr(0, colon)));
-            // Preserve the first plain root tag with an adjacent colon in mixed documents.
+            // Quoted wrappers select the same graph as plain wrappers. For other keys
+            // retain the plain-tag rule so e.g. 'operators' cannot mask a wrapper.
             if (root && node->document == YamlDocument::Unknown) {
-                node->document = document_for_key(std::string_view(trimmed).substr(0, colon));
+                const auto tag = std::string_view(trimmed).substr(0, colon);
+                const bool quoted_wrapper = (tag.starts_with('"') || tag.starts_with('\'')) &&
+                                            (key == "rag" || key == "voice_agent");
+                node->document = document_for_key(quoted_wrapper ? std::string_view(key) : tag);
             }
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;
