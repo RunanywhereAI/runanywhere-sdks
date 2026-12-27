@@ -293,6 +293,7 @@ set(LLAMACPP_BACKEND_HEADERS
     embedding_windows.h
     llamacpp_backend.h
     llamacpp_logging.h
+    llamacpp_sampling_options.h
     llamacpp_stop_helpers.h
 )
 
