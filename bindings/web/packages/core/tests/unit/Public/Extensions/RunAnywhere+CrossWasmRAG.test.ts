@@ -455,6 +455,15 @@ describe('CrossWasmRAGProvider', () => {
     expect(loadModel).not.toHaveBeenCalled();
   });
 
+  it('rejects rerankerModelId before loading models by id (#1498)', async () => {
+    const { loadModel } = installBackendSpies();
+
+    await expect(ragCreatePipeline('all-minilm-l6-v2', 'lfm2-350m-q4_k_m', {
+      rerankerModelId: 'bge-reranker-v2-m3',
+    })).rejects.toMatchObject({ code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
   it('accepts an empty rerankerModelId (#1498)', async () => {
     installBackendSpies();
     const provider = __testing__.createCrossWasmRAGProvider();
