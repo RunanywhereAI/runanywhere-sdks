@@ -326,11 +326,15 @@ void LlamaCppTextGeneration::save_prompt_checkpoint(size_t token_count) {
 
 bool LlamaCppTextGeneration::restore_prompt_checkpoint() {
     const auto& [state, token_count] = prompt_checkpoint_;
-    if (state.empty() ||
-        llama_state_seq_set_data_ext(context_, state.data(), state.size(), 0,
-                                     LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != state.size() ||
-        !llama_memory_seq_rm(llama_get_memory(context_), 0, static_cast<llama_pos>(token_count),
-                             -1)) {
+    try {
+        if (state.empty() ||
+            llama_state_seq_set_data_ext(context_, state.data(), state.size(), 0,
+                                         LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != state.size() ||
+            !llama_memory_seq_rm(llama_get_memory(context_), 0,
+                                 static_cast<llama_pos>(token_count), -1)) {
+            return false;
+        }
+    } catch (const std::bad_alloc&) {
         return false;
     }
     cached_prompt_tokens_.resize(token_count);
