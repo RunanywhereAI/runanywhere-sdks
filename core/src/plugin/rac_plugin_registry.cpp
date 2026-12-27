@@ -274,13 +274,7 @@ rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                 ++pending;
             }
         }
-        /* A failed reload must keep the policy of the copy that still serves. */
-        const bool serving =
-            std::any_of(s.dl_handles.begin(), s.dl_handles.end(),
-                        [context](const auto& item) { return item.second == context->handle; });
-        if (!serving) {
-            rac::infra::bundle_policy::forget_library(context->handle);
-        }
+        rac::infra::bundle_policy::refuse_library(context->handle);
         return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE : RAC_FALSE;
     } catch (...) {
         return RAC_FALSE;
@@ -665,6 +659,10 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
             if (dl_handle) {
                 *out_previous_handle = dl_entry->second;
                 dl_entry->second = dl_handle;
+                rac::infra::bundle_policy::accept_library(dl_handle);
+                if (*out_previous_handle != nullptr && *out_previous_handle != dl_handle) {
+                    rac::infra::bundle_policy::forget_library(*out_previous_handle);
+                }
             }
 
             RAC_LOG_DEBUG(LOG_CAT, "rac_plugin_register: '%s' ok", name.c_str());
@@ -761,6 +759,9 @@ rac_result_t rac_plugin_registry_unregister(const char* name, void** out_dl_hand
                 return RAC_ERROR_PLUGIN_BUSY;
             }
             stale_dl_handle = take_dl_handle_locked(s, key);
+            if (stale_dl_handle != nullptr) {
+                rac::infra::bundle_policy::forget_library(stale_dl_handle);
+            }
 
             s.by_name.erase(it);
             s.manifests_by_name.erase(key);

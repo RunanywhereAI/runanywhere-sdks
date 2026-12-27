@@ -7,7 +7,14 @@ namespace rac::infra::bundle_policy {
 
 const rac_bundle_policy_t* find(rac_inference_framework_t framework);
 
-/** Drop the policies a plugin library registered while it loaded. Call before closing it. */
+/* A policy that a plugin library registers while it loads waits for one of the
+ * first two calls. The plugin registry makes all three under its own lock. */
+
+/** The plugin was accepted: its policies apply and replace those of an earlier load. */
+void accept_library(void* library);
+/** The load ended: drop the policies that were not accepted. */
+void refuse_library(void* library);
+/** The library is about to close: drop its accepted policies. */
 void forget_library(void* library);
 
 }  // namespace rac::infra::bundle_policy

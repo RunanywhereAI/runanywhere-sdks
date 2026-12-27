@@ -36,13 +36,12 @@ static rac_bundle_policy_t coreml_policy() {
     return policy;
 }
 
-/* Registers `policy` the way a plugin entry does. A null vtable means the plugin is refused. */
-static bool load_with_policy(void* library, const rac_bundle_policy_t* policy,
-                             const rac_engine_vtable_t* vtable) {
+/* Registers `policy` the way a plugin entry does, for a plugin that is then refused. */
+static bool refused_load(void* library, const rac_bundle_policy_t* policy) {
     rac_plugin_load_context_t context{library, nullptr};
     const bool registered = rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
                             rac_bundle_policy_register(policy) == RAC_SUCCESS;
-    (void)rac_plugin_registry_finish_load(&context, vtable);
+    (void)rac_plugin_registry_finish_load(&context, nullptr);
     return registered;
 }
 
@@ -54,10 +53,10 @@ static bool refused_plugin_leaves_policies_alone() {
     const rac_bundle_policy_t host_policy = coreml_policy();
     int library = 0;
 
-    const bool dropped = load_with_policy(&library, &plugin_policy, nullptr) &&
+    const bool dropped = refused_load(&library, &plugin_policy) &&
                          find(RAC_FRAMEWORK_COREML) == nullptr;
     const bool restored = rac_bundle_policy_register(&host_policy) == RAC_SUCCESS &&
-                          load_with_policy(&library, &plugin_policy, nullptr) &&
+                          refused_load(&library, &plugin_policy) &&
                           find(RAC_FRAMEWORK_COREML) == &host_policy;
     (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
     return dropped && restored;
@@ -160,12 +159,21 @@ int main() {
     rac_plugin_registry_release(active);
 
 #if !defined(_WIN32)
-    /* A failed reload keeps the policy of the library that is still serving. */
-    const rac_bundle_policy_t library_policy = coreml_policy();
+    /* An accepted load publishes its policy, and a failed reload keeps that one. */
+    const rac_bundle_policy_t accepted = coreml_policy();
+    const rac_bundle_policy_t rejected = coreml_policy();
     void* library = dlopen(RAC_TEST_PLUGIN_PATH, RTLD_NOLOAD | RTLD_LAZY);
-    const bool kept = library != nullptr && load_with_policy(library, &library_policy, active) &&
-                      load_with_policy(library, &library_policy, nullptr) &&
-                      rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) == &library_policy;
+    void* previous = nullptr;
+    rac_plugin_load_context_t context{library, nullptr};
+    const bool kept =
+        rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
+        rac_bundle_policy_register(&accepted) == RAC_SUCCESS &&
+        rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) == nullptr &&
+        rac_plugin_registry_register_dynamic(active, library, &previous) == RAC_SUCCESS &&
+        previous == library &&
+        rac_plugin_registry_finish_load(&context, active) == RAC_FALSE &&
+        refused_load(library, &rejected) &&
+        rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) == &accepted;
     if (library != nullptr) {
         dlclose(library);
     }
