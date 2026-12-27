@@ -890,10 +890,22 @@ async function ensureModelArtifactsReadyForLoad(
       await OPFSBridge.ensureModelPathReadyForLoad(modules, modelSnapshot.localPath);
     }
   } catch (err) {
-    // Do not clear downloaded status here: OPFS already passed
-    // assertDownloadedArtifactReady above, so a failure during MEMFS
-    // hydration (e.g. memory pressure whose message mentions "incomplete")
-    // does not mean the persisted artifact is missing.
+    // Only clear downloaded status if OPFS is actually missing/incomplete.
+    // Memory-pressure failures from ensureModelPathReadyForLoad mention
+    // "incomplete" even when the persisted artifact is intact.
+    if (modelSnapshot.id) {
+      let artifactStillComplete = true;
+      try {
+        await assertDownloadedArtifactReady(modelSnapshot);
+      } catch {
+        artifactStillComplete = false;
+      }
+      if (!artifactStillComplete) {
+        try {
+          ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
+        } catch { /* ignore */ }
+      }
+    }
     throw SDKException.fromCode(
       -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
       err instanceof Error ? err.message : String(err),
