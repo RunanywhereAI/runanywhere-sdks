@@ -532,7 +532,6 @@ export const ChatScreen: React.FC = () => {
           );
         }
         const supportsThinking = currentModel?.supportsThinking ?? false;
-        const wasThinkingMode = supportsThinking && options.thinkingModeEnabled;
         // Thought tokens only surface when reasoning.includeInOutput is set,
         // so the "show thinking" toggle maps to it. Models without a thinking
         // switch can still reason, but are never told not to: the no-think
@@ -691,7 +690,7 @@ export const ChatScreen: React.FC = () => {
           ...(toolCallInfo ? { toolCallInfo } : {}),
           analytics: analyticsFromResult(result, {
             completionStatus: wasStopped ? 'interrupted' : 'completed',
-            wasThinkingMode,
+            wasThinkingMode: thinkingContent.length > 0,
             wasInterrupted: wasStopped,
             retryCount: 0,
           }),
