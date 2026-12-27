@@ -742,19 +742,12 @@ rac_result_t load_yaml_config(const std::string& yaml, YamlConfig& config) {
     if (!root)
         return RAC_ERROR_INVALID_FORMAT;
 
-    // Options alone are a pipeline fallback. They must not mask a solution wrapper.
-    bool has_options = false;
-    for (const auto& [key, value] : root->mapping) {
-        if (key == "options")
-            has_options = true;
-        if (key == "operators" || key == "edges") {
-            return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
-        }
-        if (key == "voice_agent" || key == "rag" || key == "agent_loop" || key == "time_series")
-            return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());
-    }
-    if (has_options)
+    // Explicit solution wrappers select the same decoder regardless of field order.
+    if (!root->find("voice_agent") && !root->find("rag") && !root->find("agent_loop") &&
+        !root->find("time_series") &&
+        (root->find("operators") || root->find("edges") || root->find("options"))) {
         return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
+    }
     return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());
 }
 

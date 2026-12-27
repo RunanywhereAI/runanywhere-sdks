@@ -1583,9 +1583,12 @@ TEST(c_abi_yaml_detects_decoded_top_level_keys) {
         }
     }
     ScopedSolutionStandins standins;
-    for (const auto* yaml : {"options : ignored\nvoice_agent:\n  llm_model_id: demo\n",
-                             "operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
-                             "'operators':\n- name: src\n  type: source\n"}) {
+    for (const auto* yaml :
+         {"edges : ignored\nvoice_agent:\n  llm_model_id: demo\n",
+          "'operators':\n- name: src\n  type: source\nvoice_agent:\n  llm_model_id: demo\n",
+          "options : ignored\nvoice_agent:\n  llm_model_id: demo\n",
+          "operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
+          "'operators':\n- name: src\n  type: source\n"}) {
         rac_solution_handle_t handle = nullptr;
         CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
         const auto start = rac_solution_start(handle);
