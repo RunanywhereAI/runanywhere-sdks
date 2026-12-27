@@ -1635,26 +1635,28 @@ TEST(yaml_solution_kind_follows_native_selection) {
     struct Fixture {
         const char* yaml;
         rac_solution_kind_t expected;
+        int expected_operators;
     };
     const Fixture fixtures[] = {
-        {"'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG},
+        {"'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG, 4},
         {"'rag':\n  retrieve_k: 3\noperators:\n- name: src\n  type: source\n",
-         RAC_SOLUTION_KIND_RAG},
-        {"\"voice_agent\":\n  llm_model_id: demo\noperators: []\n", RAC_SOLUTION_KIND_VOICE_AGENT},
-        {"\"voice_agent\":\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT},
-        {"\"r\\x61g\":\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG},
+         RAC_SOLUTION_KIND_RAG, 4},
+        {"\"voice_agent\":\n  llm_model_id: demo\noperators: []\n", RAC_SOLUTION_KIND_VOICE_AGENT,
+         4},
+        {"\"voice_agent\":\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT, 4},
+        {"\"r\\x61g\":\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG, 4},
         {"  operators:\n  - name: src\n    type: source\n  voice_agent:\n    llm_model_id: demo\n",
-         RAC_SOLUTION_KIND_PIPELINE},
-        {"operators: []\n'rag': ignored\n", RAC_SOLUTION_KIND_PIPELINE},
-        {"'time_series': ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE},
-        {"rag : ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE},
-        {"'operators': []\n'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG},
-        {"operators: []\nmetadata:\n  rag: ignored\n", RAC_SOLUTION_KIND_PIPELINE},
-        {"rag:metadata: x\nvoice_agent:\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT},
+         RAC_SOLUTION_KIND_PIPELINE, 1},
+        {"operators: []\n'rag': ignored\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"'time_series': ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"rag : ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"'operators': []\n'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG, 4},
+        {"operators: []\nmetadata:\n  rag: ignored\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"rag:metadata: x\nvoice_agent:\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT, 4},
         {"rag:\n  retrieve_k: 3\nvoice_agent:\n  llm_model_id: demo\n",
-         RAC_SOLUTION_KIND_VOICE_AGENT},
+         RAC_SOLUTION_KIND_VOICE_AGENT, 4},
     };
-    for (const auto& [yaml, expected] : fixtures) {
+    for (const auto& [yaml, expected, expected_operators] : fixtures) {
         rac_solution_kind_t kind = RAC_SOLUTION_KIND_UNKNOWN;
         CHECK(rac_solution_classify_yaml(yaml, &kind) == RAC_SUCCESS);
         CHECK(kind == expected);
@@ -1663,14 +1665,14 @@ TEST(yaml_solution_kind_follows_native_selection) {
         CHECK(handle != nullptr);
         const auto spec = static_cast<const SolutionRunner*>(handle)->spec();
         rac_solution_destroy(handle);
+        CHECK(spec.operators_size() == expected_operators);
         if (expected == RAC_SOLUTION_KIND_RAG) {
-            CHECK(spec.operators_size() == 4);
             CHECK(spec.operators(1).type() == "retrieve");
         } else if (expected == RAC_SOLUTION_KIND_VOICE_AGENT) {
-            CHECK(spec.operators_size() == 4);
             CHECK(spec.operators(1).type() == "transcribe");
-        } else {
-            CHECK(spec.operators_size() <= 1);
+        } else if (expected_operators == 1) {
+            CHECK(spec.operators(0).name() == "src");
+            CHECK(spec.operators(0).type() == "source");
         }
     }
 
