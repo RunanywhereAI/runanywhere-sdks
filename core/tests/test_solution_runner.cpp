@@ -1539,6 +1539,25 @@ TEST(yaml_scalar_child_rejects_indented_content) {
     CHECK(spec.operators(0).type() == "source");
 }
 
+TEST(yaml_inline_scalar_cannot_promote_nested_keys) {
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(
+              "operators:\n- name: src\n  metadata:\n  - ignored\n    type: source\n", &spec) ==
+          RAC_ERROR_INVALID_FORMAT);
+}
+
+TEST(yaml_solution_discriminators_must_be_plain) {
+    for (const auto* yaml :
+         {"'rag':\n  retrieve_k: 3\n", "\"voice_agent\":\n  llm_model_id: demo\n",
+          "\"r\\x61g\":\n  retrieve_k: 3\n"}) {
+        rac_solution_handle_t handle = nullptr;
+        const auto result = rac_solution_create_from_yaml(yaml, &handle);
+        if (handle)
+            rac_solution_destroy(handle);
+        CHECK(result == RAC_ERROR_INVALID_FORMAT);
+    }
+}
+
 TEST(yaml_decodes_quoted_mapping_keys) {
     PipelineSpec spec;
     const char* yaml =
@@ -1564,7 +1583,8 @@ TEST(c_abi_yaml_detects_decoded_top_level_keys) {
         }
     }
     ScopedSolutionStandins standins;
-    for (const auto* yaml : {"operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
+    for (const auto* yaml : {"options : ignored\nvoice_agent:\n  llm_model_id: demo\n",
+                             "operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
                              "'operators':\n- name: src\n  type: source\n"}) {
         rac_solution_handle_t handle = nullptr;
         CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
@@ -1835,6 +1855,8 @@ int main() {
     run_test_yaml_pipeline_rejects_scalar_items_with_colons();
     run_test_yaml_mapping_colon_requires_separation();
     run_test_yaml_scalar_child_rejects_indented_content();
+    run_test_yaml_inline_scalar_cannot_promote_nested_keys();
+    run_test_yaml_solution_discriminators_must_be_plain();
     run_test_yaml_decodes_quoted_mapping_keys();
     run_test_c_abi_yaml_detects_decoded_top_level_keys();
     run_test_yaml_pipeline_accepts_colons_in_quoted_mapping_values();

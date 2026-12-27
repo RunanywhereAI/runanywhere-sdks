@@ -169,7 +169,7 @@ class YamlParser {
         if (idx >= lines_.size())
             return YamlNode::make_mapping();
         const int base_indent = leading_spaces(lines_[idx]);
-        auto root = parse_block(idx, base_indent, err);
+        auto root = parse_block(idx, base_indent, err, {}, true);
         if (idx < lines_.size() && lines_[idx] == "...")
             ++idx;
         if (idx < lines_.size() && err && err->empty()) {
@@ -282,7 +282,7 @@ class YamlParser {
     /// Parse the block starting at `idx` whose first line has indent
     /// >= base_indent. Advances idx past the consumed region.
     YamlNodePtr parse_block(size_t& idx, int base_indent, std::string* err,
-                            std::string_view key = {}) {
+                            std::string_view key = {}, bool root = false) {
         // Skip blank lines.
         while (idx < lines_.size() && is_blank(lines_[idx]))
             ++idx;
@@ -298,7 +298,7 @@ class YamlParser {
         if (trimmed.starts_with("- ") || trimmed == "-") {
             return parse_sequence(idx, indent, err, key);
         }
-        return parse_mapping(idx, indent, err);
+        return parse_mapping(idx, indent, err, root);
     }
 
     // A sequence can start at its key's column. A mapping there is a sibling.
@@ -416,13 +416,6 @@ class YamlParser {
                         mapping_colon(child) == std::string::npos) {
                         node->sequence.push_back(YamlNode::make_scalar(unquote(child)));
                         ++idx;
-                        if (idx < lines_.size() && leading_spaces(lines_[idx]) > indent) {
-                            if (err)
-                                *err = std::string(key_name) + "[" +
-                                       std::to_string(node->sequence.size() - 1) +
-                                       "]: unexpected content after scalar sequence item";
-                            return node;
-                        }
                     } else {
                         node->sequence.push_back(
                             parse_block(idx, leading_spaces(lines_[idx]), err));
@@ -431,11 +424,18 @@ class YamlParser {
                     node->sequence.push_back(YamlNode::make_scalar(""));
                 }
             }
+            if (node->sequence.back()->kind == YamlNode::Kind::Scalar && idx < lines_.size() &&
+                leading_spaces(lines_[idx]) > indent) {
+                if (err)
+                    *err = std::string(key_name) + "[" + std::to_string(node->sequence.size() - 1) +
+                           "]: unexpected content after scalar sequence item";
+                return node;
+            }
         }
         return node;
     }
 
-    YamlNodePtr parse_mapping(size_t& idx, int indent, std::string* err) {
+    YamlNodePtr parse_mapping(size_t& idx, int indent, std::string* err, bool root) {
         auto node = YamlNode::make_mapping();
         while (idx < lines_.size() && (!err || err->empty())) {
             if (is_blank(lines_[idx])) {
@@ -457,7 +457,14 @@ class YamlParser {
             auto colon = mapping_colon(trimmed);
             if (colon == std::string::npos)
                 break;
-            std::string key = unquote(strip(trimmed.substr(0, colon)));
+            const auto raw_key = strip(trimmed.substr(0, colon));
+            std::string key = unquote(raw_key);
+            // Web selects a capable WASM host from plain solution tags before native parsing.
+            if (root && key != raw_key && (key == "rag" || key == "voice_agent")) {
+                if (err)
+                    *err = "write the solution key " + key + " without quotes";
+                return node;
+            }
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;
             if (!val.empty()) {
@@ -735,14 +742,19 @@ rac_result_t load_yaml_config(const std::string& yaml, YamlConfig& config) {
     if (!root)
         return RAC_ERROR_INVALID_FORMAT;
 
-    // Preserve the first recognized top-level key's precedence.
+    // Options alone are a pipeline fallback. They must not mask a solution wrapper.
+    bool has_options = false;
     for (const auto& [key, value] : root->mapping) {
-        if (key == "operators" || key == "edges" || key == "options") {
+        if (key == "options")
+            has_options = true;
+        if (key == "operators" || key == "edges") {
             return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
         }
         if (key == "voice_agent" || key == "rag" || key == "agent_loop" || key == "time_series")
-            break;
+            return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());
     }
+    if (has_options)
+        return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
     return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());
 }
 
