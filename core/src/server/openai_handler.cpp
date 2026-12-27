@@ -35,6 +35,35 @@ void require(bool valid, const std::string& message) {
         throw std::invalid_argument(message);
 }
 
+void eraseNull(Json& object, const char* key) {
+    if (!object.is_object())
+        return;
+    const auto it = object.find(key);
+    if (it != object.end() && it->is_null())
+        object.erase(it);
+}
+
+// Null means omitted for these optional fields. They are listed by name because a
+// null elsewhere can carry meaning, such as in a tool's JSON schema.
+void eraseNullNestedFields(Json& request) {
+    if (request.contains("messages")) {
+        for (auto& message : request["messages"]) {
+            eraseNull(message, "name");
+            eraseNull(message, "tool_calls");
+        }
+    }
+    if (request.contains("stream_options"))
+        eraseNull(request["stream_options"], "include_usage");
+    if (request.contains("tools")) {
+        for (auto& tool : request["tools"]) {
+            if (!tool.is_object() || !tool.contains("function"))
+                continue;
+            eraseNull(tool["function"], "description");
+            eraseNull(tool["function"], "parameters");
+        }
+    }
+}
+
 void validateRequest(const Json& request) {
     require(request.is_object(), "Request must be a JSON object");
     require(request.contains("messages") && request["messages"].is_array() &&
@@ -427,6 +456,7 @@ void OpenAIHandler::handleChatCompletions(const httplib::Request& req, httplib::
         if (request.is_object()) {
             for (auto it = request.begin(); it != request.end();)
                 it = it->is_null() ? request.erase(it) : std::next(it);
+            eraseNullNestedFields(request);
         }
         validateRequest(request);
         if (request.contains("model") && request["model"] != modelId_) {
