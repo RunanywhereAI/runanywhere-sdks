@@ -1252,10 +1252,7 @@ rac_result_t rac_vlm_llamacpp_load_model(rac_handle_t handle, const char* model_
     backend->mmproj_path = mmproj_path;
 
     backend->model_path = model_path;
-#ifndef __EMSCRIPTEN__
-    // Web keeps the deterministic formatter; see format_vlm_prompt_with_template.
     backend->chat_format = runanywhere::llamacpp_internal::ChatFormat::for_model(backend->model);
-#endif
     backend->model_loaded = true;
     backend->n_past = 0;
 
