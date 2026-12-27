@@ -33,6 +33,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "features/common/rac_component_lifecycle_internal.h"
@@ -1515,9 +1516,14 @@ rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::
         return rc;
     }
     // Earlier mentions are caller content. Only a trailing block completes the prompt.
-    const size_t length = strlen(instructions);
-    if (prompt.size() < length ||
-        prompt.compare(prompt.size() - length, length, instructions) != 0) {
+    const auto trim_end = [](std::string_view text) {
+        const auto last = text.find_last_not_of(" \t\r\n");
+        return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
+    };
+    const auto caller = trim_end(prompt);
+    const auto guidance = trim_end(instructions);
+    if (caller.size() < guidance.size() ||
+        caller.substr(caller.size() - guidance.size()) != guidance) {
         if (!prompt.empty()) {
             prompt.append("\n\n");
         }

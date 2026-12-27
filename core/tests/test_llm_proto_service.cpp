@@ -739,6 +739,9 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     check_prompt(caller, caller);
     options->set_system_prompt(caller);
     check_prompt(caller, caller);
+    const auto formatted = caller + " \t\r\n";
+    options->set_system_prompt(formatted);
+    check_prompt(formatted, formatted);
     const auto extended = caller + "\nReturn plain text instead.";
     options->set_system_prompt(extended);
     const auto final_prompt = extended + "\n\n" + instructions;
