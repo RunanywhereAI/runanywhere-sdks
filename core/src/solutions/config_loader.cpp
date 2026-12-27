@@ -57,12 +57,23 @@ namespace {
 // YAML NODE MODEL
 // ===========================================================================
 
+enum class YamlDocument { Unknown, Pipeline, Solution };
+
+YamlDocument document_for_key(std::string_view key) {
+    if (key == "operators" || key == "edges" || key == "options")
+        return YamlDocument::Pipeline;
+    if (key == "voice_agent" || key == "rag" || key == "agent_loop" || key == "time_series")
+        return YamlDocument::Solution;
+    return YamlDocument::Unknown;
+}
+
 struct YamlNode;
 using YamlNodePtr = std::shared_ptr<YamlNode>;
 
 struct YamlNode {
     enum class Kind { Scalar, Sequence, Mapping, FlowCollection };
     Kind kind = Kind::Scalar;
+    YamlDocument document = YamlDocument::Unknown;
 
     std::string scalar;
     std::vector<YamlNodePtr> sequence;
@@ -171,7 +182,7 @@ class YamlParser {
         if (idx >= lines_.size())
             return YamlNode::make_mapping();
         const int base_indent = leading_spaces(lines_[idx]);
-        auto root = parse_block(idx, base_indent, err);
+        auto root = parse_block(idx, base_indent, err, {}, true);
         if (idx < lines_.size() && lines_[idx] == "...")
             ++idx;
         if (idx < lines_.size() && err && err->empty()) {
@@ -292,7 +303,8 @@ class YamlParser {
 
     /// Parse the block starting at `idx` whose first line has indent
     /// >= base_indent. Advances idx past the consumed region.
-    YamlNodePtr parse_block(size_t& idx, int base_indent, std::string* err) {
+    YamlNodePtr parse_block(size_t& idx, int base_indent, std::string* err,
+                            std::string_view key = {}, bool root = false) {
         // Skip blank lines.
         while (idx < lines_.size() && is_blank(lines_[idx]))
             ++idx;
@@ -306,45 +318,51 @@ class YamlParser {
 
         const std::string trimmed = strip(first);
         if (trimmed.starts_with("- ") || trimmed == "-") {
-            return parse_sequence(idx, indent, err);
+            return parse_sequence(idx, indent, err, key);
         }
-        return parse_mapping(idx, indent, err);
+        return parse_mapping(idx, indent, err, root);
     }
 
     // A sequence can start at its key's column. A mapping there is a sibling.
-    YamlNodePtr parse_key_child(size_t& idx, int key_indent, std::string* err) {
+    YamlNodePtr parse_key_child(size_t& idx, int key_indent, std::string* err,
+                                std::string_view key) {
         if (idx < lines_.size()) {
             const int indent = leading_spaces(lines_[idx]);
             const auto next = strip(lines_[idx]);
             if (indent > key_indent ||
                 (indent == key_indent && (next.starts_with("- ") || next == "-"))) {
-                return parse_block(idx, indent, err);
+                return parse_block(idx, indent, err, key);
             }
         }
         return YamlNode::make_mapping();
     }
 
-    // A sequence item can start with a quoted scalar or a quoted mapping key.
-    // Only a colon outside the opening quoted token can start a mapping.
-    static size_t sequence_mapping_colon(std::string_view item) {
-        if (item.empty() || (item.front() != '"' && item.front() != '\''))
-            return item.find(':');
-
-        const char quote = item.front();
-        for (size_t i = 1; i < item.size(); ++i) {
-            if ((quote == '"' && item[i] == '\\') ||
-                (quote == '\'' && item[i] == '\'' && i + 1 < item.size() && item[i + 1] == '\'')) {
-                ++i;
-            } else if (item[i] == quote) {
-                return item.find(':', i + 1);
+    // In block YAML a mapping colon must be followed by whitespace or end of line.
+    // Skip the opening quoted token so even ": " inside a scalar stays literal.
+    static size_t mapping_colon(std::string_view text) {
+        const char quote = text.empty() ? '\0' : text.front();
+        bool quoted = quote == '"' || quote == '\'';
+        for (size_t i = quoted ? 1 : 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (quoted) {
+                if ((quote == '"' && c == '\\') ||
+                    (quote == '\'' && c == '\'' && i + 1 < text.size() && text[i + 1] == '\'')) {
+                    ++i;
+                } else if (c == quote) {
+                    quoted = false;
+                }
+            } else if (c == ':' &&
+                       (i + 1 == text.size() || text[i + 1] == ' ' || text[i + 1] == '\t')) {
+                return i;
             }
         }
         return std::string_view::npos;
     }
 
-    YamlNodePtr parse_sequence(size_t& idx, int indent, std::string* err) {
+    YamlNodePtr parse_sequence(size_t& idx, int indent, std::string* err,
+                               std::string_view key_name) {
         auto node = YamlNode::make_sequence();
-        while (idx < lines_.size()) {
+        while (idx < lines_.size() && (!err || err->empty())) {
             if (is_blank(lines_[idx])) {
                 ++idx;
                 continue;
@@ -365,23 +383,23 @@ class YamlParser {
             // Three flavours: "- scalar", "- key: value" (inline map
             // starting element), or "-" followed by indented block.
             if (!after.empty()) {
-                const auto colon = sequence_mapping_colon(after);
+                const auto colon = mapping_colon(after);
                 if (colon != std::string::npos) {
                     // Element is a mapping. Re-emit the current key/value
                     // pair and let parse_mapping handle the remainder.
                     auto map = YamlNode::make_mapping();
-                    std::string key = strip(after.substr(0, colon));
+                    std::string key = unquote(strip(after.substr(0, colon)));
                     std::string val = strip(after.substr(colon + 1));
                     if (val.empty()) {
                         const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
                         map->mapping.emplace_back(std::move(key),
-                                                  parse_key_child(idx, key_indent, err));
+                                                  parse_key_child(idx, key_indent, err, key));
                     } else {
                         map->mapping.emplace_back(std::move(key), parse_value(val));
                     }
                     // Continue parsing additional keys that belong to
                     // the same sequence element (indent > list indent).
-                    while (idx < lines_.size()) {
+                    while (idx < lines_.size() && (!err || err->empty())) {
                         if (is_blank(lines_[idx])) {
                             ++idx;
                             continue;
@@ -392,14 +410,15 @@ class YamlParser {
                             break;
                         }
                         // Sub-key of the same element.
-                        auto cc = tt.find(':');
+                        auto cc = mapping_colon(tt);
                         if (cc == std::string::npos)
                             break;
-                        std::string k2 = strip(tt.substr(0, cc));
+                        std::string k2 = unquote(strip(tt.substr(0, cc)));
                         std::string v2 = strip(tt.substr(cc + 1));
                         ++idx;
                         if (v2.empty()) {
-                            map->mapping.emplace_back(std::move(k2), parse_key_child(idx, ii, err));
+                            map->mapping.emplace_back(std::move(k2),
+                                                      parse_key_child(idx, ii, err, k2));
                         } else {
                             map->mapping.emplace_back(std::move(k2), parse_value(v2));
                         }
@@ -412,18 +431,33 @@ class YamlParser {
                 // Bare "-"; child block below.
                 if (idx < lines_.size() && !is_blank(lines_[idx]) &&
                     leading_spaces(lines_[idx]) > indent) {
-                    node->sequence.push_back(parse_block(idx, leading_spaces(lines_[idx]), err));
+                    const auto child = strip(lines_[idx]);
+                    if (!child.starts_with("- ") && child != "-" &&
+                        mapping_colon(child) == std::string::npos) {
+                        node->sequence.push_back(YamlNode::make_scalar(unquote(child)));
+                        ++idx;
+                    } else {
+                        node->sequence.push_back(
+                            parse_block(idx, leading_spaces(lines_[idx]), err));
+                    }
                 } else {
                     node->sequence.push_back(YamlNode::make_scalar(""));
                 }
+            }
+            if (node->sequence.back()->kind == YamlNode::Kind::Scalar && idx < lines_.size() &&
+                leading_spaces(lines_[idx]) > indent) {
+                if (err)
+                    *err = std::string(key_name) + "[" + std::to_string(node->sequence.size() - 1) +
+                           "]: unexpected content after scalar sequence item";
+                return node;
             }
         }
         return node;
     }
 
-    YamlNodePtr parse_mapping(size_t& idx, int indent, std::string* err) {
+    YamlNodePtr parse_mapping(size_t& idx, int indent, std::string* err, bool root) {
         auto node = YamlNode::make_mapping();
-        while (idx < lines_.size()) {
+        while (idx < lines_.size() && (!err || err->empty())) {
             if (is_blank(lines_[idx])) {
                 ++idx;
                 continue;
@@ -440,16 +474,28 @@ class YamlParser {
             const std::string trimmed = strip(lines_[idx]);
             if (trimmed.starts_with("- ") || trimmed == "-")
                 break;
-            auto colon = trimmed.find(':');
+            auto colon = mapping_colon(trimmed);
             if (colon == std::string::npos)
                 break;
-            std::string key = strip(trimmed.substr(0, colon));
+            const auto raw_key = strip(trimmed.substr(0, colon));
+            std::string key = unquote(raw_key);
+            // Only a plain top-level tag with an adjacent colon selected the C decoder
+            // before key normalization. Preserve the first such tag in mixed documents.
+            if (root && indent == 0 && node->document == YamlDocument::Unknown) {
+                node->document = document_for_key(std::string_view(trimmed).substr(0, colon));
+            }
+            // Web selects a capable WASM host from plain solution tags before native parsing.
+            if (root && key != raw_key && (key == "rag" || key == "voice_agent")) {
+                if (err)
+                    *err = "write the solution key " + key + " without quotes";
+                return node;
+            }
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;
             if (!val.empty()) {
                 node->mapping.emplace_back(std::move(key), parse_value(val));
             } else {
-                node->mapping.emplace_back(std::move(key), parse_key_child(idx, indent, err));
+                node->mapping.emplace_back(std::move(key), parse_key_child(idx, indent, err, key));
             }
         }
         return node;
@@ -756,11 +802,57 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
         populate_rag(*n, cfg->mutable_rag());
         return RAC_SUCCESS;
     }
+    // As before, unsupported siblings do not invalidate a supported mapping.
+    for (const auto* key : {"agent_loop", "time_series"}) {
+        if (root.find(key)) {
+            rac_error_set_details((std::string("Unsupported SolutionConfig YAML key: ") + key +
+                                   "; expected voice_agent or rag")
+                                      .c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+    }
     rac_error_set_details("SolutionConfig YAML must declare one of: voice_agent, rag");
     return RAC_ERROR_INVALID_FORMAT;
 }
 
+YamlNodePtr parse_yaml(const std::string& yaml) {
+    YamlParser parser(yaml);
+    std::string err;
+    auto root = parser.parse(&err);
+    if (!err.empty()) {
+        rac_error_set_details(("YAML parse error: " + err).c_str());
+        return nullptr;
+    }
+    if (!root) {
+        rac_error_set_details("YAML parse produced null root");
+        return nullptr;
+    }
+    return root;
+}
+
 }  // namespace
+
+rac_result_t load_yaml_config(const std::string& yaml, YamlConfig& config) {
+    auto root = parse_yaml(yaml);
+    if (!root)
+        return RAC_ERROR_INVALID_FORMAT;
+
+    // With no plain tag, accept decoded pipeline keys unless a wrapper is present.
+    auto document = root->document;
+    if (document == YamlDocument::Unknown) {
+        for (const auto& entry : root->mapping) {
+            const auto kind = document_for_key(entry.first);
+            if (kind != YamlDocument::Unknown)
+                document = kind;
+            if (document == YamlDocument::Solution)
+                break;
+        }
+    }
+    if (document == YamlDocument::Pipeline) {
+        return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
+    }
+    return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());
+}
 
 // ===========================================================================
 // PUBLIC API
@@ -799,18 +891,8 @@ rac_result_t load_pipeline_from_yaml(const std::string& yaml,
     if (!out_spec)
         return RAC_ERROR_INVALID_ARGUMENT;
     out_spec->Clear();
-    YamlParser parser(yaml);
-    std::string err;
-    auto root = parser.parse(&err);
-    if (!err.empty()) {
-        rac_error_set_details(("YAML parse error: " + err).c_str());
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    if (!root) {
-        rac_error_set_details("YAML parse produced null root");
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    return populate_pipeline(*root, out_spec);
+    auto root = parse_yaml(yaml);
+    return root ? populate_pipeline(*root, out_spec) : RAC_ERROR_INVALID_FORMAT;
 }
 
 rac_result_t load_solution_from_yaml(const std::string& yaml,
@@ -818,18 +900,8 @@ rac_result_t load_solution_from_yaml(const std::string& yaml,
     if (!out_config)
         return RAC_ERROR_INVALID_ARGUMENT;
     out_config->Clear();
-    YamlParser parser(yaml);
-    std::string err;
-    auto root = parser.parse(&err);
-    if (!err.empty()) {
-        rac_error_set_details(("YAML parse error: " + err).c_str());
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    if (!root) {
-        rac_error_set_details("YAML parse produced null root");
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    return populate_solution(*root, out_config);
+    auto root = parse_yaml(yaml);
+    return root ? populate_solution(*root, out_config) : RAC_ERROR_INVALID_FORMAT;
 }
 
 }  // namespace rac::solutions
