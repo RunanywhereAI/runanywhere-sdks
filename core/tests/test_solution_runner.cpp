@@ -1672,16 +1672,56 @@ TEST(yaml_inline_scalar_cannot_promote_nested_keys) {
           RAC_ERROR_INVALID_FORMAT);
 }
 
-TEST(yaml_solution_discriminators_must_be_plain) {
-    for (const auto* yaml :
-         {"'rag':\n  retrieve_k: 3\n", "\"voice_agent\":\n  llm_model_id: demo\n",
-          "\"r\\x61g\":\n  retrieve_k: 3\n"}) {
+TEST(yaml_solution_kind_follows_native_selection) {
+    struct Fixture {
+        const char* yaml;
+        rac_solution_kind_t expected;
+        int expected_operators;
+    };
+    const Fixture fixtures[] = {
+        {"'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG, 4},
+        {"'rag':\n  retrieve_k: 3\noperators:\n- name: src\n  type: source\n",
+         RAC_SOLUTION_KIND_RAG, 4},
+        {"\"voice_agent\":\n  llm_model_id: demo\noperators: []\n", RAC_SOLUTION_KIND_VOICE_AGENT,
+         4},
+        {"\"voice_agent\":\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT, 4},
+        {"\"r\\x61g\":\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG, 4},
+        {"  operators:\n  - name: src\n    type: source\n  voice_agent:\n    llm_model_id: demo\n",
+         RAC_SOLUTION_KIND_PIPELINE, 1},
+        {"operators: []\n'rag': ignored\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"'time_series': ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"rag : ignored\noperators: []\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"'operators': []\n'rag':\n  retrieve_k: 3\n", RAC_SOLUTION_KIND_RAG, 4},
+        {"operators: []\nmetadata:\n  rag: ignored\n", RAC_SOLUTION_KIND_PIPELINE, 0},
+        {"rag:metadata: x\nvoice_agent:\n  llm_model_id: demo\n", RAC_SOLUTION_KIND_VOICE_AGENT, 4},
+        {"rag:\n  retrieve_k: 3\nvoice_agent:\n  llm_model_id: demo\n",
+         RAC_SOLUTION_KIND_VOICE_AGENT, 4},
+    };
+    for (const auto& [yaml, expected, expected_operators] : fixtures) {
+        rac_solution_kind_t kind = RAC_SOLUTION_KIND_UNKNOWN;
+        CHECK(rac_solution_classify_yaml(yaml, &kind) == RAC_SUCCESS);
+        CHECK(kind == expected);
         rac_solution_handle_t handle = nullptr;
-        const auto result = rac_solution_create_from_yaml(yaml, &handle);
-        if (handle)
-            rac_solution_destroy(handle);
-        CHECK(result == RAC_ERROR_INVALID_FORMAT);
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
+        CHECK(handle != nullptr);
+        const auto spec = static_cast<const SolutionRunner*>(handle)->spec();
+        rac_solution_destroy(handle);
+        CHECK(spec.operators_size() == expected_operators);
+        if (expected == RAC_SOLUTION_KIND_RAG) {
+            CHECK(spec.operators(1).type() == "retrieve");
+        } else if (expected == RAC_SOLUTION_KIND_VOICE_AGENT) {
+            CHECK(spec.operators(1).type() == "transcribe");
+        } else if (expected_operators == 1) {
+            CHECK(spec.operators(0).name() == "src");
+            CHECK(spec.operators(0).type() == "source");
+        }
     }
+
+    rac_solution_kind_t kind = RAC_SOLUTION_KIND_RAG;
+    CHECK(rac_solution_classify_yaml("operators: invalid", &kind) == RAC_ERROR_INVALID_FORMAT);
+    CHECK(kind == RAC_SOLUTION_KIND_UNKNOWN);
+    CHECK(rac_solution_classify_yaml(nullptr, &kind) == RAC_ERROR_INVALID_ARGUMENT);
+    CHECK(rac_solution_classify_yaml("rag:", nullptr) == RAC_ERROR_INVALID_ARGUMENT);
 }
 
 TEST(yaml_decodes_quoted_mapping_keys) {
@@ -2042,7 +2082,7 @@ int main() {
     run_test_yaml_mapping_colon_requires_separation();
     run_test_yaml_scalar_child_rejects_indented_content();
     run_test_yaml_inline_scalar_cannot_promote_nested_keys();
-    run_test_yaml_solution_discriminators_must_be_plain();
+    run_test_yaml_solution_kind_follows_native_selection();
     run_test_yaml_decodes_quoted_mapping_keys();
     run_test_yaml_supported_solution_ignores_unsupported_siblings();
     run_test_yaml_plain_pipeline_before_wrapper_keeps_its_graph();

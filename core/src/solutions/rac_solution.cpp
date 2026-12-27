@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <variant>
@@ -100,8 +101,38 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, siz
     return RAC_SUCCESS;
 }
 
+RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
+                                                rac_solution_kind_t* out_kind) try {
+    if (!out_kind)
+        return RAC_ERROR_INVALID_ARGUMENT;
+    *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
+    if (!yaml_text)
+        return RAC_ERROR_INVALID_ARGUMENT;
+
+    rac::solutions::YamlConfig config;
+    const auto st = rac::solutions::load_yaml_config(yaml_text, config);
+    if (st != RAC_SUCCESS)
+        return st;
+
+    if (const auto* solution = std::get_if<runanywhere::v1::SolutionConfig>(&config)) {
+        if (solution->has_voice_agent())
+            *out_kind = RAC_SOLUTION_KIND_VOICE_AGENT;
+        else if (solution->has_rag())
+            *out_kind = RAC_SOLUTION_KIND_RAG;
+        else
+            return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+    } else {
+        *out_kind = RAC_SOLUTION_KIND_PIPELINE;
+    }
+    return RAC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return RAC_ERROR_OUT_OF_MEMORY;
+} catch (...) {
+    return RAC_ERROR_INTERNAL;
+}
+
 RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
-                                                   rac_solution_handle_t* out_handle) {
+                                                   rac_solution_handle_t* out_handle) try {
     if (!out_handle)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_handle = nullptr;
@@ -117,6 +148,10 @@ RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
         [](auto& spec) { return std::make_unique<SolutionRunner>(std::move(spec)); }, config);
     *out_handle = runner.release();
     return RAC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return RAC_ERROR_OUT_OF_MEMORY;
+} catch (...) {
+    return RAC_ERROR_INTERNAL;
 }
 
 RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handle,

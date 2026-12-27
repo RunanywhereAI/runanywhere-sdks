@@ -477,18 +477,14 @@ class YamlParser {
             auto colon = mapping_colon(trimmed);
             if (colon == std::string::npos)
                 break;
-            const auto raw_key = strip(trimmed.substr(0, colon));
-            std::string key = unquote(raw_key);
-            // Only a plain top-level tag with an adjacent colon selected the C decoder
-            // before key normalization. Preserve the first such tag in mixed documents.
-            if (root && indent == 0 && node->document == YamlDocument::Unknown) {
-                node->document = document_for_key(std::string_view(trimmed).substr(0, colon));
-            }
-            // Web selects a capable WASM host from plain solution tags before native parsing.
-            if (root && key != raw_key && (key == "rag" || key == "voice_agent")) {
-                if (err)
-                    *err = "write the solution key " + key + " without quotes";
-                return node;
+            std::string key = unquote(strip(trimmed.substr(0, colon)));
+            // Quoted wrappers select the same graph as plain wrappers. For other keys
+            // retain the plain-tag rule so e.g. 'operators' cannot mask a wrapper.
+            if (root && node->document == YamlDocument::Unknown) {
+                const auto tag = std::string_view(trimmed).substr(0, colon);
+                const bool quoted_wrapper = (tag.starts_with('"') || tag.starts_with('\'')) &&
+                                            (key == "rag" || key == "voice_agent");
+                node->document = document_for_key(quoted_wrapper ? std::string_view(key) : tag);
             }
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;

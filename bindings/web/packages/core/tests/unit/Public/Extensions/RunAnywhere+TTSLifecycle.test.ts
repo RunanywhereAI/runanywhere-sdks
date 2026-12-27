@@ -296,6 +296,7 @@ function fakeTTSModule(): FakeTTSHarness {
     _rac_backend_onnx_register: () => 0,
     _rac_backend_sherpa_register: () => 0,
     _rac_solution_create_from_proto: unused('_rac_solution_create_from_proto'),
+    _rac_solution_classify_yaml: unused('_rac_solution_classify_yaml'),
     _rac_solution_create_from_yaml: unused('_rac_solution_create_from_yaml'),
     _rac_solution_start: unused('_rac_solution_start'),
     _rac_solution_stop: unused('_rac_solution_stop'),
