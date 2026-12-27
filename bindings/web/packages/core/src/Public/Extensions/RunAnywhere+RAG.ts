@@ -1537,9 +1537,18 @@ function validateNativeRAGConfiguration(config: RAGConfiguration, feature: strin
       'Native Web RAG session creation requires RAGConfiguration.embeddingModelId or an explicit RAG.setSessionHandle(...).',
     );
   }
-  // Commons rejects this too (rac_rag_proto_abi.cpp), but the cross-WASM
-  // provider never calls native session create.
-  if (config.rerankerModelId) {
+  rejectRerankerModel(config, feature);
+}
+
+/**
+ * Commons rejects `rerankerModelId` too (rac_rag_proto_abi.cpp), but the
+ * cross-WASM provider never calls native session create.
+ */
+function rejectRerankerModel(
+  config: Partial<RAGConfiguration> | undefined,
+  feature: string,
+): void {
+  if (config?.rerankerModelId) {
     throw SDKException.fromCode(
       -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
       'RAGConfiguration.rerankerModelId is not supported yet. Leave it empty.',
@@ -1789,6 +1798,11 @@ export async function ragCreatePipeline(
   llmModelId?: string,
   baseConfiguration?: Partial<RAGConfiguration>,
 ): Promise<void> {
+  // Check before any model loads or the current provider is swapped out.
+  rejectRerankerModel(
+    typeof configOrEmbeddingModelId === 'string' ? baseConfiguration : configOrEmbeddingModelId,
+    'RAG.createPipeline',
+  );
   const config = typeof configOrEmbeddingModelId === 'string'
     ? await ragResolvedConfiguration(
       configOrEmbeddingModelId,
