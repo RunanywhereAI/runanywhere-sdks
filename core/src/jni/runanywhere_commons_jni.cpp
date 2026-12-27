@@ -4677,6 +4677,9 @@ static std::mutex g_download_proto_listener_mutex;
 // native sink always change together. Lock order: setter -> native progress sink
 // -> listener. The progress path never takes this one.
 static std::mutex g_download_proto_setter_mutex;
+// True while this thread runs the listener. The native progress-sink mutex is
+// held then, so the setter can't run on this thread.
+static thread_local bool t_in_download_proto_callback = false;
 
 static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto_size,
                                         void* user_data) {
@@ -4688,7 +4691,9 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
             listener = env->NewLocalRef(g_download_proto_listener);
         }
     }
+    t_in_download_proto_callback = true;
     invokeProtoListener(env, listener, proto_bytes, proto_size, "downloadProtoCallback");
+    t_in_download_proto_callback = false;
     if (env != nullptr && listener != nullptr) {
         env->DeleteLocalRef(listener);
     }
@@ -4697,6 +4702,12 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
 JNIEXPORT jint JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDownloadSetProgressProtoCallback(
     JNIEnv* env, jclass clazz, jobject listener) {
+    // Called from onProgress, this would wait for the progress-sink mutex that
+    // the same thread already holds.
+    if (t_in_download_proto_callback) {
+        LOGe("racDownloadSetProgressProtoCallback: not allowed from the progress callback");
+        return RAC_ERROR_INVALID_STATE;
+    }
     std::lock_guard<std::mutex> setter_lock(g_download_proto_setter_mutex);
 
     // Create the new reference before touching the current listener, so a failure
