@@ -1519,6 +1519,14 @@ TEST(yaml_mapping_colon_requires_separation) {
 }
 
 TEST(yaml_scalar_child_rejects_indented_content) {
+    for (const auto* key : {"operators", "edges"}) {
+        const std::string yaml =
+            std::string(key) + ":\n  - name: first\n  -\n    a:b\n    type: source\n";
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains((std::string(key) + "[1]").c_str()));
+    }
     PipelineSpec spec;
     const std::string prefix = "operators:\n- name: src\n  metadata:\n  -\n    ignored\n";
     for (const auto* suffix : {"    type: source\n", "      type: source\n"}) {
@@ -1545,6 +1553,13 @@ TEST(yaml_decodes_quoted_mapping_keys) {
 }
 
 TEST(c_abi_yaml_detects_decoded_top_level_keys) {
+    for (const auto* key : {"agent_loop", "time_series"}) {
+        const std::string yaml = std::string(key) + ":\n  name: demo\n";
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(key));
+    }
     ScopedSolutionStandins standins;
     for (const auto* yaml : {"operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
                              "'operators':\n- name: src\n  type: source\n"}) {
