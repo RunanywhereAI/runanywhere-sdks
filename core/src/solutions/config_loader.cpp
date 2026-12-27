@@ -32,7 +32,6 @@
 #include "pipeline.pb.h"
 #include "solutions.pb.h"
 
-#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstring>
@@ -46,6 +45,7 @@
 #include <variant>
 #include <vector>
 
+#include "pipeline_limits.hpp"
 #include "rac/core/rac_error.h"
 #include "yaml_text.hpp"
 
@@ -539,7 +539,7 @@ static bool to_bool(const std::string& s) {
 runanywhere::v1::DeviceAffinity parse_device(const std::string& s) {
     using runanywhere::v1::DeviceAffinity;
     std::string lower;
-    for (char c : s)
+    for (unsigned char c : s)
         lower.push_back(static_cast<char>(std::tolower(c)));
     if (lower == "cpu")
         return DeviceAffinity::DEVICE_AFFINITY_CPU;
@@ -561,6 +561,43 @@ runanywhere::v1::EdgePolicy parse_policy(const std::string& s) {
     if (s == "drop_newest")
         return EdgePolicy::EDGE_POLICY_DROP_NEWEST;
     return EdgePolicy::EDGE_POLICY_UNSPECIFIED;
+}
+
+std::optional<uint32_t> parse_capacity(std::string_view text) {
+    if (text.starts_with('+'))
+        text.remove_prefix(1);
+    uint32_t capacity = 0;
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, capacity);
+    if (result.ec != std::errc{} || result.ptr != end || capacity > kMaxEdgeCapacity)
+        return std::nullopt;
+    return capacity;
+}
+
+bool validate_typed_fields(const YamlNode& item, const std::string& key, size_t index) {
+    std::unordered_set<std::string_view> seen;
+    for (const auto& [field, value] : item.mapping) {
+        std::string error;
+        if (key == "operators" && field == "device") {
+            if (parse_device(value->scalar) == runanywhere::v1::DEVICE_AFFINITY_UNSPECIFIED)
+                error = " must be cpu, gpu, ane, npu or any";
+        } else if (key == "edges" && field == "policy") {
+            if (parse_policy(value->scalar) == runanywhere::v1::EDGE_POLICY_UNSPECIFIED)
+                error = " must be block, drop_oldest or drop_newest";
+        } else if (key == "edges" && field == "capacity") {
+            if (!parse_capacity(value->scalar))
+                error = " must be an integer between 0 and " + std::to_string(kMaxEdgeCapacity);
+        } else {
+            continue;
+        }
+        if (!error.empty() || !seen.insert(field).second) {
+            const auto path = key + "[" + std::to_string(index) + "]." + field;
+            rac_error_set_details(
+                (error.empty() ? "duplicate setting: " + path : path + error).c_str());
+            return false;
+        }
+    }
+    return true;
 }
 
 void populate_operator(const YamlNode& node, runanywhere::v1::OperatorSpec* op) {
@@ -586,7 +623,7 @@ void populate_edge(const YamlNode& node, runanywhere::v1::EdgeSpec* edge) {
     if (auto n = node.find("to"))
         edge->set_to(n->scalar);
     if (auto n = node.find("capacity"))
-        edge->set_capacity(static_cast<uint32_t>(std::max(0, to_int(n->scalar))));
+        edge->set_capacity(parse_capacity(n->scalar).value());
     if (auto n = node.find("policy"))
         edge->set_policy(parse_policy(n->scalar));
 }
@@ -673,6 +710,8 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
                     (key + "[" + std::to_string(i) + "] must be a mapping").c_str());
                 return RAC_ERROR_INVALID_FORMAT;
             }
+            if (!validate_typed_fields(*item, key, i))
+                return RAC_ERROR_INVALID_FORMAT;
             if (key == "operators") {
                 bool has_params = false;
                 for (const auto& [field, value] : item->mapping) {

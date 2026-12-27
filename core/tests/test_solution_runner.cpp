@@ -1386,11 +1386,51 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(yaml_pipeline_preserves_typed_fields_and_defaults) {
+    const char* yaml =
+        "operators:\n- name: src\n- device: CPU\n- device: gpu\n- device: AnE\n"
+        "- device: npu\n- device: any\n"
+        "edges:\n- from: src.out\n- capacity: 0\n  policy: block\n"
+        "- capacity: +16\n  policy: drop_oldest\n- capacity: 1048576\n  policy: drop_newest\n";
+    PipelineSpec spec;
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 6);
+    CHECK(spec.operators(0).device() == runanywhere::v1::DEVICE_AFFINITY_UNSPECIFIED);
+    CHECK(spec.operators(1).device() == runanywhere::v1::DEVICE_AFFINITY_CPU);
+    CHECK(spec.operators(2).device() == runanywhere::v1::DEVICE_AFFINITY_GPU);
+    CHECK(spec.operators(3).device() == runanywhere::v1::DEVICE_AFFINITY_NPU);
+    CHECK(spec.operators(4).device() == runanywhere::v1::DEVICE_AFFINITY_NPU);
+    CHECK(spec.operators(5).device() == runanywhere::v1::DEVICE_AFFINITY_ANY);
+    CHECK(spec.edges_size() == 4);
+    CHECK(spec.edges(0).capacity() == 0);
+    CHECK(spec.edges(0).policy() == runanywhere::v1::EDGE_POLICY_UNSPECIFIED);
+    CHECK(spec.edges(1).capacity() == 0);
+    CHECK(spec.edges(1).policy() == runanywhere::v1::EDGE_POLICY_BLOCK);
+    CHECK(spec.edges(2).capacity() == 16);
+    CHECK(spec.edges(2).policy() == runanywhere::v1::EDGE_POLICY_DROP_OLDEST);
+    CHECK(spec.edges(3).capacity() == 1048576);
+    CHECK(spec.edges(3).policy() == runanywhere::v1::EDGE_POLICY_DROP_NEWEST);
+}
+
 TEST(yaml_pipeline_rejects_malformed_settings) {
     const struct {
         const char* settings;
         const char* path;
     } cases[] = {
+        {"edges:\n- capacity: ten", "edges[0].capacity"},
+        {"edges:\n- capacity: -1", "edges[0].capacity"},
+        {"edges:\n- capacity: +", "edges[0].capacity"},
+        {"edges:\n- capacity: 3ms", "edges[0].capacity"},
+        {"edges:\n- capacity: 1048577", "edges[0].capacity"},
+        {"edges:\n- capacity: 4294967296", "edges[0].capacity"},
+        {"edges:\n- capacity: [8]", "edges[0].capacity"},
+        {"edges:\n- capacity: 2\n  capacity: 3", "edges[0].capacity"},
+        {"edges:\n- policy: block\n- policy: drop_oldst", "edges[1].policy"},
+        {"edges:\n- policy:", "edges[0].policy"},
+        {"edges:\n- policy: block\n  policy: block", "edges[0].policy"},
+        {"  device: gup", "operators[1].device"},
+        {"  device:\n    - cpu", "operators[1].device"},
+        {"  device: cpu\n  device: gpu", "operators[1].device"},
         {"options: {strict_validation: true}", "options"},
         {"options:\n- invalid", "options"},
         {"options:\n  strict_validation:\n    - true", "options.strict_validation"},
@@ -1417,6 +1457,7 @@ TEST(yaml_pipeline_rejects_malformed_settings) {
         CHECK(last_error_detail_contains(c.path));
         CHECK(spec.name().empty());
         CHECK(spec.operators_size() == 0);
+        CHECK(spec.edges_size() == 0);
         CHECK(!spec.has_options());
 
         rac_solution_handle_t handle = nullptr;
@@ -1985,6 +2026,7 @@ int main() {
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
+    run_test_yaml_pipeline_preserves_typed_fields_and_defaults();
     run_test_yaml_pipeline_rejects_malformed_settings();
     run_test_yaml_pipeline_rejects_duplicate_top_level_keys();
     run_test_yaml_pipeline_accepts_boolean_aliases_and_integer_budget();
