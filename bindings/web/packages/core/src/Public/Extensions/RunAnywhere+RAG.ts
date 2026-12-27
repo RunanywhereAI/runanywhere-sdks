@@ -651,13 +651,7 @@ class CrossWasmRAGProvider implements RAGProvider {
 
   async ragCreatePipeline(config: RAGConfiguration): Promise<void> {
     validateNativeRAGConfiguration(config, 'RAG.createPipeline');
-    if (config.rerankResults) {
-      throw SDKException.fromCode(
-        -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
-        'The cross-WASM Web RAG provider does not support RAGConfiguration.rerankResults.',
-        'RAG.createPipeline',
-      );
-    }
+    rejectCrossWasmRerank(config);
     if (!config.llmModelId.trim()) {
       throw SDKException.backendNotAvailable(
         'RAG.createPipeline',
@@ -1256,6 +1250,8 @@ async function ensureProviderForExecutionPlan(
         + 'are not both registered).',
     );
   }
+  // Check before the current provider is torn down or a new one is registered.
+  rejectCrossWasmRerank(config);
 
   const current = _provider;
   if (current?.providerKind === 'cross-wasm') return;
@@ -1553,6 +1549,16 @@ function rejectRerankerModel(
       -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
       'RAGConfiguration.rerankerModelId is not supported yet. Leave it empty.',
       feature,
+    );
+  }
+}
+
+function rejectCrossWasmRerank(config: RAGConfiguration): void {
+  if (config.rerankResults) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'The cross-WASM Web RAG provider does not support RAGConfiguration.rerankResults.',
+      'RAG.createPipeline',
     );
   }
 }
