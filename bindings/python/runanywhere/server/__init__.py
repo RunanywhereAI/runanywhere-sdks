@@ -1,6 +1,7 @@
 """Optional OpenAI-compatible HTTP server for the RunAnywhere SDK.
 
-Requires the extra: ``pip install runanywhere[server]`` (fastapi + uvicorn + python-multipart).
+Requires the ``[server]`` extra (fastapi + uvicorn + python-multipart); see the Install section of
+``bindings/python/README.md``.
 This subpackage is NEVER imported by ``import runanywhere`` — it's an explicit opt-in, so the core
 package stays fastapi-free and native-lazy.
 
