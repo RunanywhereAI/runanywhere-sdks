@@ -357,7 +357,7 @@ private enum MLXCatalog {
         ],
         memoryRequirement: 19_145_441_881,
         contextLength: 8_192,
-        supportsThinking: true
+        supportsThinking: false
     )
 
     static let fastVLM = CatalogEntry(
