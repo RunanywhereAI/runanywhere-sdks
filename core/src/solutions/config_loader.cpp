@@ -363,7 +363,7 @@ class YamlParser {
                     // Element is a mapping. Re-emit the current key/value
                     // pair and let parse_mapping handle the remainder.
                     auto map = YamlNode::make_mapping();
-                    std::string key = strip(after.substr(0, colon));
+                    std::string key = unquote(strip(after.substr(0, colon)));
                     std::string val = strip(after.substr(colon + 1));
                     if (val.empty()) {
                         const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
@@ -389,7 +389,7 @@ class YamlParser {
                         auto cc = mapping_colon(tt);
                         if (cc == std::string::npos)
                             break;
-                        std::string k2 = strip(tt.substr(0, cc));
+                        std::string k2 = unquote(strip(tt.substr(0, cc)));
                         std::string v2 = strip(tt.substr(cc + 1));
                         ++idx;
                         if (v2.empty()) {
@@ -412,6 +412,11 @@ class YamlParser {
                         mapping_colon(child) == std::string::npos) {
                         node->sequence.push_back(YamlNode::make_scalar(unquote(child)));
                         ++idx;
+                        if (idx < lines_.size() && leading_spaces(lines_[idx]) > indent) {
+                            if (err)
+                                *err = "unexpected content after scalar sequence item";
+                            return node;
+                        }
                     } else {
                         node->sequence.push_back(
                             parse_block(idx, leading_spaces(lines_[idx]), err));
@@ -446,7 +451,7 @@ class YamlParser {
             auto colon = mapping_colon(trimmed);
             if (colon == std::string::npos)
                 break;
-            std::string key = strip(trimmed.substr(0, colon));
+            std::string key = unquote(strip(trimmed.substr(0, colon)));
             std::string val = strip(trimmed.substr(colon + 1));
             ++idx;
             if (!val.empty()) {
@@ -694,7 +699,38 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
     return RAC_ERROR_INVALID_FORMAT;
 }
 
+YamlNodePtr parse_yaml(const std::string& yaml) {
+    YamlParser parser(yaml);
+    std::string err;
+    auto root = parser.parse(&err);
+    if (!err.empty()) {
+        rac_error_set_details(("YAML parse error: " + err).c_str());
+        return nullptr;
+    }
+    if (!root) {
+        rac_error_set_details("YAML parse produced null root");
+        return nullptr;
+    }
+    return root;
+}
+
 }  // namespace
+
+rac_result_t load_yaml_config(const std::string& yaml, YamlConfig& config) {
+    auto root = parse_yaml(yaml);
+    if (!root)
+        return RAC_ERROR_INVALID_FORMAT;
+
+    // Preserve the first recognized top-level key's precedence.
+    for (const auto& [key, value] : root->mapping) {
+        if (key == "operators" || key == "edges" || key == "options") {
+            return populate_pipeline(*root, &config.emplace<runanywhere::v1::PipelineSpec>());
+        }
+        if (key == "voice_agent" || key == "rag" || key == "agent_loop" || key == "time_series")
+            break;
+    }
+    return populate_solution(*root, &config.emplace<runanywhere::v1::SolutionConfig>());
+}
 
 // ===========================================================================
 // PUBLIC API
@@ -733,18 +769,8 @@ rac_result_t load_pipeline_from_yaml(const std::string& yaml,
     if (!out_spec)
         return RAC_ERROR_INVALID_ARGUMENT;
     out_spec->Clear();
-    YamlParser parser(yaml);
-    std::string err;
-    auto root = parser.parse(&err);
-    if (!err.empty()) {
-        rac_error_set_details(("YAML parse error: " + err).c_str());
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    if (!root) {
-        rac_error_set_details("YAML parse produced null root");
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    return populate_pipeline(*root, out_spec);
+    auto root = parse_yaml(yaml);
+    return root ? populate_pipeline(*root, out_spec) : RAC_ERROR_INVALID_FORMAT;
 }
 
 rac_result_t load_solution_from_yaml(const std::string& yaml,
@@ -752,18 +778,8 @@ rac_result_t load_solution_from_yaml(const std::string& yaml,
     if (!out_config)
         return RAC_ERROR_INVALID_ARGUMENT;
     out_config->Clear();
-    YamlParser parser(yaml);
-    std::string err;
-    auto root = parser.parse(&err);
-    if (!err.empty()) {
-        rac_error_set_details(("YAML parse error: " + err).c_str());
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    if (!root) {
-        rac_error_set_details("YAML parse produced null root");
-        return RAC_ERROR_INVALID_FORMAT;
-    }
-    return populate_solution(*root, out_config);
+    auto root = parse_yaml(yaml);
+    return root ? populate_solution(*root, out_config) : RAC_ERROR_INVALID_FORMAT;
 }
 
 }  // namespace rac::solutions

@@ -1518,6 +1518,46 @@ TEST(yaml_mapping_colon_requires_separation) {
     CHECK(params.at("a:b") == "https://example.com");
 }
 
+TEST(yaml_scalar_child_rejects_indented_content) {
+    PipelineSpec spec;
+    const std::string prefix = "operators:\n- name: src\n  metadata:\n  -\n    ignored\n";
+    for (const auto* suffix : {"    type: source\n", "      type: source\n"}) {
+        CHECK(rac::solutions::load_pipeline_from_yaml(prefix + suffix, &spec) ==
+              RAC_ERROR_INVALID_FORMAT);
+    }
+    CHECK(rac::solutions::load_pipeline_from_yaml(prefix + "  type: source\n", &spec) ==
+          RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).type() == "source");
+}
+
+TEST(yaml_decodes_quoted_mapping_keys) {
+    PipelineSpec spec;
+    const char* yaml =
+        "'operators':\n- \"name\": src\n  'type': source\n  params:\n    \"a: b\": value\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    const auto& op = spec.operators(0);
+    CHECK(op.name() == "src");
+    CHECK(op.type() == "source");
+    CHECK(op.params().contains("a: b"));
+    CHECK(op.params().at("a: b") == "value");
+}
+
+TEST(c_abi_yaml_detects_decoded_top_level_keys) {
+    ScopedSolutionStandins standins;
+    for (const auto* yaml : {"operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",
+                             "'operators':\n- name: src\n  type: source\n"}) {
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
+        const auto start = rac_solution_start(handle);
+        const auto feed = rac_solution_feed(handle, "hello");
+        rac_solution_destroy(handle);
+        CHECK(start == RAC_SUCCESS);
+        CHECK(feed == RAC_SUCCESS);
+    }
+}
+
 TEST(yaml_pipeline_accepts_colons_in_quoted_mapping_values) {
     PipelineSpec spec;
     const char* yaml =
@@ -1776,6 +1816,9 @@ int main() {
     run_test_yaml_pipeline_list_items_must_be_mappings();
     run_test_yaml_pipeline_rejects_scalar_items_with_colons();
     run_test_yaml_mapping_colon_requires_separation();
+    run_test_yaml_scalar_child_rejects_indented_content();
+    run_test_yaml_decodes_quoted_mapping_keys();
+    run_test_c_abi_yaml_detects_decoded_top_level_keys();
     run_test_yaml_pipeline_accepts_colons_in_quoted_mapping_values();
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_retrieve_pgvector_is_rejected();
