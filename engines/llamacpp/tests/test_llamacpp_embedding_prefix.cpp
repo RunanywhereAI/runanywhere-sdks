@@ -7,6 +7,7 @@
 #include "embedding_prefix.h"
 #include "embedding_windows.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -30,7 +31,12 @@ std::string spell(const llama_vocab* vocabulary, const std::vector<llama_token>&
     return text;
 }
 
+/** U+2581 is the tokenizer's own sign for a space, so it counts as one. */
 std::string without_whitespace(std::string text) {
+    const std::string sign = "\u2581";
+    for (size_t at = text.find(sign); at != std::string::npos; at = text.find(sign)) {
+        text.erase(at, sign.size());
+    }
     std::erase_if(text, [](char c) { return c == ' ' || c == '\n'; });
     return text;
 }
@@ -95,12 +101,13 @@ int check_windows() {
     // Digits are one token each and have no space of their own, words carry theirs, and the last
     // unit has characters of several tokens. One more unit each time moves the end of the text over
     // every place in the window.
-    for (const std::string& unit : {std::string("7"), std::string("word "), std::string("ab 12 "),
-                                    std::string("7 \n "), std::string("\U0001FAE8\u4F60")}) {
+    for (const std::string& unit :
+         {std::string("7"), std::string("word "), std::string("ab 12 "), std::string("7 \n "),
+          std::string("\U0001FAE8\u4F60"), std::string("ab\u2581")}) {
         std::string text;
         for (size_t repeat = 1; repeat <= 60; ++repeat) {
             text += unit;
-            for (const char* ending : {"", " ", "end"}) {
+            for (const char* ending : {"", " ", "\u2581", "end"}) {
                 if (!keeps_prefix(vocabulary, prefix, text + ending, kWindowSize)) {
                     std::fprintf(stderr, "FAIL windows: \"%s\" x %zu + \"%s\"\n", unit.c_str(),
                                  repeat, ending);
@@ -108,6 +115,27 @@ int check_windows() {
                 }
             }
         }
+    }
+    // The tokens of a text with a broken character do not spell it. Its windows keep the prefix
+    // too.
+    std::string broken;
+    for (int repeat = 0; repeat < 60; ++repeat) {
+        broken += "a\xFF";
+    }
+    std::vector<llama_token> broken_tokens;
+    std::vector<std::vector<llama_token>> broken_windows;
+    const bool split_broken =
+        tokenize_for_embedding(vocabulary, prefix + broken, &broken_tokens) == RAC_SUCCESS &&
+        embedding_windows(vocabulary, prefix, broken, broken_tokens, kWindowSize, SIZE_MAX,
+                          &broken_windows) == RAC_SUCCESS;
+    if (!split_broken || broken_windows.size() < 2 ||
+        !std::ranges::all_of(broken_windows, [&](const std::vector<llama_token>& window) {
+            const std::string spelled = spell(vocabulary, window);
+            return window.size() <= kWindowSize && spelled.starts_with("<bos>" + prefix) &&
+                   spelled.ends_with("<eos>");
+        })) {
+        std::fprintf(stderr, "FAIL a text with a broken character\n");
+        ++failures;
     }
     // Digits that fill the first window, then a word that must join the space of the prefix, or
     // only a space, which must not become a window.

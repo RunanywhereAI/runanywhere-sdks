@@ -7,7 +7,7 @@
 
 #include <algorithm>
 #include <climits>
-#include <iterator>
+#include <string_view>
 #include <utility>
 
 namespace runanywhere::llamacpp_internal {
@@ -29,30 +29,46 @@ std::string token_text(const llama_vocab* vocabulary, llama_token token) {
     return piece;
 }
 
+/** The text with every U+2581, the tokenizer's own sign for a space, as the space it stands for. */
+std::string with_plain_spaces(std::string text) {
+    constexpr std::string_view kSpaceSign = "\xE2\x96\x81";
+    for (size_t at = text.find(kSpaceSign); at != std::string::npos;
+         at = text.find(kSpaceSign, at + 1)) {
+        text.replace(at, kSpaceSign.size(), " ");
+    }
+    return text;
+}
+
+bool ends_character(const std::string& text, size_t end) {
+    return end >= text.size() || (static_cast<unsigned char>(text[end]) & 0xC0) != 0x80;
+}
+
 /**
- * Where `text` can be cut, one place per token: the last end of a character up to the end of that
- * token. Empty if the tokens do not spell the text.
+ * Where `text` can be cut, in rising order: the ends of its tokens that also end a character. If
+ * the tokens do not spell the text, the ends of its characters.
  */
-std::vector<size_t> cuts_between_tokens(const llama_vocab* vocabulary, const std::string& prefix,
-                                        const std::string& text,
-                                        const std::vector<llama_token>& tokens) {
+std::vector<size_t> cuts_of_text(const llama_vocab* vocabulary, const std::string& prefix,
+                                 const std::string& text, const std::vector<llama_token>& tokens) {
     const std::string whole = prefix + text;
-    const auto splits_character = [&](size_t end) {
-        return end < whole.size() && (static_cast<unsigned char>(whole[end]) & 0xC0) == 0x80;
-    };
     std::vector<size_t> cuts;
-    size_t cut = 0;
     std::string spelled;
     const auto first = tokens.begin() + (llama_vocab_get_add_bos(vocabulary) ? 1 : 0);
     const auto last = tokens.end() - (llama_vocab_get_add_eos(vocabulary) ? 1 : 0);
     for (auto token = first; token < last; ++token) {
         spelled += token_text(vocabulary, *token);
-        if (spelled.size() > prefix.size() && !splits_character(spelled.size())) {
-            cut = spelled.size() - prefix.size();
+        if (spelled.size() > prefix.size() && ends_character(whole, spelled.size())) {
+            cuts.push_back(spelled.size() - prefix.size());
         }
-        cuts.push_back(cut);
     }
-    return spelled == whole ? cuts : std::vector<size_t>{};
+    if (spelled != whole) {
+        cuts.clear();
+        for (size_t end = 1; end <= text.size(); ++end) {
+            if (ends_character(text, end)) {
+                cuts.push_back(end);
+            }
+        }
+    }
+    return cuts;
 }
 
 /**
@@ -63,14 +79,12 @@ rac_result_t prefixed_windows(const llama_vocab* vocabulary, const std::string& 
                               const std::string& text, const std::vector<llama_token>& tokens,
                               size_t window_size, size_t max_windows,
                               std::vector<std::vector<llama_token>>* output) {
-    const std::vector<size_t> cuts = cuts_between_tokens(vocabulary, prefix, text, tokens);
+    const std::vector<size_t> cuts = cuts_of_text(vocabulary, prefix, text, tokens);
     size_t begin = 0;
-    auto next_cut = std::upper_bound(cuts.begin(), cuts.end(), begin);
+    auto next_cut = cuts.begin();
     while (next_cut != cuts.end() && output->size() < max_windows) {
         auto cut = next_cut +
-                   std::min(std::ssize(cuts) - (next_cut - cuts.begin()),
-                            static_cast<std::ptrdiff_t>(window_size)) -
-                   1;
+                   std::min(cuts.end() - next_cut, static_cast<std::ptrdiff_t>(window_size)) - 1;
         std::vector<llama_token> window;
         while (true) {
             const rac_result_t rc = tokenize_for_embedding(
@@ -81,12 +95,13 @@ rac_result_t prefixed_windows(const llama_vocab* vocabulary, const std::string& 
             if (window.size() <= window_size) {
                 break;
             }
-            const auto excess = static_cast<std::ptrdiff_t>(window.size() - window_size);
-            if (cut - next_cut < excess) {
+            if (cut == next_cut) {
                 output->clear();
                 return RAC_SUCCESS;
             }
-            cut -= excess;
+            // One cut can take away several tokens, so do not go back more than halfway at once.
+            const auto excess = static_cast<std::ptrdiff_t>(window.size() - window_size);
+            cut -= std::min(excess, (cut - next_cut + 1) / 2);
         }
         output->push_back(std::move(window));
         // The prefix ends with a space, so the next piece must not start with one. If only
@@ -141,8 +156,8 @@ rac_result_t embedding_windows(const llama_vocab* vocabulary, const std::string&
         return RAC_SUCCESS;
     }
     if (!prefix.empty()) {
-        const rac_result_t rc =
-            prefixed_windows(vocabulary, prefix, text, tokens, window_size, max_windows, output);
+        const rac_result_t rc = prefixed_windows(vocabulary, prefix, with_plain_spaces(text),
+                                                 tokens, window_size, max_windows, output);
         if (rc != RAC_SUCCESS || !output->empty()) {
             return rc;
         }
