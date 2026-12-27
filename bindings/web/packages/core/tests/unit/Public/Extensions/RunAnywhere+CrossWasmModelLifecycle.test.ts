@@ -473,7 +473,12 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
     vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
     vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
-    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockResolvedValue(undefined);
+    const pendingRestores: Array<() => void> = [];
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockImplementation(
+      () => new Promise<void>((resolve) => {
+        pendingRestores.push(resolve);
+      }),
+    );
     vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
 
     setModelLoadFailureRecovery(async () => {
@@ -482,14 +487,21 @@ describe('WebModelLifecycle multi-WASM routing', () => {
       return true;
     });
 
-    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+    const load = WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
       modelId: 'model', category, framework: llamaFramework,
-    }))).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+    }));
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(1));
+    expect(initial.loadRequests).toHaveLength(0);
+    pendingRestores[0]!();
 
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(2));
+    expect(initial.loadRequests).toHaveLength(1);
+    expect(replacement.loadRequests).toHaveLength(0);
+    pendingRestores[1]!();
+
+    await expect(load).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
     expect(restore).toHaveBeenNthCalledWith(1, [initial.module], localPath);
     expect(restore).toHaveBeenNthCalledWith(2, [replacement.module], localPath);
-    expect(restore).toHaveBeenCalledTimes(2);
-    expect(initial.loadRequests).toHaveLength(1);
     expect(replacement.loadRequests).toHaveLength(1);
   });
 
@@ -518,7 +530,12 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
     vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
     vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
-    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockResolvedValue(undefined);
+    const pendingRestores: Array<() => void> = [];
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockImplementation(
+      () => new Promise<void>((resolve) => {
+        pendingRestores.push(resolve);
+      }),
+    );
     vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
 
     setModelLoadFailureRecovery(async () => {
@@ -527,10 +544,22 @@ describe('WebModelLifecycle multi-WASM routing', () => {
       return true;
     });
 
-    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+    const load = WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
       modelId: 'vlm-model', category, framework: llamaFramework,
-    }))).resolves.toMatchObject({ modelId: 'vlm-model', framework: llamaFramework });
+    }));
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(1));
+    pendingRestores[0]!();
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(2));
+    pendingRestores[1]!();
 
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(3));
+    expect(replacement.loadRequests).toHaveLength(0);
+    pendingRestores[2]!();
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(4));
+    expect(replacement.loadRequests).toHaveLength(0);
+    pendingRestores[3]!();
+
+    await expect(load).resolves.toMatchObject({ modelId: 'vlm-model', framework: llamaFramework });
     expect(restore.mock.calls).toEqual([
       [[initial.module], `${localPath}/model.gguf`],
       [[initial.module], `${localPath}/mmproj.gguf`],
@@ -538,6 +567,88 @@ describe('WebModelLifecycle multi-WASM routing', () => {
       [[replacement.module], `${localPath}/mmproj.gguf`],
     ]);
     expect(initial.loadRequests).toHaveLength(1);
+    expect(replacement.loadRequests).toHaveLength(1);
+  });
+
+  it('preserves downloaded status when retry MEMFS hydration fails with an incomplete-sounding error', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    const localPath = '/opfs/models/llm/model.gguf';
+    const initial = fakeLifecycleRuntime([], { framework: llamaFramework, failLoadAttempts: 1 });
+    const replacement = fakeLifecycleRuntime([], { framework: llamaFramework });
+    registerWasmModule(['llm'], initial.module, ['llamacpp']);
+    installRegistrySnapshots([
+      ModelInfo.create({ id: 'model', name: 'model', category, framework: llamaFramework, localPath }),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    const updateDownloadStatus = vi.spyOn(ModelRegistry, 'updateDownloadStatus').mockImplementation(() => undefined);
+    vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
+    vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
+    vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
+    vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad')
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error(
+        `Model load failed: could not load '${localPath}' into memory. `
+        + 'This usually means the download was incomplete after a refresh, or the model is too large for available memory.',
+      ));
+    vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
+
+    setModelLoadFailureRecovery(async () => {
+      unregisterWasmModule(initial.module);
+      registerWasmModule(['llm'], replacement.module, ['llamacpp']);
+      return true;
+    });
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'model', category, framework: llamaFramework,
+    }))).rejects.toThrow(/incomplete/);
+    expect(updateDownloadStatus).not.toHaveBeenCalled();
+  });
+
+  it('hydrates the main-thread retry module if BackendWorker disappears before dispatch', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    const localPath = '/opfs/models/llm/model.gguf';
+    const initial = fakeLifecycleRuntime([], { framework: llamaFramework, failLoadAttempts: 1 });
+    const replacement = fakeLifecycleRuntime([], { framework: llamaFramework });
+    registerWasmModule(['llm'], initial.module, ['llamacpp']);
+    installRegistrySnapshots([
+      ModelInfo.create({ id: 'model', name: 'model', category, framework: llamaFramework, localPath }),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
+    let workerPresent = false;
+    const host = { loadModel: vi.fn() } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockImplementation((id) => (
+      workerPresent && id === 'llamacpp' ? host : null
+    ));
+    let existsCalls = 0;
+    vi.spyOn(OPFSBridge, 'exists').mockImplementation(async () => {
+      existsCalls += 1;
+      // Worker disappears during the retry OPFS completeness check, before
+      // loadModelViaBackendWorker inspects getActiveBackendWorkerHost.
+      if (existsCalls === 2) workerPresent = false;
+      return true;
+    });
+    vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockResolvedValue(undefined);
+
+    setModelLoadFailureRecovery(async () => {
+      unregisterWasmModule(initial.module);
+      registerWasmModule(['llm'], replacement.module, ['llamacpp']);
+      workerPresent = true;
+      return true;
+    });
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'model', category, framework: llamaFramework,
+    }))).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+
+    expect(host.loadModel).not.toHaveBeenCalled();
+    expect(restore.mock.calls).toEqual([
+      [[initial.module], localPath],
+      [[replacement.module], localPath],
+    ]);
     expect(replacement.loadRequests).toHaveLength(1);
   });
 
