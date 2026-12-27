@@ -1554,11 +1554,14 @@ TEST(yaml_decodes_quoted_mapping_keys) {
 
 TEST(c_abi_yaml_detects_decoded_top_level_keys) {
     for (const auto* key : {"agent_loop", "time_series"}) {
-        const std::string yaml = std::string(key) + ":\n  name: demo\n";
-        rac_solution_handle_t handle = nullptr;
-        rac_error_clear_details();
-        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
-        CHECK(last_error_detail_contains(key));
+        const std::string unsupported = std::string(key) + ":\n  name: demo\n";
+        for (const auto& yaml : {unsupported, "voice_agent:\n  llm_model_id: demo\n" + unsupported,
+                                 unsupported + "rag:\n  retrieve_k: 3\n"}) {
+            rac_solution_handle_t handle = nullptr;
+            rac_error_clear_details();
+            CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+            CHECK(last_error_detail_contains(key));
+        }
     }
     ScopedSolutionStandins standins;
     for (const auto* yaml : {"operators:metadata: ignored\nvoice_agent:\n  llm_model_id: demo\n",

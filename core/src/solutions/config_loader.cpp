@@ -693,14 +693,6 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
         rac_error_set_details("YAML root must be a mapping");
         return RAC_ERROR_INVALID_FORMAT;
     }
-    if (auto n = root.find("voice_agent"); n && n->kind == YamlNode::Kind::Mapping) {
-        populate_voice_agent(*n, cfg->mutable_voice_agent());
-        return RAC_SUCCESS;
-    }
-    if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
-        populate_rag(*n, cfg->mutable_rag());
-        return RAC_SUCCESS;
-    }
     for (const auto* key : {"agent_loop", "time_series"}) {
         if (root.find(key)) {
             rac_error_set_details((std::string("Unsupported SolutionConfig YAML key: ") + key +
@@ -708,6 +700,14 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
                                       .c_str());
             return RAC_ERROR_INVALID_FORMAT;
         }
+    }
+    if (auto n = root.find("voice_agent"); n && n->kind == YamlNode::Kind::Mapping) {
+        populate_voice_agent(*n, cfg->mutable_voice_agent());
+        return RAC_SUCCESS;
+    }
+    if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
+        populate_rag(*n, cfg->mutable_rag());
+        return RAC_SUCCESS;
     }
     rac_error_set_details("SolutionConfig YAML must declare one of: voice_agent, rag");
     return RAC_ERROR_INVALID_FORMAT;
