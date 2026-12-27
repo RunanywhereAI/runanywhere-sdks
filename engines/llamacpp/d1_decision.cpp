@@ -125,7 +125,11 @@ float entropy_confidence(const std::vector<float>& probs) {
 
 float confidence_of(rac_llamacpp_d1_kind kind, rac_decision_question_type_t type,
                     const std::vector<float>& probs) {
-    if (kind == rac_llamacpp_d1_kind::d3) {
+    const bool is_d3 = kind == rac_llamacpp_d1_kind::d3;
+    if (type == RAC_DECISION_QUESTION_NOUL && (is_d3 || kind == rac_llamacpp_d1_kind::kev)) {
+        return 1.0f;  // their references give no confidence for a yes/no question
+    }
+    if (is_d3) {
         return entropy_confidence(probs);
     }
     return type == RAC_DECISION_QUESTION_SCORE ? score_confidence(probs) : choice_confidence(probs);
