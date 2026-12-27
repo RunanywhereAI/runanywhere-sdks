@@ -222,6 +222,9 @@ class LlamaCppTextGeneration {
     // then processes its whole prompt.
     void save_prompt_checkpoint(size_t token_count);
     bool restore_prompt_checkpoint();
+    // For callers that continue from what the context holds. A restored
+    // checkpoint lacks the end of its prompt, so those start from empty.
+    void leave_prompt_cache();
     std::string build_prompt(const TextGenerationRequest& request);
     std::string
     apply_chat_template(const std::vector<std::pair<std::string, std::string>>& messages,

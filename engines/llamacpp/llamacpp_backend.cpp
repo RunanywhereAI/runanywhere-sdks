@@ -341,6 +341,14 @@ bool LlamaCppTextGeneration::restore_prompt_checkpoint() {
     return true;
 }
 
+void LlamaCppTextGeneration::leave_prompt_cache() {
+    if (prompt_checkpoint_.state.empty()) {
+        cached_prompt_tokens_.clear();
+    } else {
+        clear_prompt_cache();
+    }
+}
+
 bool LlamaCppTextGeneration::load_model(const std::string& model_path,
                                         const nlohmann::json& config) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1521,7 +1529,7 @@ bool LlamaCppTextGeneration::append_context(const std::string& text) {
         return false;
     }
 
-    cached_prompt_tokens_.clear();
+    leave_prompt_cache();
     llama_memory_t mem = llama_get_memory(context_);
     const llama_pos start_pos = mem ? (llama_memory_seq_pos_max(mem, 0) + 1) : 0;
 
@@ -1584,7 +1592,7 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     cancel_requested_.store(false);
     decode_failed_ = false;
-    cached_prompt_tokens_.clear();
+    leave_prompt_cache();
 
     const std::string prompt = build_prompt(request);
 
