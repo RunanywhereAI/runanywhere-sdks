@@ -210,9 +210,13 @@ inline std::string decode_json_string_token(const std::string& token) {
  *
  * @param root_is_data True for a decoded arguments object: its own keys are
  *        checked, but nothing inside it is a call the parser would unwrap.
+ * @param strict_json False when the repaired text is not strict JSON. The
+ *        parser's own extractor then reads it, with looser rules for escapes,
+ *        brackets and missing values, so neither precedence nor the names found
+ *        here are trusted: a collision under any argument alias rejects.
  */
 inline bool scan_repaired_key_collision(const std::string& text, bool first_object_only,
-                                        bool root_is_data) {
+                                        bool root_is_data, bool strict_json) {
     // Parser traversal levels, mirroring extract_tool_name_and_args. Only an
     // envelope or a tool_calls element that names its tool directly has its
     // string-encoded arguments decoded.
@@ -221,13 +225,11 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
     struct Container {
         bool is_array = false;
 
-        // Arrays: the root call's `tool_calls` array. The parser unwraps it only
-        // when it holds exactly one element and that element is an object.
+        // Arrays: the root call's `tool_calls` array. The parser unwraps a lone
+        // call, and several under parallel_tool_calls, so every element counts.
         bool elements_are_wrappers = false;
-        int commas = 0;
-        int object_elements = 0;
-        bool first_element_names_call = false;
-        bool first_element_collides = false;
+        bool element_names_call = false;
+        bool element_collides = false;
 
         // Objects: the parser level this object is reached at, and the tool
         // alias it was reached through when it is an envelope.
@@ -256,7 +258,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         // last (or, for case variants, the first in sorted order after dump),
         // while text with repaired unquoted keys goes straight to
         // extract_json_value, which takes the first. Such an object is settled
-        // fail-closed: any call path in it that collides rejects the turn.
+        // fail-closed: any call path in it that collides rejects the turn. An
+        // ambiguous envelope may turn out to name no call, which leaves its
+        // siblings to be read, so its parent is ambiguous too.
         unsigned tool_aliases_seen = 0;
         bool tool_calls_seen = false;
         bool ambiguous = false;
@@ -274,11 +278,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         last_key.clear();
         Container* parent = containers.empty() ? nullptr : &containers.back();
         if (frame.is_array) {
-            if (parent != nullptr && frame.elements_are_wrappers && frame.commas == 0 &&
-                frame.object_elements == 1) {
-                parent->calls_match = parent->calls_match || frame.first_element_names_call;
-                parent->calls_collide = parent->calls_collide || (frame.first_element_names_call &&
-                                                                  frame.first_element_collides);
+            if (parent != nullptr && frame.elements_are_wrappers) {
+                parent->calls_match = parent->calls_match || frame.element_names_call;
+                parent->calls_collide = parent->calls_collide || frame.element_collides;
             }
             return false;
         }
@@ -305,6 +307,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
             case Nesting::kRoot:
                 return collides;
             case Nesting::kEnvelope:
+                if (parent != nullptr) {
+                    parent->ambiguous = parent->ambiguous || frame.ambiguous;
+                }
                 if (parent != nullptr && names_call) {
                     parent->any_envelope_collides = parent->any_envelope_collides || collides;
                     if (frame.envelope_alias < parent->envelope_match) {
@@ -314,9 +319,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                 }
                 return false;
             case Nesting::kArrayElement:
-                if (parent != nullptr && parent->object_elements == 1) {
-                    parent->first_element_names_call = names_call;
-                    parent->first_element_collides = collides;
+                if (parent != nullptr && names_call) {
+                    parent->element_names_call = true;
+                    parent->element_collides = parent->element_collides || collides;
                 }
                 return false;
             case Nesting::kData:
@@ -373,7 +378,6 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
             } else {
                 Container& parent = containers.back();
                 if (parent.is_array) {
-                    ++parent.object_elements;
                     frame.nesting = parent.elements_are_wrappers ? Nesting::kArrayElement
                                                                  : Nesting::kData;
                 } else {
@@ -417,12 +421,7 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
             }
             last_key.clear();
         } else if (text[i] == ',') {
-            if (containers.empty()) {
-                continue;
-            }
-            if (containers.back().is_array) {
-                ++containers.back().commas;
-            } else if (take_unquoted_key(&i)) {
+            if (!containers.empty() && !containers.back().is_array && take_unquoted_key(&i)) {
                 return true;
             }
         } else if (text[i] == '"') {
@@ -462,23 +461,28 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
             if (alias_rank(kToolNameKeys, last_key) >= 0 && raw.size() > 2) {
                 frame.names_call = true;
             }
-            // Only the argument alias the parser reads, inside an object whose
-            // string arguments it decodes, carries keys of its own. Scan whenever
-            // the decoded text starts with '{' (after whitespace), whether or not
-            // it parses strictly: extract_json_string tolerates escapes such as \b
-            // or \f that nlohmann rejects, so skipping on parse failure can miss a
-            // collision the parser later executes (fail closed).
+            // Only the argument alias the parser reads (any alias when the text is
+            // not strict JSON), inside an object whose string arguments it decodes,
+            // carries keys of its own. Scan whenever the decoded text starts with
+            // '{' (after a byte-order mark and whitespace), strict or not:
+            // extract_json_string tolerates escapes such as \b or \f that nlohmann
+            // rejects, so skipping on parse failure can miss a collision the parser
+            // later executes (fail closed).
             const int rank = alias_rank(kArgumentKeys, last_key);
             if ((frame.nesting == Nesting::kEnvelope || frame.nesting == Nesting::kArrayElement) &&
-                rank >= 0 && rank == frame.args_alias) {
+                rank >= 0 && (rank == frame.args_alias || !strict_json)) {
                 const std::string decoded = decode_json_string_token(raw);
-                size_t first = 0;
+                // nlohmann skips one leading byte-order mark, then whitespace.
+                size_t first = decoded.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
                 while (first < decoded.size() &&
                        std::isspace(static_cast<unsigned char>(decoded[first]))) {
                     ++first;
                 }
                 if (first < decoded.size() && decoded[first] == '{' &&
-                    scan_repaired_key_collision(decoded, false, true)) {
+                    scan_repaired_key_collision(decoded, false, true, true)) {
+                    if (!strict_json) {
+                        return true;
+                    }
                     frame.args_collide = true;
                 }
             }
@@ -508,17 +512,24 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
  *
  * A string value is scanned recursively only where the parser itself decodes
  * one, following extract_tool_name_and_args: the argument alias it reads (the
- * lowest-ranked one present) in an envelope or lone `tool_calls` element that
- * names its tool directly, when the decoded text starts with '{' (after
- * whitespace), whether or not it parses strictly. A direct
+ * lowest-ranked one present) in an envelope or `tool_calls` element that
+ * names its tool directly, when the decoded text starts with '{' (after a
+ * byte-order mark and whitespace), whether or not it parses strictly. A direct
  * name takes precedence over an envelope, an envelope over `tool_calls`, so each
- * object is settled when it closes. The decoded arguments are data: their own
- * keys are checked, but nothing inside them is unwrapped. Object-valued
- * arguments pass through unchanged, so JSON text nested inside ordinary tool
- * data is data, not keys, and must not be rejected.
+ * object is settled when it closes. That holds only for strict JSON; in any
+ * other text a collision under any argument alias of an envelope or element
+ * rejects the turn. The decoded arguments are data: their own keys are checked,
+ * but nothing inside them is unwrapped. Object-valued arguments pass through
+ * unchanged, so JSON text nested inside ordinary tool data is data, not keys,
+ * and must not be rejected.
  */
 inline bool has_repaired_key_collision(const std::string& text, bool first_object_only = false) {
-    return key_repair_detail::scan_repaired_key_collision(text, first_object_only, false);
+    const std::string repaired = rac::llm::sanitize_utf8(text);
+    if (repaired == text) {
+        return false;  // Nothing was repaired, so repair cannot make two keys equal.
+    }
+    return key_repair_detail::scan_repaired_key_collision(text, first_object_only, false,
+                                                          nlohmann::json::accept(repaired));
 }
 
 /**
