@@ -248,11 +248,17 @@ rac_result_t win_secure_get(const char* key, char** out_value, void*) {
     DATA_BLOB out{0, nullptr};
     const BOOL decrypted = CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
                                               CRYPTPROTECT_UI_FORBIDDEN, &out);
+    const DWORD err = decrypted ? ERROR_SUCCESS : GetLastError();
     rac_free(enc);
     if (!decrypted) {
-        // Undecryptable (tampered, or a legacy plaintext blob) -> treat as a
-        // clean miss so the caller re-persists a fresh DPAPI-protected value.
-        return RAC_ERROR_FILE_NOT_FOUND;
+        // Published Windows adapters have always written DPAPI blobs, so a
+        // decrypt failure is a storage error rather than a missing key.
+        const std::string path_utf8 = wide_to_utf8(p.wstring());
+        RAC_LOG_WARNING("PlatformAdapter",
+                        "DPAPI decrypt failed for secure key '%s' at '%s' (winerr=%lu); "
+                        "delete that file to mint a new value",
+                        key, path_utf8.c_str(), static_cast<unsigned long>(err));
+        return RAC_ERROR_SECURE_STORAGE_FAILED;
     }
     char* buf = static_cast<char*>(rac_alloc(static_cast<size_t>(out.cbData) + 1));
     if (!buf) {
