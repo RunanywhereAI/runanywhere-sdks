@@ -634,6 +634,7 @@ std::vector<float> score_kev(llama_model* model, llama_context* ctx, const llama
 rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
     const std::string key = meta_str(model, "general.architecture") + ".decision.type";
     const std::string type = meta_str(model, key);
+    // lfm3-d1 answers in the same format as lfm2-d1, so it is scored the same way.
     if (type == "lfm2-d1" || type == "lfm3-d1") {
         return rac_llamacpp_d1_kind::lfm2;
     }

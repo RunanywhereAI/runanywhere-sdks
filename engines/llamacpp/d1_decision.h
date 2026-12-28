@@ -5,10 +5,10 @@
 
 #include "rac/features/decision/rac_decision_types.h"
 
-// lfm2-d1 and lfm3-d1 read vocab logits. lfm2-d1-omni reads an embedding column
-// at a mask token. GLiNER reads one score at each [L] marker. d3 reads the logit
-// of one label code per option. Kev compares the hidden state of the question
-// with the one at the end of each option. None of them use Clef spans.
+// lfm2-d1 reads vocab logits. lfm2-d1-omni reads an embedding column at a mask
+// token. GLiNER reads one score at each [L] marker. d3 reads the logit of one
+// label code per option. Kev compares the hidden state of the question with the
+// one at the end of each option. None of them use Clef spans.
 enum class rac_llamacpp_d1_kind { none, lfm2, omni, gliner, d3, kev };
 
 rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model);
