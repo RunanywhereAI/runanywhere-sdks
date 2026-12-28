@@ -626,10 +626,13 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         // tool_choice=NONE and not a pure post-call synthesis turn. Drives BOTH the QHexRT
         // grammar gate and the tool-decision system hint below; the shared predicate keeps
         // this in lockstep with the session path.
+        const bool more_tools_allowed =
+            ctx.keep_tools_available &&
+            static_cast<uint32_t>(final_result.tool_calls_size()) < ctx.max_tool_calls;
         const bool tools_live_this_turn =
             rac::llm::tool_calling::tool_grammar_constrained_this_turn(
                 ctx.has_tool_choice && ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-                final_result.tool_calls_size() > 0, ctx.keep_tools_available);
+                final_result.tool_calls_size() > 0, more_tools_allowed);
         if (!tools_live_this_turn) {
             step_generation.grammar_gbnf.clear();
             step_generation.grammar_qhexrt.clear();
@@ -887,9 +890,9 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
             trs.push_back(recorded_result);
         }
         LoopContext followup_ctx = ctx;
-        if (static_cast<uint32_t>(final_result.tool_calls_size()) >= ctx.max_tool_calls) {
-            followup_ctx.keep_tools_available = false;
-        }
+        followup_ctx.keep_tools_available =
+            ctx.keep_tools_available &&
+            static_cast<uint32_t>(final_result.tool_calls_size()) < ctx.max_tool_calls;
         std::string follow = format_prompt_proto(followup_ctx, trs);
         current_prompt = follow.empty() ? ctx.user_prompt : follow;
     }

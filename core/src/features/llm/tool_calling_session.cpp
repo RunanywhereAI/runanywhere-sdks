@@ -652,6 +652,11 @@ void fail_tool_call(ToolCallingSession& session, const runanywhere::v1::ToolCall
     session.state = SessionState::kFailed;
 }
 
+bool can_call_more_tools(const ToolCallingSession& session) {
+    return session.keep_tools_available &&
+           session.all_tool_calls.size() < session.max_tool_calls;
+}
+
 bool check_tool_call_budget(ToolCallingSession& session) {
     if (session.all_tool_calls.size() < session.max_tool_calls) {
         return true;
@@ -744,9 +749,10 @@ void run_generate_loop(ToolCallingSession& session) {
     // tool_choice=NONE and not a pure post-call synthesis turn. Drives BOTH the QHexRT
     // grammar gate and the tool-decision system hint below; the shared predicate keeps
     // this in lockstep with the run-loop path.
+    const bool more_tools_allowed = can_call_more_tools(session);
     const bool tools_live_this_turn = rac::llm::tool_calling::tool_grammar_constrained_this_turn(
         session.has_tool_choice && session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-        !session.all_tool_calls.empty(), session.keep_tools_available);
+        !session.all_tool_calls.empty(), more_tools_allowed);
     if (!tools_live_this_turn) {
         step_generation.grammar_gbnf.clear();
         step_generation.grammar_qhexrt.clear();
@@ -1135,10 +1141,8 @@ rac_tool_calling_session_step_with_result_proto(const uint8_t* request_proto_byt
             SessionTelemetryTerminalScope telemetry_scope{*session};
             dispatch_queued_tool_call(*session);
         } else {
-            const bool can_call_more_tools =
-                session->keep_tools_available &&
-                session->all_tool_calls.size() < session->max_tool_calls;
-            session->current_prompt = build_followup_prompt(*session, can_call_more_tools);
+            const bool more_tools_allowed = can_call_more_tools(*session);
+            session->current_prompt = build_followup_prompt(*session, more_tools_allowed);
             if (session->current_prompt.empty()) {
                 session->current_prompt = session->user_prompt;
             }
