@@ -167,10 +167,14 @@ rac_tts_options_t options_from_proto(const runanywhere::v1::TTSOptions& proto,
 }
 
 int64_t estimate_pcm_f32_duration_ms(size_t audio_size, int32_t sample_rate) {
-    const int32_t rate = sample_rate > 0 ? sample_rate : RAC_TTS_DEFAULT_SAMPLE_RATE;
-    return static_cast<int64_t>((static_cast<double>(audio_size) /
-                                 static_cast<double>(sizeof(float)) / static_cast<double>(rate)) *
-                                1000.0);
+    // RAC_TTS_DEFAULT_SAMPLE_RATE is 0 ("native rate"), so there is no fallback.
+    if (sample_rate <= 0) {
+        return 0;  // unknown
+    }
+    return static_cast<int64_t>(
+        (static_cast<double>(audio_size) / static_cast<double>(sizeof(float)) /
+         static_cast<double>(sample_rate)) *
+        1000.0);
 }
 
 void fill_tts_output(const rac_tts_result_t& result, const char* text, const char* voice_id,
