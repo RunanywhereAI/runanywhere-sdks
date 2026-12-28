@@ -90,6 +90,21 @@ int main() {
               "bm25_b changes the document-length normalization score");
     }
 
+    // --- equal BM25 scores break ties on chunk id before the top_k cut ---
+    {
+        BM25Index index;
+        index.add_chunk("chunk-c", "apple");
+        index.add_chunk("chunk-a", "apple");
+        index.add_chunk("chunk-d", "apple");
+        index.add_chunk("chunk-b", "apple");
+        const auto top = index.search("apple", 2);
+        CHECK(top.size() == 2, "tied BM25 scores return top_k chunks");
+        if (top.size() == 2) {
+            CHECK(top[0].first == "chunk-a" && top[1].first == "chunk-b",
+                  "tied BM25 scores keep the lowest chunk ids before top_k");
+        }
+    }
+
     // --- custom rrf_k alters score decay and ranking weights ---
     {
         // Compare ranking score ratio between rank 1 and rank 2 under default rrf_k (60) vs small rrf_k (1).
