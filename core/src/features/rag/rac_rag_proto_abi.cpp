@@ -320,12 +320,65 @@ RAGBackendConfig build_backend_config(const runanywhere::v1::RAGConfiguration& p
         bc.prompt_template = proto.prompt_template();
     bc.rerank = proto.rerank_results();
     bc.embedding_model_id = proto.embedding_model_id();
+    if (proto.has_bm25_k1() && proto.bm25_k1() > 0.0f)
+        bc.bm25_k1 = proto.bm25_k1();
+    if (proto.has_bm25_b() && proto.bm25_b() >= 0.0f)
+        bc.bm25_b = proto.bm25_b();
+    if (proto.has_rrf_k() && proto.rrf_k() > 0)
+        bc.rrf_k = proto.rrf_k();
     return bc;
+}
+
+// Rejects non-finite or out-of-range BM25 / RRF tuning values at the ABI boundary:
+// b outside [0, 1] or an infinite k1 makes every BM25 score drop out of the
+// `score > 0` filter (negative or NaN), which would silently return no hits.
+bool validate_bm25_rrf_params(bool has_k1, float k1, bool has_b, float b, bool has_rrf_k,
+                              int32_t rrf_k, const char* owner, std::string* out_message) {
+    const auto fail = [&](const char* detail) {
+        if (out_message)
+            *out_message = std::string(owner) + "." + detail;
+        return false;
+    };
+    if (has_k1 && (!std::isfinite(k1) || k1 < 0.0f))
+        return fail("bm25_k1 must be a finite value >= 0");
+    if (has_b && (!std::isfinite(b) || b < 0.0f || b > 1.0f))
+        return fail("bm25_b must be a finite value in 0.0...1.0");
+    if (has_rrf_k && rrf_k < 0)
+        return fail("rrf_k must be >= 0");
+    return true;
+}
+
+// Only the in-process USearch store exists on-device. PGVECTOR is a known server-only store
+// (NOT_SUPPORTED); any other value -- proto3 keeps unknown enum numbers -- is rejected as an
+// invalid argument instead of silently running against USearch.
+rac_result_t check_vector_store(bool has_vector_store, runanywhere::v1::VectorStore store,
+                                std::string* out_message) {
+    if (!has_vector_store || store == runanywhere::v1::VECTOR_STORE_UNSPECIFIED ||
+        store == runanywhere::v1::VECTOR_STORE_USEARCH) {
+        return RAC_SUCCESS;
+    }
+    if (store == runanywhere::v1::VECTOR_STORE_PGVECTOR) {
+        if (out_message) {
+            *out_message = "VECTOR_STORE_PGVECTOR is not supported on-device; only "
+                           "VECTOR_STORE_USEARCH is supported";
+        }
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
+    if (out_message) {
+        *out_message = "unknown vector_store value " + std::to_string(static_cast<int>(store)) +
+                       "; only VECTOR_STORE_USEARCH is supported";
+    }
+    return RAC_ERROR_INVALID_ARGUMENT;
 }
 
 bool validate_rag_configuration(const runanywhere::v1::RAGConfiguration& proto,
                                 std::string* out_message) {
     const RAGBackendConfig defaults;
+
+    if (check_vector_store(proto.has_vector_store(), proto.vector_store(), out_message) !=
+        RAC_SUCCESS) {
+        return false;
+    }
 
     if (proto.has_embedding_dimension() && proto.embedding_dimension() < 1) {
         if (out_message)
@@ -374,7 +427,9 @@ bool validate_rag_configuration(const runanywhere::v1::RAGConfiguration& proto,
         return false;
     }
 
-    return true;
+    return validate_bm25_rrf_params(proto.has_bm25_k1(), proto.bm25_k1(), proto.has_bm25_b(),
+                                    proto.bm25_b(), proto.has_rrf_k(), proto.rrf_k(),
+                                    "RAGConfiguration", out_message);
 }
 
 runanywhere::v1::RAGStatistics make_stats(RAGBackend& backend) {
@@ -434,19 +489,21 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     //
     // Every sampling knob below is `optional` in llm_options.proto, so presence
     // is what "unset" means: reading the value instead yields 0, which is a
-    // legal explicit setting for most of them (zero tokens, greedy, top-k or
-    // top-p disabled) and therefore cannot double as a sentinel. has_generation()
-    // is not a substitute -- a caller that sets any one generation knob makes
-    // the submessage present while leaving the others absent.
+    // legal explicit setting for most of them (greedy, top-k or min-p disabled,
+    // top-p keeping only the most likely token) and therefore cannot double as
+    // a sentinel. max_output_tokens and repeat_penalty are the exceptions: they
+    // have no usable zero, so 0 keeps the default there. has_generation() is
+    // not a substitute -- a caller that sets any one generation knob makes the
+    // submessage present while leaving the others absent.
     rac_llm_options_t opts = RAC_LLM_OPTIONS_DEFAULT;
-    opts.max_tokens = gen.has_max_output_tokens() ? gen.max_output_tokens() : 512;
+    opts.max_tokens = gen.max_output_tokens() > 0 ? gen.max_output_tokens() : 512;
     opts.temperature = gen.has_temperature() ? gen.temperature() : opts.temperature;
     // top_p is a probability mass, so an out-of-range caller value is kept
     // inside [0, 1], as the generate path does for temperature.
     opts.top_p = gen.has_top_p() ? std::clamp(gen.top_p(), 0.0f, 1.0f) : 0.9f;
     opts.top_k = gen.has_top_k() ? gen.top_k() : opts.top_k;
     opts.repetition_penalty =
-        gen.has_repeat_penalty() ? gen.repeat_penalty() : opts.repetition_penalty;
+        gen.repeat_penalty() > 0.0f ? gen.repeat_penalty() : opts.repetition_penalty;
     opts.frequency_penalty =
         gen.has_frequency_penalty() ? gen.frequency_penalty() : opts.frequency_penalty;
     opts.presence_penalty =
@@ -487,6 +544,24 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     }
     if (retrieval.has_scope_prefix())
         overrides.scope_prefix = retrieval.scope_prefix();
+
+    if (const rac_result_t store_rc =
+            check_vector_store(retrieval.has_vector_store(), retrieval.vector_store(), out_error);
+        store_rc != RAC_SUCCESS) {
+        return store_rc;
+    }
+    if (!validate_bm25_rrf_params(retrieval.has_bm25_k1(), retrieval.bm25_k1(),
+                                  retrieval.has_bm25_b(), retrieval.bm25_b(),
+                                  retrieval.has_rrf_k(), retrieval.rrf_k(),
+                                  "RAGRetrievalOptions", out_error)) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    if (retrieval.has_bm25_k1())
+        overrides.bm25_k1 = retrieval.bm25_k1();
+    if (retrieval.has_bm25_b())
+        overrides.bm25_b = retrieval.bm25_b();
+    if (retrieval.has_rrf_k())
+        overrides.rrf_k = retrieval.rrf_k();
 
     publish_capability(runanywhere::v1::CAPABILITY_OPERATION_EVENT_KIND_RAG_QUERY_STARTED,
                        "rag.query", 0.0f, 1, 0, nullptr, 0.0,
@@ -674,6 +749,24 @@ rac_result_t execute_rag_search(const std::shared_ptr<Session>& s,
     if (retrieval.has_scope_prefix())
         overrides.scope_prefix = retrieval.scope_prefix();
 
+    if (const rac_result_t store_rc =
+            check_vector_store(retrieval.has_vector_store(), retrieval.vector_store(), out_error);
+        store_rc != RAC_SUCCESS) {
+        return store_rc;
+    }
+    if (!validate_bm25_rrf_params(retrieval.has_bm25_k1(), retrieval.bm25_k1(),
+                                  retrieval.has_bm25_b(), retrieval.bm25_b(),
+                                  retrieval.has_rrf_k(), retrieval.rrf_k(),
+                                  "RAGRetrievalOptions", out_error)) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    if (retrieval.has_bm25_k1())
+        overrides.bm25_k1 = retrieval.bm25_k1();
+    if (retrieval.has_bm25_b())
+        overrides.bm25_b = retrieval.bm25_b();
+    if (retrieval.has_rrf_k())
+        overrides.rrf_k = retrieval.rrf_k();
+
     publish_capability(runanywhere::v1::CAPABILITY_OPERATION_EVENT_KIND_RAG_QUERY_STARTED,
                        "rag.search", 0.0f, 1, 0, nullptr, 0.0, s->embedding_model_id.c_str());
 
@@ -774,10 +867,12 @@ rac_result_t rac_rag_session_create_proto(const uint8_t* config_proto_bytes,
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
-    // reranker_model_id was deleted from RAGConfiguration outright (a
-    // dedicated cross-encoder reranker was never wired into the query path).
-    // rerank_results (LLM-pointwise reranking with the session LLM) remains
-    // the only reranking path and is fully wired via rag_pipeline_graph.
+    if (!proto.reranker_model_id().empty()) {
+        publish_failure(RAC_ERROR_NOT_IMPLEMENTED, "rag.sessionCreate",
+                        "RAGConfiguration.reranker_model_id is not supported yet; use "
+                        "rerank_results");
+        return RAC_ERROR_NOT_IMPLEMENTED;
+    }
 
     std::string err_message;
     std::string embedding_path = resolve_rag_model_id_to_path(embedding_model_id, &err_message);

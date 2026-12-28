@@ -5,10 +5,10 @@
  * A decision GGUF is a model whose architecture attaches a joint decision head:
  * one forward pass over a prompt that carries the whole request (state + every
  * question + every option) scores all options at once, and the per-option
- * scores come back as rows of the embeddings output. This op:
+ * scores come back as one value per option span. This op:
  *
  *   1. renders the model's bundled decision template (read from the GGUF),
- *   2. tags each token with its decision span (question / option / none),
+ *   2. numbers each token with its decision span (question / option / none),
  *   3. encodes once and reads one score per option,
  *   4. turns scores into probabilities + choice/noul/score + confidence.
  *
@@ -16,8 +16,9 @@
  * a real model file.
  */
 
-#include <llama.h>
 #include <llama-cpp.h>
+#include <llama-ext.h>
+#include <llama.h>
 
 #include <algorithm>
 #include <chrono>
@@ -76,16 +77,6 @@ struct LlamaCppDecisionHandle {
     // wording the caller did not expect.
     uint32_t prompt_format_version = 0;
     rac_llamacpp_d1_kind d1_kind = rac_llamacpp_d1_kind::none;
-};
-
-struct LlamaBatchGuard {
-    explicit LlamaBatchGuard(llama_batch value) : batch(value) {}
-    ~LlamaBatchGuard() { llama_batch_free(batch); }
-
-    LlamaBatchGuard(const LlamaBatchGuard&) = delete;
-    LlamaBatchGuard& operator=(const LlamaBatchGuard&) = delete;
-
-    llama_batch batch;
 };
 
 std::string resolve_gguf_path(const char* model_path) {
@@ -166,12 +157,14 @@ rac_result_t load_temperatures(LlamaCppDecisionHandle* handle) {
 }
 
 // Reads the prompt-wording version the checkpoint declares
-// (<arch>.decision.prompt_format_version). A GGUF that states none is the clef
-// lineage, whose served wording the contract fixes at version 3; a conversion
-// that changes the template states its own version here. A stated 0 or a
-// non-numeric value is a broken model file and fails the load.
+// (<arch>.decision.prompt_format_version). A Clef GGUF that states none serves
+// version 3, which the contract fixes; the other families then report none. A
+// conversion that changes the template states its own version here. A stated 0
+// or a non-numeric value is a broken model file and fails the load.
 rac_result_t load_prompt_format_version(LlamaCppDecisionHandle* handle) {
-    handle->prompt_format_version = rac_decision_default_prompt_format_version();
+    if (handle->d1_kind == rac_llamacpp_d1_kind::none) {
+        handle->prompt_format_version = rac_decision_default_prompt_format_version();
+    }
     char arch[64] = {0};
     if (llama_model_meta_val_str(handle->model, "general.architecture", arch, sizeof(arch)) < 0) {
         return RAC_SUCCESS;
@@ -271,7 +264,6 @@ float score_confidence(const std::vector<float>& probs) {
     return std::max(0.0f, static_cast<float>(1.0 - dist / dist_uniform));
 }
 
-#if defined(RAC_LLAMACPP_HAS_CLEF_SPAN)
 rac_result_t encode_tagged(LlamaCppDecisionHandle* handle,
                            const runanywhere::decision_prompt::TaggedPrompt& prompt,
                            int32_t* out_tokens) {
@@ -282,51 +274,32 @@ rac_result_t encode_tagged(LlamaCppDecisionHandle* handle,
         return RAC_ERROR_TEXT_TOO_LONG;
     }
 
-#if defined(RAC_LLAMACPP_CLEF_SPAN_EXT)
-    llama_batch_ext_ptr batch(llama_batch_ext_init(handle->context));
-    if (!batch) {
+    // The head pools one score per span, so a request with more questions and
+    // options than it has rows for cannot be scored in one pass.
+    if (prompt.span_types.size() > llama_n_spans_max(handle->context)) {
+        RAC_LOG_ERROR(kLogCategory, "decision request has %zu questions and options, at most %u fit",
+                      prompt.span_types.size(), llama_n_spans_max(handle->context));
+        return RAC_ERROR_TEXT_TOO_LONG;
+    }
+
+    const llama_batch_ext_ptr batch(llama_batch_ext_init(handle->context));
+    if (batch == nullptr) {
         return RAC_ERROR_OUT_OF_MEMORY;
     }
     const auto n_tokens = static_cast<int32_t>(prompt.tokens.size());
     for (int32_t index = 0; index < n_tokens; ++index) {
-        const int32_t at = llama_batch_ext_add_token(batch.get(), 0, prompt.tokens[static_cast<size_t>(index)]);
-        const llama_pos pos = index;
-        // The span tags are what the joint head reads to pool the right token
-        // runs into one score per option.
-        if (at != index || !llama_batch_ext_set_pos(batch.get(), at, &pos) ||
-            !llama_batch_ext_set_output_embd(batch.get(), at, true) ||
-            !llama_batch_ext_set_decision_order(
-                batch.get(), at,
-                static_cast<llama_decision_order>(prompt.order[static_cast<size_t>(index)]))) {
+        const auto at = static_cast<size_t>(index);
+        const llama_pos position = index;
+        if (llama_batch_ext_add_token(batch.get(), 0, prompt.tokens[at]) != index ||
+            !llama_batch_ext_set_pos(batch.get(), index, &position) ||
+            !llama_batch_ext_set_output_embd(batch.get(), index, true) ||
+            !llama_batch_ext_set_pool_span(batch.get(), index, prompt.token_spans[at])) {
             return RAC_ERROR_INVALID_ARGUMENT;
         }
     }
-    llama_memory_clear(llama_get_memory(handle->context), true);
-    if (llama_process(handle->context, LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
-        RAC_LOG_ERROR(kLogCategory, "llama_process failed for %d tokens", n_tokens);
-        return RAC_ERROR_INFERENCE_FAILED;
-    }
-    *out_tokens = n_tokens;
-    return RAC_SUCCESS;
-#else
-    LlamaBatchGuard batch_guard(llama_batch_init(static_cast<int32_t>(prompt.tokens.size()), 0, 1));
-    llama_batch& batch = batch_guard.batch;
-    if (batch.token == nullptr || batch.pos == nullptr || batch.n_seq_id == nullptr ||
-        batch.seq_id == nullptr || batch.logits == nullptr) {
-        return RAC_ERROR_OUT_OF_MEMORY;
-    }
-    batch.n_tokens = static_cast<int32_t>(prompt.tokens.size());
-    for (int32_t index = 0; index < batch.n_tokens; ++index) {
-        batch.token[index] = prompt.tokens[static_cast<size_t>(index)];
-        batch.pos[index] = index;
-        batch.n_seq_id[index] = 1;
-        batch.seq_id[index][0] = 0;
-        batch.logits[index] = 1;
-        // The span tags are what the joint head reads to pool the right token
-        // runs into one score per option.
-        if (!llama_batch_set_decision_order(&batch, index,
-                                            static_cast<llama_decision_order>(
-                                                prompt.order[static_cast<size_t>(index)]))) {
+    for (size_t i = 0; i < prompt.span_types.size(); ++i) {
+        if (!llama_batch_ext_set_pool_span_type(batch.get(), static_cast<int32_t>(i + 1),
+                                                prompt.span_types[i])) {
             return RAC_ERROR_INVALID_ARGUMENT;
         }
     }
@@ -334,15 +307,13 @@ rac_result_t encode_tagged(LlamaCppDecisionHandle* handle,
     llama_memory_clear(llama_get_memory(handle->context), true);
     // The decision backbone is evaluated without past-state reuse, so it runs
     // through the encoder path.
-    if (llama_encode(handle->context, batch) != 0) {
-        RAC_LOG_ERROR(kLogCategory, "llama_encode failed for %d tokens", batch.n_tokens);
+    if (llama_process(handle->context, LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
+        RAC_LOG_ERROR(kLogCategory, "llama_process failed for %d tokens", n_tokens);
         return RAC_ERROR_INFERENCE_FAILED;
     }
-    *out_tokens = batch.n_tokens;
+    *out_tokens = n_tokens;
     return RAC_SUCCESS;
-#endif
 }
-#endif
 
 rac_result_t llamacpp_decision_initialize(void* implementation, const char* model_path) {
     if (implementation == nullptr || model_path == nullptr) {
@@ -395,12 +366,12 @@ rac_result_t llamacpp_decision_initialize(void* implementation, const char* mode
         return temperature_rc;
     }
 
+    handle->d1_kind = rac_llamacpp_d1_kind_of(handle->model);
     const rac_result_t version_rc = load_prompt_format_version(handle);
     if (version_rc != RAC_SUCCESS) {
         release_model(handle);
         return version_rc;
     }
-    handle->d1_kind = rac_llamacpp_d1_kind_of(handle->model);
 
     const int32_t training_context = llama_model_n_ctx_train(handle->model);
     handle->max_tokens =
@@ -414,16 +385,15 @@ rac_result_t llamacpp_decision_initialize(void* implementation, const char* mode
         context_params.n_batch = 512;
         context_params.n_ubatch = 512;
     }
+    // pplx-decider-joint attends both ways in its full-attention layers, so a
+    // sequence must fit one ubatch: n_ubatch stays at the context size.
     if (handle->d1_kind == rac_llamacpp_d1_kind::pplx_joint) {
         context_params.n_outputs_max = kRacLlamacppPplxMaxMarkers;
     }
     context_params.n_seq_max = 1;
     context_params.n_threads = handle->default_threads;
     context_params.n_threads_batch = handle->default_threads;
-    // pplx-decider-joint attends both ways in its full-attention layers, so a
-    // sequence must fit one ubatch: n_ubatch stays at the context size.
-    context_params.embeddings = handle->d1_kind != rac_llamacpp_d1_kind::lfm2 &&
-                                handle->d1_kind != rac_llamacpp_d1_kind::pplx_joint;
+    context_params.embeddings = !rac_llamacpp_d1_reads_logits(handle->d1_kind);
     context_params.pooling_type = LLAMA_POOLING_TYPE_NONE;
     context_params.no_perf = true;
 
@@ -490,7 +460,6 @@ rac_result_t llamacpp_decision_decide(void* implementation, const char* state,
     }
 
     const auto started = std::chrono::steady_clock::now();
-#if defined(RAC_LLAMACPP_HAS_D1)
     if (handle->d1_kind != rac_llamacpp_d1_kind::none) {
         const rac_result_t rc = rac_llamacpp_d1_decide(
             handle->model, handle->context, handle->d1_kind, state, questions, question_count,
@@ -500,11 +469,6 @@ rac_result_t llamacpp_decision_decide(void* implementation, const char* state,
         }
         return rc;
     }
-#endif
-#if !defined(RAC_LLAMACPP_HAS_CLEF_SPAN)
-    (void)started;
-    return RAC_ERROR_NOT_SUPPORTED;
-#else
     const llama_vocab* vocab = llama_model_get_vocab(handle->model);
     llama_set_n_threads(handle->context, handle->default_threads, handle->default_threads);
 
@@ -538,7 +502,6 @@ rac_result_t llamacpp_decision_decide(void* implementation, const char* state,
         return encode_rc;
     }
 
-    // One row per option, in request order; the score is the row's first column.
     output->answers = static_cast<rac_decision_answer_t*>(
         std::calloc(question_count, sizeof(rac_decision_answer_t)));
     if (output->answers == nullptr) {
@@ -560,7 +523,7 @@ rac_result_t llamacpp_decision_decide(void* implementation, const char* state,
             return RAC_ERROR_OUT_OF_MEMORY;
         }
 
-        if (question.option_count == 0 || option_cursor >= prompt.option_count) {
+        if (question.option_count == 0 || option_cursor >= prompt.option_spans.size()) {
             // No options to score; leave the answer empty rather than guessing.
             option_cursor += question.option_count;
             continue;
@@ -569,16 +532,16 @@ rac_result_t llamacpp_decision_decide(void* implementation, const char* state,
         std::vector<float> raw(question.option_count, 0.0f);
         bool ok = true;
         for (size_t j = 0; j < question.option_count; ++j) {
-            const float* embedding =
-                llama_get_embeddings_ith(handle->context, static_cast<int32_t>(option_cursor + j));
-            if (embedding == nullptr || !std::isfinite(embedding[0])) {
+            const float* score = llama_get_embeddings_pool_span(
+                handle->context, prompt.option_spans[option_cursor + j]);
+            if (score == nullptr || !std::isfinite(score[0])) {
                 ok = false;
                 break;
             }
             // The joint head returns one score per rendered option, in the
             // model's canonical order; place it on the request option index.
             raw[static_cast<size_t>(prompt.option_request_index[option_cursor + j])] =
-                embedding[0];
+                score[0];
         }
         option_cursor += question.option_count;
         if (!ok) {
@@ -649,7 +612,6 @@ rac_result_t llamacpp_decision_decide(void* implementation, const char* state,
         return RAC_ERROR_OUT_OF_MEMORY;
     }
     return RAC_SUCCESS;
-#endif
 }
 
 rac_result_t llamacpp_decision_cleanup(void* implementation) {

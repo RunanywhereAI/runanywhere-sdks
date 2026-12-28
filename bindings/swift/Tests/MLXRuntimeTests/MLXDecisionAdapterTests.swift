@@ -86,6 +86,30 @@ final class MLXDecisionAdapterTests: XCTestCase {
         XCTAssertNoThrow(try MLXDecisionControls(temperatureOnly).requireBasic())
     }
 
+    func testAPinnedPromptVersionMustBeTheServedOne() {
+        var options = RAC_DECISION_OPTIONS_DEFAULT
+        XCTAssertNoThrow(try MLXDecisionControls(options).requirePromptFormat(0))
+        XCTAssertNoThrow(try MLXDecisionControls(options).requirePromptFormat(3))
+        options.prompt_format_version = 3
+        XCTAssertNoThrow(try MLXDecisionControls(options).requirePromptFormat(3))
+        for served: UInt32 in [0, 4] {
+            XCTAssertThrowsError(try MLXDecisionControls(options).requirePromptFormat(served)) { error in
+                XCTAssertEqual(decisionResultCode(for: error), RAC_ERROR_NOT_SUPPORTED)
+            }
+        }
+    }
+
+    func testD12BConfidenceIsTheProbabilityOfTheAnswer() {
+        let kinds: [ClefQuestionKind] = [.noul, .choice, .score]
+        let questions = kinds.map { kind in
+            ClefDecisionQuestion(id: "q", kind: kind, instructions: nil, options: [])
+        }
+        let answer = MLXDecisionPass.Answer(optionIds: ["a", "b"], probabilities: ["a": 0.25, "b": 0.75])
+        var pass = MLXDecisionPass(answers: kinds.map { _ in answer }, inputTokens: 0)
+        pass.useAnswerProbabilityAsConfidence(for: questions)
+        XCTAssertEqual(pass.answers.map(\.confidence), [1, 0.75, 0.75])
+    }
+
     func testUndecodableImageIsAnInvalidParameter() {
         let image = MLXDecisionControls.Image(data: Data([1, 2, 3]), mimeType: "image/png")
         XCTAssertThrowsError(try image.decoded()) { error in
@@ -117,6 +141,17 @@ final class MLXDecisionAdapterTests: XCTestCase {
                 .utf8)
             .write(to: directory.appending(component: "joint_config.json"))
         XCTAssertEqual(MLXTextDecisionCheckpoint.kind(at: directory), .jointDecider)
+    }
+
+    func testLFM3CheckpointIsADecisionModelOnlyWithItsD1Class() throws {
+        let directory = try temporaryDirectory()
+        let config = directory.appending(component: "config.json")
+        try Data(#"{"model_type":"lfm3_vl"}"#.utf8).write(to: config)
+        XCTAssertNil(MLXTextDecisionCheckpoint.kind(at: directory))
+        try Data(
+            #"{"model_type":"lfm3_vl","auto_map":{"AutoModel":"modeling_d1_lfm3_vl.D1Model"}}"#.utf8)
+            .write(to: config)
+        XCTAssertEqual(MLXTextDecisionCheckpoint.kind(at: directory), .lfm3D1)
     }
 
     // MARK: Real checkpoints

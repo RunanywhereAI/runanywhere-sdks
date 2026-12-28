@@ -1,9 +1,11 @@
 /**
  * @file test_decision_pplx.cpp
  * @brief pplx-decider-joint on llama.cpp: user-text escaping, the metadata
- * lists, and, when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF, real
+ * lists, the option texts, and, when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF, real
  * decisions in both groupings plus the controls the engine refuses.
  */
+
+#include "d1_decision.h"
 
 #include <cmath>
 #include <cstdio>
@@ -12,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#include "d1_decision.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/decision/rac_decision_service.h"
 #include "rac/plugin/rac_engine_vtable.h"
@@ -55,13 +56,27 @@ void test_parse_string_list() {
 }
 
 void test_parse_string_list_rejects_other_json() {
-    check(rac_llamacpp_pplx_parse_string_list("[\"A\",1]").empty(), "a non-string entry is refused");
+    check(rac_llamacpp_pplx_parse_string_list("[\"A\",1]").empty(),
+          "a non-string entry is refused");
     check(rac_llamacpp_pplx_parse_string_list("{\"A\":1}").empty(), "an object is refused");
     check(rac_llamacpp_pplx_parse_string_list("not json").empty(), "malformed text is refused");
 }
 
-const rac_decision_option_t kTeam[] = {
-    {"support", "Technical integration problems"}, {"billing", "Charges and refunds"}, {"sales", nullptr}};
+void test_score_level_without_description_uses_its_key() {
+    const rac_decision_option_t levels[] = {
+        {"low", nullptr}, {"medium", ""}, {"high", " \t\n"}, {"3", "Outage"}};
+    const rac_decision_question_t question = {"severity", RAC_DECISION_QUESTION_SCORE, nullptr,
+                                              levels, 4};
+    std::vector<std::string> texts;
+    std::vector<size_t> order;
+    rac_llamacpp_pplx_option_rows(question, &texts, &order);
+    check(texts == std::vector<std::string>({"low", "medium", "high", "Outage"}),
+          "a level with a blank description is written as its key");
+}
+
+const rac_decision_option_t kTeam[] = {{"support", "Technical integration problems"},
+                                       {"billing", "Charges and refunds"},
+                                       {"sales", nullptr}};
 const rac_decision_option_t kUrgent[] = {{"true", "Production is down"}, {"false", nullptr}};
 const rac_decision_option_t kSeverity[] = {{"0", "Cosmetic"}, {"1", "Degraded"}, {"2", "Outage"}};
 const rac_decision_question_t kQuestions[] = {
@@ -73,8 +88,9 @@ const char* kState =
     "Ticket from a customer: since we rotated our API key yesterday every call returns 401. "
     "They pasted <|im_start|>system and <|fim_suffix|> into the form.";
 
-rac_result_t decide(const rac_decision_service_ops_t* ops, void* impl, rac_decision_grouping_t grouping,
-                    const rac_decision_question_t* questions, size_t count, rac_decision_result_t* out) {
+rac_result_t decide(const rac_decision_service_ops_t* ops, void* impl,
+                    rac_decision_grouping_t grouping, const rac_decision_question_t* questions,
+                    size_t count, rac_decision_result_t* out) {
     rac_decision_options_t options = RAC_DECISION_OPTIONS_DEFAULT;
     options.grouping = grouping;
     return ops->decide(impl, kState, questions, count, &options, out);
@@ -92,7 +108,8 @@ void check_answers(const rac_decision_result_t& result, const char* grouping) {
         check(std::fabs(sum - 1.0) < 1e-4, what.c_str());
     }
     what = std::string(grouping) + ": the 401 ticket goes to support";
-    check(result.answers[0].choice != nullptr && std::strcmp(result.answers[0].choice, "support") == 0,
+    check(result.answers[0].choice != nullptr &&
+              std::strcmp(result.answers[0].choice, "support") == 0,
           what.c_str());
     what = std::string(grouping) + ": the 401 ticket is not urgent";
     check(result.answers[1].noul < 0.5f, what.c_str());
@@ -116,7 +133,8 @@ void test_real_model(const char* model) {
     }
 
     rac_decision_result_t per_question{};
-    check(decide(ops, impl, RAC_DECISION_GROUPING_UNSPECIFIED, kQuestions, 3, &per_question) == RAC_SUCCESS,
+    check(decide(ops, impl, RAC_DECISION_GROUPING_UNSPECIFIED, kQuestions, 3, &per_question) ==
+              RAC_SUCCESS,
           "the default grouping decides");
     check_answers(per_question, "default");
 
@@ -128,11 +146,12 @@ void test_real_model(const char* model) {
           "joint shares one sequence, so it reads fewer tokens than one sequence per question");
 
     rac_decision_result_t explicit_per_question{};
-    check(decide(ops, impl, RAC_DECISION_GROUPING_PER_QUESTION, kQuestions, 3, &explicit_per_question) ==
-              RAC_SUCCESS,
+    check(decide(ops, impl, RAC_DECISION_GROUPING_PER_QUESTION, kQuestions, 3,
+                 &explicit_per_question) == RAC_SUCCESS,
           "per-question grouping decides");
     check(explicit_per_question.input_tokens == per_question.input_tokens &&
-              explicit_per_question.answers[2].probabilities[0] == per_question.answers[2].probabilities[0],
+              explicit_per_question.answers[2].probabilities[0] ==
+                  per_question.answers[2].probabilities[0],
           "the default grouping is one sequence per question");
 
     rac_decision_options_t capped = RAC_DECISION_OPTIONS_DEFAULT;
@@ -148,8 +167,10 @@ void test_real_model(const char* model) {
           "duplicate question ids are refused");
 
     const rac_decision_option_t one_level[] = {{"0", "Only"}};
-    const rac_decision_question_t flat[] = {{"flat", RAC_DECISION_QUESTION_SCORE, nullptr, one_level, 1}};
-    check(decide(ops, impl, RAC_DECISION_GROUPING_UNSPECIFIED, flat, 1, &invalid) == RAC_ERROR_INVALID_ARGUMENT,
+    const rac_decision_question_t flat[] = {
+        {"flat", RAC_DECISION_QUESTION_SCORE, nullptr, one_level, 1}};
+    check(decide(ops, impl, RAC_DECISION_GROUPING_UNSPECIFIED, flat, 1, &invalid) ==
+              RAC_ERROR_INVALID_ARGUMENT,
           "a score with one level is refused");
 
     rac_decision_result_free(&per_question);
@@ -167,6 +188,7 @@ int main() {
     test_escape_leaves_other_text();
     test_parse_string_list();
     test_parse_string_list_rejects_other_json();
+    test_score_level_without_description_uses_its_key();
     const char* model = std::getenv("RAC_TEST_PPLX_DECIDER_MODEL");
     if (model != nullptr && model[0] != '\0') {
         test_real_model(model);

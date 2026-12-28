@@ -321,41 +321,6 @@ if(RAC_BUILD_TESTS)
         add_test(NAME qhexrt_request_cancellation_tests
                  COMMAND test_qhexrt_request_cancellation)
     endif()
-    # QHexRT owns Qualcomm chip selection and the device-aware model catalog
-    # facade. The test lives with the engine and links after the engine target
-    # exists; commons tests intentionally remain backend-neutral.
-    if(RAC_BACKEND_QHEXRT AND TARGET rac_backend_qhexrt AND
-       NOT TARGET test_qhexrt_model_catalog)
-        add_executable(test_qhexrt_model_catalog
-            engines/qhexrt/tests/test_qhexrt_model_catalog.cpp)
-        target_include_directories(test_qhexrt_model_catalog PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/engines/qhexrt
-            ${CMAKE_CURRENT_SOURCE_DIR}/engines/qhexrt/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/core/include
-        )
-        target_link_libraries(test_qhexrt_model_catalog PRIVATE
-            rac_backend_qhexrt
-            rac_commons
-        )
-        if(RAC_PROTOBUF_RUNTIME_ENABLED)
-            target_compile_definitions(test_qhexrt_model_catalog PRIVATE
-                RAC_QHEXRT_HAVE_PROTOBUF=1)
-            target_include_directories(test_qhexrt_model_catalog PRIVATE
-                ${CMAKE_CURRENT_SOURCE_DIR}/core/src/generated/proto)
-            if(TARGET protobuf::libprotobuf)
-                target_link_libraries(test_qhexrt_model_catalog PRIVATE protobuf::libprotobuf)
-            elseif(Protobuf_LIBRARIES)
-                target_include_directories(test_qhexrt_model_catalog PRIVATE
-                    ${Protobuf_INCLUDE_DIRS})
-                target_link_libraries(test_qhexrt_model_catalog PRIVATE ${Protobuf_LIBRARIES})
-            endif()
-        endif()
-        if(COMMAND rac_link_archive_deps)
-            rac_link_archive_deps(test_qhexrt_model_catalog)
-        endif()
-        target_compile_features(test_qhexrt_model_catalog PRIVATE cxx_std_17)
-        add_test(NAME qhexrt_model_catalog_tests COMMAND test_qhexrt_model_catalog)
-    endif()
     # The llama.cpp engine is configured after commons/tests, so its plugin
     # contract test must be wired here once the backend target exists.
     if(RAC_BACKEND_LLAMACPP AND TARGET rac_backend_llamacpp AND
@@ -376,27 +341,38 @@ if(RAC_BUILD_TESTS)
         target_compile_features(test_plugin_entry_llamacpp PRIVATE cxx_std_17)
         add_test(NAME plugin_entry_llamacpp_tests COMMAND test_plugin_entry_llamacpp)
     endif()
-    # pplx-decider-joint: escaping and metadata lists always; real decisions
-    # when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF.
-    get_property(_rac_llamacpp_has_d1 GLOBAL PROPERTY RAC_LLAMACPP_HAS_D1)
-    if(RAC_BACKEND_LLAMACPP AND TARGET rac_backend_llamacpp AND _rac_llamacpp_has_d1 AND
-       NOT TARGET test_decision_pplx_llamacpp)
-        add_executable(test_decision_pplx_llamacpp engines/llamacpp/tests/test_decision_pplx.cpp)
-        target_include_directories(test_decision_pplx_llamacpp PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/core/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/engines/llamacpp
-        )
-        target_compile_definitions(test_decision_pplx_llamacpp PRIVATE RAC_LLAMACPP_HAS_D1=1)
-        target_link_libraries(test_decision_pplx_llamacpp PRIVATE
-            rac_commons
-            rac_backend_llamacpp
-            llama
-        )
-        if(COMMAND rac_link_archive_deps)
-            rac_link_archive_deps(test_decision_pplx_llamacpp)
-        endif()
-        target_compile_features(test_decision_pplx_llamacpp PRIVATE cxx_std_17)
-        add_test(NAME decision_pplx_llamacpp_tests COMMAND test_decision_pplx_llamacpp)
+    # llama.cpp engine units that need no weights: they run on the vocab-only and
+    # chat-template files that ship in the pinned llama.cpp source.
+    if(RAC_BACKEND_LLAMACPP AND TARGET rac_backend_llamacpp)
+        FetchContent_GetProperties(llamacpp SOURCE_DIR _rac_llamacpp_source_dir)
+        function(rac_add_llamacpp_unit_test name)
+            add_executable(test_${name} engines/llamacpp/tests/test_${name}.cpp ${ARGN})
+            target_include_directories(test_${name} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/engines/llamacpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/core/src
+                ${_rac_llamacpp_source_dir}/src
+                ${_rac_llamacpp_source_dir}/vendor
+            )
+            target_compile_definitions(test_${name} PRIVATE
+                "RAC_LLAMACPP_MODELS_DIR=\"${_rac_llamacpp_source_dir}/models\"")
+            target_link_libraries(test_${name} PRIVATE rac_commons llama llama-common)
+            if(COMMAND rac_link_archive_deps)
+                rac_link_archive_deps(test_${name})
+            endif()
+            target_compile_features(test_${name} PRIVATE cxx_std_20)
+            add_test(NAME ${name}_tests COMMAND test_${name})
+        endfunction()
+        rac_add_llamacpp_unit_test(llamacpp_chat_format engines/llamacpp/chat_format.cpp)
+        rac_add_llamacpp_unit_test(llamacpp_decision_prompt)
+        rac_add_llamacpp_unit_test(llamacpp_embedding_prefix engines/llamacpp/embedding_windows.cpp)
+        rac_add_llamacpp_unit_test(llamacpp_sampling_options)
+        # pplx-decider-joint: the request text helpers always; real decisions
+        # when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF.
+        rac_add_llamacpp_unit_test(decision_pplx)
+        target_link_libraries(test_decision_pplx PRIVATE rac_backend_llamacpp)
+        # llamacpp_backend.h (TextGenerationRequest) includes common/ from engines/.
+        target_include_directories(test_llamacpp_sampling_options PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/engines)
     endif()
     # Reranking primitive (RAC_PRIMITIVE_RERANK, ABI v8) contract test. Backend-
     # neutral: it registers an in-test fake rerank engine, so it needs only
