@@ -190,13 +190,13 @@ describe('registration metadata', () => {
     expect(registered).toEqual(model);
   });
 
-  it('leaves archive source unset when none is supplied', async () => {
+  it('keeps remote as the archive source when none is supplied', async () => {
     const model = await registerArchiveModel({
       ...identity,
       url: 'https://example.com/model.zip',
       structure: ArchiveStructure.ARCHIVE_STRUCTURE_DIRECTORY_BASED,
     });
-    expect(model.source).toBe(ModelSource.MODEL_SOURCE_UNSPECIFIED);
+    expect(model.source).toBe(ModelSource.MODEL_SOURCE_REMOTE);
   });
 
   it('leaves omitted single-file metadata unset', async () => {

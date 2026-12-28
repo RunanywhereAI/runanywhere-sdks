@@ -322,13 +322,14 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
 
 
 def test_registration_metadata_round_trips_for_local_model(sdk, gguf) -> None:
-    from runanywhere import ModelRegistration, ModelSource
+    from runanywhere import InferenceFramework, ModelRegistration, ModelSource
 
     registered = ra.models.register(
         ModelRegistration(
             id="metadata-llm",
             category=ModelCategory.LANGUAGE,
             path=gguf,
+            framework=InferenceFramework.MLX,
             label="Metadata LLM",
             download_size_bytes=1234,
             context_length=4096,
@@ -356,6 +357,8 @@ def test_registration_metadata_round_trips_for_local_model(sdk, gguf) -> None:
         ModelSource.LOCAL,
         "Local metadata fixture",
     )
+    assert registered.framework == InferenceFramework.MLX
+    assert read_back.framework == InferenceFramework.MLX
     assert sdk.args_of("register_model")[4:] == (
         1234,
         4096,
@@ -388,6 +391,39 @@ def test_legacy_size_bytes_alias_and_unset_metadata_defaults(sdk, gguf) -> None:
         read_back.source,
         read_back.description,
     ) == (777, 0, ModelSource.LOCAL, None)
+
+
+def test_explicit_onnx_framework_is_not_replaced_by_the_category_default(sdk, gguf) -> None:
+    from runanywhere import InferenceFramework, ModelRegistration
+
+    ra.models.register(
+        ModelRegistration(
+            id="onnx-llm",
+            category=ModelCategory.LANGUAGE,
+            path=gguf,
+            framework=InferenceFramework.ONNX,  # value 0, so falsy
+        )
+    )
+    read_back = ra.models.get("onnx-llm")
+    assert read_back is not None
+    assert read_back.framework == InferenceFramework.ONNX
+
+
+def test_registering_a_path_that_does_not_exist_yet_is_not_downloaded(sdk, tmp_path) -> None:
+    from runanywhere import ModelRegistration
+
+    registered = ra.models.register(
+        ModelRegistration(
+            id="later-llm",
+            category=ModelCategory.LANGUAGE,
+            path=str(tmp_path / "later.gguf"),
+        )
+    )
+    read_back = ra.models.get("later-llm")
+    assert read_back is not None
+    assert (registered.downloaded, read_back.downloaded) == (False, False)
+    ra.models.unregister("later-llm")
+    assert ra.models.get("later-llm") is None
 
 
 def test_register_url_adds_a_downloadable_catalog_entry(fake_core) -> None:

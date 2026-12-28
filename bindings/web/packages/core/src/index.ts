@@ -163,6 +163,7 @@ export {
   InferenceFramework,
   ModelCategory,
   ModelFormat,
+  ModelSource,
   SDKEnvironment,
 } from '@runanywhere/proto-ts/model_types';
 export type { ToolDefinition } from '@runanywhere/proto-ts/tool_calling';

@@ -357,7 +357,11 @@ class Runtime:
         registration: Optional[ModelRegistration] = None,
     ) -> None:
         """Register ``id -> path`` in the native model registry so commons can resolve it."""
-        framework = _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
+        framework = (
+            registration.framework
+            if registration is not None and registration.framework is not None
+            else _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
+        )
         download_size = (
             registration.download_size_bytes or registration.size_bytes
             if registration is not None
@@ -413,7 +417,7 @@ class Runtime:
             id=str(row["id"]),
             category=category,
             name=str(row.get("name") or row["id"]),
-            downloaded=local_path is not None,
+            downloaded=local_path is not None and os.path.exists(local_path),
             size_bytes=(
                 os.path.getsize(local_path)
                 if local_path is not None and os.path.isfile(local_path)

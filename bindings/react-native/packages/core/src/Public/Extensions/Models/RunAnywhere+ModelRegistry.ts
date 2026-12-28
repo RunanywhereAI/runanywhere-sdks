@@ -324,7 +324,7 @@ export async function registerArchiveModel(
     // `ModelInfo.artifactType` is deleted outright — the oneof arm
     // (`archive` here) is itself the artifact-type signal now.
     archive,
-    ...(input.source !== undefined ? { source: input.source } : {}),
+    source: input.source ?? ModelSource.MODEL_SOURCE_REMOTE,
     supportsThinking: input.supportsThinking ?? false,
     supportsLora: input.supportsLora ?? false,
     ...(memoryHint !== undefined
