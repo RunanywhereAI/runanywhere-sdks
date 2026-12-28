@@ -255,14 +255,31 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
                       "The document pipeline has no embedding model, so nothing could be indexed.");
             return false;
         }
-        if (ingested_content_hashes_.count(content_hash)) {
-            LOGI("Document already ingested (content hash match) — skipping re-embed");
+        auto existing = ingested_content_.find(content_hash);
+        if (existing != ingested_content_.end()) {
+            LOGI(
+                "Document already ingested (content hash match) — linking metadata, skipping "
+                "re-embed");
+            auto& entry = existing->second;
+            const bool meta_recorded = std::any_of(
+                entry.documents.begin(), entry.documents.end(),
+                [&metadata](const nlohmann::json& doc_meta) { return doc_meta == metadata; });
+            if (!meta_recorded) {
+                entry.documents.push_back(metadata);
+            }
+            if (vector_store_ && !entry.chunk_ids.empty()) {
+                for (const auto& chunk_id : entry.chunk_ids) {
+                    vector_store_->link_document(chunk_id, metadata);
+                }
+            }
             return true;
         }
         // Reserve the hash now, under the lock, so a concurrent ingest of the
         // same content short-circuits instead of double-embedding and appending
-        // duplicate chunks. Erased again on any failure path below.
-        ingested_content_hashes_.insert(content_hash);
+        // duplicate chunks. Any metadata that arrives while embedding is in
+        // flight is attached once the chunks are added below. Erased again on
+        // any failure path below.
+        ingested_content_[content_hash].documents.push_back(metadata);
     }
 
     auto chunks = chunker_->chunk_document(text);
@@ -293,7 +310,7 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
                                  " vectors for " + std::to_string(chunks.size()) +
                                  " passages, so this document could not be indexed.");
         std::lock_guard<std::mutex> lock(mutex_);
-        ingested_content_hashes_.erase(content_hash);
+        ingested_content_.erase(content_hash);
         return false;
     }
 
@@ -305,7 +322,7 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
     // any chunk reaches the index.
     const size_t actual_dimension = embeddings.empty() ? 0 : embeddings.front().size();
     if (!ensure_embedding_dimension_locked(actual_dimension, out_error)) {
-        ingested_content_hashes_.erase(content_hash);
+        ingested_content_.erase(content_hash);
         return false;
     }
     const size_t embedding_dimension = config_.embedding_dimension;
@@ -344,7 +361,7 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
                                            ", so this document could not be indexed."
                                      : "The embedding model changed vector size mid-document, so "
                                        "this document could not be indexed.");
-            ingested_content_hashes_.erase(content_hash);
+            ingested_content_.erase(content_hash);
             return false;
         }
 
@@ -360,8 +377,17 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
     if (!doc_chunks.empty() && !vector_store_->add_chunks_batch(doc_chunks)) {
         LOGE("Failed to add chunks batch to vector store");
         set_error(out_error, "The document index rejected this document's passages.");
-        ingested_content_hashes_.erase(content_hash);
+        ingested_content_.erase(content_hash);
         return false;
+    }
+
+    auto& entry = ingested_content_[content_hash];
+    entry.chunk_ids.reserve(doc_chunks.size());
+    for (const auto& chunk : doc_chunks) {
+        entry.chunk_ids.push_back(chunk.id);
+        for (size_t i = 1; i < entry.documents.size(); ++i) {
+            vector_store_->link_document(chunk.id, entry.documents[i]);
+        }
     }
 
     if (bm25_index_ && !doc_chunks.empty()) {
@@ -811,7 +837,7 @@ void RAGBackend::clear() {
     if (bm25_index_)
         bm25_index_->clear();
     next_chunk_id_ = 0;
-    ingested_content_hashes_.clear();
+    ingested_content_.clear();
 }
 
 nlohmann::json RAGBackend::get_statistics() const {

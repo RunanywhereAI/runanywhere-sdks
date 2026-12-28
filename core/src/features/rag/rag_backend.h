@@ -20,7 +20,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "rac/core/rac_types.h"
@@ -201,10 +201,16 @@ class RAGBackend {
     std::shared_ptr<std::atomic<bool>> active_query_cancel_;
     size_t next_chunk_id_ = 0;
 
-    // Content-addressed dedup: sha256 of the normalized document text for every
-    // ingested doc. A re-ingest of the same input is skipped (no re-chunk, no
-    // re-embed). In-memory only — lives for the session, gone on teardown.
-    std::unordered_set<std::string> ingested_content_hashes_;
+    // Content-addressed dedup: sha256 of the normalized document text mapped to
+    // the chunk IDs created on first ingest and all document metadata entries
+    // that share that content hash. A re-ingest reuses the existing embeddings
+    // while linking the caller's document_id/metadata for scoped retrieval.
+    // In-memory only — lives for the session, gone on teardown.
+    struct IngestedContent {
+        std::vector<std::string> chunk_ids;
+        std::vector<nlohmann::json> documents;
+    };
+    std::unordered_map<std::string, IngestedContent> ingested_content_;
 };
 
 }  // namespace rag
