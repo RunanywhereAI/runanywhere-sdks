@@ -52,8 +52,9 @@ rac_result_t load_solution_from_proto_bytes(const void* data, size_t len,
 
 /// Parse a YAML document describing a PipelineSpec (top-level fields:
 /// `name`, `operators`, `edges`, `options`). Omit empty operator and edge
-/// lists or write an unquoted `[]`. Options and operator params must be
-/// block mappings with scalar values. A blank `params:` means no parameters.
+/// lists or write an unquoted `[]`. Use block mappings with scalar values
+/// for settings, or write `options: {}` and `params: {}` for empty mappings.
+/// A blank `params:` also means no parameters.
 /// Top-level keys and keys within each settings mapping must be unique.
 /// The latency budget must be a non-negative int32. Boolean options
 /// accept true/false, yes/no, on/off and 1/0.
