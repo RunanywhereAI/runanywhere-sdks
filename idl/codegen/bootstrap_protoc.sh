@@ -6,8 +6,8 @@
 # =============================================================================
 # THE PROBLEM
 #   protoc stamps its own major.minor.patch into everything it emits:
-#   `#if PROTOBUF_VERSION != 7035001` in every generated C++ header, and a
-#   `//   protoc               v7.35.1` banner in every ts-proto file. So the
+#   `#if PROTOBUF_VERSION != 7037001` in every generated C++ header, and a
+#   `//   protoc               v7.37.1` banner in every ts-proto file. So the
 #   generated code is a function of the compiler *patch* version, not just of
 #   the schemas — and generate_all.sh fails closed on anything but
 #   core/VERSIONS::PROTOC_VERSION.
@@ -90,7 +90,7 @@ VERSIONS_FILE="${REPO_ROOT}/core/VERSIONS"
 PIN="$(grep -E '^PROTOC_VERSION=' "${VERSIONS_FILE}" | head -1 | cut -d= -f2 | tr -d '[:space:]')"
 [ -n "${PIN}" ] || die "core/VERSIONS does not define PROTOC_VERSION"
 
-# `protoc --version` prints "libprotoc 35.1".
+# `protoc --version` prints "libprotoc 37.1".
 protoc_version_of() {
     "$1" --version 2>/dev/null | awk '{print $2}'
 }

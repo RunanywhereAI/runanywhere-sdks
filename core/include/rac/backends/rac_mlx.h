@@ -189,8 +189,12 @@ typedef struct rac_mlx_callbacks {
     /**
      * Joint decision scoring (optional). Runs one forward pass over the encoded
      * request and fills `out_result` with one answer per question, in request
-     * order. Appended for ABI compatibility; rac_mlx_set_callbacks probes
-     * struct_size before reading this slot.
+     * order. Swift knows which checkpoint is loaded, so it also sets
+     * `prompt_format_version` (0 = none) and refuses a pin the model does not
+     * serve with RAC_ERROR_NOT_SUPPORTED. An answer's `confidence` stays 0
+     * unless the checkpoint has its own value; the engine then derives it.
+     * Appended for ABI compatibility; rac_mlx_set_callbacks probes struct_size
+     * before reading this slot.
      */
     rac_mlx_decision_fn decision;
 } rac_mlx_callbacks_t;

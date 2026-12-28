@@ -84,6 +84,8 @@ const memoryBudget: RuntimeMemoryBudget = Object.freeze({
  * Function installed by a backend (typically the llamacpp bridge) to perform
  * the acceleration switch. Should be idempotent and must report the mode it
  * actually loaded through `setActiveAccelerationMode(...)` before resolving.
+ * A backend such as the llama.cpp BackendWorker may accept the preference
+ * without switching. In that case it leaves the published mode alone.
  */
 export type RuntimeAccelerationSwitcher = (mode: 'cpu' | 'webgpu') => Promise<void>;
 export interface RuntimeModelLoadRequest {
@@ -109,6 +111,8 @@ let _preferred: RuntimeAccelerationMode = 'auto';
 let _activeMode: 'cpu' | 'webgpu' | null = null;
 let _streamingMode: StreamingMode = 'auto';
 let _switcher: RuntimeAccelerationSwitcher | null = null;
+/** Every switch still running; overlapping calls can settle in any order. */
+const _inFlightSwitches = new Set<Promise<void>>();
 let _modelLoadPreparation: RuntimeModelLoadPreparation | null = null;
 let _modelLoadFailureRecovery: RuntimeModelLoadFailureRecovery | null = null;
 let _degradedReason: string | null = null;
@@ -185,6 +189,12 @@ export const Runtime = {
    * package) to have registered a switcher via `setAccelerationSwitcher`.
    * If no switcher is installed, this becomes a no-op.
    *
+   * For a llama.cpp BackendWorker, this call records the preference only.
+   * `LlamaCPP.register({ acceleration })` selects the initial mode. After a
+   * WebGPU WASM abort, reloading the model can restart the worker on CPU
+   * without registering again. For backends that switch, the switcher reports
+   * the resolved mode via `setActiveAccelerationMode(...)`.
+   *
    * @param mode 'cpu' | 'webgpu' (no-op if same as active)
    */
   async setAcceleration(mode: 'cpu' | 'webgpu'): Promise<void> {
@@ -193,7 +203,13 @@ export const Runtime = {
       logger.debug(`runtime.setAcceleration(${mode}): no switcher registered yet — recorded preference only`);
       return;
     }
-    await _switcher(mode);
+    const thisSwitch = _switcher(mode);
+    _inFlightSwitches.add(thisSwitch);
+    try {
+      await thisSwitch;
+    } finally {
+      _inFlightSwitches.delete(thisSwitch);
+    }
     // The requested mode is only a preference. A backend may resolve WebGPU
     // to CPU after capability detection or fallback, and the switcher reports
     // that actual result via setActiveAccelerationMode(). Never overwrite it
@@ -409,6 +425,11 @@ export function setActiveAccelerationMode(mode: 'cpu' | 'webgpu' | null): void {
   }
 }
 
+/** The mode an LLM backend last reported as actually serving inference. */
+export function getActiveAccelerationMode(): 'cpu' | 'webgpu' | null {
+  return _activeMode;
+}
+
 /**
  * Backend hook: report ONNX/Sherpa speech compute mode for UI and diagnostics.
  * Does not mutate LLM `Runtime.active`.
@@ -442,6 +463,29 @@ export function setSpeechAccelerationMode(diagnostics: {
 
 export function setModelLoadPreparation(fn: RuntimeModelLoadPreparation | null): void {
   _modelLoadPreparation = fn;
+}
+
+/**
+ * Await every in-flight acceleration switch before route resolution, including
+ * ones that start during the wait, so a model load does not observe a torn-down
+ * WASM module mid-switch and fail with `backendNotAvailable`. Resolves
+ * immediately when no switch is in flight.
+ *
+ * A failed switch does not reject here: the load resolves its own route and
+ * fails on its own terms if the backend is genuinely gone.
+ *
+ * A switch can start between this resolving and the caller resuming. Callers
+ * that need none running recheck `hasInFlightAccelerationSwitch()`.
+ */
+export async function awaitInFlightAccelerationSwitch(): Promise<void> {
+  while (_inFlightSwitches.size > 0) {
+    await Promise.allSettled(_inFlightSwitches);
+  }
+}
+
+/** Whether a switch is running now; synchronous so callers can act on it without yielding. */
+export function hasInFlightAccelerationSwitch(): boolean {
+  return _inFlightSwitches.size > 0;
 }
 
 export async function prepareModelLoad(context: RuntimeModelLoadContext): Promise<void> {

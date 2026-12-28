@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using Json = nlohmann::json;
@@ -295,6 +296,12 @@ void test_validation_and_choices() {
     request = base();
     request["max_tokens"] = 1.5;
     check(fixture.post(request)->status == 400, "fractional token limit rejected");
+    for (const char* key : {"seed", "n", "stream", "stream_options", "tools", "tool_choice",
+                            "parallel_tool_calls"}) {
+        request = base();
+        request[key] = nullptr;
+        check(fixture.post(request)->status == 200, "null optional field treated as omitted");
+    }
     request = base();
     request["model"] = "missing";
     check(fixture.post(request)->status == 404, "unknown model rejected");
@@ -326,6 +333,105 @@ void test_validation_and_choices() {
     check(fixture.post(toolRequest())->status == 500, "incomplete tool call fails explicitly");
 }
 
+void test_invalid_utf8_output() {
+    const std::string invalid = std::string("bad \xC3\x28 byte");
+    const std::string repaired = std::string("bad \xEF\xBF\xBD( byte");
+
+    // Without tools: plain chat completion.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(base());
+        check(response && response->status == 200, "invalid UTF-8 completion succeeds");
+        const auto body = Json::parse(response->body);
+        check(body["choices"][0]["message"]["content"] == repaired,
+              "invalid UTF-8 replaced in plain completion");
+    }
+
+    // Without tools: streaming.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(base(true));
+        check(response && response->status == 200, "invalid UTF-8 stream succeeds");
+        std::string content;
+        for (const auto& event : events(response->body)) {
+            if (!event["choices"].empty())
+                content += event["choices"][0]["delta"].value("content", "");
+        }
+        check(content == repaired, "invalid UTF-8 replaced in plain stream");
+    }
+
+    // With tools: ordinary text with an invalid byte is still a text answer.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 200, "invalid UTF-8 tool completion succeeds");
+        const auto body = Json::parse(response->body);
+        check(body["choices"][0]["finish_reason"] == "stop",
+              "invalid UTF-8 text stays a text answer with tools");
+        check(body["choices"][0]["message"]["content"] == repaired,
+              "invalid UTF-8 replaced in tool-enabled completion");
+    }
+
+    // With tools: streaming buffers the same output through responseMessage.
+    {
+        Fixture fixture;
+        fixture.backend.output = invalid;
+        auto response = fixture.post(toolRequest(true));
+        check(response && response->status == 200, "invalid UTF-8 tool stream succeeds");
+        std::string content;
+        bool sawError = false;
+        bool finished = false;
+        for (const auto& event : events(response->body)) {
+            sawError = sawError || event.contains("error");
+            if (event["choices"].empty())
+                continue;
+            content += event["choices"][0]["delta"].value("content", "");
+            finished = finished || event["choices"][0].value("finish_reason", Json()) == "stop";
+        }
+        check(!sawError, "invalid UTF-8 tool stream emits no error event");
+        check(finished, "invalid UTF-8 tool stream finishes with stop");
+        check(content == repaired, "invalid UTF-8 replaced in tool-enabled stream");
+    }
+
+    // With tools: an invalid byte inside a tool argument is repaired before the
+    // parser reads it, so the call still executes.
+    {
+        Fixture fixture;
+        fixture.backend.output =
+            std::string("<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a") +
+            "\xC3\x28" + "b\"}}</tool_call>";
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 200, "invalid UTF-8 tool call succeeds");
+        const auto body = Json::parse(response->body);
+        const auto& calls = body["choices"][0]["message"]["tool_calls"];
+        check(calls.size() == 1 && calls[0]["function"]["name"] == "read_file",
+              "tool call with invalid UTF-8 parsed");
+        const auto args = Json::parse(calls[0]["function"]["arguments"].get<std::string>());
+        check(args["path"] == "a\xEF\xBF\xBD(b", "invalid UTF-8 replaced in tool arguments");
+    }
+
+    // Keys that differ only in invalid bytes become one U+FFFD key after
+    // repair; the call is rejected instead of silently keeping one argument.
+    {
+        Fixture fixture;
+        fixture.backend.output =
+            std::string("<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"x") + "\xFF" +
+            "\":1,\"x" + "\xFE" + "\":2}}</tool_call>";
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 500, "colliding repaired keys in tool call fail");
+    }
+    {
+        Fixture fixture;
+        fixture.backend.output = std::string("{\"tool\":\"read_file\",\"arguments\":{\"x") +
+                                 "\xFF" + "\":1,\"x" + "\xFE" + "\":2}}";
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 500, "colliding repaired keys in bare call fail");
+    }
+}
+
 void test_structured_history_and_fallback() {
     Fixture fixture;
     auto exact = base();
@@ -353,6 +459,59 @@ void test_structured_history_and_fallback() {
     check(fallback.backend.prompt.find("FIRST_FILE_RESULT") != std::string::npos,
           "legacy fallback receives complete flattened history");
     check(fallback.backend.structuredCalls == 0, "legacy fallback avoids structured op");
+}
+
+void test_null_nested_optional_fields() {
+    auto request = toolRequest();
+    request["messages"].push_back({{"role", "assistant"}, {"content", "Done"}});
+    request["messages"].push_back({{"role", "user"}, {"content", "Thanks"}});
+    const std::vector<std::pair<const char*, const char*>> fields = {
+        {"/messages/1", "name"},
+        {"/messages/3", "name"},
+        {"/messages/5", "tool_calls"},
+        {"/tools/0/function", "description"},
+        {"/tools/0/function", "parameters"}};
+    for (bool structured : {true, false}) {
+        Fixture fixture(structured);
+        for (const auto& [parent, key] : fields) {
+            const Json::json_pointer object(parent);
+            auto omitted = request;
+            omitted[object].erase(key);
+            check(fixture.post(omitted)->status == 200, "omitted nested field accepted");
+            const auto expected = fixture.backend.request.SerializeAsString();
+            const auto expectedPrompt = fixture.backend.prompt;
+            auto withNull = omitted;
+            withNull[object][key] = nullptr;
+            check(fixture.post(withNull)->status == 200, "null nested field accepted");
+            check(fixture.backend.request.SerializeAsString() == expected &&
+                      fixture.backend.prompt == expectedPrompt,
+                  "null nested field reaches engine as omitted");
+        }
+    }
+
+    Fixture fixture;
+    auto stream = base(true);
+    stream["stream_options"] = {{"include_usage", nullptr}};
+    const auto response = fixture.post(stream);
+    check(response->status == 200, "null include_usage accepted");
+    const auto chunks = events(response->body);
+    check(!chunks.empty() && !chunks.back().contains("error") &&
+              chunks.back()["choices"][0]["finish_reason"] == "stop",
+          "null include_usage stream completes");
+    check(!chunks.back().contains("usage"), "null include_usage sends no usage");
+
+    auto empty = base();
+    empty["messages"].push_back(
+        {{"role", "assistant"}, {"content", nullptr}, {"tool_calls", nullptr}});
+    check(fixture.post(empty)->status == 400, "assistant without content or tool calls rejected");
+
+    auto& schema = request["tools"][0]["function"]["parameters"];
+    schema["properties"]["path"] = {{"enum", Json::array({"a.txt", nullptr})},
+                                    {"default", nullptr}};
+    check(fixture.post(request)->status == 200, "nullable tool parameter accepted");
+    check(Json::parse(fixture.backend.request.options().tool_calling().tools(0).parameters()) ==
+              schema,
+          "nulls inside tool schema preserved");
 }
 
 void test_serialization_and_timeout() {
@@ -388,7 +547,9 @@ int main() {
         test_conversation_and_tools();
         test_text_options_and_errors();
         test_validation_and_choices();
+        test_invalid_utf8_output();
         test_structured_history_and_fallback();
+        test_null_nested_optional_fields();
         test_serialization_and_timeout();
         test_server_context_query_requires_running_model();
         std::printf("OpenAI server: %d assertions passed\n", assertions);
