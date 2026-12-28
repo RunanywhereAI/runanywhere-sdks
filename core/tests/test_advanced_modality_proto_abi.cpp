@@ -2577,6 +2577,52 @@ int test_rag_dedup_reservation_lifecycle() {
               dedup_after_stale.indexed_chunks() == post_clear_stats.indexed_chunks(),
           "dedup reservation pre-clear abort preserves post-clear committed entry");
 
+    // Case 4: A pre-clear ingest that throws after clear() cannot remove a
+    // newer reservation created for the same content hash after clear().
+    const std::string clear_throw_text = "Document cleared before pre-clear ingest throws.";
+    g_dummy_embeddings_started.store(false, std::memory_order_release);
+    g_dummy_embeddings_release.store(false, std::memory_order_release);
+    g_dummy_embeddings_block_batch.store(true, std::memory_order_release);
+
+    std::atomic<rac_result_t> stale_throw_rc{RAC_SUCCESS};
+    std::thread stale_throw_ingest([&] {
+        stale_throw_rc.store(ingest_doc("stale-throw-1", clear_throw_text, nullptr),
+                             std::memory_order_release);
+    });
+    for (int i = 0; i < 1000 && !g_dummy_embeddings_started.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(g_dummy_embeddings_started.load(std::memory_order_acquire),
+          "dedup reservation pre-clear throwing ingest enters embedding");
+    if (!g_dummy_embeddings_started.load(std::memory_order_acquire)) {
+        release_and_cleanup(&stale_throw_ingest);
+        return 1;
+    }
+
+    rac_proto_buffer_init(&clear_out);
+    CHECK(rac_rag_clear_proto(session, &clear_out) == RAC_SUCCESS,
+          "dedup reservation clear succeeds before pre-clear ingest throws");
+    rac_proto_buffer_free(&clear_out);
+
+    runanywhere::v1::RAGStatistics post_clear_throw_stats;
+    CHECK(ingest_doc("fresh-throw-2", clear_throw_text, &post_clear_throw_stats) == RAC_SUCCESS &&
+              post_clear_throw_stats.indexed_chunks() > 0,
+          "dedup reservation post-clear ingest commits before stale throw");
+
+    g_dummy_embeddings_throw_once.store(true, std::memory_order_release);
+    g_dummy_embeddings_release.store(true, std::memory_order_release);
+    stale_throw_ingest.join();
+    g_dummy_embeddings_throw_once.store(false, std::memory_order_release);
+    g_dummy_embeddings_block_batch.store(false, std::memory_order_release);
+
+    CHECK(stale_throw_rc.load(std::memory_order_acquire) == RAC_ERROR_PROCESSING_FAILED,
+          "dedup reservation pre-clear ingest reports thrown exception");
+
+    runanywhere::v1::RAGStatistics dedup_after_stale_throw;
+    CHECK(ingest_doc("fresh-throw-3", clear_throw_text, &dedup_after_stale_throw) == RAC_SUCCESS &&
+              dedup_after_stale_throw.indexed_chunks() == post_clear_throw_stats.indexed_chunks(),
+          "dedup reservation pre-clear throw preserves post-clear committed entry");
+
     rac_rag_session_destroy_proto(session);
     (void)rac_plugin_unregister("onnx");
     return 0;
