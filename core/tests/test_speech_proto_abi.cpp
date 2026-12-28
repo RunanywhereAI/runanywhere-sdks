@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "features/vad/vad_activity_internal.h"
 #include "features/voice_agent/voice_agent_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/llm/rac_llm_component.h"
@@ -899,6 +900,237 @@ int test_vad_reconfigure_after_initialize() {
     return 0;
 }
 
+struct VadReentrantCallbackState {
+    rac_handle_t vad = nullptr;
+    int started = 0;
+    int ended = 0;
+    int queries = 0;
+};
+
+// The activity callback runs outside component->mtx, so querying the component
+// from inside it must return instead of deadlocking.
+int test_vad_activity_callback_can_query_component() {
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "reentrant VAD creates");
+    VadReentrantCallbackState state;
+    state.vad = vad;
+    auto on_activity = [](rac_speech_activity_t activity, void* user_data) {
+        auto* s = static_cast<VadReentrantCallbackState*>(user_data);
+        if (activity == RAC_SPEECH_STARTED) {
+            ++s->started;
+        } else {
+            ++s->ended;
+        }
+        (void)rac_vad_component_is_speech_active(s->vad);
+        (void)rac_vad_component_get_energy_threshold(s->vad);
+        ++s->queries;
+    };
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_set_activity_callback(vad, on_activity, &state) == RAC_SUCCESS &&
+              rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "reentrant VAD initializes");
+
+    calibrate_then_speak(vad);
+    CHECK(state.started == 1 && state.queries == 1,
+          "process activity callback queries the component");
+
+    CHECK(rac_vad_component_stop(vad) == RAC_SUCCESS, "reentrant VAD stops");
+    CHECK(state.ended == 1 && state.queries == 2,
+          "stop activity callback queries the component");
+
+    CHECK(rac_vad_component_start(vad) == RAC_SUCCESS, "reentrant VAD restarts");
+    const std::vector<float> loud(1600, 0.5f);
+    rac_bool_t is_speech = RAC_FALSE;
+    (void)rac_vad_component_process(vad, loud.data(), loud.size(), &is_speech);
+    CHECK(state.started == 2 && state.queries == 3,
+          "restarted detector reports speech through the callback");
+
+    config.energy_threshold = 0.5f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS,
+          "reentrant VAD reconfigures while speaking");
+    CHECK(state.ended == 2 && state.queries == 4,
+          "configure activity callback queries the component");
+
+    calibrate_then_speak(vad);
+    CHECK(state.started == 3 && state.queries == 5,
+          "replacement detector reports speech through the callback");
+
+    CHECK(rac_vad_component_cleanup(vad) == RAC_SUCCESS, "reentrant VAD cleans up");
+    CHECK(state.ended == 3 && state.queries == 6,
+          "cleanup activity callback queries the component");
+    rac_vad_component_destroy(vad);
+    return 0;
+}
+
+struct VadReplacementState {
+    rac_handle_t vad = nullptr;
+    int old_started = 0;
+    int new_ended = 0;
+    int destroy_calls = 0;
+    bool replaced = false;
+    bool alive_after_destroy = false;
+};
+
+void vad_new_activity_callback(rac_speech_activity_t activity, void* user_data) {
+    auto* state = static_cast<VadReplacementState*>(user_data);
+    if (activity == RAC_SPEECH_ENDED) {
+        ++state->new_ended;
+    }
+}
+
+void vad_replacing_activity_callback(rac_speech_activity_t activity, void* user_data) {
+    auto* state = static_cast<VadReplacementState*>(user_data);
+    if (activity != RAC_SPEECH_STARTED || state->replaced) {
+        return;
+    }
+    ++state->old_started;
+    state->replaced =
+        rac_vad_component_set_activity_callback(state->vad, vad_new_activity_callback, state) ==
+        RAC_SUCCESS;
+    // Destruction requested from inside the callback must not free the
+    // component while the dispatcher is still on its stack.
+    rac_vad_component_destroy(state->vad);
+    ++state->destroy_calls;
+    state->alive_after_destroy = rac_vad_component_get_energy_threshold(state->vad) >= 0.0f;
+}
+
+int test_vad_activity_callback_replacement_and_destroy() {
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "replacement VAD creates");
+    VadReplacementState state;
+    state.vad = vad;
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_set_activity_callback(vad, vad_replacing_activity_callback, &state) ==
+                  RAC_SUCCESS &&
+              rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "replacement VAD initializes");
+    calibrate_then_speak(vad);
+    CHECK(state.old_started == 1 && state.replaced,
+          "callback replaces its own registration");
+    CHECK(state.destroy_calls == 1 && state.alive_after_destroy,
+          "destroy from inside callback is rejected without freeing the component");
+    CHECK(rac_vad_component_stop(vad) == RAC_SUCCESS, "replacement VAD stops");
+    CHECK(state.new_ended == 1, "replacement callback receives later activity");
+    rac_vad_component_destroy(vad);
+    return 0;
+}
+
+struct VadBlockedActivityState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    bool exited = false;
+    int calls = 0;
+};
+
+void vad_blocking_activity_callback(rac_speech_activity_t, void* user_data) {
+    auto* state = static_cast<VadBlockedActivityState*>(user_data);
+    std::unique_lock<std::mutex> lock(state->mutex);
+    ++state->calls;
+    state->entered = true;
+    state->cv.notify_all();
+    state->cv.wait(lock, [state] { return state->release; });
+    state->exited = true;
+    state->cv.notify_all();
+}
+
+void vad_replacement_activity_callback(rac_speech_activity_t, void*) {}
+
+template <typename Predicate>
+bool wait_for_test_condition(Predicate predicate, int timeout_ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+int test_vad_activity_callback_replacement_waits_for_running_callback() {
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "concurrent VAD creates");
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "concurrent VAD initializes");
+
+    const std::vector<float> silence(1600, 0.0f);
+    const std::vector<float> loud(1600, 0.5f);
+    rac_bool_t is_speech = RAC_FALSE;
+    for (int i = 0; i < 20; ++i) {
+        (void)rac_vad_component_process(vad, silence.data(), silence.size(), &is_speech);
+    }
+
+    VadBlockedActivityState state;
+    CHECK(rac_vad_component_set_activity_callback(vad, vad_blocking_activity_callback, &state) ==
+              RAC_SUCCESS,
+          "blocking activity callback registers");
+
+    std::thread process_thread([&] {
+        rac_bool_t speech = RAC_FALSE;
+        (void)rac_vad_component_process(vad, loud.data(), loud.size(), &speech);
+    });
+    const bool callback_entered = wait_for_test_condition([&] {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        return state.entered;
+    });
+    CHECK(callback_entered, "blocked activity callback starts");
+
+    std::atomic<bool> replace_done{false};
+    std::atomic<rac_result_t> replace_result{RAC_ERROR_UNKNOWN};
+    std::thread replace_thread([&] {
+        replace_result.store(rac_vad_component_set_activity_callback(
+                                 vad, vad_replacement_activity_callback, nullptr),
+                             std::memory_order_release);
+        replace_done.store(true, std::memory_order_release);
+    });
+    const bool replace_waiting = wait_for_test_condition([] {
+        return rac::vad::activity_callback_replace_waiters_for_test() > 0;
+    });
+    CHECK(replace_waiting, "callback replacement waits for the running callback");
+
+    std::atomic<bool> destroy_done{false};
+    std::thread destroy_thread([&] {
+        rac_vad_component_destroy(vad);
+        destroy_done.store(true, std::memory_order_release);
+    });
+    const bool destroy_waiting = wait_for_test_condition([] {
+        return rac::vad::activity_component_destroy_waiters_for_test() > 0;
+    });
+    CHECK(destroy_waiting, "destroy waits for admitted component operations");
+    CHECK(!replace_done.load(std::memory_order_acquire) &&
+              !destroy_done.load(std::memory_order_acquire),
+          "replacement and destroy wait while the old callback is blocked");
+
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+
+    process_thread.join();
+    replace_thread.join();
+    destroy_thread.join();
+
+    CHECK(state.exited, "old callback releases user_data before waiters return");
+    CHECK(replace_result.load(std::memory_order_acquire) == RAC_SUCCESS,
+          "callback replacement succeeds after the old callback returns");
+    CHECK(destroy_done.load(std::memory_order_acquire),
+          "destroy completes after admitted operations return");
+    return 0;
+}
+
 int test_voice_agent_proto_sequence_and_component_failure() {
     rac_voice_agent_handle_t missing = nullptr;
     CHECK(rac_voice_agent_create_standalone(&missing) == RAC_SUCCESS,
@@ -1398,6 +1630,9 @@ int main() {
         test_mocked_tts();
         test_mocked_vad_and_activity();
         test_vad_reconfigure_after_initialize();
+        test_vad_activity_callback_can_query_component();
+        test_vad_activity_callback_replacement_and_destroy();
+        test_vad_activity_callback_replacement_waits_for_running_callback();
         test_voice_agent_proto_sequence_and_component_failure();
         test_voice_agent_d7_process_turn_proto_full_flow();
         test_voice_agent_d7_queued_cancel_and_next_request_isolation();
