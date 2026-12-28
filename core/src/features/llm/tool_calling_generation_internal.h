@@ -94,7 +94,8 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
 inline GenerationState generation_for_tool_step(const GenerationState& base, uint32_t iteration,
                                                 bool has_tool_choice,
                                                 runanywhere::v1::ToolChoiceMode tool_choice,
-                                                runanywhere::v1::ToolCallFormatName format) {
+                                                runanywhere::v1::ToolCallFormatName format,
+                                                bool parallel = false) {
     GenerationState step = base;
     // Grammar lifetime is owned by the run-loop / session via
     // tool_grammar_constrained_this_turn (clear when tools are not live,
@@ -106,12 +107,17 @@ inline GenerationState generation_for_tool_step(const GenerationState& base, uin
     if (!forced_decision) {
         return step;
     }
-    step.max_tokens = 192;
     step.temperature = 0.0f;
     step.top_p = 1.0f;
     step.disable_thinking = true;
-    step.stop_sequence = format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2 ? "<|tool_call_end|>"
-                                                                               : "</tool_call>";
+    // A parallel turn can emit several calls, so the single-call token cap and
+    // the first closing-tag stop would truncate the rest of the batch.
+    if (!parallel) {
+        step.max_tokens = 192;
+        step.stop_sequence = format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2
+                                 ? "<|tool_call_end|>"
+                                 : "</tool_call>";
+    }
     return step;
 }
 
