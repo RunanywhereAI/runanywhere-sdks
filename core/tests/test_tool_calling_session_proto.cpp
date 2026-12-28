@@ -223,7 +223,8 @@ runanywhere::v1::ModelInfo build_llm_model(runanywhere::v1::InferenceFramework f
     // primitive fallback to the mock GENERATE_TEXT vtable, so the session grammar
     // path can be exercised with the mock ops (supports_grammar=true).
     model.set_framework(framework);
-    model.set_local_path("/tmp/toolsession-test.gguf");
+    // Its own folder: for QHexRT the resolver scans the parent directory, which must not be /tmp.
+    model.set_local_path("/tmp/runanywhere-toolsession-test/model.gguf");
     // ModelInfo.is_downloaded (tag 32) was deleted outright: registry_status
     // is now the single downloaded-ness signal (idl/model_types.proto).
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
