@@ -10,11 +10,64 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <string>
 #include <vector>
 
 #include "features/rag/bm25_index.h"
 #include "features/rag/rag_fusion.h"
+
+#if defined(__SANITIZE_ADDRESS__)
+#define RAG_FUSION_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RAG_FUSION_HAS_ASAN 1
+#endif
+#endif
+
+#if !defined(RAG_FUSION_HAS_ASAN)
+namespace {
+// Countdown for injected std::bad_alloc failures (-1 = disabled).
+int g_fail_alloc_after = -1;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (g_fail_alloc_after >= 0) {
+        if (g_fail_alloc_after == 0) {
+            g_fail_alloc_after = -1;
+            throw std::bad_alloc();
+        }
+        --g_fail_alloc_after;
+    }
+    if (size == 0)
+        size = 1;
+    void* ptr = std::malloc(size);
+    if (!ptr)
+        throw std::bad_alloc();
+    return ptr;
+}
+
+void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+#endif
 
 using runanywhere::rag::BM25Index;
 using runanywhere::rag::fuse_rankings;
@@ -131,6 +184,68 @@ int main() {
         auto v = parse_query_variants("- ok\n- a valid longer variant", "orig", 5);
         CHECK(v.size() == 1, "too-short variant dropped");
     }
+
+    // --- BM25 batch add + remove restores size and exact scores ---
+    {
+        BM25Index index;
+        index.add_chunk("base", "alpha beta gamma");
+        const size_t base_size = index.size();
+        const auto base_scores = index.search("alpha", 10);
+        CHECK(base_size == 1 && base_scores.size() == 1 && base_scores[0].first == "base",
+              "BM25 baseline chunk indexed");
+
+        index.add_chunks_batch({{"temp-1", "alpha delta epsilon"}, {"temp-2", "alpha zeta eta"}});
+        index.remove_chunk("temp-1");
+        index.remove_chunk("temp-2");
+        CHECK(index.size() == base_size && index.search("alpha", 10) == base_scores,
+              "BM25 batch rollback restores size and scores of earlier chunks");
+    }
+
+#if !defined(RAG_FUSION_HAS_ASAN)
+    // --- BM25 partial-chunk allocation failure leaves no dangling inverted_index_ ids ---
+    {
+        BM25Index index;
+        index.add_chunk("base", "alpha beta gamma");
+        const size_t base_size = index.size();
+        const auto base_scores = index.search("alpha", 10);
+        const std::vector<std::pair<std::string, std::string>> batch = {
+            {"bad-1", "alpha delta epsilon zeta eta theta"},
+            {"bad-2", "alpha iota kappa lambda mu"},
+        };
+
+        bool saw_throw = false;
+        bool clean_after_every_failure = true;
+        bool completed = false;
+        for (int fail_after = 0; fail_after < 64; ++fail_after) {
+            bool threw = false;
+            g_fail_alloc_after = fail_after;
+            try {
+                index.add_chunks_batch(batch);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+                saw_throw = true;
+            }
+            g_fail_alloc_after = -1;
+
+            for (const auto& [id, _] : batch) {
+                index.remove_chunk(id);
+            }
+
+            if (index.size() != base_size || index.search("alpha", 10) != base_scores) {
+                clean_after_every_failure = false;
+            }
+
+            if (!threw) {
+                completed = true;
+                break;
+            }
+        }
+        CHECK(saw_throw, "BM25 allocation injection throws during batch insert");
+        CHECK(completed, "BM25 batch insert eventually succeeds past all allocation points");
+        CHECK(clean_after_every_failure,
+              "BM25 remove_chunk restores size and exact scores after every partial failure");
+    }
+#endif
 
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
