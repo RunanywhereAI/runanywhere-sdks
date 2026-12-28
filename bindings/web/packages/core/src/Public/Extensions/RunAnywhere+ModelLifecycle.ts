@@ -568,6 +568,15 @@ async function loadModelViaBackendWorker(
     );
   }
   const result = ModelLoadResultCodec.decode(response.resultBytes);
+  if (getActiveBackendWorkerHost(backendId) !== host) {
+    const stale = SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+      `BackendWorker '${backendId}' changed or was unregistered while loading the model`,
+      'loadModel',
+    );
+    staleWorkerHostErrors.add(stale);
+    throw stale;
+  }
   if (!result.error) {
     void releasePreviousModelOwner(request.modelId, backendId);
     markModelOwnedByBackendWorker(

@@ -113,6 +113,7 @@ export class SherpaONNXBridge {
   private _sherpaBackendRegistered = false;
   private _loaded = false;
   private _loading: Promise<void> | null = null;
+  private _loadGeneration = 0;
   /**
    * Shared browser adapter retained for the entire lifetime of this WASM
    * module. RACommons stores its struct pointer during `rac_init`, so the
@@ -155,11 +156,13 @@ export class SherpaONNXBridge {
       await this._loading;
       return;
     }
-    this._loading = this._doLoad(options);
+    const loading = this._doLoad(options);
+    this._loading = loading;
     try {
-      await this._loading;
+      await loading;
     } finally {
-      this._loading = null;
+      // Teardown may have started a successor while this load was suspended.
+      if (this._loading === loading) this._loading = null;
     }
   }
 
@@ -176,11 +179,31 @@ export class SherpaONNXBridge {
     this._teardown();
   }
 
-  /** Release backend registrations, native state, and JS callbacks in order. */
+  /** Invalidate pending loads, then release the installed module. */
   private _teardown(): void {
-    const module = this._module;
+    ++this._loadGeneration;
+    this._disposeModule(
+      this._module, this._platformAdapter, this._bridgeOwnedInit,
+      this._onnxBackendRegistered, this._sherpaBackendRegistered,
+    );
+    this._module = null;
+    this._platformAdapter = null;
+    this._onnxBackendRegistered = false;
+    this._sherpaBackendRegistered = false;
+    this._bridgeOwnedInit = false;
+    this._loaded = false;
+    this._loading = null;
+  }
 
-    if (module && this._sherpaBackendRegistered) {
+  /** Release only the supplied load's resources, preserving any successor. */
+  private _disposeModule(
+    module: CommonsModule | null,
+    platformAdapter: PlatformAdapter | null,
+    bridgeOwnedInit: boolean,
+    onnxBackendRegistered: boolean,
+    sherpaBackendRegistered: boolean,
+  ): void {
+    if (module && sherpaBackendRegistered) {
       try {
         const rc = module._rac_backend_sherpa_unregister?.() ?? 0;
         if (rc !== 0) {
@@ -192,7 +215,7 @@ export class SherpaONNXBridge {
         );
       }
     }
-    if (module && this._onnxBackendRegistered) {
+    if (module && onnxBackendRegistered) {
       try {
         const rc = module._rac_backend_onnx_unregister?.() ?? 0;
         if (rc !== 0) {
@@ -204,9 +227,7 @@ export class SherpaONNXBridge {
         );
       }
     }
-    this._sherpaBackendRegistered = false;
-    this._onnxBackendRegistered = false;
-    if (module && this._bridgeOwnedInit) {
+    if (module && bridgeOwnedInit) {
       try {
         module._rac_shutdown?.();
       } catch (err) {
@@ -218,25 +239,17 @@ export class SherpaONNXBridge {
 
     // Keep the adapter alive through backend unregister + rac_shutdown because
     // both paths may log or perform platform I/O through its callbacks.
-    if (this._platformAdapter) {
+    if (platformAdapter) {
       try {
-        this._platformAdapter.cleanup();
+        platformAdapter.cleanup();
       } catch (err) {
         logger.warning(
           `PlatformAdapter cleanup threw: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      this._platformAdapter = null;
     }
 
     if (module) unregisterWasmModule(module);
-
-    this._module = null;
-    this._onnxBackendRegistered = false;
-    this._sherpaBackendRegistered = false;
-    this._bridgeOwnedInit = false;
-    this._loaded = false;
-    this._loading = null;
   }
 
   // -------------------------------------------------------------------------
@@ -244,6 +257,7 @@ export class SherpaONNXBridge {
   // -------------------------------------------------------------------------
 
   private async _doLoad(options?: SherpaONNXBridgeLoadOptions): Promise<void> {
+    const generation = this._loadGeneration;
     logger.info('Loading ONNX/Sherpa backend (dedicated racommons-onnx-sherpa WASM)...');
 
     // Phase 1: Always load the dedicated ONNX+Sherpa WASM. Each per-package
@@ -251,16 +265,23 @@ export class SherpaONNXBridge {
     // (potentially already installed by a sibling LlamaCPP.register()) does
     // not export `_rac_backend_onnx_register` or `_rac_backend_sherpa_register`,
     // so we cannot reuse a sibling module. Each bridge owns its own module.
-    this._module = await this._loadCommonsModule(options);
-
+    // Pending loads own their resources locally; teardown can invalidate them
+    // without freeing an adapter that an awaited native call still uses.
+    const module = await this._loadCommonsModule(options);
+    let platformAdapter: PlatformAdapter | null = null;
+    let bridgeOwnedInit = false;
+    let onnxBackendRegistered = false;
+    let sherpaBackendRegistered = false;
     try {
+      if (generation !== this._loadGeneration) return;
+
       // Use the same fully-populated browser adapter as LlamaCppBridge. The
       // adapter must be retained until teardown because RACommons stores its
       // struct pointer rather than copying the callbacks.
-      this._platformAdapter = new PlatformAdapter(
-        this._module as unknown as PlatformAdapterModule,
+      platformAdapter = new PlatformAdapter(
+        module as unknown as PlatformAdapterModule,
       );
-      this._platformAdapter.register();
+      platformAdapter.register();
 
       // Initialize the commons code linked into this artifact, then register
       // for the speech capabilities ONLY (STT/TTS/VAD/voice-agent). The
@@ -268,9 +289,45 @@ export class SherpaONNXBridge {
       // during `RunAnywhere.initialize()` — owns the 'commons' capability;
       // the per-capability registry keeps siblings (LLM via llamacpp) safe
       // from being overwritten.
-      await this._initCommons(this._module, this._platformAdapter.getAdapterPtr());
-      this._bridgeOwnedInit = true;
-      await completeNativePhase1ForModule(this._module);
+      await this._initCommons(module, platformAdapter.getAdapterPtr());
+      bridgeOwnedInit = true;
+      if (generation !== this._loadGeneration) return;
+      await completeNativePhase1ForModule(module);
+      if (generation !== this._loadGeneration) return;
+
+      // Phase 2: Register the ONNX + Sherpa backend vtables. Generic speech
+      // component/proto exports are not enough for real STT/TTS/VAD inference.
+      const missing = missingSpeechBackendExports(module);
+      if (missing.length > 0) {
+        throw SDKException.backendNotAvailable(
+          'ONNX.register',
+          speechBackendRequirementMessage(missing),
+        );
+      }
+
+      const onnxRegistrationStartedAt = Date.now();
+      const rc = await this._callMaybeAsync(module, 'rac_backend_onnx_register');
+      logTimedStep('rac_backend_onnx_register', onnxRegistrationStartedAt);
+      if (!this._isRegistrationSuccess(rc)) {
+        throw SDKException.backendNotAvailable(
+          'ONNX.register',
+          `rac_backend_onnx_register returned ${rc}.`,
+        );
+      }
+      onnxBackendRegistered = true;
+      if (generation !== this._loadGeneration) return;
+
+      const sherpaRegistrationStartedAt = Date.now();
+      const sherpaRc = await this._callMaybeAsync(module, 'rac_backend_sherpa_register');
+      logTimedStep('rac_backend_sherpa_register', sherpaRegistrationStartedAt);
+      if (!this._isRegistrationSuccess(sherpaRc)) {
+        throw SDKException.backendNotAvailable(
+          'ONNX.register',
+          `rac_backend_sherpa_register returned ${sherpaRc}.`,
+        );
+      }
+      sherpaBackendRegistered = true;
+      if (generation !== this._loadGeneration) return;
 
       // Claim speech + embedding + semantic segmentation + RAG. The dedicated racommons-onnx-sherpa
       // artifact exports `_rac_embeddings_embed_batch_lifecycle_proto` (in the BASE
@@ -292,7 +349,8 @@ export class SherpaONNXBridge {
         'diarization',
         'rag',
       ];
-      registerWasmModule(capabilities, this._module, ['onnx', 'sherpa'], {
+      // Publish only after every awaited phase belongs to the current generation.
+      registerWasmModule(capabilities, module, ['onnx', 'sherpa'], {
         backend: 'onnx-sherpa',
         acceleration: 'cpu',
       });
@@ -301,45 +359,20 @@ export class SherpaONNXBridge {
       registerRAGProvider();
       registerVoiceAgentProvider();
 
-      // Phase 2: Register the ONNX + Sherpa backend vtables. Generic speech
-      // component/proto exports are not enough for real STT/TTS/VAD inference.
-      const missing = missingSpeechBackendExports(this._module);
-      if (missing.length > 0) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          speechBackendRequirementMessage(missing),
-        );
-      }
-
-      const onnxRegistrationStartedAt = Date.now();
-      const rc = await this._callMaybeAsync(this._module, 'rac_backend_onnx_register');
-      logTimedStep('rac_backend_onnx_register', onnxRegistrationStartedAt);
-      if (!this._isRegistrationSuccess(rc)) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          `rac_backend_onnx_register returned ${rc}.`,
-        );
-      }
-      this._onnxBackendRegistered = true;
-
-      const sherpaRegistrationStartedAt = Date.now();
-      const sherpaRc = await this._callMaybeAsync(this._module, 'rac_backend_sherpa_register');
-      logTimedStep('rac_backend_sherpa_register', sherpaRegistrationStartedAt);
-      if (!this._isRegistrationSuccess(sherpaRc)) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          `rac_backend_sherpa_register returned ${sherpaRc}.`,
-        );
-      }
-      this._sherpaBackendRegistered = true;
+      this._module = module;
+      this._platformAdapter = platformAdapter;
+      this._bridgeOwnedInit = bridgeOwnedInit;
+      this._onnxBackendRegistered = onnxBackendRegistered;
+      this._sherpaBackendRegistered = sherpaBackendRegistered;
       this._loaded = true;
       logger.info('ONNX + Sherpa backends registered (STT/TTS/VAD vtables installed)');
-    } catch (err) {
-      // Covers adapter registration, rac_init, capability registration, and
-      // either backend registration. Teardown keeps
-      // the adapter alive until native shutdown has finished.
-      this._teardown();
-      throw err;
+    } finally {
+      if (this._module !== module) {
+        this._disposeModule(
+          module, platformAdapter, bridgeOwnedInit,
+          onnxBackendRegistered, sherpaBackendRegistered,
+        );
+      }
     }
   }
 

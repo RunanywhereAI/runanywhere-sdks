@@ -14,7 +14,7 @@ import {
   type ModelLoadRequest as ProtoModelLoadRequest,
   type ModelUnloadRequest as ProtoModelUnloadRequest,
 } from '@runanywhere/proto-ts/model_types';
-import { SDKError } from '@runanywhere/proto-ts/errors';
+import { ErrorCode, SDKError } from '@runanywhere/proto-ts/errors';
 import { EmbeddingsResult } from '@runanywhere/proto-ts/embeddings_options';
 import { ModelRegistry } from '../../../../src/Public/Extensions/RunAnywhere+ModelRegistry';
 import { WebModelLifecycle } from '../../../../src/Public/Extensions/RunAnywhere+ModelLifecycle';
@@ -145,6 +145,44 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     );
     expect(owner.loadRequests).toHaveLength(2);
     expect(other.loadRequests).toEqual([]);
+  });
+
+  it('rejects a worker replaced in the microtask before the load continuation', async () => {
+    const framework = InferenceFramework.INFERENCE_FRAMEWORK_ONNX;
+    const category = ModelCategory.MODEL_CATEGORY_EMBEDDING;
+    const llama = fakeLifecycleRuntime([]);
+    const onnx = fakeLifecycleRuntime([], { framework });
+    registerBackends(llama.module, onnx.module);
+    installRegistrySnapshots([modelSnapshot('moving', category, framework)]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    const recover = vi.fn(async () => true);
+    setModelLoadFailureRecovery(recover);
+    const resultBytes = ModelLoadResult.encode(ModelLoadResult.create({
+      modelId: 'moving', category, framework,
+    })).finish();
+    const successor = { loadModel: vi.fn() } as unknown as BackendWorkerHost;
+    const host = {
+      loadModel: vi.fn(() => {
+        const response = Promise.resolve({ resultBytes });
+        // This runs after the response settles, before the awaiting loader resumes.
+        queueMicrotask(() => vi.mocked(getActiveBackendWorkerHost).mockReturnValue(successor));
+        return response;
+      }),
+    } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockReturnValue(host);
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'moving', category, framework,
+    }))).rejects.toMatchObject({
+      proto: expect.objectContaining({
+        code: ErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+        message: expect.stringContaining('changed or was unregistered'),
+      }),
+    });
+    expect(getBackendWorkerOwner('moving')).toBeNull();
+    expect(onnx.loadedModelIds()).toEqual([]);
+    expect(successor.loadModel).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
   });
 
   it('does not fall back to an incapable catalog or default module', () => {
