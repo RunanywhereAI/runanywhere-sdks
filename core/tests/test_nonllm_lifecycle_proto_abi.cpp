@@ -42,9 +42,12 @@
 #endif
 
 #if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
-// rac_commons is linked as a static archive here, so these definitions take the
-// place of core/src/core/rac_memory.cpp. rac_strdup fails for one sentinel
-// string so a test can force an allocation failure inside a proto adapter.
+// Enabled on static builds (where these definitions supersede
+// core/src/core/rac_memory.cpp's archive member) and on shared Linux builds
+// (where rac_commons uses default symbol visibility and ELF interposition
+// routes calls inside librac_commons.so here). Disabled on shared macOS and
+// Windows builds. rac_strdup fails for one sentinel string so a test can
+// force an allocation failure inside a proto adapter.
 constexpr char kOomSentinel[] = "rac-test-oom";
 
 extern "C" {
