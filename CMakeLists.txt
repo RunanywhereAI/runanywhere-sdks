@@ -190,9 +190,10 @@ list(APPEND CMAKE_MODULE_PATH
 )
 
 # Shared cmake/ helper modules. The includes are OPTIONAL so a missing
-# helper degrades gracefully rather than failing configure.
+# helper degrades gracefully rather than failing configure. The sanitizer one is
+# required: skipping it would leave a sanitizer build running without one.
 include(platform   OPTIONAL)   # rac_detect_platform()
-include(sanitizers OPTIONAL)   # rac_apply_sanitizer()
+include(sanitizers)            # rac_enable_sanitizer()
 include(plugins    OPTIONAL)   # rac_add_engine_plugin() / rac_force_load()
 include(protobuf   OPTIONAL)   # RAC_HAVE_PROTOBUF / RAC_ABSL_LIBS
 
@@ -221,6 +222,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(WIN32)
     add_compile_definitions(_USE_MATH_DEFINES)
 endif()
+
+rac_enable_sanitizer()
 
 # =============================================================================
 # Subdirectories
