@@ -48,6 +48,19 @@ extern "C" {
  * NitroModules) may safely copy out the bytes after the synchronous invocation
  * returns. Callers should still copy the payload as soon as possible; the slot
  * is recycled after 32 further emissions.
+ *
+ * The callback runs while the process-wide progress sink is locked. From inside
+ * it, callers may use the download API (for example rac_download_start_proto or
+ * rac_download_cancel_proto); progress those calls emit synchronously is queued
+ * and delivered after the current callback returns. Cancelling a running task
+ * from inside the callback is accepted without waiting for the worker to stop;
+ * the response reports was_running=true and the partial bytes recorded so far,
+ * and the worker finishes cancelling (including any requested partial deletion)
+ * after the callback returns. Do not call
+ * rac_download_set_progress_proto_callback from inside the callback: it returns
+ * RAC_ERROR_INVALID_STATE without changing the registration. The callback
+ * blocks progress delivery and callback changes on other threads while it runs,
+ * so keep it short.
  */
 typedef void (*rac_download_proto_progress_callback_fn)(const uint8_t* proto_bytes,
                                                         size_t proto_size, void* user_data);
@@ -57,6 +70,10 @@ typedef void (*rac_download_proto_progress_callback_fn)(const uint8_t* proto_byt
  *
  * Pass NULL to clear. HTTP transport still comes from rac_http_transport_register();
  * this callback only observes C++-owned workflow state.
+ *
+ * Clearing waits for an in-flight callback running on another thread before
+ * returning, so no callback runs after this returns. Calling this from inside
+ * the progress callback returns RAC_ERROR_INVALID_STATE.
  */
 RAC_API rac_result_t rac_download_set_progress_proto_callback(
     rac_download_proto_progress_callback_fn callback, void* user_data);

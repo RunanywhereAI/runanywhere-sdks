@@ -65,8 +65,13 @@ object CppBridgeDownload {
     /**
      * Registers the process-wide download progress listener, or clears it when [onProgress] is null.
      *
-     * [onProgress] runs on a native download thread. An exception it throws is logged and
-     * dropped, and later progress updates still arrive.
+     * [onProgress] runs on a native download thread. It may call download APIs such as [start] and
+     * [cancel]; progress emitted by those calls before they return is queued and delivered after
+     * [onProgress] returns. Cancelling a running download from inside [onProgress] is accepted
+     * without waiting for the worker; the download finishes cancelling after [onProgress] returns.
+     * Calling [setProgressCallback] from inside [onProgress] returns an
+     * error and leaves the current listener registered. An exception thrown by [onProgress] is
+     * logged and dropped, and later progress updates still arrive.
      */
     fun setProgressCallback(onProgress: ((DownloadProgress) -> Boolean)?): Int {
         val listener =
