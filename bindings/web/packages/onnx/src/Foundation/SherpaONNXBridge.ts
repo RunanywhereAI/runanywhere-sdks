@@ -166,13 +166,15 @@ export class SherpaONNXBridge {
       await this._loading;
       return;
     }
-    this._loading = this._loaded && this._module
+    const loading = this._loaded && this._module
       ? this._registerBackends(this._module)
       : this._doLoad(options);
+    this._loading = loading;
     try {
-      await this._loading;
+      await loading;
     } finally {
-      this._loading = null;
+      // An unregister() may have let a newer load start meanwhile; leave that one alone.
+      if (this._loading === loading) this._loading = null;
     }
   }
 
@@ -325,7 +327,8 @@ export class SherpaONNXBridge {
     // (potentially already installed by a sibling LlamaCPP.register()) does
     // not export `_rac_backend_onnx_register` or `_rac_backend_sherpa_register`,
     // so we cannot reuse a sibling module. Each bridge owns its own module.
-    this._module = await this._loadCommonsModule(options);
+    const module = await this._loadCommonsModule(options);
+    this._module = module;
 
     try {
       // Use the same fully-populated browser adapter as LlamaCppBridge. The
@@ -390,8 +393,9 @@ export class SherpaONNXBridge {
     } catch (err) {
       // Covers adapter registration, rac_init, capability registration, and
       // either backend registration. Teardown keeps
-      // the adapter alive until native shutdown has finished.
-      this._teardown();
+      // the adapter alive until native shutdown has finished. When unregister()
+      // already released this module, the bridge may hold a newer load's module.
+      if (this._module === module) this._teardown();
       throw err;
     }
   }
