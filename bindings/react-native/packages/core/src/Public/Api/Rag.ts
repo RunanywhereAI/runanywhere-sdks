@@ -173,13 +173,14 @@ function createSession(config: RagConfig | undefined): RagSession {
       return pushStream<RagEvent>(
         async (controller) => {
           const native = await preflight();
-          cancel = async () => {
-            await native.ragCancelProto().catch(() => undefined);
-          };
           const requestBytes = encode(
             buildQueryOptions(question, options, config),
             RAGQueryOptions
           );
+          // Set only while this query runs: the native cancel stops whichever query is running.
+          cancel = async () => {
+            await native.ragCancelProto().catch(() => undefined);
+          };
           void native
             .ragQueryStreamProto(requestBytes, (eventBytes: ArrayBuffer) => {
               const event = decodeEvent(eventBytes, RAGStreamEvent);
@@ -210,6 +211,9 @@ function createSession(config: RagConfig | undefined): RagSession {
                 default:
                   break;
               }
+            })
+            .finally(() => {
+              cancel = null;
             })
             .then(() => controller.finish())
             .catch((error: Error) => controller.fail(error));
