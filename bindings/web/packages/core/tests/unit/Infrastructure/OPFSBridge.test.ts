@@ -150,6 +150,25 @@ describe('OPFSBridge multi-module hydration', () => {
     expect(writable.abort).toHaveBeenCalledOnce();
     expect(sync.write).toHaveBeenCalledOnce();
   });
+
+  it('removes files from MEMFS only without deleting persisted OPFS entries', () => {
+    const path = '/opfs/Models/model.gguf';
+    const removeEntry = vi.fn();
+    OPFSBridge.setPersistentRoot({
+      kind: 'directory',
+      name: 'root',
+      getDirectoryHandle: vi.fn().mockResolvedValue({ removeEntry }),
+    } as unknown as FileSystemDirectoryHandle);
+
+    const { module, files } = createMemfsModule({ [path]: new Uint8Array([1, 2, 3]) });
+    OPFSBridge.removeFromMEMFS([module], path);
+
+    expect(files.has(path)).toBe(false);
+    expect(removeEntry).not.toHaveBeenCalled();
+
+    // Missing paths are ignored without throwing.
+    expect(() => OPFSBridge.removeFromMEMFS([module], '/opfs/Models/missing.gguf')).not.toThrow();
+  });
 });
 
 function installPersistentFile(bytes: Uint8Array): ReturnType<typeof vi.fn> {
