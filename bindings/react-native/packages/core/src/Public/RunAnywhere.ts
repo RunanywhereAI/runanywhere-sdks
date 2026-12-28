@@ -11,6 +11,12 @@ import { initializeNitroModulesGlobally } from '../native/NitroModulesGlobalInit
 import { ensureProtoTextEncoding } from '../services/ProtoWire';
 import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { SDKLogger } from '../Foundation/Logging/Logger/SDKLogger';
+import {
+  LoggingManager,
+  LogLevel,
+  setCommonsLogLevelSink,
+  whenCommonsLogLevelSynced,
+} from '../Foundation/Logging';
 import { SDKConstants } from '../Foundation/Constants/SDKConstants';
 import {
   DEFAULT_BASE_URL,
@@ -41,8 +47,7 @@ import { registerServicesReadyGuard } from '../Foundation/Initialization/Service
 import { registerInitializedProvider } from '../Foundation/Initialization/InitializedGuard';
 import type { SDKInitOptions } from '../types/models';
 import {
-  asSDKException,
-  sdkExceptionFromRcResult,
+  asNativeSDKException,
   SDKException,
 } from '../Foundation/Errors/SDKException';
 
@@ -127,21 +132,6 @@ function decodeSdkInitResultPayload(payload: ArrayBuffer): {
     httpConfigured: decoded.hasCompletedHttpSetup,
     httpApplicable: decoded.httpApplicable,
   };
-}
-
-const nativeRacResultPattern = /(?:^|\s)RAC_RESULT=(-?\d+)(?:\s|$)/;
-
-/** Convert a native bridge failure carrying RAC_RESULT into the canonical proto error. */
-async function asNativeSDKException(error: unknown): Promise<SDKException> {
-  if (error instanceof Error) {
-    const match = nativeRacResultPattern.exec(error.message);
-    if (match?.[1]) {
-      const rc = Number.parseInt(match[1], 10);
-      const mapped = await sdkExceptionFromRcResult(rc);
-      if (mapped) return mapped;
-    }
-  }
-  return asSDKException(error);
 }
 
 function environmentToConfigString(environment: SDKEnvironment): string {
@@ -350,6 +340,18 @@ async function initializeCore(options: InitializeOptions): Promise<void> {
         if (initialized === false) {
           throw SDKException.notInitialized('Native SDK initialization failed');
         }
+
+        LoggingManager.shared.applyEnvironmentConfiguration(environment);
+        // Return the native promise so LoggingManager can serialize level
+        // updates (last change wins, in order) and absorb rejections; a throw
+        // here is also caught there, since native logger failure is non-fatal.
+        setCommonsLogLevelSink((lvl: LogLevel) => {
+          if (!isNativeModuleAvailable()) return;
+          return requireNativeModule().loggerSetMinLevel(lvl);
+        });
+        // Registering the sink pushes the current level through the same
+        // queue; wait for it rather than issuing a second, unordered call.
+        await whenCommonsLogLevelSynced();
 
         requireCurrentLifecycle(generation, 'initialization');
         initState = markCoreInitialized(initState, initParams);

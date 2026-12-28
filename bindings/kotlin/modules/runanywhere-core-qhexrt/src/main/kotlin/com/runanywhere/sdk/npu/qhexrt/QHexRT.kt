@@ -2,9 +2,7 @@ package com.runanywhere.sdk.npu.qhexrt
 
 import ai.runanywhere.proto.v1.ErrorCode
 import ai.runanywhere.proto.v1.HexagonArch
-import ai.runanywhere.proto.v1.ModelInfo
 import ai.runanywhere.proto.v1.NpuCapability
-import ai.runanywhere.proto.v1.RegisterModelFromUrlRequest
 import com.runanywhere.sdk.infrastructure.logging.SDKLogger
 import com.runanywhere.sdk.native.bridge.RunAnywhereBridge
 import kotlinx.coroutines.sync.Mutex
@@ -14,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 // RAC_ERROR_* constants (signed C ABI value = negated proto-enum magnitude).
 private val RAC_ERROR_BACKEND_UNAVAILABLE = -ErrorCode.ERROR_CODE_BACKEND_UNAVAILABLE.value
 private val RAC_ERROR_CAPABILITY_UNSUPPORTED = -ErrorCode.ERROR_CODE_CAPABILITY_UNSUPPORTED.value
+private val RAC_ERROR_PLUGIN_BUSY = -ErrorCode.ERROR_CODE_PLUGIN_BUSY.value
 
 /**
  * QHexRT module — RunAnywhere's Qualcomm Hexagon NPU backend.
@@ -51,8 +50,10 @@ object QHexRT {
     /** Human-readable module name. */
     const val moduleName: String = "QHexRT"
 
+    /** Whether the QHexRT backend has registered successfully. */
     @Volatile
-    private var isRegistered = false
+    var isRegistered = false
+        private set
     private val registrationMutex = Mutex()
     private val registrationLock = Any()
 
@@ -90,42 +91,6 @@ object QHexRT {
     }
 
     /**
-     * Match native product catalog policy for [modelId] against [arch].
-     */
-    fun modelSupportsArchitecture(
-        modelId: String,
-        arch: HexagonArch,
-    ): Boolean {
-        RunAnywhereBridge.ensureNativeLibraryLoaded()
-        if (!QHexRTBridge.ensureNativeLibraryLoaded()) return false
-        return QHexRTBridge.nativeCatalogModelSupportsArch(modelId, arch.value)
-    }
-
-    /** Whether native product policy marks [modelId] as HF-authenticated. */
-    fun modelRequiresHfAuth(modelId: String): Boolean {
-        RunAnywhereBridge.ensureNativeLibraryLoaded()
-        if (!QHexRTBridge.ensureNativeLibraryLoaded()) return false
-        return QHexRTBridge.nativeCatalogModelRequiresHfAuth(modelId)
-    }
-
-    /**
-     * Register [request] only when native product policy allows it here.
-     *
-     * The app remains the source of the model URL and presentation metadata.
-     * QHexRT owns device probing and architecture selection, then composes the
-     * shared C++ URL-registration/download pipeline. Returns `null` for the
-     * normal "model is not eligible on this device" outcome.
-     */
-    suspend fun registerModelForDevice(request: RegisterModelFromUrlRequest): ModelInfo? {
-        RunAnywhereBridge.ensureNativeLibraryLoaded()
-        if (!QHexRTBridge.ensureNativeLibraryLoaded()) return null
-        val bytes =
-            QHexRTBridge.nativeCatalogRegisterModelProto(QHexRTCatalogWire.encodeRequest(request))
-                ?: return null
-        return QHexRTCatalogWire.decodeModel(bytes)
-    }
-
-    /**
      * Register the QHexRT backend with the C++ plugin registry. Suspend so
      * callers can await module bootstrap from a coroutine scope. Safe to call on
      * unsupported devices — registration is rejected and the app falls back to
@@ -135,13 +100,35 @@ object QHexRT {
         registrationMutex.withLock { registerInternal() }
     }
 
-    /** Unregister the QHexRT backend from the C++ registry. */
+    /**
+     * Unregister the QHexRT backend from the C++ registry.
+     *
+     * Calls native even when [isRegistered] is false: a rejected registration
+     * (unsupported device) still installs the bundle policy, and only the
+     * native unregister removes it. The native call is safe to repeat.
+     */
     suspend fun unregister() {
         registrationMutex.withLock {
-            if (!isRegistered) return
-            unregisterNative()
-            isRegistered = false
-            logger.info("QHexRT backend unregistered")
+            when (val result = unregisterNative()) {
+                RunAnywhereBridge.RAC_SUCCESS,
+                RunAnywhereBridge.RAC_ERROR_MODULE_NOT_FOUND,
+                -> {
+                    if (isRegistered) logger.info("QHexRT backend unregistered")
+                    isRegistered = false
+                }
+                // Native library never loaded, so nothing was installed.
+                RAC_ERROR_BACKEND_UNAVAILABLE -> {
+                    isRegistered = false
+                }
+                RAC_ERROR_PLUGIN_BUSY -> {
+                    logger.warning(
+                        "QHexRT backend still leased by a loaded model; unload it and retry unregistration",
+                    )
+                }
+                else -> {
+                    logger.warning("QHexRT unregistration failed with code: $result")
+                }
+            }
         }
     }
 
@@ -176,14 +163,6 @@ object QHexRT {
     val autoRegister: Unit by lazy {
         synchronized(registrationLock) { registerInternal() }
     }
-}
-
-/** Byte/enum transport only; all QHexRT catalog policy stays native. */
-internal object QHexRTCatalogWire {
-    fun encodeRequest(request: RegisterModelFromUrlRequest): ByteArray =
-        RegisterModelFromUrlRequest.ADAPTER.encode(request)
-
-    fun decodeModel(bytes: ByteArray): ModelInfo = ModelInfo.ADAPTER.decode(bytes)
 }
 
 private val logger = SDKLogger("QHexRT")

@@ -86,7 +86,7 @@ class StructuredOutput:
 
 
 class StructuredOutputMode(IntEnum):
-    """Enforcement level ``llm.generate_structured`` applies to its schema."""
+    """Enforcement level for structured output; Python supports only CONSTRAINED."""
 
     #: Engine-constrained decoding (GBNF grammar sampling, enforced by the llama.cpp engine only; other backends generate unconstrained).
     CONSTRAINED = 0
@@ -186,8 +186,10 @@ class VadOptions:
 class ModelRefreshOptions:
     """Controls reconciliation of the native model registry.
 
-    The current native refresh API reports orphan pruning as unsupported; setting
-    ``prune_orphans`` to ``True`` does not clear missing-file rows.
+    Setting ``prune_orphans`` to ``True`` clears download state for models whose
+    recorded path no longer exists, or still exists but holds no finished artifact or
+    fails the completeness check. It never deletes files, and warns if the platform
+    adapter lacks ``file_exists``.
     """
 
     rescan_local: bool = True
@@ -208,7 +210,7 @@ class EmbedOptions:
     """Embedding controls."""
 
     normalize: bool = True
-    pooling: PoolingMode = PoolingMode.MEAN
+    pooling: Optional[PoolingMode] = None
     model: Optional[str] = None
 
 
@@ -264,6 +266,7 @@ class SegmentationOptions:
 
     include_diagnostic_image: bool = False
     model: Optional[str] = None
+    include_confidence: bool = False
 
 
 @dataclass
