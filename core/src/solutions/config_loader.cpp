@@ -390,28 +390,33 @@ class YamlParser {
             if (!after.empty()) {
                 const auto colon = mapping_colon(after, err);
                 if (colon != std::string::npos) {
-                    // Element is a mapping. Re-emit the current key/value
-                    // pair and let parse_mapping handle the remainder.
+                    // The first key sets the column for the rest of this item.
+                    const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
                     auto map = YamlNode::make_mapping();
                     std::string key = unquote(strip(after.substr(0, colon)));
                     std::string val = strip(after.substr(colon + 1));
                     if (val.empty()) {
-                        const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
                         map->mapping.emplace_back(std::move(key),
                                                   parse_key_child(idx, key_indent, err, key));
                     } else {
                         map->mapping.emplace_back(std::move(key), parse_value(val));
                     }
-                    // Continue parsing additional keys that belong to
-                    // the same sequence element (indent > list indent).
+                    // parse_key_child already consumed any valid nested block.
                     while (idx < lines_.size() && (!err || err->empty())) {
                         if (is_blank(lines_[idx])) {
                             ++idx;
                             continue;
                         }
                         const int ii = leading_spaces(lines_[idx]);
+                        if (ii <= indent)
+                            break;
+                        if (ii != key_indent) {
+                            if (err)
+                                *err = "unexpected indentation";
+                            return node;
+                        }
                         const std::string tt = strip(lines_[idx]);
-                        if (ii <= indent || tt.starts_with("- ") || tt == "-") {
+                        if (tt.starts_with("- ") || tt == "-") {
                             break;
                         }
                         // Sub-key of the same element.

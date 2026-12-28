@@ -1485,6 +1485,28 @@ TEST(yaml_pipeline_rejects_flow_blocks_and_list_items) {
     }
 }
 
+TEST(yaml_pipeline_rejects_indentation_after_inline_item_values) {
+    for (const auto* yaml : {"operators:\n- name: src\n  params: {}\n    size: 3\n",
+                             "operators:\n- params: {}\n    type: source\n",
+                             "operators:\n- name: src\n    model_id: demo\n"}) {
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains("unexpected indentation"));
+        CHECK(spec.operators_size() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+
+    PipelineSpec spec;
+    const char* aligned = "operators:\n  -   params: {}\n      name: src\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(aligned, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src");
+}
+
 TEST(yaml_pipeline_empty_mappings_and_quoted_settings) {
     PipelineSpec spec;
     const char* yaml = "operators:\n- name: src\n  'params': {}\noptions: {} # defaults\n";
@@ -2030,6 +2052,7 @@ int main() {
     run_test_yaml_pipeline_accepts_boolean_aliases_and_integer_budget();
     run_test_yaml_pipeline_accepts_explicit_empty_lists();
     run_test_yaml_pipeline_rejects_flow_blocks_and_list_items();
+    run_test_yaml_pipeline_rejects_indentation_after_inline_item_values();
     run_test_yaml_pipeline_empty_mappings_and_quoted_settings();
     run_test_yaml_sequences_at_mapping_key_indent();
     run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
