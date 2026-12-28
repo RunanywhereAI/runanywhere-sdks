@@ -1130,6 +1130,29 @@ TEST(rag_solution_compiles) {
 }
 
 // ---------------------------------------------------------------------------
+// 10a. An unknown rag.vector_store token fails at load time instead of being
+//      dropped as if the key were absent (issue #1114).
+// ---------------------------------------------------------------------------
+TEST(rag_yaml_unknown_vector_store_is_a_load_error) {
+    SolutionConfig typo_store_cfg;
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  vector_store: usearchh\n",
+                                                  &typo_store_cfg) == RAC_ERROR_INVALID_FORMAT);
+    const char* typo_details = rac_error_get_details();
+    CHECK(typo_details != nullptr &&
+          std::string(typo_details).find("usearchh") != std::string::npos);
+
+    SolutionConfig usearch_cfg;
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  vector_store: usearch\n",
+                                                  &usearch_cfg) == RAC_SUCCESS);
+    CHECK(usearch_cfg.rag().vector_store() == runanywhere::v1::VECTOR_STORE_USEARCH);
+}
+
+// ---------------------------------------------------------------------------
 // 10b. RAG retrieval tuning knobs reach the graph.
 //      config_loader.cpp parses vector_store / bm25_k1 / bm25_b / rrf_k out of
 //      the solution YAML. vector_store is the sharpest of the four: dropping
@@ -2061,6 +2084,7 @@ int main() {
     run_test_voice_agent_solution_compiles();
     run_test_voice_agent_explicit_zero_temperature_reaches_llm_operator();
     run_test_rag_solution_compiles();
+    run_test_rag_yaml_unknown_vector_store_is_a_load_error();
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();

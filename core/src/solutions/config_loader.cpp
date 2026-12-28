@@ -790,24 +790,38 @@ void populate_voice_agent(const YamlNode& node, runanywhere::v1::VoiceAgentConfi
             to_bool(n->scalar));
 }
 
-runanywhere::v1::VectorStore parse_vector_store(const std::string& s) {
+// Maps the YAML token to its enum. An unrecognised token is an error, not UNSPECIFIED: a typo
+// like `usearchh` would otherwise look exactly like the key being absent.
+bool parse_vector_store(const std::string& s, runanywhere::v1::VectorStore* out) {
     using runanywhere::v1::VectorStore;
-    if (s == "usearch")
-        return VectorStore::VECTOR_STORE_USEARCH;
-    if (s == "pgvector")
-        return VectorStore::VECTOR_STORE_PGVECTOR;
-    return VectorStore::VECTOR_STORE_UNSPECIFIED;
+    if (s == "usearch") {
+        *out = VectorStore::VECTOR_STORE_USEARCH;
+        return true;
+    }
+    if (s == "pgvector") {
+        *out = VectorStore::VECTOR_STORE_PGVECTOR;
+        return true;
+    }
+    return false;
 }
 
-void populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
+rac_result_t populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
     if (auto n = node.find("embed_model_id"))
         cfg->set_embed_model_id(n->scalar);
     if (auto n = node.find("rerank_model_id"))
         cfg->set_rerank_model_id(n->scalar);
     if (auto n = node.find("llm_model_id"))
         cfg->set_llm_model_id(n->scalar);
-    if (auto n = node.find("vector_store"))
-        cfg->set_vector_store(parse_vector_store(n->scalar));
+    if (auto n = node.find("vector_store")) {
+        runanywhere::v1::VectorStore store = runanywhere::v1::VECTOR_STORE_UNSPECIFIED;
+        if (!parse_vector_store(n->scalar, &store)) {
+            rac_error_set_details(("rag.vector_store must be one of: usearch, pgvector, got '" +
+                                   n->scalar + "'")
+                                      .c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+        cfg->set_vector_store(store);
+    }
     if (auto n = node.find("vector_store_path"))
         cfg->set_vector_store_path(n->scalar);
     if (auto n = node.find("retrieve_k"))
@@ -822,6 +836,7 @@ void populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
         cfg->set_rrf_k(to_int(n->scalar));
     if (auto n = node.find("prompt_template"))
         cfg->set_prompt_template(n->scalar);
+    return RAC_SUCCESS;
 }
 
 rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionConfig* cfg) {
@@ -834,8 +849,7 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
         return RAC_SUCCESS;
     }
     if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
-        populate_rag(*n, cfg->mutable_rag());
-        return RAC_SUCCESS;
+        return populate_rag(*n, cfg->mutable_rag());
     }
     // As before, unsupported siblings do not invalidate a supported mapping.
     for (const auto* key : {"agent_loop", "time_series"}) {
