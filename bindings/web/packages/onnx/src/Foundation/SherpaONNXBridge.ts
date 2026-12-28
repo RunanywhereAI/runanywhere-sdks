@@ -401,28 +401,33 @@ export class SherpaONNXBridge {
    * still installed reports `MODULE_ALREADY_REGISTERED`, which is success.
    */
   private async _registerBackends(module: CommonsModule): Promise<void> {
-    const onnxRegistrationStartedAt = Date.now();
-    const rc = await this._callMaybeAsync(module, 'rac_backend_onnx_register');
-    logTimedStep('rac_backend_onnx_register', onnxRegistrationStartedAt);
-    if (!this._isRegistrationSuccess(rc)) {
-      throw SDKException.backendNotAvailable(
-        'ONNX.register',
-        `rac_backend_onnx_register returned ${rc}.`,
-      );
-    }
+    await this._registerBackend(module, 'rac_backend_onnx_register');
     this._onnxBackendRegistered = true;
-
-    const sherpaRegistrationStartedAt = Date.now();
-    const sherpaRc = await this._callMaybeAsync(module, 'rac_backend_sherpa_register');
-    logTimedStep('rac_backend_sherpa_register', sherpaRegistrationStartedAt);
-    if (!this._isRegistrationSuccess(sherpaRc)) {
-      throw SDKException.backendNotAvailable(
-        'ONNX.register',
-        `rac_backend_sherpa_register returned ${sherpaRc}.`,
-      );
-    }
+    await this._registerBackend(module, 'rac_backend_sherpa_register');
     this._sherpaBackendRegistered = true;
     logger.info('ONNX + Sherpa backends registered (STT/TTS/VAD vtables installed)');
+  }
+
+  /**
+   * Register one native backend. Throws when `unregister()` released `module`
+   * while the call was pending, so a finished teardown is never undone.
+   */
+  private async _registerBackend(
+    module: CommonsModule,
+    name: 'rac_backend_onnx_register' | 'rac_backend_sherpa_register',
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const rc = await this._callMaybeAsync(module, name);
+    logTimedStep(name, startedAt);
+    if (this._module !== module) {
+      throw SDKException.backendNotAvailable(
+        'ONNX.register',
+        'the ONNX backend was unregistered while it was registering.',
+      );
+    }
+    if (!this._isRegistrationSuccess(rc)) {
+      throw SDKException.backendNotAvailable('ONNX.register', `${name} returned ${rc}.`);
+    }
   }
 
   /**
