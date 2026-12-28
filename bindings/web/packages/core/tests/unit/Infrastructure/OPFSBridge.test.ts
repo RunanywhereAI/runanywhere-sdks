@@ -296,6 +296,13 @@ function createMemfsModule(
       files.delete(path);
     },
     rmdir(path: string): void {
+      const prefix = path.endsWith('/') ? path : `${path}/`;
+      const hasChildren = [...files.keys(), ...directories].some(
+        (candidate) => candidate !== path && candidate.startsWith(prefix),
+      );
+      if (hasChildren) {
+        throw new Error(`ENOTEMPTY: ${path}`);
+      }
       directories.delete(path);
     },
     readdir(path: string): string[] {
