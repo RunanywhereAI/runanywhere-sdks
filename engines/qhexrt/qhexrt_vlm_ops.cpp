@@ -37,7 +37,10 @@ void fill_cfg(qhx_gen_cfg* cfg, const rac_vlm_options_t* o) {
     if (o->max_tokens > 0) cfg->max_new_tokens = o->max_tokens;
     cfg->temperature = o->temperature;
     cfg->top_p = o->top_p;
-    if (o->top_k > 0) cfg->top_k = o->top_k;
+    // 0 is a valid top_k: rac_vlm_types.h documents it as "no top-k filter", so
+    // pass it on, as the text path does. A negative value keeps the runtime
+    // default.
+    if (o->top_k >= 0) cfg->top_k = o->top_k;
     if (o->repetition_penalty > 0.0f) cfg->repetition_penalty = o->repetition_penalty;
     cfg->min_p = o->min_p;
     if (o->seed > 0) cfg->seed = static_cast<uint64_t>(o->seed);

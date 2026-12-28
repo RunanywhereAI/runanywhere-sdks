@@ -6,11 +6,11 @@ Contributor guide for building the Swift SDK from source, running its checks, an
 
 | Tool | Version |
 |------|---------|
-| Xcode | 26+ (Swift 6.2) |
+| Xcode | 26.4+ (Swift 6.3) |
 | CMake and Ninja | For native XCFramework generation |
 | macOS | 14.5+ |
 
-The MLX runtime target needs the Swift 6.2 toolchain, so Xcode 26 is a hard floor for a full build even though `swift-tools-version` is 5.9. Canonical toolchain pins live in `core/VERSIONS`.
+`mlx-audio-swift` needs the Swift 6.3 toolchain, so Xcode 26.4 is a hard floor even though our own `swift-tools-version` is 6.2. Canonical toolchain pins live in `core/VERSIONS`.
 
 ## Two Package.swift files
 

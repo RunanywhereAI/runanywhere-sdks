@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -96,6 +97,10 @@ std::string g_last_prompt;
 bool g_last_disable_thinking = false;
 int32_t g_last_top_k = -1;
 float g_last_min_p = -1.0f;
+float g_last_temperature = -1.0f;
+int32_t g_last_max_tokens = -1;
+float g_last_top_p = -1.0f;
+float g_last_repetition_penalty = -1.0f;
 
 void record_prompt(const char* prompt, const rac_llm_options_t* options) {
     std::lock_guard<std::mutex> lock(g_prompt_mutex);
@@ -103,6 +108,10 @@ void record_prompt(const char* prompt, const rac_llm_options_t* options) {
     g_last_disable_thinking = options != nullptr && options->disable_thinking == RAC_TRUE;
     g_last_top_k = options != nullptr ? options->top_k : -1;
     g_last_min_p = options != nullptr ? options->min_p : -1.0f;
+    g_last_temperature = options != nullptr ? options->temperature : -1.0f;
+    g_last_max_tokens = options != nullptr ? options->max_tokens : -1;
+    g_last_top_p = options != nullptr ? options->top_p : -1.0f;
+    g_last_repetition_penalty = options != nullptr ? options->repetition_penalty : -1.0f;
 }
 
 rac_result_t mock_generate(void* impl, const char* prompt, const rac_llm_options_t* options,
@@ -418,7 +427,7 @@ int test_mocked_generation(rac_model_registry_handle_t registry) {
 // top_k and min_p are `optional` in llm_options.proto: an absent field must keep
 // the IDL default (as RAG and VLM do), while an explicit 0 still disables it.
 bool generate_and_capture_sampler(const runanywhere::v1::LLMGenerateRequest& request,
-                                  int32_t* top_k, float* min_p) {
+                                  int32_t* top_k, float* min_p, float* temperature = nullptr) {
     std::vector<uint8_t> bytes;
     if (!serialize(request, &bytes)) {
         return false;
@@ -430,6 +439,9 @@ bool generate_and_capture_sampler(const runanywhere::v1::LLMGenerateRequest& req
     std::lock_guard<std::mutex> lock(g_prompt_mutex);
     *top_k = g_last_top_k;
     *min_p = g_last_min_p;
+    if (temperature != nullptr) {
+        *temperature = g_last_temperature;
+    }
     return rc == RAC_SUCCESS;
 }
 
@@ -459,6 +471,111 @@ int test_generate_sampler_defaults(rac_model_registry_handle_t registry) {
           "generate with explicit zero sampler succeeds");
     CHECK(top_k == 0, "generate honours an explicit top_k of 0");
     CHECK(min_p == 0.0f, "generate honours an explicit min_p of 0");
+    cleanup_environment();
+    return 0;
+}
+
+// temperature is `optional` as well: an options envelope that sets only another knob
+// must keep the 0.7 default rather than decode greedily, while an explicit 0.0 is
+// still honoured as a greedy request.
+int test_generate_temperature_presence(rac_model_registry_handle_t registry) {
+    CHECK(load_mock_model(registry), "mock lifecycle LLM loads for temperature presence");
+    runanywhere::v1::LLMGenerateRequest request;
+    auto* message = request.add_messages();
+    message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
+    message->set_content("temperature presence");
+    int32_t top_k = -1;
+    float min_p = -1.0f;
+    float temperature = -1.0f;
+
+    request.mutable_options()->set_top_p(0.9f);
+    CHECK(generate_and_capture_sampler(request, &top_k, &min_p, &temperature),
+          "generate with an options envelope that omits temperature succeeds");
+    CHECK(temperature == RAC_LLM_OPTIONS_DEFAULT.temperature,
+          "generate keeps the default temperature when it is unset");
+
+    request.mutable_options()->set_temperature(0.0f);
+    CHECK(generate_and_capture_sampler(request, &top_k, &min_p, &temperature),
+          "generate with an explicit zero temperature succeeds");
+    CHECK(temperature == 0.0f, "generate honours an explicit temperature of 0");
+    cleanup_environment();
+    return 0;
+}
+
+struct CapturedZeroKnobs {
+    int32_t max_tokens = -1;
+    float top_p = -1.0f;
+    float repetition_penalty = -1.0f;
+};
+
+bool generate_and_capture_zero_knobs(const runanywhere::v1::LLMGenerateRequest& request,
+                                     CapturedZeroKnobs* out) {
+    {
+        std::lock_guard<std::mutex> lock(g_prompt_mutex);
+        g_last_max_tokens = -1;
+        g_last_top_p = -1.0f;
+        g_last_repetition_penalty = -1.0f;
+    }
+    int32_t top_k = -1;
+    float min_p = -1.0f;
+    const bool ok = generate_and_capture_sampler(request, &top_k, &min_p);
+    std::lock_guard<std::mutex> lock(g_prompt_mutex);
+    out->max_tokens = g_last_max_tokens;
+    out->top_p = g_last_top_p;
+    out->repetition_penalty = g_last_repetition_penalty;
+    return ok;
+}
+
+// idl/llm_options.proto: an absent max_output_tokens, top_p or repeat_penalty
+// keeps the default, and an explicit top_p of 0 is honoured. max_output_tokens
+// and repeat_penalty have no usable zero, so 0 keeps the default there too.
+int test_generate_explicit_zero_options(rac_model_registry_handle_t registry) {
+    CHECK(load_mock_model(registry), "mock lifecycle LLM loads for explicit zero options");
+    runanywhere::v1::LLMGenerateRequest request;
+    auto* message = request.add_messages();
+    message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
+    message->set_content("explicit zero options");
+    CapturedZeroKnobs captured;
+
+    request.mutable_options()->set_temperature(0.2f);
+    CHECK(generate_and_capture_zero_knobs(request, &captured),
+          "generate with an options envelope that omits the three knobs succeeds");
+    CHECK(captured.max_tokens == RAC_LLM_OPTIONS_DEFAULT.max_tokens,
+          "generate keeps the default max_tokens when max_output_tokens is unset");
+    CHECK(captured.top_p == RAC_LLM_OPTIONS_DEFAULT.top_p,
+          "generate keeps the default top_p when it is unset");
+    CHECK(captured.repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "generate keeps the default repetition_penalty when repeat_penalty is unset");
+
+    request.mutable_options()->set_max_output_tokens(0);
+    request.mutable_options()->set_top_p(0.0f);
+    request.mutable_options()->set_repeat_penalty(0.0f);
+    CHECK(generate_and_capture_zero_knobs(request, &captured),
+          "generate with explicit zero knobs succeeds");
+    CHECK(captured.top_p == 0.0f, "generate honours an explicit top_p of 0");
+    CHECK(captured.max_tokens == RAC_LLM_OPTIONS_DEFAULT.max_tokens,
+          "generate keeps the default max_tokens for max_output_tokens 0");
+    CHECK(captured.repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "generate keeps the default repetition_penalty for repeat_penalty 0");
+
+    request.mutable_options()->set_max_output_tokens(64);
+    request.mutable_options()->set_top_p(0.5f);
+    request.mutable_options()->set_repeat_penalty(1.3f);
+    CHECK(generate_and_capture_zero_knobs(request, &captured) && captured.max_tokens == 64 &&
+              captured.top_p == 0.5f && captured.repetition_penalty == 1.3f,
+          "generate forwards non-zero values");
+
+    request.mutable_options()->set_top_p(std::numeric_limits<float>::quiet_NaN());
+    CHECK(generate_and_capture_zero_knobs(request, &captured) &&
+              captured.top_p == RAC_LLM_OPTIONS_DEFAULT.top_p,
+          "generate keeps the default top_p for a non-finite value");
+
+    request.mutable_options()->set_top_p(-0.5f);
+    CHECK(generate_and_capture_zero_knobs(request, &captured) && captured.top_p == 0.0f,
+          "generate clamps a negative top_p to 0");
+    request.mutable_options()->set_top_p(1.5f);
+    CHECK(generate_and_capture_zero_knobs(request, &captured) && captured.top_p == 1.0f,
+          "generate clamps a top_p above 1 to 1");
     cleanup_environment();
     return 0;
 }
@@ -676,6 +793,91 @@ int test_structured_stream_proto_reports_removed() {
     return 0;
 }
 
+// Collects the generation lifecycle events published while a request runs.
+struct CapturedGenerationEvents {
+    std::vector<runanywhere::v1::GenerationEventKind> kinds;
+    std::string failed_error;
+};
+
+void generation_event_callback(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* capture = static_cast<CapturedGenerationEvents*>(user_data);
+    runanywhere::v1::SDKEvent event;
+    if (!event.ParseFromArray(bytes, static_cast<int>(size)) || !event.has_generation()) {
+        return;
+    }
+    capture->kinds.push_back(event.generation().kind());
+    if (event.generation().kind() == runanywhere::v1::GENERATION_EVENT_KIND_FAILED) {
+        capture->failed_error = event.generation().error();
+    }
+}
+
+int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) {
+    const std::string schema = "{\"type\": \"object\"";
+    runanywhere::v1::LLMGenerateRequest request;
+    request.set_request_id("rejected-schema");
+    auto* message = request.add_messages();
+    message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
+    message->set_content("answer as json");
+    request.mutable_options()->mutable_structured_output()->set_schema(schema);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "rejected-schema request serializes");
+
+    const std::vector<runanywhere::v1::GenerationEventKind> started_then_failed = {
+        runanywhere::v1::GENERATION_EVENT_KIND_STARTED,
+        runanywhere::v1::GENERATION_EVENT_KIND_FAILED};
+    std::string compile_error;
+    using UnaryFn = rac_result_t (*)(const uint8_t*, size_t, rac_proto_buffer_t*);
+    const UnaryFn unary_paths[] = {rac_llm_generate_proto, rac_llm_generate_from_context_proto};
+    for (const UnaryFn generate : unary_paths) {
+        CHECK(load_mock_model(registry), "mock lifecycle LLM loads for a rejected schema");
+        CapturedGenerationEvents events;
+        const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc = generate(bytes.data(), bytes.size(), &out);
+        rac_sdk_event_unsubscribe(subscription);
+        CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected schema returns invalid argument");
+        compile_error = out.error_message != nullptr ? out.error_message : "";
+        CHECK(!compile_error.empty(), "rejected schema returns the compile message");
+        CHECK(events.kinds == started_then_failed,
+              "rejected schema ends the started event with one failed event");
+        CHECK(events.failed_error == compile_error, "failed event carries the compile message");
+        rac_proto_buffer_free(&out);
+        cleanup_environment();
+    }
+
+    CHECK(load_mock_model(registry), "mock lifecycle LLM loads for a rejected stream schema");
+    CapturedGenerationEvents events;
+    const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
+    CapturedStream capture;
+    rac_error_set_details("details of an earlier failure");
+    const rac_result_t rc =
+        rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected stream schema returns invalid argument");
+    CHECK(events.kinds == started_then_failed,
+          "rejected stream schema ends the started event with one failed event");
+    CHECK(events.failed_error == compile_error,
+          "failed event of the stream carries the compile message");
+    runanywhere::v1::LLMStreamEvent terminal;
+    CHECK(capture.events.size() == 1 &&
+              terminal.ParseFromArray(capture.events[0].data(),
+                                      static_cast<int>(capture.events[0].size())),
+          "rejected stream schema emits only the terminal event");
+    CHECK(terminal.event_kind() == runanywhere::v1::LLM_STREAM_EVENT_KIND_ERROR,
+          "rejected stream schema ends with an error event");
+    CHECK(terminal.error().message() == compile_error,
+          "stream error event carries the compile message");
+    CHECK(terminal.error().c_abi_code() == RAC_ERROR_INVALID_ARGUMENT,
+          "stream error event carries the returned error code");
+    CHECK(terminal.error().nested_message().empty() &&
+              terminal.result().error().nested_message().empty(),
+          "stream error event carries no details of an earlier failure");
+    CHECK(terminal.request_id() == "rejected-schema", "stream error event keeps the request id");
+    cleanup_environment();
+    return 0;
+}
+
 int test_cancel_stream(rac_model_registry_handle_t registry) {
     CHECK(load_mock_model(registry), "mock lifecycle LLM loads for cancel");
     {
@@ -740,6 +942,8 @@ int main() {
         test_missing_lifecycle_model();
         test_mocked_generation(registry);
         test_generate_sampler_defaults(registry);
+        test_generate_temperature_presence(registry);
+        test_generate_explicit_zero_options(registry);
         test_empty_generation_skips_structured_validation(registry);
         test_stream_terminal_once(registry);
         test_stream_chunks_are_valid_utf8(registry);
@@ -748,6 +952,7 @@ int main() {
         test_hidden_thinking_counts_toward_length(registry);
         test_structured_generate_proto_reports_removed();
         test_structured_stream_proto_reports_removed();
+        test_rejected_schema_publishes_failed(registry);
         test_cancel_stream(registry);
 
         cleanup_environment();

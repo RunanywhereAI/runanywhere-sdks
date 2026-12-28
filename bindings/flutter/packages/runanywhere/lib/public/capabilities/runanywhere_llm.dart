@@ -223,7 +223,9 @@ class RunAnywhereLLM {
 
   LLMGenerationOptions _canonicalOptions(LLMGenerationOptions? options) {
     // Fill unset fields from the generated defaults, which come from the
-    // rac_default annotations in idl/llm_options.proto.
+    // rac_default annotations in idl/llm_options.proto. An explicit 0 is kept
+    // for temperature and top_p; max_output_tokens and repeat_penalty have no
+    // usable zero, so 0 gets the default there too.
     final d = LLMGenerationOptionsConvenience.defaults();
     final requestOptions = (options ?? LLMGenerationOptions()).deepCopy();
     if (!requestOptions.hasMaxOutputTokens() ||
@@ -233,7 +235,7 @@ class RunAnywhereLLM {
     if (!requestOptions.hasTemperature()) {
       requestOptions.temperature = d.temperature;
     }
-    if (!requestOptions.hasTopP() || requestOptions.topP <= 0) {
+    if (!requestOptions.hasTopP()) {
       requestOptions.topP = d.topP;
     }
     if (!requestOptions.hasRepeatPenalty() ||

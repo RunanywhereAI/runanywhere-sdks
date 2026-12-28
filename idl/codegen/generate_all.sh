@@ -136,8 +136,8 @@ while :; do
 done
 
 # protoc is not "install it however you like": it bakes its own
-# major.minor.patch into the C++ headers ("#if PROTOBUF_VERSION != 7035001")
-# and into every ts-proto file header ("//   protoc  v7.35.1"), so the output
+# major.minor.patch into the C++ headers ("#if PROTOBUF_VERSION != 7037001")
+# and into every ts-proto file header ("//   protoc  v7.37.1"), so the output
 # is a function of the compiler patch level as much as of the schemas. Neither
 # Homebrew nor apt can pin a patch level, and nothing generated here is
 # committed any more, so every consumer — a laptop, twenty CI jobs, a CMake
@@ -306,7 +306,7 @@ fi
 # completes the upstream codegen; CI installs grpcio-tools and fails on drift.
 if want python; then
 echo "▶ Python proto codegen (RAG)"
-if python3 -c 'import grpc_tools.protoc' >/dev/null 2>&1; then
+if "${PYTHON_BIN:-python3}" -c 'import grpc_tools.protoc' >/dev/null 2>&1; then
     "${SCRIPT_DIR}/generate_python.sh"
 else
     echo "warning: grpcio-tools not installed; skipping generate_python.sh" >&2
