@@ -47,17 +47,30 @@ std::vector<float> embed_query(rac_handle_t embeddings_handle, const std::string
     return v;
 }
 
-// True when a chunk's document_id (ingest metadata) starts with `prefix`.
+bool starts_with(const std::string& value, const std::string& prefix) {
+    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+// True when any document_id linked to a chunk starts with `prefix`.
 bool chunk_matches_scope(const VectorStoreUSearch* vstore, const std::string& id,
                          const std::string& prefix) {
     const auto chunk = vstore->get_chunk(id);
     if (!chunk)
         return false;
     const auto it = chunk->metadata.find("document_id");
-    if (it == chunk->metadata.end() || !it->is_string())
-        return false;
-    const std::string doc = it->get<std::string>();
-    return doc.size() >= prefix.size() && doc.compare(0, prefix.size(), prefix) == 0;
+    if (it != chunk->metadata.end() && it->is_string() &&
+        starts_with(it->get<std::string>(), prefix)) {
+        return true;
+    }
+    const auto ids_it = chunk->metadata.find("document_ids");
+    if (ids_it != chunk->metadata.end() && ids_it->is_array()) {
+        for (const auto& entry : *ids_it) {
+            if (entry.is_string() && starts_with(entry.get<std::string>(), prefix)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Multi-query expansion: ask the answer LLM to rewrite the query into `count`
