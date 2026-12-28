@@ -7,6 +7,10 @@
 #include "pipeline.pb.h"
 #include "solutions.pb.h"
 
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 
 #include "rac/core/rac_error.h"
@@ -33,6 +37,16 @@ void add_edge(PipelineSpec* spec, const std::string& from, const std::string& to
     auto* e = spec->add_edges();
     e->set_from(from);
     e->set_to(to);
+}
+
+// Operator params are strings. Format floats with the classic "C" locale and enough digits to
+// round-trip, matching the retrieve operator's locale-independent parser; std::to_string follows
+// the process locale (a comma-decimal host would emit "1,500000") and keeps only six decimals.
+std::string format_float_param(float value) {
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << std::setprecision(std::numeric_limits<float>::max_digits10) << value;
+    return stream.str();
 }
 
 // ---------------------------------------------------------------------------
@@ -72,11 +86,13 @@ void expand_voice_agent(const runanywhere::v1::VoiceAgentConfig& cfg, PipelineSp
         (*llm->mutable_params())["temperature"] = std::to_string(cfg.generation().temperature());
     }
     (*tts->mutable_params())["emit_partials"] = cfg.emit_partials() ? "true" : "false";
-    // Barge-in is detected on the VAD side (user speech arriving while the
-    // assistant is talking), which is why these ride the vad op alongside
-    // sample_rate_hz/chunk_ms rather than tts. config_loader.cpp parses both
-    // out of the solution YAML, so without forwarding them here a caller's
-    // `enable_barge_in: false` reaches the proto and then stops.
+    // Barge-in parameters (enable_barge_in, barge_in_threshold_ms) are forwarded
+    // to the VAD operator params to preserve configuration across conversion.
+    // Note: in the solutions graph pipeline, DetectVoiceNode acts solely as a speech
+    // gate and has no visibility into TTS playback state; full echo-margin barge-in
+    // interruption is handled by the canonical rac_voice_agent feed pipeline
+    // (voice_agent_feed_abi.cpp). These keys are currently inert in graph execution
+    // and omitted from the public solution YAML surface.
     if (cfg.has_enable_barge_in()) {
         (*vad->mutable_params())["enable_barge_in"] = cfg.enable_barge_in() ? "true" : "false";
     }
@@ -142,10 +158,10 @@ void expand_rag(const runanywhere::v1::RAGConfig& cfg, PipelineSpec* out) {
             runanywhere::v1::VectorStore_Name(cfg.vector_store());
     }
     if (cfg.bm25_k1() > 0.0f) {
-        (*retrieve->mutable_params())["bm25_k1"] = std::to_string(cfg.bm25_k1());
+        (*retrieve->mutable_params())["bm25_k1"] = format_float_param(cfg.bm25_k1());
     }
     if (cfg.bm25_b() > 0.0f) {
-        (*retrieve->mutable_params())["bm25_b"] = std::to_string(cfg.bm25_b());
+        (*retrieve->mutable_params())["bm25_b"] = format_float_param(cfg.bm25_b());
     }
     if (cfg.rrf_k() > 0) {
         (*retrieve->mutable_params())["rrf_k"] = std::to_string(cfg.rrf_k());

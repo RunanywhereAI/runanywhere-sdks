@@ -9,6 +9,7 @@
 #include <cctype>
 #include <numeric>
 
+#include "../common/utf8_decode.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/llm/rac_llm_service.h"
 
@@ -18,33 +19,58 @@
 namespace runanywhere {
 namespace rag {
 
-namespace {
-
-constexpr size_t kMaxChunkChars = 360;
-
+/**
+ * @brief Flatten whitespace and truncate text to at most `max_chars` bytes,
+ *        backing off to a valid UTF-8 character boundary.
+ *
+ * @param text Input text to format and truncate.
+ * @param max_chars Maximum byte budget for the output.
+ * @return Formatted string guaranteed to end on a complete UTF-8 code point.
+ */
 std::string flatten_and_truncate(const std::string& text, size_t max_chars) {
+    if (max_chars == 0 || text.empty()) {
+        return "";
+    }
     std::string out;
     out.reserve(std::min(text.size(), max_chars));
-    for (char c : text) {
-        if (out.size() >= max_chars)
+
+    size_t i = 0;
+    while (i < text.size()) {
+        // Skip each byte that does not start a well-formed sequence (a stray
+        // continuation byte, an overlong form, a surrogate, a value past
+        // U+10FFFF or a sequence cut short), so the output is always valid.
+        const size_t cp_len = rac::utf8::sequence_length(text, i);
+        if (cp_len == 0) {
+            ++i;
+            continue;
+        }
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+
+        if (out.size() + cp_len > max_chars) {
             break;
-        out.push_back((c == '\n' || c == '\r' || c == '\t') ? ' ' : c);
+        }
+
+        if (lead == '\n' || lead == '\r' || lead == '\t') {
+            out.push_back(' ');
+        } else if (cp_len == 1) {
+            out.push_back(text[i]);
+        } else {
+            out.append(text, i, cp_len);
+        }
+        i += cp_len;
     }
-    // Back off to a UTF-8 character boundary. The budget is a byte count, so
-    // a passage in any non-Latin script is cut mid-sequence and the snippet
-    // handed to the scorer ends in an incomplete character. The whitespace
-    // substitution above is 1 byte for 1 byte, so offsets into `out` and
-    // `text` still line up. Same walk as rag_backend.cpp's source preview.
-    size_t cut = out.size();
-    while (cut > 0 && cut < text.size() && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
-        --cut;
-    }
-    out.resize(cut);
+
     return out;
 }
 
-}  // namespace
-
+/**
+ * @brief Parse LLM scorer output into per-candidate scores.
+ *
+ * @param text The raw output string from the LLM.
+ * @param n Number of candidates.
+ * @param scores Output vector to populate with scores.
+ * @return Number of distinct candidates that received a score.
+ */
 size_t parse_rerank_scores(const std::string& text, size_t n, std::vector<int>& scores) {
     scores.assign(n, 0);
     size_t parsed = 0;
@@ -87,6 +113,12 @@ size_t parse_rerank_scores(const std::string& text, size_t n, std::vector<int>& 
     return parsed;
 }
 
+/**
+ * @brief Stable-reorder `results` by descending score.
+ *
+ * @param results Vector of search results to reorder.
+ * @param scores Corresponding score vector matching results in size.
+ */
 void reorder_by_scores(std::vector<SearchResult>& results, const std::vector<int>& scores) {
     if (scores.size() != results.size())
         return;
@@ -103,6 +135,14 @@ void reorder_by_scores(std::vector<SearchResult>& results, const std::vector<int
     results = std::move(reranked);
 }
 
+/**
+ * @brief Score `results` with the LLM and reorder in place.
+ *
+ * @param llm_handle Native handle to the loaded LLM instance.
+ * @param question The user question/query string.
+ * @param base_options LLM options to use as baseline.
+ * @param results Candidates to score and reorder.
+ */
 void rerank_llm_pointwise(rac_handle_t llm_handle, const std::string& question,
                           const rac_llm_options_t& base_options,
                           std::vector<SearchResult>& results) {
@@ -126,6 +166,22 @@ void rerank_llm_pointwise(rac_handle_t llm_handle, const std::string& question,
     opts.temperature = 0.0f;
     opts.max_tokens = static_cast<int32_t>(n * 8 + 16);
     opts.system_prompt = nullptr;
+    // The scorer is an internal call whose output must stay "<index>: <score>"
+    // lines. Knobs the caller set to shape the final answer -- stop sequences,
+    // penalties, a seed, a minimum probability -- have no business here: a stop
+    // sequence can cut the scores off and a penalty skews the digits, which
+    // parse_rerank_scores would then read as "no parseable scores".
+    const rac_llm_options_t defaults = RAC_LLM_OPTIONS_DEFAULT;
+    opts.stop_sequences = defaults.stop_sequences;
+    opts.num_stop_sequences = defaults.num_stop_sequences;
+    opts.repetition_penalty = defaults.repetition_penalty;
+    opts.frequency_penalty = defaults.frequency_penalty;
+    opts.presence_penalty = defaults.presence_penalty;
+    opts.min_p = defaults.min_p;
+    opts.seed = defaults.seed;
+    opts.grammar = defaults.grammar;
+    opts.history = defaults.history;
+    opts.n_history = defaults.n_history;
 
     rac_llm_result_t out = {};
     rac_result_t rc = rac_llm_generate(llm_handle, prompt.c_str(), &opts, &out);

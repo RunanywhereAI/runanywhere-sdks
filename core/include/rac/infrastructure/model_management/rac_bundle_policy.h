@@ -18,8 +18,11 @@
  *
  * Lifetime: the registry stores the pointer; the policy (and its predicate)
  * must live for the process lifetime — a function-local static or plugin
- * .rodata/.text, the same contract as plugin vtables. All entry points are
- * thread-safe.
+ * .rodata/.text, the same contract as plugin vtables. The exception is a policy
+ * that a plugin registers from its entry point while the loader loads it: it
+ * applies once the plugin is accepted and is dropped when the plugin is
+ * unloaded. All entry points are thread-safe, but do not unload an engine while
+ * registering a model for it.
  */
 
 #ifndef RAC_INFRASTRUCTURE_MODEL_MANAGEMENT_RAC_BUNDLE_POLICY_H
@@ -55,6 +58,17 @@ typedef rac_bool_t (*rac_bundle_manifest_predicate_fn)(const char* relative_path
 typedef rac_result_t (*rac_bundle_variant_resolver_fn)(char* out_variant, size_t out_variant_size,
                                                        char* out_error_message,
                                                        size_t out_error_message_size);
+
+/**
+ * Validate an explicitly selected Hugging Face bundle folder before resolution.
+ * @p folder is the repository-relative directory, without the organization,
+ * repository, manifest leaf, query or fragment (e.g. "v79"). Logical refs and
+ * direct /resolve/ or /blob/ file URLs are not passed to this callback.
+ * On failure, return an error and optionally write a NUL-terminated explanation
+ * to @p out_error_message. Must be thread-safe; no network access is required.
+ */
+typedef rac_result_t (*rac_bundle_ref_validator_fn)(const char* folder, char* out_error_message,
+                                                    size_t out_error_message_size);
 
 typedef struct rac_bundle_policy {
     /** = sizeof(rac_bundle_policy_t); registration rejects a mismatch. */
@@ -94,7 +108,15 @@ typedef struct rac_bundle_policy {
         rac_bundle_variant_resolver_fn resolve_variant;
         uint64_t reserved_0;
     };
-    uint64_t reserved_1; /**< Must be 0. */
+    /**
+     * Optional engine-owned validation for explicitly selected bundle folders.
+     * Promoted from reserved_1 without changing size, alignment or offsets:
+     * older policies supply zero (no validation), older commons ignores it.
+     */
+    union {
+        rac_bundle_ref_validator_fn validate_ref;
+        uint64_t reserved_1;
+    };
 } rac_bundle_policy_t;
 
 /**

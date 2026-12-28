@@ -55,11 +55,31 @@ typedef void* rac_solution_handle_t;
 RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, size_t len,
                                                     rac_solution_handle_t* out_handle);
 
+/** Graph selected by the YAML loader, before a host or runner is allocated. */
+typedef enum {
+    RAC_SOLUTION_KIND_UNKNOWN = 0,
+    RAC_SOLUTION_KIND_PIPELINE = 1,
+    RAC_SOLUTION_KIND_RAG = 2,
+    RAC_SOLUTION_KIND_VOICE_AGENT = 3,
+} rac_solution_kind_t;
+
 /**
- * Construct a solution from a YAML document. Accepts either a
- * SolutionConfig shape (oneof key at the top level) or a PipelineSpec
- * shape (top-level `name`/`operators`/`edges`) — the loader
- * disambiguates on the presence of `operators:`.
+ * Parse a NUL-terminated document as in rac_solution_create_from_yaml, without
+ * creating a runner. On failure, return the loader error and set out_kind to
+ * RAC_SOLUTION_KIND_UNKNOWN. Null arguments return RAC_ERROR_INVALID_ARGUMENT.
+ * Both YAML entry points return RAC_ERROR_OUT_OF_MEMORY on allocation failure
+ * or RAC_ERROR_INTERNAL for other unexpected exceptions.
+ */
+RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
+                                                rac_solution_kind_t* out_kind);
+
+/**
+ * Construct a solution from YAML. The first recognized plain root key with
+ * an adjacent colon selects a pipeline (`operators`, `edges`, `options`) or a
+ * solution (`voice_agent`, `rag`, `agent_loop`, `time_series`). Quoted `rag`
+ * and `voice_agent` count like plain keys. With no such tag, decoded keys
+ * count and solution wrappers take precedence. Within a solution, a
+ * voice_agent mapping wins over rag. Other wrappers alone are unsupported.
  *
  * @param yaml_text    NUL-terminated YAML document.
  * @param out_handle   Receives the new solution handle on success.
@@ -69,6 +89,28 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, siz
  */
 RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
                                                    rac_solution_handle_t* out_handle);
+
+/**
+ * Attach an existing live RAG session to every `retrieve` operator in this solution.
+ *
+ * The session is borrowed: the caller remains responsible for keeping it alive
+ * while the solution can execute retrieval. This must be called before
+ * `rac_solution_start()` because the runner materializes operator nodes from the
+ * pipeline spec at start time. Attachment validates that the supplied session is
+ * currently registered and open. After a started solution is joined/destroyed,
+ * a later restart must attach a live RAG session again.
+ *
+ * @param handle       Solution handle returned by rac_solution_create_*.
+ * @param rag_session  Live RAG session returned by rac_rag_session_create_proto().
+ *
+ * @return RAC_SUCCESS; RAC_ERROR_FEATURE_NOT_AVAILABLE when the Solutions
+ *         runtime or RAG backend is unavailable; RAC_ERROR_INVALID_HANDLE for
+ *         a null solution handle or a null/non-live RAG session handle;
+ *         RAC_ERROR_INVALID_STATE if already started; or
+ *         RAC_ERROR_INVALID_CONFIGURATION if no retrieve operator exists.
+ */
+RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handle,
+                                                     rac_handle_t rag_session);
 
 /**
  * Start the underlying scheduler. Non-blocking; worker threads run in

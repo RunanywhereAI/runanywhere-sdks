@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,11 +21,13 @@ from runanywhere import (  # noqa: E402
     ErrorCode,
     FinishReason,
     GenerationEventKind,
+    GenerationResult,
     LlmOptions,
     ReasoningMode,
     ReasoningOptions,
     Role,
     SDKException,
+    StructuredOutputMode,
     TokenKind,
     ToolChoice,
     ToolChoiceMode,
@@ -208,8 +211,25 @@ def test_generate_structured_constrains_and_parses(sdk, gguf) -> None:
     result = ra.llm.generate_structured("Where?", schema, _opts(gguf))
     assert result.valid is True
     assert result.value == {"city": "Paris"}
+    assert result.mode == StructuredOutputMode.CONSTRAINED
     assert "structured_schema" in sdk.last_kwargs
     assert '"type":"object"' in sdk.last_kwargs["structured_schema"]
+
+
+@pytest.mark.parametrize(
+    "mode", [StructuredOutputMode.VALIDATION_ONLY, StructuredOutputMode.REPAIR]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_rejects_unsupported_mode(sdk, gguf, mode, asynchronous) -> None:
+    with pytest.raises(SDKException, match=mode.name) as error:
+        if asynchronous:
+            asyncio.run(
+                ra.llm.agenerate_structured("x", {"type": "object"}, _opts(gguf), mode=mode)
+            )
+        else:
+            ra.llm.generate_structured("x", {"type": "object"}, _opts(gguf), mode=mode)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
 
 
 def test_generate_structured_reports_invalid_output(sdk, gguf) -> None:
@@ -549,6 +569,92 @@ def test_a_second_cancel_during_cleanup_still_frees_the_model(sdk, gguf) -> None
         ra.llm.tools.unregister("get_weather")
 
 
+def test_async_executor_can_use_the_default_pool(sdk, gguf) -> None:
+    # The tool loop must not occupy a worker of the pool the tool itself needs: sharing a
+    # one-worker default pool would deadlock.
+    async def executor(arguments: dict[str, Any]) -> dict[str, Any]:
+        return {"temp_c": await asyncio.to_thread(lambda: 21)}
+
+    ra.llm.tools.register(_weather_tool(), executor)
+    try:
+        replies = ['{"name": "get_weather", "arguments": {"city": "Paris"}}']
+
+        def next_deltas(
+            _handle: int, prompt: str, on_delta: Callable[[str, bool], Any], **kwargs: Any
+        ) -> None:
+            on_delta(replies.pop(0) if replies else "21C", False)
+
+        sdk.generate_typed = next_deltas  # type: ignore[method-assign]
+
+        async def run() -> GenerationResult:
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+            generation = ra.llm.agenerate("Weather in Paris?", _opts(gguf))
+            return await asyncio.wait_for(generation, timeout=5)
+
+        result = asyncio.run(run())
+        assert result.tool_calls[0].result == {"temp_c": 21}
+        assert result.text == "21C"
+    finally:
+        ra.llm.tools.unregister("get_weather")
+
+
+@pytest.mark.parametrize("is_coroutine", [True, False])
+def test_cancelling_agenerate_during_a_tool_spares_a_concurrent_request(
+    sdk, gguf, is_coroutine
+) -> None:
+    # No model call of ours is running during a tool, so the model may be serving another
+    # request by then, which our cancellation must not stop.
+    in_tool, release_tool = threading.Event(), threading.Event()
+    in_other, release_other = threading.Event(), threading.Event()
+    cancels = []
+
+    def blocking_executor(arguments: dict[str, Any]) -> dict[str, Any]:
+        in_tool.set()
+        release_tool.wait(timeout=5)
+        return {"temp_c": 21}
+
+    async def coroutine_executor(arguments: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(blocking_executor, arguments)
+
+    def next_deltas(
+        _handle: int, prompt: str, on_delta: Callable[[str, bool], Any], **kwargs: Any
+    ) -> None:
+        if prompt == "other":
+            in_other.set()
+            release_other.wait(timeout=5)
+            on_delta("other answer", False)
+        else:
+            on_delta('{"name": "get_weather", "arguments": {"city": "Paris"}}', False)
+
+    ra.llm.tools.register(
+        _weather_tool(), coroutine_executor if is_coroutine else blocking_executor
+    )
+    try:
+        sdk.generate_typed = next_deltas  # type: ignore[method-assign]
+        sdk.cancel_generate = cancels.append  # type: ignore[method-assign]
+
+        async def run() -> tuple[list[int], str]:
+            task = asyncio.ensure_future(ra.llm.agenerate("Weather in Paris?", _opts(gguf)))
+            await asyncio.to_thread(in_tool.wait, 5)
+            no_tools = _opts(gguf, tool_choice=ToolChoice(ToolChoiceMode.NONE))
+            other = asyncio.ensure_future(ra.llm.agenerate("other", no_tools))
+            await asyncio.to_thread(in_other.wait, 5)
+            cancels.clear()  # every finished model call cancels its own handle
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            during_cancel = list(cancels)
+            release_tool.set()
+            release_other.set()
+            return during_cancel, (await other).text
+
+        assert asyncio.run(run()) == ([], "other answer")
+    finally:
+        release_tool.set()
+        release_other.set()
+        ra.llm.tools.unregister("get_weather")
+
+
 def test_tool_without_an_executor_finishes_with_tool_calls(sdk, gguf) -> None:
     sdk.tokens = ['{"name": "get_weather", "arguments": {"city": "Paris"}}']
     options = _opts(gguf, tools=[_weather_tool()])
@@ -620,5 +726,10 @@ def test_async_early_stop_joins_the_worker_and_frees_the_guard(sdk, gguf) -> Non
 
 def test_agenerate_structured(sdk, gguf) -> None:
     sdk.tokens = ['{"ok": true}']
-    result = asyncio.run(ra.llm.agenerate_structured("x", {"type": "object"}, _opts(gguf)))
+    result = asyncio.run(
+        ra.llm.agenerate_structured(
+            "x", {"type": "object"}, _opts(gguf), mode=StructuredOutputMode.CONSTRAINED
+        )
+    )
     assert result.value == {"ok": True}
+    assert result.mode == StructuredOutputMode.CONSTRAINED

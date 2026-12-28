@@ -16,6 +16,7 @@
 
 #include "rac/core/rac_types.h"
 #include "rac/features/vlm/rac_vlm_types.h"
+#include "rac/foundation/rac_proto_buffer.h"
 
 #ifdef __cplusplus
 
@@ -37,14 +38,20 @@ namespace rac::foundation {
 // prompt is now VLMGenerationRequest.prompt (a top-level string), not part of
 // the options message, so this adapter no longer produces it -- callers read
 // request.prompt() directly.
-bool rac_vlm_options_from_proto(const ::runanywhere::v1::LLMGenerationOptions& in,
-                                const ::runanywhere::v1::VLMVisionOptions* vision,
-                                rac_vlm_options_t* out);
+//
+// Returns RAC_ERROR_NULL_POINTER for a null out and RAC_ERROR_OUT_OF_MEMORY when
+// an owned copy (chat template, marker override, system prompt, stop sequences)
+// fails; on failure every owned allocation is released via
+// rac_vlm_options_free_owned.
+rac_result_t rac_vlm_options_from_proto(const ::runanywhere::v1::LLMGenerationOptions& in,
+                                        const ::runanywhere::v1::VLMVisionOptions* vision,
+                                        rac_vlm_options_t* out);
 
 void rac_vlm_options_free_owned(rac_vlm_options_t* options);
 
 bool rac_vlm_result_to_proto(const rac_vlm_result_t* in, ::runanywhere::v1::VLMResult* out);
-bool rac_vlm_image_from_proto(const ::runanywhere::v1::VLMImage& in, rac_vlm_image_t* out);
+rac_result_t rac_vlm_image_from_proto(const ::runanywhere::v1::VLMImage& in,
+                                      rac_vlm_image_t* out, rac_proto_buffer_t* out_error);
 
 }  // namespace rac::foundation
 

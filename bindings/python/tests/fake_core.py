@@ -235,13 +235,30 @@ class FakeCore:
         self._record("load_embedding_model", path)
         return self._handle()
 
-    def embed(self, handle: int, text: str) -> np.ndarray:
-        self._record("embed", handle, text)
-        return np.arange(self.dimension, dtype=np.float32)
+    def embed(
+        self,
+        handle: int,
+        text: str,
+        normalize: Optional[bool] = None,
+        pooling: Optional[int] = None,
+    ) -> np.ndarray:
+        self._record("embed", handle, text, normalize, pooling)
+        vec = np.arange(self.dimension, dtype=np.float32)
+        if normalize is not False:
+            norm = float(np.linalg.norm(vec))
+            if norm > 0:
+                vec = vec / norm
+        return vec
 
-    def embed_batch(self, handle: int, texts: Sequence[str]) -> List[np.ndarray]:
-        self._record("embed_batch", handle, tuple(texts))
-        return [np.arange(self.dimension, dtype=np.float32) for _ in texts]
+    def embed_batch(
+        self,
+        handle: int,
+        texts: Sequence[str],
+        normalize: Optional[bool] = None,
+        pooling: Optional[int] = None,
+    ) -> List[np.ndarray]:
+        self._record("embed_batch", handle, tuple(texts), normalize, pooling)
+        return [self.embed(handle, t, normalize, pooling) for t in texts]
 
     def unload_embedding_model(self, handle: int) -> None:
         self._record("unload_embedding_model", handle)
@@ -500,14 +517,15 @@ class FakeCore:
         pixel_format: object = None,
         stride_bytes: object = None,
         include_diagnostic_rgba: object = None,
+        include_confidence: object = None,
     ) -> dict:
         self._record(
             "segment", handle, width, height, pixel_format, stride_bytes,
-            include_diagnostic_rgba,
+            include_diagnostic_rgba, include_confidence,
         )
         mask = np.zeros(width * height, dtype=np.uint16)
         mask[: width * height // 2] = 1
-        return {
+        result = {
             "width": width,
             "height": height,
             "class_mask": mask,
@@ -516,6 +534,9 @@ class FakeCore:
                 {"class_id": 1, "pixel_count": width * height // 2, "fraction": 0.5, "label": "fg"},
             ],
         }
+        if include_confidence:
+            result["confidence_mask"] = bytes([192]) * (width * height)
+        return result
 
     def unload_segmentation_model(self, handle: int) -> None:
         self._record("unload_segmentation_model", handle)
@@ -608,6 +629,13 @@ class FakeCore:
     def remove_model(self, model_id: str) -> None:
         self._record("remove_model", model_id)
         self._registry.pop(model_id, None)
+
+    def refresh_model_registry(self, request_bytes: bytes) -> bytes:
+        """Record a serialized registry refresh request and return an empty result."""
+        from runanywhere._proto import model_types_pb2
+
+        self._record("refresh_model_registry", bytes(request_bytes))
+        return model_types_pb2.ModelRegistryRefreshResult().SerializeToString()
 
     # -- secure store --------------------------------------------------------
     def secure_set(self, key: str, value: str) -> None:

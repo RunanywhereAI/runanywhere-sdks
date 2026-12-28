@@ -8,6 +8,7 @@ import {
   ModelCompatibilityRequest,
   ModelCompatibilityResult,
   ModelFileRole,
+  type ModelLoadRequest,
   ModelRegistryStatus,
   type InferenceFramework,
   type ModelInfo,
@@ -17,7 +18,13 @@ import { SDKException } from '../../../Foundation/SDKException.js';
 import { SDKLogger } from '../../../Foundation/SDKLogger.js';
 import { Runtime } from '../../../Foundation/RuntimeConfig.js';
 import { ModelRegistry } from '../../Extensions/RunAnywhere+ModelRegistry.js';
-import { WebModelLifecycle } from '../../Extensions/RunAnywhere+ModelLifecycle.js';
+import type { RefreshOptions } from '../../../Adapters/ModelRegistryAdapter.js';
+import {
+  WebModelLifecycle,
+  describeModelLoadBackend,
+  resolveLoadedModelPlacement,
+  type LoadedModelPlacement,
+} from '../../Extensions/RunAnywhere+ModelLifecycle.js';
 import {
   registerModelArchive,
   registerModelFromUrl,
@@ -39,6 +46,8 @@ import {
 const BYTES_PER_GIB = 1024 * 1024 * 1024;
 const modelsLogger = new SDKLogger('models');
 
+export type { RefreshOptions } from '../../../Adapters/ModelRegistryAdapter.js';
+
 interface CompatibilityModule extends EmscriptenRunanywhereModule {
   _rac_model_compatibility_check_proto?(
     requestPtr: number,
@@ -47,11 +56,19 @@ interface CompatibilityModule extends EmscriptenRunanywhereModule {
   ): number;
 }
 
+/**
+ * Sentinel value (1 byte) representing a storage or RAM probe that is known
+ * and exhausted (zero or negative free space), distinguishing it from 0
+ * which commons treats as "unknown" (satisfying requirements).
+ */
+const KNOWN_EXHAUSTED_BYTES_SENTINEL = 1;
+
 /** Browser-reported available RAM in bytes, or 0 when unknown (commons contract). */
 function probeAvailableRamBytes(): number {
   if (typeof navigator === 'undefined') return 0;
   const deviceMemoryGiB = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  if (typeof deviceMemoryGiB !== 'number' || !(deviceMemoryGiB > 0)) return 0;
+  if (typeof deviceMemoryGiB !== 'number' || !Number.isFinite(deviceMemoryGiB)) return 0;
+  if (deviceMemoryGiB <= 0) return KNOWN_EXHAUSTED_BYTES_SENTINEL;
   return Math.trunc(deviceMemoryGiB * BYTES_PER_GIB);
 }
 
@@ -62,8 +79,9 @@ async function probeAvailableStorageBytes(): Promise<number> {
     const estimate = await navigator.storage.estimate();
     const quota = Number(estimate.quota ?? 0);
     const usage = Number(estimate.usage ?? 0);
-    if (!(quota > 0)) return 0;
-    return Math.max(0, Math.trunc(quota - usage));
+    if (!Number.isFinite(quota) || !Number.isFinite(usage) || !(quota > 0)) return 0;
+    const free = Math.trunc(quota - usage);
+    return free > 0 ? free : KNOWN_EXHAUSTED_BYTES_SENTINEL;
   } catch {
     return 0;
   }
@@ -139,6 +157,7 @@ function toRegisterFiles(files: readonly NonNullable<ModelRegistration['files']>
 
 interface ResolvedLoadOptions {
   requestedBackend?: BackendPreference;
+  backendPreferences?: BackendPreference[];
   accelerator?: AcceleratorPolicy;
 }
 
@@ -153,7 +172,54 @@ function resolveLoadOptions(options?: LoadOptions): ResolvedLoadOptions {
     ?? (options?.useGpu !== undefined ? (options.useGpu ? 'gpu' : 'cpu') : undefined);
   return {
     requestedBackend: backendPreferences?.[0],
+    backendPreferences,
     accelerator,
+  };
+}
+
+function validateLoadOptions(options?: LoadOptions): void {
+  if (options?.threads !== undefined) {
+    throw SDKException.invalidConfiguration(
+      'LoadOptions.threads was retired from the load ABI (ModelLoadRequest reserved tag 7) '
+        + 'and is not a hard runtime guarantee. Remove it.',
+    );
+  }
+  if (options?.contextLength !== undefined
+      && (!Number.isInteger(options.contextLength)
+        || options.contextLength < 0
+        || options.contextLength > 2_147_483_647)) {
+    throw SDKException.invalidConfiguration(
+      'LoadOptions.contextLength must be an integer between 0 and 2147483647.',
+    );
+  }
+  if (options?.backendPreferences?.some((preference) => preference.required)) {
+    throw SDKException.invalidConfiguration(
+      'LoadOptions.backendPreferences.required cannot be carried by ModelLoadRequest because '
+        + 'backend_preferences contains framework enums only. Remove required or pass one '
+        + 'preferred backend.',
+    );
+  }
+}
+
+function makeModelLoadRequest(
+  id: string,
+  model: ModelInfo | null,
+  options: LoadOptions | undefined,
+  resolved: ResolvedLoadOptions,
+): ModelLoadRequest {
+  const framework = resolved.requestedBackend
+    ? backendToFramework(resolved.requestedBackend.backend)
+    : model?.framework;
+  return {
+    modelId: id,
+    category: model?.category,
+    framework,
+    forceReload: options?.forceReload ?? false,
+    validateAvailability: true,
+    contextLength: options?.contextLength,
+    backendPreferences: resolved.backendPreferences?.map(
+      (preference) => backendToFramework(preference.backend),
+    ) ?? [],
   };
 }
 
@@ -165,21 +231,94 @@ function isModelResident(id: string): boolean {
   });
 }
 
-function toLoadedModel(
+/** Public `actualDevice` vocabulary: WebGPU reports as 'gpu', absence of diagnostics as 'unknown'. */
+function deviceToPublicDevice(device: 'cpu' | 'webgpu' | null): 'cpu' | 'gpu' | 'unknown' {
+  if (device === 'webgpu') return 'gpu';
+  return device ?? 'unknown';
+}
+
+/** Map an `AcceleratorPolicy` onto the runtime mode it asks `Runtime.setAcceleration` for. */
+function requestedRuntimeMode(
+  accelerator: AcceleratorPolicy | undefined,
+): 'cpu' | 'webgpu' | undefined {
+  if (accelerator === undefined || accelerator === 'auto') return undefined;
+  return accelerator === 'gpu' ? 'webgpu' : 'cpu';
+}
+
+/** Short printed name for the device the owner reports. */
+function deviceLabel(device: 'cpu' | 'webgpu'): string {
+  return device === 'webgpu' ? 'WebGPU' : 'CPU';
+}
+
+/**
+ * Why one explicit `LoadOptions.accelerator` request ended unmet. Warns are
+ * derived from the device the *serving* backend reports — never from the
+ * global llama flag, and never carried from an unrelated runtime degradation.
+ * A worker-owned llama mismatch explains the fixed registration-time policy;
+ * an unknown owner context can only confirm that the request could not be
+ * verified, never that it was honored.
+ */
+function acceleratorMissReason(
+  accelerator: AcceleratorPolicy,
+  placement: LoadedModelPlacement,
+  framework: InferenceFramework | undefined,
+): string {
+  const backendName = placement.backendId === 'llamacpp'
+    ? 'llama.cpp'
+    : placement.backendId === 'onnx'
+      ? 'ONNX/Sherpa'
+      : frameworkToBackend(framework);
+  if (placement.device === null) {
+    const owner = placement.executionContext === 'worker'
+      ? 'BackendWorker'
+      : 'backend';
+    return `accelerator "${accelerator}" could not be confirmed: the ${backendName} ${owner} `
+      + 'reports no device diagnostics.';
+  }
+  if (placement.backendId === 'llamacpp' && placement.executionContext === 'worker') {
+    return `accelerator "${accelerator}" was not honored: Requested ${accelerator.toUpperCase()}; `
+      + `the llama.cpp BackendWorker remains on ${deviceLabel(placement.device)}. `
+      + 'Per-load accelerator switching is unsupported; select acceleration when registering '
+      + 'a fresh backend session via LlamaCPP.register({ acceleration }).';
+  }
+  if (placement.backendId === 'onnx') {
+    return `accelerator "${accelerator}" was not honored: the ONNX/Sherpa backend is running on ${deviceLabel(placement.device)}; `
+      + 'speech acceleration is fixed at ONNX.register({ acceleration }) and does not switch per load.';
+  }
+  if (placement.backendId === 'llamacpp') {
+    return `accelerator "${accelerator}" was not honored: llama.cpp resolved to and is running on ${deviceLabel(placement.device)}.`;
+  }
+  return `accelerator "${accelerator}" was not honored: the ${backendName} backend is running on ${deviceLabel(placement.device)}.`;
+}
+
+async function toLoadedModel(
   id: string,
   category: ModelCategory,
   resolved: ResolvedLoadOptions,
   framework?: InferenceFramework,
-): LoadedModel {
+): Promise<LoadedModel> {
+  // Report the device of the backend that actually serves this model — llama
+  // reads its runtime mode (worker health when the worker owns the load),
+  // speech reads ONNX/Sherpa diagnostics — never the global llama flag alone.
+  const placement = await resolveLoadedModelPlacement(id, framework);
+  const actualDevice = deviceToPublicDevice(placement.device);
+  const mode = requestedRuntimeMode(resolved.accelerator);
+  let fallbackReason: string | undefined;
+  const accelerator = resolved.accelerator;
+  if (accelerator && mode && (placement.device === null || placement.device !== mode)) {
+    const reason = acceleratorMissReason(accelerator, placement, framework);
+    modelsLogger.warning(`models.load('${id}'): ${reason}`);
+    fallbackReason = reason;
+  }
   return {
     id,
     category,
     requestedBackend: resolved.requestedBackend,
     actualBackend: frameworkToBackend(framework),
-    actualDevice: Runtime.active === 'webgpu' ? 'gpu' : 'cpu',
+    actualDevice,
     runtimeVersion: undefined,
     abiVersion: undefined,
-    fallbackReason: Runtime.degradedReason ?? undefined,
+    fallbackReason,
     close(): Promise<void> {
       return models.unload(id);
     },
@@ -188,6 +327,23 @@ function toLoadedModel(
 
 /** The model catalog and everything that governs residency. */
 export const models = {
+  /**
+   * Reconcile the native registry with model files on disk. Failures are logged and
+   * contained, matching the other SDKs. Before initialization this is a no-op.
+   */
+  async refresh(options: RefreshOptions = {}): Promise<void> {
+    if (!SDKCore.isInitialized) return;
+    try {
+      if (!ModelRegistry.refresh(options)) {
+        modelsLogger.warning('Model registry refresh failed');
+      }
+    } catch (error: unknown) {
+      modelsLogger.warning(
+        `Model registry refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  },
+
   /**
    * List catalog entries, optionally narrowed by a filter.
    *
@@ -344,18 +500,27 @@ export const models = {
 
   /**
    * Load a model now instead of paying the cost on the first generation.
+   * contextLength and optional backendPreferences are forwarded on ModelLoadRequest.
    *
-   * @throws SDKException when the model is absent, `accelerator: 'npu'` is
-   *   requested (unsupported on Web), or the backend rejects the load.
+   * A resolved llama.cpp route asks the runtime switcher before loading.
+   * A per-load accelerator can switch the main-thread bridge when no
+   * BackendWorker is configured. If the request differs from the worker's
+   * actual mode, the mismatch is logged and reported through `fallbackReason`.
+   * `LlamaCPP.register({ acceleration })` selects the initial worker mode.
+   * After a WebGPU WASM abort, reloading the model can restart the worker on
+   * CPU without registering again. An unresolved route records the preference
+   * without switching. Speech (ONNX/Sherpa) uses the mode selected at
+   * `ONNX.register({ acceleration })`. `actualDevice` is the device the
+   * actual owner reports: `'cpu'`, `'gpu'`, or `'unknown'` when the owner
+   * publishes no device diagnostics.
+   *
+   * @throws SDKException when the model is absent; accelerator npu, threads, an invalid
+   *   context length, or a required backend preference is requested; or the backend rejects
+   *   the load.
    */
   async load(id: string, options?: LoadOptions): Promise<LoadedModel> {
     await ensureReady();
-    if (options?.contextLength !== undefined || options?.threads !== undefined) {
-      throw SDKException.invalidConfiguration(
-        'contextLength and threads have no field on ModelLoadRequest in the IDL, so the Web SDK '
-          + 'cannot honor them. Remove them or set them on the backend register() call.',
-      );
-    }
+    validateLoadOptions(options);
     if (options?.accelerator === 'npu') {
       throw SDKException.unsupportedCapability(
         'LoadOptions.accelerator = npu',
@@ -363,21 +528,26 @@ export const models = {
       );
     }
     const resolved = resolveLoadOptions(options);
-    if (resolved.accelerator && resolved.accelerator !== 'auto') {
-      await Runtime.setAcceleration(resolved.accelerator === 'gpu' ? 'webgpu' : 'cpu');
-    }
+    const requestedMode = requestedRuntimeMode(resolved.accelerator);
     const model = ModelRegistry.getModel(id);
-    const framework = resolved.requestedBackend
-      ? backendToFramework(resolved.requestedBackend.backend)
-      : model?.framework;
-    const result = await SDKCore.loadModel({
-      modelId: id,
-      category: model?.category,
-      framework,
-      forceReload: options?.forceReload ?? false,
-      validateAvailability: true,
-      backendPreferences: [],
-    });
+    const request = makeModelLoadRequest(id, model, options, resolved);
+    // Scope the global switcher to llama.cpp: the lifecycle router decides
+    // which backend serves this load (ordered preferences, registered modules,
+    // capabilities). Only a RESOLVED llama.cpp route may invoke the switcher —
+    // an unresolved route must not rebuild llama speculatively, so it records
+    // the preference without any switcher side effect. The backend's own hook
+    // still enforces the fixed BackendWorker policy for both namespace and
+    // direct runtime callers; speech routes are fixed at ONNX.register().
+    if (requestedMode) {
+      const route = describeModelLoadBackend(request, model);
+      if (route.backendId === 'llamacpp') {
+        await Runtime.setAcceleration(requestedMode);
+      } else if (route.backendId === null) {
+        // Unresolved route: preference-only recording, no speculative switch.
+        Runtime.preferred = requestedMode;
+      }
+    }
+    const result = await SDKCore.loadModel(request);
     if (!result || result.error) {
       throw result?.error
         ? new SDKException(result.error)
@@ -529,5 +699,18 @@ function toProgressEvent(progress: DownloadProgress, operationId: string, sequen
   };
 }
 
-/** Test seam for the download progress mapping. */
-export const __testing__ = { toProgressEvent };
+/**
+ * Test seam for request construction, download progress mapping and platform
+ * probes. Both halves matter: the probe exports are consumed by
+ * models.probes.test.ts, the request helpers by the load-path tests, so a
+ * merge that keeps only one side breaks the other set.
+ */
+export const __testing__ = {
+  makeModelLoadRequest,
+  resolveLoadOptions,
+  toProgressEvent,
+  validateLoadOptions,
+  probeAvailableRamBytes,
+  probeAvailableStorageBytes,
+  KNOWN_EXHAUSTED_BYTES_SENTINEL,
+};

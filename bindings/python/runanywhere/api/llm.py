@@ -16,7 +16,7 @@ from .._runtime import runtime
 from ..errors import SDKException
 from ..events import GenerationEvent, GenerationEventKind
 from ..inputs import JsonSchema, ModelCategory, ToolDefinition
-from ..options import LlmOptions, StructuredOutput, ToolChoice, ToolChoiceMode
+from ..options import LlmOptions, StructuredOutput, StructuredOutputMode, ToolChoice, ToolChoiceMode
 from ..results import FinishReason, GenerationResult, StructuredResult, ToolCall
 from ..structured import ToolSpec, parse_structured, tool_call_prompt, tool_call_schema
 from ._common import Prompt, prepare
@@ -165,44 +165,33 @@ class Llm:
         tools = _active_tools(opts, self.tools)
         if tools:
             # The tool loop is synchronous: step it on a worker thread so it does not block
-            # this event loop, and hand coroutine executors back to this loop to await.
+            # this event loop, and hand coroutine executors back to this loop to await. The
+            # thread is private to this call, so a tool that needs the loop's default pool
+            # never waits on the worker its own step occupies.
             loop = asyncio.get_running_loop()
-            stop = _ToolLoopStop()
-            steps = self._with_tools(text, opts, tools, loop=loop, stop=stop)
+            control = _ToolLoopControl(loop)
+            steps = self._with_tools(text, opts, tools, control)
+            worker = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="ra-llm-tools"
+            )
             done = object()
-            finished = False
-            step: Optional[asyncio.Future] = None
             try:
                 while True:
                     ctx = contextvars.copy_context()
-                    step = loop.run_in_executor(None, ctx.run, next, steps, done)
-                    # Shielded so a cancelled caller still owns the running step below.
-                    event = await asyncio.shield(step)
+                    event = await loop.run_in_executor(worker, ctx.run, next, steps, done)
                     if event is done:
-                        finished = True
                         return
                     yield event
             finally:
-                # Cancelled or closed early: the worker may still be inside a step.
-                # Cancel the executor it is waiting on and stop it before the next tool,
-                # and stop the model call it may be blocked in.
-                if not finished:
-                    stop.set()
-                    if step is not None and not step.done():
-                        model = runtime.llm_if_resident()
-                        if model is not None:
-                            model.cancel()
-                        # A separate task owns the running step and closes the loop once it
-                        # returns, so a second cancellation here cannot drop it.
-                        cleanup = asyncio.ensure_future(_finish_step(step, steps))
-                        _STEP_CLEANUPS.add(cleanup)
-                        cleanup.add_done_callback(_STEP_CLEANUPS.discard)
-                        # Wait for a cancelled model call so its generation guard is free when
-                        # we return, but not for a synchronous tool: nothing can interrupt it.
-                        if not stop.in_sync_tool():
-                            await asyncio.shield(cleanup)
-                    else:
-                        steps.close()
+                # After an early close or a cancellation the worker may still be inside a
+                # step, so the close queues behind it.
+                control.stop()
+                closing = worker.submit(steps.close)
+                worker.shutdown(wait=False)
+                # Wait, so a cancelled model call has freed the model when we return, but
+                # not for a synchronous tool: nothing can interrupt it.
+                if not control.in_sync_tool:
+                    await asyncio.shield(asyncio.wrap_future(closing))
         inner = self._aplain(text, opts)
         try:
             async for event in inner:
@@ -212,13 +201,21 @@ class Llm:
 
     # -- structured ----------------------------------------------------------
     def generate_structured(
-        self, prompt: Prompt, schema: JsonSchema, options: Optional[LlmOptions] = None
+        self,
+        prompt: Prompt,
+        schema: JsonSchema,
+        options: Optional[LlmOptions] = None,
+        *,
+        mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
     ) -> StructuredResult:
         """Constrain decoding to ``schema`` and return the parsed value.
 
+        Only ``StructuredOutputMode.CONSTRAINED`` is supported by the Python bridge.
+
         Raises:
-            SDKException: no model is available, or generation fails.
+            SDKException: ``NOT_IMPLEMENTED`` for another mode, or a generation error.
         """
+        _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
         opts.structured_output = StructuredOutput(schema=schema)
         opts.tools = []
@@ -227,9 +224,15 @@ class Llm:
         return _structured(result)
 
     async def agenerate_structured(
-        self, prompt: Prompt, schema: JsonSchema, options: Optional[LlmOptions] = None
+        self,
+        prompt: Prompt,
+        schema: JsonSchema,
+        options: Optional[LlmOptions] = None,
+        *,
+        mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
     ) -> StructuredResult:
         """Async form of :meth:`generate_structured`."""
+        _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
         opts.structured_output = StructuredOutput(schema=schema)
         opts.tools = []
@@ -293,19 +296,18 @@ class Llm:
         text: str,
         opts: LlmOptions,
         tools: List[ToolDefinition],
-        loop: Optional[asyncio.AbstractEventLoop] = None,
-        stop: Optional["_ToolLoopStop"] = None,
+        control: Optional[_ToolLoopControl] = None,
     ) -> Iterator[GenerationEvent]:
         """Run the tool loop, then stream the model's final answer."""
+        control = control or _ToolLoopControl()
         request_id = runtime.new_request_id()
         yield GenerationEvent(kind=GenerationEventKind.STARTED, request_id=request_id)
         calls: List[ToolCall] = []
         seen: set = set()
         prompt = text
         for _ in range(max(1, opts.max_tool_calls)):
-            call = self._one_call(prompt, opts, tools)
-            if stop is not None and stop.is_set():
-                return
+            with control.model_call():
+                call = self._one_call(prompt, opts, tools)
             if call is None:
                 break
             fingerprint = (call.name, json.dumps(call.arguments, sort_keys=True, default=str))
@@ -316,26 +318,10 @@ class Llm:
             seen.add(fingerprint)
             executor = self.tools.executor(call.name)
             if executor is not None:
-                if stop is not None:
-                    stop.enter_tool()
-                    if stop.is_set():
-                        stop.exit_tool()
-                        return
-                try:
+                with control.sync_tool():
                     outcome = executor(call.arguments)
-                finally:
-                    if stop is not None:
-                        stop.exit_tool()
                 if asyncio.iscoroutine(outcome):
-                    if loop is not None:
-                        # Called from agenerate_stream's worker thread: await it on the
-                        # caller's loop (asyncio.run cannot nest inside a running loop).
-                        try:
-                            outcome = (stop or _ToolLoopStop()).run(outcome, loop)
-                        except concurrent.futures.CancelledError:
-                            return
-                    else:
-                        outcome = asyncio.run(outcome)
+                    outcome = control.await_tool(outcome)
                 call.result = outcome if isinstance(outcome, dict) else {"value": outcome}
             calls.append(call)
             yield GenerationEvent(
@@ -355,7 +341,7 @@ class Llm:
                 return
             prompt = f"{prompt}\n{_observation(call)}"
         final = LlmOptions(**{**opts.__dict__, "tools": [], "tool_choice": ToolChoice(ToolChoiceMode.NONE)})
-        for event in self._plain(prompt, final):
+        for event in control.model_stream(self._plain(prompt, final)):
             if event.kind == GenerationEventKind.STARTED:
                 continue
             if event.kind == GenerationEventKind.COMPLETED and event.result is not None:
@@ -371,63 +357,91 @@ class Llm:
             )
 
 
-class _ToolLoopStop:
-    """Lets ``agenerate_stream`` stop a tool loop its worker thread is still running.
+class _ToolLoopControl:
+    """What a tool loop shares with the ``agenerate_stream`` stepping it on a worker thread.
 
-    ``asyncio.to_thread`` cannot interrupt the thread, so on cancellation the caller
-    sets this. It cancels the executor coroutine the worker is waiting on, and the
-    worker returns before it runs another tool.
+    ``loop`` is the caller's event loop, or None on the synchronous path, which nothing
+    stops. Once stopped, the worker's next model call, tool or coroutine raises
+    ``CancelledError`` instead of starting.
     """
 
-    def __init__(self) -> None:
-        self._stopped = threading.Event()
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        self._loop = loop
+        # Orders stop() against the worker entering and leaving a call.
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._in_model_call = False
         self._pending: Optional[concurrent.futures.Future] = None
-        self._in_tool = False
+        self.in_sync_tool = False
 
-    def enter_tool(self) -> None:
-        """The worker is about to call an executor; for a sync one, nothing can interrupt it."""
-        self._in_tool = True
+    def stop(self) -> None:
+        """Cancel what the worker is waiting on and keep it from starting anything else."""
+        with self._lock:
+            self._stopped = True
+            if self._pending is not None:
+                self._pending.cancel()
+            # Only then is the generation ours: during a tool it may be another request's.
+            if self._in_model_call:
+                model = runtime.llm_if_resident()
+                if model is not None:
+                    model.cancel()
 
-    def exit_tool(self) -> None:
-        self._in_tool = False
+    def _check_stopped(self) -> None:
+        if self._stopped:
+            raise concurrent.futures.CancelledError
 
-    def in_sync_tool(self) -> bool:
-        """True while the worker is inside an executor call (not awaiting a coroutine one)."""
-        return self._in_tool
+    @contextlib.contextmanager
+    def model_call(self) -> Iterator[None]:
+        with self._lock:
+            self._check_stopped()
+            self._in_model_call = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._in_model_call = False
 
-    def is_set(self) -> bool:
-        return self._stopped.is_set()
+    def model_stream(self, events: Iterator[GenerationEvent]) -> Iterator[GenerationEvent]:
+        """``events``, marked as a model call only while the next one is being pulled."""
+        while True:
+            with self.model_call():
+                event = next(events, None)
+            if event is None:
+                return
+            yield event
 
-    def set(self) -> None:
-        self._stopped.set()
-        pending = self._pending
-        if pending is not None:
-            pending.cancel()
+    @contextlib.contextmanager
+    def sync_tool(self) -> Iterator[None]:
+        with self._lock:
+            self._check_stopped()
+            self.in_sync_tool = True
+        try:
+            yield
+        finally:
+            self.in_sync_tool = False
 
-    def run(self, coro: Awaitable[Any], loop: asyncio.AbstractEventLoop) -> Any:
-        """Await ``coro`` on ``loop`` from the worker; CancelledError once stopped."""
-        future = asyncio.run_coroutine_threadsafe(coro, loop)  # type: ignore[arg-type]
-        self._pending = future
-        if self._stopped.is_set():
-            future.cancel()
+    def await_tool(self, coro: Awaitable[Any]) -> Any:
+        """Run a coroutine tool to completion, on the caller's loop when there is one."""
+        if self._loop is None:
+            return asyncio.run(coro)  # type: ignore[arg-type]
+        with self._lock:
+            if self._stopped:
+                coro.close()  # type: ignore[attr-defined]
+            self._check_stopped()
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)  # type: ignore[arg-type]
+            self._pending = future
         try:
             return future.result()
         finally:
-            self._pending = None
+            with self._lock:
+                self._pending = None
 
 
-#: Cleanup tasks for cancelled tool-loop steps, kept referenced until they finish.
-_STEP_CLEANUPS: set[asyncio.Future] = set()
-
-
-async def _finish_step(step: asyncio.Future[Any], steps: Iterator[GenerationEvent]) -> None:
-    """Wait for a cancelled tool-loop step to return, then close the loop it was running."""
-    # Already unwinding: the step's result or error is not ours to report.
-    with contextlib.suppress(BaseException):
-        await step
-    # Still running only if this task was cancelled (loop shutdown): the worker keeps it.
-    if step.done():
-        steps.close()
+def _require_constrained_mode(mode: StructuredOutputMode) -> None:
+    if mode != StructuredOutputMode.CONSTRAINED:
+        raise SDKException.not_implemented(
+            f"Python structured output mode {mode!r} (only CONSTRAINED is supported)"
+        )
 
 
 def _structured(result: GenerationResult) -> StructuredResult:

@@ -23,6 +23,7 @@
 #include <mutex>
 
 #include "rac/core/rac_error.h"
+#include "rac/features/decision/rac_decision_service.h"
 #include "rac/features/embeddings/rac_embeddings_service.h"
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/rerank/rac_rerank_service.h"
@@ -44,6 +45,9 @@ extern RAC_LLAMACPP_API const rac_embeddings_service_ops_t g_llamacpp_embeddings
 extern RAC_LLAMACPP_API const rac_vlm_service_ops_t g_llamacpp_vlm_ops;
 /* Defined in rac_rerank_llamacpp.cpp. */
 extern RAC_LLAMACPP_API const rac_rerank_service_ops_t g_llamacpp_rerank_ops;
+
+/* Defined in rac_decision_llamacpp.cpp. */
+extern RAC_LLAMACPP_API const rac_decision_service_ops_t g_llamacpp_decision_ops;
 
 RAC_LLAMACPP_API rac_result_t rac_llamacpp_cpu_runtime_register(void);
 RAC_LLAMACPP_API void rac_llamacpp_cpu_runtime_unregister(void);
@@ -116,13 +120,14 @@ static const uint32_t k_llamacpp_formats[] = {
     RAC_MODEL_FORMAT_ID_BIN,
 };
 
-/* This single plugin serves text generation, embeddings, VLM, and reranking
- * (rank-pooling GGUFs) primitives. */
+/* This single plugin serves text generation, embeddings, VLM, reranking
+ * (rank-pooling GGUFs) and decision primitives. */
 static const rac_primitive_t k_llamacpp_primitives[] = {
     RAC_PRIMITIVE_GENERATE_TEXT,
     RAC_PRIMITIVE_EMBED,
     RAC_PRIMITIVE_VLM,
     RAC_PRIMITIVE_RERANK,
+    RAC_PRIMITIVE_DECIDE,
 };
 
 static const rac_engine_manifest_t k_llamacpp_manifest = {
@@ -164,11 +169,11 @@ static const rac_engine_vtable_t g_llamacpp_engine_vtable = {
     /* diarization_ops  */ nullptr,
     /* segmentation_ops */ nullptr,
     /* rerank_ops       */ &g_llamacpp_rerank_ops,
+    /* image_embedding_ops */ nullptr,
+    /* ocr_ops          */ nullptr,
+    /* decision_ops    */ &g_llamacpp_decision_ops,
 
-    /* reserved_slot_3..9 */
-    nullptr,
-    nullptr,
-    nullptr,
+    /* reserved_slot_6..9 */
     nullptr,
     nullptr,
     nullptr,
