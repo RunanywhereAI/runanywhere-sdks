@@ -152,7 +152,7 @@ describe('OPFSBridge multi-module hydration', () => {
     expect(sync.write).toHaveBeenCalledOnce();
   });
 
-  it('removes files from MEMFS only without deleting persisted OPFS entries', () => {
+  it('removes files from MEMFS only without deleting persisted OPFS entries', async () => {
     const path = '/opfs/Models/model.gguf';
     const removeEntry = vi.fn();
     OPFSBridge.setPersistentRoot({
@@ -165,13 +165,14 @@ describe('OPFSBridge multi-module hydration', () => {
     OPFSBridge.removeFromMEMFS([module], path);
 
     expect(files.has(path)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(removeEntry).not.toHaveBeenCalled();
 
     // Missing paths are ignored without throwing.
     expect(() => OPFSBridge.removeFromMEMFS([module], '/opfs/Models/missing.gguf')).not.toThrow();
   });
 
-  it('recursively removes extracted directory trees from MEMFS only', () => {
+  it('recursively removes extracted directory trees from MEMFS only', async () => {
     const dirPath = '/opfs/Models/archive';
     const nestedDir = `${dirPath}/sub`;
     const fileA = `${dirPath}/model.onnx`;
@@ -196,6 +197,7 @@ describe('OPFSBridge multi-module hydration', () => {
     expect(files.has(fileB)).toBe(false);
     expect(directories.has(nestedDir)).toBe(false);
     expect(directories.has(dirPath)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(removeEntry).not.toHaveBeenCalled();
   });
 });
