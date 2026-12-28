@@ -613,7 +613,7 @@ void test_scalar_json_responses() {
     check_scalar("true false", "boolean", false);
 
     auto check_constraint = [](const char* value, const char* schema, bool valid,
-                               const char* expected = nullptr) {
+                               const char* expected = nullptr, bool expect_limit = false) {
         runanywhere::v1::StructuredOutputParseRequest request;
         request.set_text(value);
         request.mutable_options()->set_schema(schema);
@@ -624,11 +624,36 @@ void test_scalar_json_responses() {
         runanywhere::v1::StructuredOutputResult result;
         CHECK(rac_structured_output_parse_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
                   parse_buffer(out, &result) && result.validation().contains_json() &&
+                  (!expect_limit || result.validation().error().message().find(
+                                        "reference expansion limit") != std::string::npos) &&
                   result.validation().is_valid() == valid &&
                   (!expected || result.json() == expected),
               "validate root constraints and extracted JSON");
         rac_proto_buffer_free(&out);
     };
+    // Object alternatives exercise classification. Scalar alternatives reach validation.
+    for (const auto* type : {"object", "string"}) {
+        std::string graph =
+            R"({"$ref":"#/$defs/D14","$defs":{"D0":{"type":")" + std::string(type) + R"("})";
+        for (int i = 1; i <= 14; ++i) {
+            const auto ref = R"({"$ref":"#/$defs/D)" + std::to_string(i - 1) + R"("})";
+            graph += R"(,"D)" + std::to_string(i) + R"(":{"anyOf":[)" + ref + "," + ref + "]}";
+        }
+        graph += "}}";
+        const bool scalar = std::string_view(type) == "string";
+        check_constraint(scalar ? R"("ok")" : "{}", graph.c_str(), false, nullptr, true);
+    }
+    const auto* property =
+        R"({"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"integer"}}})";
+    check_constraint(R"({"a":"x"})", property, false);
+    check_constraint(R"({"a":1})", property, true);
+    check_constraint(
+        R"(["x"])",
+        R"({"type":"array","items":{"$ref":"#/$defs/A"},"$defs":{"A":{"type":"integer"}}})", false);
+    check_constraint(
+        "1",
+        R"({"oneOf":[{"$ref":"#/$defs/N"},{"$ref":"#/$defs/N"}],"$defs":{"N":{"type":"number"}}})",
+        false);
     const auto* mixed =
         R"({"anyOf":[{"$ref":"#/$defs/S"},{"type":"number"}],"$defs":{"S":{"type":"string"}}})";
     check_constraint(R"("hello")", mixed, true);
@@ -778,12 +803,14 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
               "chat stream forwards exact system prompt");
     };
 
-    message->set_content(result.prepared_prompt());
-    check_prompt("Caller instructions", "Caller instructions");
-    message->set_content(result.prepared_prompt() + " \t\r\n");
-    check_prompt("Caller instructions", "Caller instructions");
-    message->set_content(prepare.text());
     const auto caller = "Caller instructions\n\n" + instructions;
+    // User content cannot opt out of system-role instructions.
+    message->set_content(result.prepared_prompt());
+    check_prompt(caller, caller);
+    structured->set_include_schema_in_prompt(false);
+    check_prompt("Caller instructions", "Caller instructions");
+    structured->clear_include_schema_in_prompt();
+    message->set_content(prepare.text());
     check_prompt(caller, caller);
     options->set_system_prompt(caller);
     check_prompt(caller, caller);
