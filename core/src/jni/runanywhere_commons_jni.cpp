@@ -753,13 +753,16 @@ static jboolean invokeProtoListener(JNIEnv* env, jobject listener, const uint8_t
 // can hand it back to their Java caller. Callbacks that run on a native thread
 // have no such caller, and the next JNI call on that thread would abort, so
 // they log and clear it here instead.
+//
+// Clear before logging: LOGe reaches the platform adapter's log callback, which
+// makes JNI calls of its own and would otherwise run with the exception pending.
 static void clearListenerException(JNIEnv* env, const char* operation) {
     if (env == nullptr || env->ExceptionCheck() != JNI_TRUE) {
         return;
     }
-    LOGe("%s: listener threw; clearing the exception", operation);
     env->ExceptionDescribe();
     env->ExceptionClear();
+    LOGe("%s: listener threw; exception cleared", operation);
 }
 
 struct JByteArrayView {
