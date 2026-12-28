@@ -364,7 +364,7 @@ improvising the steps: **sdk-release** (version bump through published GitHub Re
 
 | Platform | Min version | Build tool | Key versions |
 |----------|------------|------------|--------------|
-| iOS / macOS | 17.5 / 14.5 | Xcode 26+ | Swift 6.2 |
+| iOS / macOS | 17.5 / 14.5 | Xcode 26.4+ | Swift 6.3 |
 | Kotlin SDK | Android API 24 | AGP 9.2.1 / Gradle 9.5.0 | Kotlin 2.4.0, NDK 27.3.13750724 |
 | Flutter | 3.44.6 | Melos / AGP 9.0.1 / Gradle 9.1.0 | Dart 3.12.2+, NDK 28.2.13676358 |
 | React Native | 0.85.3 (min 0.83.1) | Yarn Berry 3.6.1 | NitroModules, Hermes |

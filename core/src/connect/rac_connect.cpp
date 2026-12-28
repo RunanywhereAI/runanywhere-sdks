@@ -293,6 +293,19 @@ bool validate_layer_assignments(
     return true;
 }
 
+// Bytes per element for a ClusterActivation dtype; 0 for UNSPECIFIED or an unknown value.
+uint64_t activation_element_size(v1::ClusterActivationDtype dtype) {
+    switch (dtype) {
+        case v1::CLUSTER_ACTIVATION_DTYPE_FP16:
+        case v1::CLUSTER_ACTIVATION_DTYPE_BF16:
+            return 2;
+        case v1::CLUSTER_ACTIVATION_DTYPE_FP32:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 // True when `current` and `incoming` describe the same coordinator layout (order-insensitive).
 bool same_layer_assignments(
     const std::vector<v1::ClusterLayerAssignment>& current,
@@ -811,7 +824,7 @@ rac_result_t rac_connect_cluster_start_proto(const uint8_t* request_bytes, size_
 
     if (cluster.is_active) {
         if (cluster.cluster_id == request.cluster_id()) {
-            if (cluster.model.model_id() != request.model().model_id() ||
+            if (!same_model_descriptor(cluster.model, request.model()) ||
                 !same_layer_assignments(cluster.assignments, request.assignments())) {
                 rac_proto_buffer_set_error(
                     out_cluster_state, RAC_ERROR_INVALID_CONFIGURATION,
@@ -997,6 +1010,17 @@ rac_result_t rac_connect_cluster_validate_activation_proto(const uint8_t* reques
                                "Cluster orchestration requires protobuf support");
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 #else
+    // Ceiling before parsing: ParseFromArray would allocate tensor_data in full, and the
+    // declared seq_len/hidden_size come from the same untrusted message, so they cannot bound
+    // it. The serialized size bounds tensor_data from above.
+    if (request_size > RAC_CONNECT_MAX_CLUSTER_ACTIVATION_BYTES) {
+        v1::ConnectInvocationValidation oversized;
+        oversized.set_rejection_reason(
+            "ClusterActivation exceeds the 256 MiB protocol ceiling "
+            "(RAC_CONNECT_MAX_CLUSTER_ACTIVATION_BYTES)");
+        return serialize_message(oversized, out_validation);
+    }
+
     v1::ClusterActivation request;
     const rac_result_t parse_result =
         parse_message(request_bytes, request_size, &request, out_validation,
@@ -1028,18 +1052,24 @@ rac_result_t rac_connect_cluster_validate_activation_proto(const uint8_t* reques
                 break;
             }
         }
-        // Activation tensors carry floating-point activations (typically FP16 / BF16 at 2 bytes per
-        // element or FP32 at 4 bytes per element; minimum 2 bytes per element).
-        const uint64_t min_elements =
-            static_cast<uint64_t>(request.seq_len()) * request.hidden_size();
-        const uint64_t min_bytes = min_elements > UINT64_MAX / 2 ? UINT64_MAX : min_elements * 2;
+        // tensor_data is a packed array of seq_len * hidden_size elements in the format named by
+        // `dtype`, so the exact byte count is known and a mismatch means a truncated, padded or
+        // wrongly-typed payload.
+        const uint64_t element_size = activation_element_size(request.dtype());
+        const uint64_t elements = static_cast<uint64_t>(request.seq_len()) * request.hidden_size();
+        const bool size_overflows = element_size != 0 && elements > UINT64_MAX / element_size;
         if (!valid_boundary) {
             validation.set_rejection_reason(
                 "Activation from_layer does not match any cluster layer boundary");
-        } else if (request.tensor_data().size() < min_bytes) {
+        } else if (element_size == 0) {
+            validation.set_rejection_reason("Activation dtype is unspecified or unknown");
+        } else if (size_overflows) {
             validation.set_rejection_reason(
-                "Activation tensor_data size is smaller than expected tensor bytes (minimum 2 "
-                "bytes/element)");
+                "Activation tensor dimensions overflow the expected byte count");
+        } else if (request.tensor_data().size() != elements * element_size) {
+            validation.set_rejection_reason(
+                "Activation tensor_data size does not equal seq_len * hidden_size * element size "
+                "for dtype");
         } else {
             validation.set_accepted(true);
         }

@@ -58,6 +58,89 @@ const doneResult = <T>(): IteratorResult<T> => ({
   done: true,
 });
 
+/** Buffers values until read and holds pending reads in invocation order. */
+class ReadBuffer<T> {
+  private readonly values: T[] = [];
+  private waiters: Array<{ owner?: object; settle: (withdrawn?: boolean) => void }> = [];
+  private notified = false;
+  private failure: unknown = null;
+  closed = false;
+
+  private flush(): void {
+    while (this.waiters.length && (this.values.length || this.closed)) {
+      this.waiters.shift()!.settle();
+    }
+  }
+
+  private notify(): void {
+    if (!this.waiters.length || this.notified) return;
+    this.notified = true;
+    // As before, cancelling before a parked reader resumes drops buffered data.
+    void Promise.resolve().then(() => {
+      this.notified = false;
+      this.flush();
+    });
+  }
+
+  withdraw(owner: object): void {
+    // Drop only this view's still-pending reads; values and terminal errors
+    // continue to belong to the queue until a live reader takes them.
+    this.waiters = this.waiters.filter(waiter => {
+      if (waiter.owner !== owner) return true;
+      waiter.settle(true);
+      return false;
+    });
+  }
+
+  read(start?: () => void, owner?: object): Promise<IteratorResult<T>> {
+    return new Promise((resolve, reject) => {
+      const deliver = (withdrawn = false): void => {
+        if (withdrawn) {
+          resolve(doneResult<T>());
+        } else if (this.values.length) {
+          resolve({ value: this.values.shift() as T, done: false });
+        } else if (this.failure !== null) {
+          const error = this.failure;
+          this.failure = null;
+          reject(error);
+        } else {
+          resolve(doneResult<T>());
+        }
+      };
+      if (!this.waiters.length && (this.values.length || this.closed)) {
+        deliver();
+        return;
+      }
+      this.waiters.push({ owner, settle: deliver });
+      if (start) {
+        // Reserve the first read before calling user code: a synchronous
+        // producer may push immediately or even reenter next().
+        start();
+        this.flush();
+      }
+    });
+  }
+
+  push(value: T): void {
+    if (this.closed) return;
+    this.values.push(value);
+    this.notify();
+  }
+
+  end(error: unknown): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.failure = error;
+    this.notify();
+  }
+
+  cancel(): void {
+    this.values.length = 0;
+    this.closed = true;
+    this.notify();
+  }
+}
+
 /**
  * Adapt a push-style producer into a lazily consumed AsyncIterableIterator.
  *
@@ -70,43 +153,19 @@ export function pushStream<T>(
   producer: (sink: StreamSink<T>) => void | Promise<void>,
   onCancel?: () => void | Promise<void>,
 ): AsyncIterableIterator<T> {
-  const queue: T[] = [];
-  let done = false;
-  let failure: unknown = null;
+  const buffer = new ReadBuffer<T>();
   let started = false;
   let cancelled = false;
-  let wake: (() => void) | null = null;
-
-  const signal = (): void => {
-    const w = wake;
-    wake = null;
-    if (w) w();
-  };
 
   const sink: StreamSink<T> = {
-    get closed() {
-      return done || cancelled;
-    },
-    push(value: T): void {
-      if (cancelled || done) return;
-      queue.push(value);
-      signal();
-    },
-    end(): void {
-      if (done) return;
-      done = true;
-      signal();
-    },
-    fail(error: unknown): void {
-      if (done) return;
-      failure = error;
-      done = true;
-      signal();
-    },
+    get closed() { return buffer.closed; },
+    push: value => buffer.push(value),
+    end: () => buffer.end(null),
+    fail: error => buffer.end(error),
   };
 
   const start = (): void => {
-    if (started) return;
+    if (started || cancelled) return;
     started = true;
     try {
       const maybe = producer(sink);
@@ -124,10 +183,7 @@ export function pushStream<T>(
   const finish = async (): Promise<IteratorResult<T>> => {
     if (!cancelled) {
       cancelled = true;
-      queue.length = 0;
-      // Wake a parked `next()` so cancel from outside the consumer loop
-      // (Stop button / unmount) does not hang forever.
-      signal();
+      buffer.cancel();
       if (started && onCancel) {
         try {
           await onCancel();
@@ -139,21 +195,7 @@ export function pushStream<T>(
     return doneResult<T>();
   };
 
-  return bridgeIterator<T>(async (): Promise<IteratorResult<T>> => {
-    start();
-    for (;;) {
-      if (queue.length > 0) return { value: queue.shift() as T, done: false };
-      if (failure !== null) {
-        const error = failure;
-        failure = null;
-        throw error;
-      }
-      if (done || cancelled) return doneResult<T>();
-      await new Promise<void>((resolve) => {
-        wake = resolve;
-      });
-    }
-  }, finish);
+  return bridgeIterator<T>(() => buffer.read(started || cancelled ? undefined : start), finish);
 }
 
 /** Alias matching Electron's historical name. */
@@ -163,7 +205,8 @@ export const bridgeStream = pushStream;
  * Build an AsyncIterable over a push subscription (EventBus pattern).
  *
  * The subscription is created on the first `next()` and released via
- * `return()`. Multiple concurrent `next()` waiters resolve in FIFO order.
+ * `return()`, which also discards buffered values. Multiple concurrent
+ * `next()` waiters resolve in FIFO order.
  */
 export function iterableFromSubscription<T>(
   subscribe: (listener: (value: T) => void) => () => void,
@@ -175,28 +218,37 @@ export function iterableFromSubscription<T>(
 
   const ensureSubscribed = (): void => {
     if (unsubscribe !== null || closed) return;
-    unsubscribe = subscribe((value) => {
+    const dispose = subscribe((value) => {
+      if (closed) return;
       if (waiters.length > 0) {
         waiters.shift()!({ value, done: false });
       } else {
         queue.push(value);
       }
     });
+    // Subscription setup can synchronously close the iterator, before the
+    // disposer is available to return().
+    if (closed) {
+      dispose();
+    } else {
+      unsubscribe = dispose;
+    }
   };
 
   return bridgeIterator<T>(
     (): Promise<IteratorResult<T>> => {
       ensureSubscribed();
+      if (closed) return Promise.resolve(doneResult<T>());
       if (queue.length > 0) {
         return Promise.resolve({ value: queue.shift() as T, done: false });
       }
-      if (closed) return Promise.resolve(doneResult<T>());
       return new Promise((resolve) => {
         waiters.push(resolve);
       });
     },
     (): Promise<IteratorResult<T>> => {
       closed = true;
+      queue.length = 0;
       if (unsubscribe !== null) {
         unsubscribe();
         unsubscribe = null;
@@ -219,16 +271,34 @@ export function mapStream<T, U>(
   transform: (value: T) => U | undefined,
 ): AsyncIterableIterator<U> {
   const iterator = source[Symbol.asyncIterator]();
+  let tail: Promise<void> | undefined;
+  let generation = 0;
   return bridgeIterator<U>(
     async (): Promise<IteratorResult<U>> => {
-      for (;;) {
-        const step = await iterator.next();
-        if (step.done) return doneResult<U>();
-        const mapped = transform(step.value);
-        if (mapped !== undefined) return { value: mapped, done: false };
+      // Reserve this turn before touching the source: the first read can
+      // subscribe synchronously, and a dropped event must not give up its turn.
+      const previous = tail;
+      const current = generation;
+      let release!: () => void;
+      const turn = tail = new Promise<void>(resolve => { release = resolve; });
+      try {
+        if (previous) await previous;
+        while (current === generation) {
+          const step = await iterator.next();
+          if (step.done) break;
+          const mapped = transform(step.value);
+          if (mapped !== undefined) return { value: mapped, done: false };
+        }
+        return doneResult<U>();
+      } finally {
+        if (tail === turn) tail = undefined;
+        release();
       }
     },
     async (): Promise<IteratorResult<U>> => {
+      // Only withdraw reads made before return; a reusable source view may
+      // still accept a new explicit next() after its pending reads are gone.
+      generation++;
       await iterator.return?.();
       return doneResult<U>();
     },
@@ -243,16 +313,47 @@ export function deferStream<T>(
   factory: () => Promise<AsyncIterable<T>>,
 ): AsyncIterableIterator<T> {
   let inner: AsyncIterator<T> | null = null;
-  const ensureInner = async (): Promise<AsyncIterator<T>> => {
-    if (!inner) {
-      inner = (await factory())[Symbol.asyncIterator]();
+  let pending: Promise<AsyncIterator<T> | null> | null = null;
+  let openingReads = 0;
+  let cancelled = false;
+  const open = async (): Promise<AsyncIterator<T> | null> => {
+    let source: AsyncIterable<T>;
+    try {
+      source = await factory();
+    } catch (error) {
+      if (cancelled) return null;
+      throw error;
     }
-    return inner;
+    const iterator = source[Symbol.asyncIterator]();
+    if (cancelled) {
+      // The factory was already in flight when return() ran.
+      await iterator.return?.();
+      return null;
+    }
+    inner = iterator;
+    return iterator;
   };
   return bridgeIterator<T>(
-    async (): Promise<IteratorResult<T>> => (await ensureInner()).next(),
     async (): Promise<IteratorResult<T>> => {
-      if (inner) await inner.return?.();
+      if (cancelled) return doneResult<T>();
+      if (inner && openingReads === 0) return inner.next();
+      // Do not bypass callers still waiting for open(), even if inner is set.
+      openingReads++;
+      try {
+        const iterator = await (pending ??= open().catch(error => {
+          pending = null;
+          throw error;
+        }));
+        return cancelled || !iterator ? doneResult<T>() : iterator.next();
+      } finally {
+        openingReads--;
+      }
+    },
+    async (): Promise<IteratorResult<T>> => {
+      if (!cancelled) {
+        cancelled = true;
+        await inner?.return?.();
+      }
       return doneResult<T>();
     },
   );
@@ -303,10 +404,7 @@ export async function collect<T>(source: AsyncIterable<T>): Promise<T[]> {
  * a producer starts feeding it before the caller starts reading.
  */
 export class AsyncQueue<T> implements AsyncIterable<T> {
-  private readonly buffer: T[] = [];
-  private wake: (() => void) | null = null;
-  private ended = false;
-  private failure: unknown = null;
+  private readonly buffer = new ReadBuffer<T>();
 
   /**
    * Own property (not a prototype method) so a queue handed to
@@ -316,56 +414,32 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
 
   /** Enqueue one item. A no-op once the queue has ended. */
   push(value: T): void {
-    if (this.ended) return;
     this.buffer.push(value);
-    this.signal();
   }
 
-  /** End the queue with a terminal error; the next `next()` throws it. */
+  /** End the queue with a terminal error; the next pending read throws it. */
   fail(error: unknown): void {
-    if (this.ended) return;
-    this.failure = error;
-    this.ended = true;
-    this.signal();
+    this.buffer.end(error);
   }
 
   /** End the queue normally once every buffered item has been read. */
   complete(): void {
-    if (this.ended) return;
-    this.ended = true;
-    this.signal();
-  }
-
-  private signal(): void {
-    const wake = this.wake;
-    this.wake = null;
-    if (wake) wake();
+    this.buffer.end(null);
   }
 
   /** Bridge-safe view that drains this queue's buffer. */
   stream(): AsyncIterableIterator<T> {
+    const owner = {};
     // Walking away stops delivery but does not end the queue: the producer
     // is outside it and may still be pushing. Keep this comment off the
     // argument-list comma — tsc otherwise emits a trailing space that
     // fights the trailing-whitespace pre-commit hook / IDL drift gate.
     return bridgeIterator<T>(
+      () => this.buffer.read(undefined, owner),
       async (): Promise<IteratorResult<T>> => {
-        for (;;) {
-          if (this.buffer.length > 0) {
-            return { value: this.buffer.shift() as T, done: false };
-          }
-          if (this.failure !== null) {
-            const error = this.failure;
-            this.failure = null;
-            throw error;
-          }
-          if (this.ended) return doneResult<T>();
-          await new Promise<void>((resolve) => {
-            this.wake = resolve;
-          });
-        }
+        this.buffer.withdraw(owner);
+        return doneResult<T>();
       },
-      async (): Promise<IteratorResult<T>> => doneResult<T>(),
     );
   }
 }

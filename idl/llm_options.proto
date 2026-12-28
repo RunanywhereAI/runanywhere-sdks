@@ -25,13 +25,18 @@ option go_package            = "github.com/runanywhere/runanywhere-sdks/idl/v1;r
 message LLMGenerationOptions {
     // Every knob below has explicit presence: ABSENT means the annotated
     // default applies, and any value the caller sets -- including 0 -- is
-    // honoured verbatim. Nothing treats 0 as unset.
+    // honoured verbatim. The two exceptions are max_output_tokens and
+    // repeat_penalty, which have no usable zero: 0 means the default there,
+    // the same as ABSENT.
     //
     // Sampler chain order is fixed: repeat_penalty -> top_k -> top_p ->
     // min_p -> temperature (llama.cpp order, minus the samplers we do not
     // expose). top_k/min_p/repeat_penalty default ON to match llama.cpp and
     // Ollama, which both ship these on because small quantized models loop
     // without them.
+
+    // 0 means the default, the same as ABSENT: a zero-token budget is not a
+    // usable request.
     optional int32 max_output_tokens = 1 [
         (runanywhere.v1.rac_default) = "512",
         (runanywhere.v1.rac_min) = 0
@@ -44,6 +49,9 @@ message LLMGenerationOptions {
         (runanywhere.v1.rac_max_float) = 2.0
     ];
 
+    // 1.0 = no truncation. 0 keeps only the most likely token, and is
+    // honoured as an explicit request. Known gap: MLX passes top_p to
+    // mlx-swift unchanged, and mlx-swift treats 0 as no top-p filtering.
     optional float top_p = 3 [
         (runanywhere.v1.rac_default) = "1.0",
         (runanywhere.v1.rac_min_float) = 0.0,
@@ -56,6 +64,8 @@ message LLMGenerationOptions {
     ];
 
     // Industry name: llama.cpp and Ollama both spell this repeat_penalty.
+    // 1.0 = no penalty. The penalty divides logits, so 0 is not a usable value
+    // and means the default, the same as ABSENT.
     optional float repeat_penalty = 5 [
         (runanywhere.v1.rac_default) = "1.1",
         (runanywhere.v1.rac_min_float) = 0.0

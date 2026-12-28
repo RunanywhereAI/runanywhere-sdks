@@ -117,7 +117,7 @@ class StructuredResult:
     value: Any = None
     raw: str = ""
     valid: bool = False
-    mode: StructuredOutputMode = StructuredOutputMode.VALIDATION_ONLY
+    mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED
     input_tokens: int = 0
     output_tokens: int = 0
     time_to_first_token_ms: float = 0.0
