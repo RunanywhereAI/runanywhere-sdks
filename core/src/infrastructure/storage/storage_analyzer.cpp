@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "features/rac_nonllm_lifecycle_bridge.h"
+#include "infrastructure/model_management/artifact_write_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/foundation/rac_proto_adapters.h"
 #include "rac/infrastructure/download/rac_download_orchestrator.h"
@@ -1164,6 +1166,13 @@ rac_result_t rac_storage_analyzer_delete_proto(rac_storage_analyzer_handle_t han
         }
     };
 
+    // Dry runs touch neither files nor registry, so only real deletes take the
+    // write lease for the delete/registry-update window.
+    std::optional<rac::infra::model_registry::ArtifactWriteLease> artifact_write;
+    if (!request.dry_run()) {
+        artifact_write.emplace();
+    }
+
     for (const auto& id : requested_ids) {
         const runanywhere::v1::StorageDeleteCandidate* plan_candidate = nullptr;
         auto plan_it = plan_candidates.find(id);
@@ -1374,6 +1383,9 @@ rac_result_t rac_storage_analyzer_delete_proto(rac_storage_analyzer_handle_t han
         }
         rac_model_info_free(model);
     }
+
+    // Release before result publication; the lease only covers actual deletes.
+    artifact_write.reset();
 
     if (request.dry_run()) {
         add_warning_once(&result_proto, &warnings,

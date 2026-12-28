@@ -44,4 +44,17 @@ class CppBridgeLLMGenerationOptionsTest {
 
         assertEquals(0.0f, assertNotNull(request.options).temperature)
     }
+
+    @Test
+    fun `explicit zero top_p is kept while zero max tokens and repeat penalty use defaults`() {
+        val defaults = LLMGenerationOptions.defaults()
+        val options = LLMGenerationOptions(max_output_tokens = 0, top_p = 0.0f, repeat_penalty = 0.0f)
+
+        for (request in listOf(options.toGenerateRequest(prompt = "test"), options.toRALLMGenerateRequest("test"))) {
+            val canonical = assertNotNull(request.options)
+            assertEquals(0.0f, canonical.top_p)
+            assertEquals(defaults.max_output_tokens, canonical.max_output_tokens)
+            assertEquals(defaults.repeat_penalty, canonical.repeat_penalty)
+        }
+    }
 }

@@ -2,12 +2,16 @@
  * @file rac_test_plugin.cpp
  * @brief Minimal test-fixture plugin used by loader tests.
  *
- * Compiled into TWO shared libraries:
+ * Compiled into shared libraries:
  *   - librunanywhere_test_plugin.so    (good ABI, accepted by registry)
  *   - librunanywhere_test_plugin_bad_abi.so  (forced ABI = v6, rejected by
  *     the v7 registry as proof of the version handshake)
+ *   - librunanywhere_test_plugin_alias.so  (RAC_TEST_PLUGIN_ALIAS: entry
+ *     symbol rac_plugin_entry_test_plugin_alias and metadata.name
+ *     "test_plugin_alias_registry_key", so the registry key intentionally
+ *     differs from the filename and entry symbol)
  *
- * Both define the entry symbol `rac_plugin_entry_test_plugin` so the
+ * Each entry symbol matches its library file-stem so the
  * `entry_symbol_from_path()` heuristic in `plugin_loader.cpp` resolves
  * correctly.
  *
@@ -33,10 +37,16 @@ static const int k_test_plugin_sentinel = 0xCAFEBABE;
 #define RAC_TEST_PLUGIN_ABI_VERSION 6u
 #endif
 
+#if defined(RAC_TEST_PLUGIN_ALIAS) && RAC_TEST_PLUGIN_ALIAS
+#define RAC_TEST_PLUGIN_METADATA_NAME "test_plugin_alias_registry_key"
+#else
+#define RAC_TEST_PLUGIN_METADATA_NAME "test_plugin"
+#endif
+
 static const rac_engine_vtable_t g_test_plugin_vtable = {
     /* metadata */ {
         .abi_version = RAC_TEST_PLUGIN_ABI_VERSION,
-        .name = "test_plugin",
+        .name = RAC_TEST_PLUGIN_METADATA_NAME,
         .display_name = "GAP 03 fixture",
         .engine_version = "0.0.0",
         .priority = 1,
@@ -71,9 +81,13 @@ static const rac_engine_vtable_t g_test_plugin_vtable = {
 
 /* Default visibility so dlsym can find this symbol. The entry symbol name
  * has to match the library file-stem so plugin_loader.cpp's
- * entry_symbol_from_path() resolves it — see the two add_library() lines
- * in tests/CMakeLists.txt (OUTPUT_NAME runanywhere_test_plugin[_bad_abi]). */
-#ifndef RAC_TEST_PLUGIN_FORCE_BAD_ABI
+ * entry_symbol_from_path() resolves it — see the add_library() lines in
+ * tests/CMakeLists.txt (OUTPUT_NAME runanywhere_test_plugin[_bad_abi|_alias]). */
+#if defined(RAC_TEST_PLUGIN_ALIAS) && RAC_TEST_PLUGIN_ALIAS
+__attribute__((visibility("default"))) RAC_PLUGIN_ENTRY_DEF(test_plugin_alias) {
+    return &g_test_plugin_vtable;
+}
+#elif !defined(RAC_TEST_PLUGIN_FORCE_BAD_ABI)
 __attribute__((visibility("default"))) RAC_PLUGIN_ENTRY_DEF(test_plugin) {
     return &g_test_plugin_vtable;
 }
