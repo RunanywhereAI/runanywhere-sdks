@@ -761,6 +761,8 @@ int test_lifecycle_proto_operations(rac_model_registry_handle_t registry) {
 // disturb the new model's configured threshold.
 int test_vad_threshold_survives_late_call_on_replaced_model(rac_model_registry_handle_t registry) {
     constexpr const char* kNextModel = "lifecycle.vad.next";
+    rac_model_lifecycle_reset();
+    CHECK(install_mock_plugin(), "mock lifecycle plugin registers for the VAD replacement");
     CHECK(register_model(
               registry,
               build_model(kNextModel, runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION)),
@@ -825,6 +827,9 @@ int test_vad_threshold_survives_late_call_on_replaced_model(rac_model_registry_h
     request.clear_options();
     CHECK(hears_speech("VAD request without override succeeds"),
           "a late call on the old model leaves the new model's configured 0.3 in place");
+
+    rac_model_lifecycle_reset();
+    rac_plugin_unregister("onnx");
     return 0;
 }
 
