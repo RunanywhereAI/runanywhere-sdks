@@ -805,12 +805,12 @@ class RetrieveNode final : public OperatorNode {
         } else if (has_param(spec, "similarity_threshold") &&
                    (similarity_threshold_ < 0.0f || similarity_threshold_ > 1.0f)) {
             param_error_ = "retrieve param 'similarity_threshold' must be in 0.0...1.0";
-        } else if (bm25_k1_ < 0.0f) {
-            param_error_ = "retrieve param 'bm25_k1' must be >= 0";
+        } else if (has_param(spec, "bm25_k1") && bm25_k1_ <= 0.0f) {
+            param_error_ = "retrieve param 'bm25_k1' must be > 0";
         } else if (has_param(spec, "bm25_b") && (bm25_b_ < 0.0f || bm25_b_ > 1.0f)) {
             param_error_ = "retrieve param 'bm25_b' must be in 0.0...1.0";
-        } else if (rrf_k_ < 0) {
-            param_error_ = "retrieve param 'rrf_k' must be >= 0";
+        } else if (has_param(spec, "rrf_k") && rrf_k_ <= 0) {
+            param_error_ = "retrieve param 'rrf_k' must be > 0";
         }
         if (const std::string* p = find_param(spec, "system_prompt"); p) {
             system_prompt_ = *p;
@@ -886,11 +886,10 @@ class RetrieveNode final : public OperatorNode {
         if (!vector_store_.empty()) {
             request.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_USEARCH);
         }
-        // Per the RAG service contract, retrieve does not generate. Setting
-        // max_tokens to 0 still produces a RAGResult with retrieved_chunks
-        // populated; downstream context_build operators consume those
-        // chunks. (The current `rac_rag_query_proto` runs the full query
-        // pipeline; the chunks remain authoritative.)
+        // `rac_rag_query_proto` runs the full query pipeline, generation
+        // included (default 512-token budget). This operator ignores the
+        // answer and emits only the retrieval context: `context_used`, or the
+        // retrieved_chunks joined when that is empty.
 
         std::vector<uint8_t> bytes(request.ByteSizeLong());
         if (!bytes.empty() &&

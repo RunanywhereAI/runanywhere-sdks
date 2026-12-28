@@ -2,7 +2,7 @@
 # RunAnywhere MLX Backend - iOS
 #
 # The MLX distribution is four independently checksum-pinned release assets:
-# three XCFramework archives plus one Hub/Crypto/notices resource archive.
+# three XCFramework archives plus one Audio/Crypto/Hub/notices resource archive.
 # A complete local staging tree is accepted for monorepo development; a clean
 # pub.dev install downloads and validates all four immutable assets.
 #
@@ -81,8 +81,20 @@ validate_framework() {
 
 validate_resources() {
   root="$1"
+  runtime="$2/RunAnywhereMLXRuntime.xcframework"
+  expected_count=2
+  # The runtime reads the Audio bundle since mlx-audio-swift 0.2.2. Archives
+  # built before that neither ship it nor need it.
+  if grep -Rqa "MLXAudio_MLXAudioTTS.bundle" "$runtime"; then
+    expected_count=3
+    for required in maya2_normalization_data.json outetts_default_speaker.json; do
+      [ -s "$root/MLXAudio_MLXAudioTTS.bundle/$required" ] || \
+        fail "MLX resources are missing or empty: MLXAudio_MLXAudioTTS.bundle/$required"
+    done
+  fi
   resource_count="$(find "$root" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' | wc -l | tr -d ' ')"
-  [ "$resource_count" = "2" ] || fail "MLX resources must contain exactly the Hub and Crypto bundles"
+  [ "$resource_count" = "$expected_count" ] || \
+    fail "MLX resources contain $resource_count bundles, but this runtime needs $expected_count"
   for required in \
     "swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy" \
     "swift-transformers_Hub.bundle/gpt2_tokenizer_config.json" \
@@ -160,15 +172,12 @@ for path in \
   fi
 done
 
-if [ "$resource_payload_count" = "3" ]; then
-  validate_resources "$resource_root"
-  validate_notices "$notices_root"
-fi
-
 if [ "$framework_count" = "3" ] && [ "$resource_payload_count" = "3" ]; then
   validate_framework RABackendMLX "$framework_root"
   validate_framework RunAnywhereMLXRuntime "$framework_root"
   validate_framework RunAnywhereMLXMetal "$framework_root"
+  validate_resources "$resource_root" "$framework_root"
+  validate_notices "$notices_root"
 elif [ "$framework_count" != "0" ] || [ "$resource_payload_count" != "0" ]; then
   fail "local MLX payload is partial ($framework_count of 3 frameworks, $resource_payload_count of 3 resource entries)"
 else
@@ -186,7 +195,7 @@ else
   extract_single_root "$resources_archive" RunAnywhereMLXRuntimeResources "$download_root/resources/archive"
 
   archive_resources="$download_root/resources/archive/RunAnywhereMLXRuntimeResources"
-  validate_resources "$archive_resources"
+  validate_resources "$archive_resources" "$download_root/frameworks/runtime"
   validate_notices "$archive_resources/ThirdPartyNotices"
 
   staged_frameworks="$download_root/final-frameworks"
@@ -196,10 +205,7 @@ else
   mv "$download_root/frameworks/backend/RABackendMLX.xcframework" "$staged_frameworks/"
   mv "$download_root/frameworks/runtime/RunAnywhereMLXRuntime.xcframework" "$staged_frameworks/"
   mv "$download_root/frameworks/metal/RunAnywhereMLXMetal.xcframework" "$staged_frameworks/"
-  cp -R \
-    "$download_root/resources/archive/RunAnywhereMLXRuntimeResources/swift-crypto_Crypto.bundle" \
-    "$download_root/resources/archive/RunAnywhereMLXRuntimeResources/swift-transformers_Hub.bundle" \
-    "$staged_resources/"
+  cp -R "$archive_resources"/*.bundle "$staged_resources/"
   cp -R \
     "$download_root/resources/archive/RunAnywhereMLXRuntimeResources/ThirdPartyNotices" \
     "$staged_notices"
@@ -207,19 +213,19 @@ else
   validate_framework RABackendMLX "$staged_frameworks"
   validate_framework RunAnywhereMLXRuntime "$staged_frameworks"
   validate_framework RunAnywhereMLXMetal "$staged_frameworks"
-  validate_resources "$staged_resources"
+  validate_resources "$staged_resources" "$staged_frameworks"
   validate_notices "$staged_notices"
 
   mkdir -p "$framework_root" "$resource_root"
   rm -rf \
     "$resource_root/swift-crypto_Crypto.bundle" \
+    "$resource_root/MLXAudio_MLXAudioTTS.bundle" \
     "$resource_root/swift-transformers_Hub.bundle" \
     "$notices_root"
   mv "$staged_frameworks/RABackendMLX.xcframework" "$framework_root/"
   mv "$staged_frameworks/RunAnywhereMLXRuntime.xcframework" "$framework_root/"
   mv "$staged_frameworks/RunAnywhereMLXMetal.xcframework" "$framework_root/"
-  mv "$staged_resources/swift-crypto_Crypto.bundle" "$resource_root/"
-  mv "$staged_resources/swift-transformers_Hub.bundle" "$resource_root/"
+  mv "$staged_resources"/*.bundle "$resource_root/"
   mv "$staged_notices" "$notices_root"
 fi
   CMD
@@ -240,6 +246,7 @@ fi
   ]
   s.resources = [
     'runanywhere_mlx/Resources/swift-crypto_Crypto.bundle',
+    'runanywhere_mlx/Resources/MLXAudio_MLXAudioTTS.bundle',
     'runanywhere_mlx/Resources/swift-transformers_Hub.bundle'
   ]
   s.preserve_paths = [

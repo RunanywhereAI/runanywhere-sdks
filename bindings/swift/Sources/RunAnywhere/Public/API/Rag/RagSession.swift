@@ -59,7 +59,7 @@ public actor RagSession {
         var request = RARAGSearchRequest()
         request.query = query
         var retrieval = RARAGRetrievalOptions()
-        retrieval.topK = Int32(topK ?? defaultTopK)
+        retrieval.topK = try Self.int32Field(topK ?? defaultTopK, "topK")
         request.retrieval = retrieval
         let response = try CppBridge.RAG.shared.search(handle: handle, request)
         try RagSession.throwIfFailed(response)
