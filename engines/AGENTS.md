@@ -19,12 +19,13 @@ count) — when reality and this doc disagree, the code wins; fix the doc.
 ## What an engine is
 
 An **engine is an op-table adapter for modalities.** It fills exactly **one**
-`rac_engine_vtable_t` (`core/include/rac/plugin/rac_engine_vtable.h`) — 10 live
+`rac_engine_vtable_t` (`core/include/rac/plugin/rac_engine_vtable.h`) — 13 live
 primitive slots (`llm_ops`/`stt_ops`/`tts_ops`/`vad_ops`/`embedding_ops`/
-`vlm_ops`/`diffusion_ops`/`diarization_ops`/`segmentation_ops`/`rerank_ops`);
+`vlm_ops`/`diffusion_ops`/`diarization_ops`/`segmentation_ops`/`rerank_ops`/
+`image_embedding_ops`/`ocr_ops`/`decision_ops`);
 **NULL means "I do not serve that primitive."** Serving more than one modality
-just means filling more than one slot — today `llamacpp` fills four
-(`llm`/`embedding`/`vlm`/`rerank`), `sherpa` fills three (`stt`/`tts`/`vad`). It
+just means filling more than one slot — today `llamacpp` fills five
+(`llm`/`embedding`/`vlm`/`rerank`/`decision`), `sherpa` fills three (`stt`/`tts`/`vad`). It
 also attaches a declarative `rac_engine_manifest_t` (name, `primitives[]`,
 `runtimes[]`, `formats[]`, `availability`, `priority`, package ownership) and
 registers via `rac_plugin_register(vtable)`.
@@ -62,7 +63,7 @@ this tree — don't resurrect one from old docs/memory.
 
 | Engine | Modalities (filled slots) | Wraps | Pattern¹ | Default | Notes |
 |---|---|---|---|---|---|
-| **llamacpp** | LLM + EMBED + VLM + RERANK | llama.cpp/ggml (FetchContent); mtmd for VLM | 1 | ON | priority 100. Declares `RAC_RUNTIME_CPU` always + Metal/CUDA/Vulkan gated on `GGML_USE_*`. Also registers a CPU **provider** into `runtimes/cpu` for session dispatch. |
+| **llamacpp** | LLM + EMBED + VLM + RERANK + DECIDE | llama.cpp/ggml (FetchContent); mtmd for VLM | 1 | ON | priority 100. Declares `RAC_RUNTIME_CPU` always + Metal/CUDA/Vulkan gated on `GGML_USE_*`. Also registers a CPU **provider** into `runtimes/cpu` for session dispatch. |
 | **sherpa** | STT + TTS + VAD | Sherpa-ONNX C API (prebuilt, bundles its own ORT) | 3 (bundled-lib) | ON | priority 90. Declares `RAC_RUNTIME_CPU`. Offline recognizer; VAD is Silero-style. Routable only when `SHERPA_ONNX_AVAILABLE` + `RAC_SHERPA_SPEECH_OPS_AVAILABLE`. |
 | **onnx** | SEGMENT + DIARIZE (always) + EMBED (when `RAC_BACKEND_RAG`) | ONNX Runtime via `runtimes/onnxrt`'s `Session` class | 2 | ON | priority 50. Declares `RAC_RUNTIME_ONNXRT`. STT/TTS/VAD are sherpa's, not onnx's. |
 | **cloud** | STT | none — HTTP to a provider (Sarvam today) | 3 (no runtime) | ON | priority 50, modality-agnostic name. `runtimes = NULL` → never runtime-rejected. Provider chosen via `config_json["provider"]`. Multi-modality-ready. |
@@ -97,8 +98,9 @@ neurt: `build-core-xcframework.sh` refuses to ship a stub unless
 
 ## The valid-engine contract (checklist)
 
-An engine is valid iff it provides all five. The all-NULL tripwire in the vtable
-initializer is what keeps the ABI from drifting silently.
+An engine is valid iff it provides all five. Explicit NULLs for every unserved
+slot keep each entry readable against the vtable; they do not catch every ABI
+change at compile time (see item 2), so re-check entries on each ABI bump.
 
 1. **A `rac_engine_manifest_t`**: `name` (snake_case identity matching
    `RAC_PLUGIN_ENTRY_DEF(<name>)` and the dlopen loader's filename heuristic,
@@ -109,10 +111,11 @@ initializer is what keeps the ABI from drifting silently.
    model file, e.g. cloud); `availability` (PUBLIC/PRIVATE), `priority`,
    package owner/name.
 2. **A `rac_engine_vtable_t`**: served-primitive slots non-NULL, **every other
-   slot explicit NULL** (10 primitive slots + the optional
-   `get_stream_token_counts` callback + **7 reserved slots**). Lives in
-   `.rodata`; a future reserved-slot promotion turns the aggregate initializer
-   into a compile error — the intended tripwire.
+   slot explicit NULL** (13 primitive slots + **4 reserved slots**; the optional
+   `get_stream_token_counts` callback lives on `rac_llm_service_ops_t`). Lives in
+   `.rodata`. A positional initializer only fails to compile when the struct
+   loses a field; a reserved-slot promotion or an added field still compiles
+   (the latter with `-Wmissing-field-initializers` warnings).
 3. **The uniform MODEL LIFECYCLE** on each served op-table:
 
    ```
@@ -135,7 +138,7 @@ initializer is what keeps the ABI from drifting silently.
 5. **Registration** — `RAC_PLUGIN_ENTRY_DEF(<name>)` plus a static/dynamic
    register carrier (Build & registration below).
 
-`RAC_PLUGIN_API_VERSION` is currently `9u`; a mismatch rejects the plugin outright.
+`RAC_PLUGIN_API_VERSION` is currently `14u`; a mismatch rejects the plugin outright.
 
 ---
 
@@ -169,6 +172,25 @@ Include via the `engines/` dir on the include path, e.g.
 | `rac_engine_sibling_loader.h` | `rac_engine_register_sibling(solib_name, register_symbol)` — cross-registers a sibling engine living in a separate `.so`, working around Android's per-class-loader linker namespaces. |
 | `rac_engine_stt_types.h` | Shared internal STT request/result structs (one definition to avoid an ODR landmine across STT engines; sherpa is the sole consumer today). |
 | `rac_engine_device_type.h` | Shared `runanywhere::DeviceType` enum returned by an engine's `get_device_type()`. |
+
+---
+
+## Chat templates in `llamacpp`
+
+`llama_chat_apply_template` only recognises a fixed list of templates, and cannot turn
+thinking off. `engines/llamacpp/chat_format.{h,cpp}` covers both gaps with llama.cpp's
+own chat code: it renders the prompt, parses the reply, and the engine returns the SDK's
+usual text, with thinking in `<think>`. It is used for
+
+- any template the old function does not know (Muse Glimmer, Inkling 2, Gemma 4), and
+- a known template with an `enable_thinking` switch (Qwen 3, Qwen 3.5, LFM3, Nemotron 3),
+  when the request turns thinking off or constrains the reply with a grammar.
+
+Everything else keeps the old path, and the model decides whether it thinks. A known template
+with no switch (LFM2.5) keeps thinking, so never describe such a model as one whose thinking
+can be turned off. Tools are not passed to llama.cpp: commons describes them in the prompt and reads the
+`<tool_call>` text the model writes. To support a new template, add its file to
+`engines/llamacpp/tests/test_llamacpp_chat_format.cpp`; it needs no weights.
 
 ---
 

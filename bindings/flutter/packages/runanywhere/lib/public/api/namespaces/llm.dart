@@ -23,6 +23,7 @@ import 'package:runanywhere/public/api/types/events.dart';
 import 'package:runanywhere/public/api/types/inputs.dart';
 import 'package:runanywhere/public/api/types/options.dart';
 import 'package:runanywhere/public/api/types/results.dart';
+import 'package:runanywhere/public/capabilities/runanywhere_llm.dart';
 import 'package:runanywhere/public/capabilities/runanywhere_tools.dart';
 import 'package:runanywhere/public/extensions/runanywhere_structured_output.dart';
 

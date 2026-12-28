@@ -180,12 +180,17 @@ bool RAGBackend::ensure_embedding_dimension_locked(size_t actual_dimension,
     return true;
 }
 
-std::vector<float> RAGBackend::embed_text(const std::string& text) const {
+std::vector<float> RAGBackend::embed_text(const std::string& text,
+                                          rac_embeddings_input_type_t input_type) const {
     if (!embeddings_service_)
         return {};
 
+    rac_embeddings_options_t options = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    options.input_type = input_type;
+
     rac_embeddings_result_t result = {};
-    rac_result_t status = rac_embeddings_embed(embeddings_service_, text.c_str(), nullptr, &result);
+    rac_result_t status =
+        rac_embeddings_embed(embeddings_service_, text.c_str(), &options, &result);
 
     if (status != RAC_SUCCESS || result.num_embeddings == 0 || !result.embeddings) {
         rac_embeddings_result_free(&result);
@@ -200,7 +205,7 @@ std::vector<float> RAGBackend::embed_text(const std::string& text) const {
 }
 
 std::vector<std::vector<float>>
-RAGBackend::embed_texts_batch(const std::vector<std::string>& texts) const {
+RAGBackend::embed_documents(const std::vector<std::string>& texts) const {
     if (!embeddings_service_ || texts.empty())
         return {};
 
@@ -210,9 +215,11 @@ RAGBackend::embed_texts_batch(const std::vector<std::string>& texts) const {
         c_texts.push_back(t.c_str());
     }
 
+    rac_embeddings_options_t options = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    options.input_type = RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT;
     rac_embeddings_result_t result = {};
     rac_result_t status = rac_embeddings_embed_batch(embeddings_service_, c_texts.data(),
-                                                     c_texts.size(), nullptr, &result);
+                                                     c_texts.size(), &options, &result);
 
     if (status != RAC_SUCCESS || result.num_embeddings == 0 || !result.embeddings) {
         rac_embeddings_result_free(&result);
@@ -270,13 +277,13 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         chunk_texts.push_back(chunk_obj.text);
     }
 
-    auto embeddings = embed_texts_batch(chunk_texts);
+    auto embeddings = embed_documents(chunk_texts);
 
     if (embeddings.empty()) {
         LOGI("Batch embedding unavailable, falling back to single embedding");
         embeddings.reserve(chunks.size());
         for (const auto& chunk_obj : chunks) {
-            embeddings.push_back(embed_text(chunk_obj.text));
+            embeddings.push_back(embed_text(chunk_obj.text, RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT));
         }
     }
 
@@ -399,7 +406,7 @@ std::vector<SearchResult> RAGBackend::search_with_embedding(const std::string& q
         return {};
 
     try {
-        auto query_embedding = embed_text(query_text);
+        auto query_embedding = embed_text(query_text, RAC_EMBEDDINGS_INPUT_TYPE_QUERY);
 
         if (query_embedding.size() != embedding_dimension) {
             LOGE("Query embedding dimension mismatch");
@@ -578,6 +585,9 @@ rac_result_t RAGBackend::query(const std::string& question, const rac_llm_option
         g_in.max_context_tokens = config_.max_context_tokens;
         g_in.prompt_template = config_.prompt_template;
         g_in.rerank = config_.rerank;
+        g_in.bm25_k1 = config_.bm25_k1;
+        g_in.bm25_b = config_.bm25_b;
+        g_in.rrf_k = config_.rrf_k;
     }
 
     // Per-query overrides from RAGQueryOptions (idl/rag.proto). Zero/unset
@@ -596,6 +606,15 @@ rac_result_t RAGBackend::query(const std::string& question, const rac_llm_option
             g_in.multi_query_count = static_cast<size_t>(overrides->multi_query_count);
         }
         g_in.scope_prefix = overrides->scope_prefix;
+        if (overrides->bm25_k1 > 0.0f) {
+            g_in.bm25_k1 = overrides->bm25_k1;
+        }
+        if (overrides->bm25_b >= 0.0f) {
+            g_in.bm25_b = overrides->bm25_b;
+        }
+        if (overrides->rrf_k > 0) {
+            g_in.rrf_k = overrides->rrf_k;
+        }
     }
 
     g_in.question = question;
@@ -703,6 +722,9 @@ rac_result_t RAGBackend::retrieve(const std::string& question,
         g_in.max_context_tokens = config_.max_context_tokens;
         g_in.prompt_template = config_.prompt_template;
         g_in.rerank = config_.rerank;
+        g_in.bm25_k1 = config_.bm25_k1;
+        g_in.bm25_b = config_.bm25_b;
+        g_in.rrf_k = config_.rrf_k;
         wants_llm_features = config_.rerank;
     }
 
@@ -718,6 +740,15 @@ rac_result_t RAGBackend::retrieve(const std::string& question,
             g_in.multi_query_count = static_cast<size_t>(overrides->multi_query_count);
         }
         g_in.scope_prefix = overrides->scope_prefix;
+        if (overrides->bm25_k1 > 0.0f) {
+            g_in.bm25_k1 = overrides->bm25_k1;
+        }
+        if (overrides->bm25_b >= 0.0f) {
+            g_in.bm25_b = overrides->bm25_b;
+        }
+        if (overrides->rrf_k > 0) {
+            g_in.rrf_k = overrides->rrf_k;
+        }
         wants_llm_features = wants_llm_features || overrides->enable_multi_query;
     }
 

@@ -117,7 +117,7 @@ class StructuredResult:
     value: Any = None
     raw: str = ""
     valid: bool = False
-    mode: StructuredOutputMode = StructuredOutputMode.VALIDATION_ONLY
+    mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED
     input_tokens: int = 0
     output_tokens: int = 0
     time_to_first_token_ms: float = 0.0
@@ -261,6 +261,7 @@ class SegmentationResult:
     width: int = 0
     height: int = 0
     classes: List[ClassInfo] = field(default_factory=list)
+    confidence_mask: Optional[bytes] = None
 
 
 @dataclass
