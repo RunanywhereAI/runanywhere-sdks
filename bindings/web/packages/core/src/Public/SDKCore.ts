@@ -60,6 +60,7 @@ import { SDK_PLATFORM, SDK_VERSION } from '../Foundation/Version.js';
 import {
   clearRunanywhereModule,
   getAllRegisteredModules,
+  getCapabilityOwnerModules,
   getModuleForCapability,
   tryRunanywhereModule,
   type EmscriptenRunanywhereModule,
@@ -1744,7 +1745,9 @@ export const SDKCore = {
     if (lastProgress.localPath) {
       const downloaderModule = getModuleForCapability('commons')
         ?? tryRunanywhereModule();
-      const allModules = getAllRegisteredModules();
+      // Only modules that can run a model need the bytes now. A module that
+      // lost every capability slot is hydrated from OPFS if it loads later.
+      const allModules = getCapabilityOwnerModules();
       if (downloaderModule) {
         try {
           await OPFSBridge.ensureDownloadPersisted(
