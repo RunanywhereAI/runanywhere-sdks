@@ -15,6 +15,8 @@
 #include "vector_store_usearch.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -203,14 +205,22 @@ class RAGBackend {
 
     // Content-addressed dedup: sha256 of the normalized document text mapped to
     // the chunk IDs created on first ingest and all document metadata entries
-    // that share that content hash. A re-ingest reuses the existing embeddings
-    // while linking the caller's document_id/metadata for scoped retrieval.
+    // that share that content hash. Duplicate ingests that overlap an in-flight
+    // first ingest wait for its outcome so they link to committed chunks on
+    // success or retry on failure/clear(). Each reservation carries a monotonic
+    // ID so completion never recreates an entry invalidated by clear().
     // In-memory only — lives for the session, gone on teardown.
     struct IngestedContent {
+        uint64_t reservation_id = 0;
+        bool in_flight = true;
         std::vector<std::string> chunk_ids;
         std::vector<nlohmann::json> documents;
     };
+    void release_ingest_reservation_locked(const std::string& content_hash,
+                                           uint64_t reservation_id);
     std::unordered_map<std::string, IngestedContent> ingested_content_;
+    std::condition_variable ingest_cv_;
+    uint64_t next_ingest_reservation_id_ = 1;
 };
 
 }  // namespace rag
