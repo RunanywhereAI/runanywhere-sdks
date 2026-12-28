@@ -248,6 +248,25 @@ CATALOG: dict[str, CatalogEntry] = {
         True,
         revision="3885219b6810b007914f3a7950a8d1b469d598a5",
     ),
+    # Newer and larger Qwen models (Apache-2.0), for desktops. Thinking can be turned off here too.
+    "qwen3.8-27b": _llm(
+        "ggml-org/Qwen3.8-27B-GGUF",
+        "Qwen3.8-27B-Q4_K_M.gguf",
+        "Qwen3.8 27B (needs 21 GB of free memory)",
+        "27B",
+        18505,
+        True,
+        revision="04022f64f79dd60cc01a1916a0021683f6bf5a06",
+    ),
+    "qwen3.6-35b-a3b": _llm(
+        "ggml-org/Qwen3.6-35B-A3B-GGUF",
+        "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+        "Qwen3.6 35B-A3B (needs 21 GB of free memory)",
+        "35B-A3B",
+        19591,
+        True,
+        revision="52f9f9b8052fb9c8b69bba4a95eda0f319ac3d2a",
+    ),
     # Ornith 1.5 (ornith-ai, MIT): tuned for coding and tool use, same architecture as Qwen3.5
     "ornith-1.5-9b": _llm(
         "ornith-ai/Ornith-1.5-9B-GGUF",
@@ -601,6 +620,26 @@ CATALOG: dict[str, CatalogEntry] = {
         "0.8B",
         735,
         revision="1c0b5292de5ccd62235595d1557c0d70d46c3d9d",
+    ),
+    "qwen3.8-27b-vl": _vlm(
+        "ggml-org/Qwen3.8-27B-GGUF",
+        "Qwen3.8-27B-Q4_K_M.gguf",
+        "mmproj-Qwen3.8-27B-BF16.gguf",
+        "Qwen3.8 27B with images (needs 22 GB of free memory)",
+        "27B",
+        19393,
+        True,
+        revision="04022f64f79dd60cc01a1916a0021683f6bf5a06",
+    ),
+    "qwen3.6-35b-a3b-vl": _vlm(
+        "ggml-org/Qwen3.6-35B-A3B-GGUF",
+        "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+        "mmproj-Qwen3.6-35B-A3B-BF16.gguf",
+        "Qwen3.6 35B-A3B with images (needs 22 GB of free memory)",
+        "35B-A3B",
+        20452,
+        True,
+        revision="52f9f9b8052fb9c8b69bba4a95eda0f319ac3d2a",
     ),
     "bonsai-2-2b-vl": _vlm(
         "prism-ml/Ternary-Bonsai-2-2B-gguf",
