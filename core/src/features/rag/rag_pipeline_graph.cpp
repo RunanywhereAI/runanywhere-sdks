@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <exception>
 #include <unordered_map>
 #include <utility>
@@ -218,7 +219,10 @@ rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
 
 std::string build_context(const std::vector<SearchResult>& results, size_t max_context_tokens) {
     static constexpr size_t kCharsPerToken = 4;
-    const size_t max_chars = max_context_tokens * kCharsPerToken;
+    // Saturate rather than wrap: a budget past SIZE_MAX characters is no limit.
+    const size_t max_chars = max_context_tokens > SIZE_MAX / kCharsPerToken
+                                 ? SIZE_MAX
+                                 : max_context_tokens * kCharsPerToken;
 
     std::string context;
     for (size_t i = 0; i < results.size(); ++i) {

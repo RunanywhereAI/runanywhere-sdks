@@ -56,7 +56,10 @@ message RAGConfiguration {
         (runanywhere.v1.rac_min) = 0
     ];
 
-    optional int32 max_context_tokens    = 8;
+    // Budget for the retrieved text a query puts in its prompt, counted as
+    // about 4 characters a token. Rejected below 1 when set; unset uses the
+    // commons default, 2048.
+    optional int32 max_context_tokens    = 8 [(runanywhere.v1.rac_min) = 1];
     optional string prompt_template = 9;
     optional string embedding_config_json = 10;
 

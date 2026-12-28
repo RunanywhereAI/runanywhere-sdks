@@ -465,6 +465,14 @@ bool validate_rag_configuration(const runanywhere::v1::RAGConfiguration& proto,
         return false;
     }
 
+    // A budget of 0 tokens leaves every query without context, and a negative
+    // one would wrap to an unlimited budget in the size_t conversion.
+    if (proto.has_max_context_tokens() && proto.max_context_tokens() < 1) {
+        if (out_message)
+            *out_message = "RAGConfiguration.max_context_tokens must be >= 1 when set";
+        return false;
+    }
+
     return validate_bm25_rrf_params(proto.has_bm25_k1(), proto.bm25_k1(), proto.has_bm25_b(),
                                     proto.bm25_b(), proto.has_rrf_k(), proto.rrf_k(),
                                     "RAGConfiguration", out_message);
