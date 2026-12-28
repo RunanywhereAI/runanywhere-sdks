@@ -505,6 +505,64 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     expect(replacement.loadRequests).toHaveLength(1);
   });
 
+  it('releases failed module MEMFS model files before hydrating the replacement module', async () => {
+    const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    const localPath = '/opfs/models/llm/retry-memfs.gguf';
+    const initial = fakeLifecycleRuntime([], { framework: llamaFramework, failLoadAttempts: 1 });
+    const replacement = fakeLifecycleRuntime([], { framework: llamaFramework });
+    registerWasmModule(['llm'], initial.module, ['llamacpp']);
+    installRegistrySnapshots([
+      ModelInfo.create({ id: 'model', name: 'model', category, framework: llamaFramework, localPath }),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    vi.spyOn(OPFSBridge, 'isOPFSDirectory').mockResolvedValue(false);
+    vi.spyOn(OPFSBridge, 'exists').mockResolvedValue(true);
+    vi.spyOn(OPFSBridge, 'fileSize').mockResolvedValue(1024);
+
+    const events: string[] = [];
+    const removeFromMEMFS = vi.spyOn(OPFSBridge, 'removeFromMEMFS').mockImplementation(
+      (modules, path) => {
+        const tag = modules[0] === initial.module ? 'initial' : 'other';
+        events.push(`removeFromMEMFS:${tag}:${path}`);
+      },
+    );
+    const removeFile = vi.spyOn(OPFSBridge, 'removeFile').mockResolvedValue(undefined);
+    const restore = vi.spyOn(OPFSBridge, 'ensureModelPathReadyForLoad').mockImplementation(
+      async (modules, path) => {
+        const tag = modules[0] === initial.module
+          ? 'initial'
+          : modules[0] === replacement.module
+            ? 'replacement'
+            : 'other';
+        events.push(`restore:${tag}:${path}`);
+      },
+    );
+    vi.mocked(getActiveBackendWorkerHost).mockReturnValue(null);
+
+    setModelLoadFailureRecovery(async () => {
+      unregisterWasmModule(initial.module);
+      registerWasmModule(['llm'], replacement.module, ['llamacpp']);
+      return true;
+    });
+
+    await expect(
+      WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+        modelId: 'model', category, framework: llamaFramework,
+      })),
+    ).resolves.toMatchObject({ modelId: 'model', framework: llamaFramework });
+
+    expect(removeFromMEMFS).toHaveBeenCalledWith([initial.module], localPath);
+    expect(removeFile).not.toHaveBeenCalled();
+    expect(restore).toHaveBeenNthCalledWith(1, [initial.module], localPath);
+    expect(restore).toHaveBeenNthCalledWith(2, [replacement.module], localPath);
+    expect(events).toEqual([
+      `restore:initial:${localPath}`,
+      `removeFromMEMFS:initial:${localPath}`,
+      `restore:replacement:${localPath}`,
+    ]);
+  });
+
   it('restores each file of a multi-file OPFS model into the replacement module on retry', async () => {
     const llamaFramework = InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP;
     const category = ModelCategory.MODEL_CATEGORY_VISION;

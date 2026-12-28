@@ -34,7 +34,10 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <locale>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -584,7 +587,13 @@ bool validate_typed_fields(const YamlNode& item, const std::string& key, size_t 
     std::unordered_set<std::string_view> seen;
     for (const auto& [field, value] : item.mapping) {
         std::string error;
-        if (key == "operators" && field == "device") {
+        const bool string_field =
+            (key == "operators" && (field == "name" || field == "type" ||
+                                    field == "pinned_engine" || field == "model_id")) ||
+            (key == "edges" && (field == "from" || field == "to"));
+        if (string_field && value->kind != YamlNode::Kind::Scalar) {
+            error = " must be a scalar";
+        } else if (key == "operators" && field == "device") {
             if (parse_device(value->scalar) == runanywhere::v1::DEVICE_AFFINITY_UNSPECIFIED)
                 error = " must be cpu, gpu, ane, npu or any";
         } else if (key == "edges" && field == "policy") {
@@ -696,6 +705,10 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
     for (const auto& [key, list] : root.mapping) {
         if (!seen.insert(key).second) {
             rac_error_set_details(("duplicate pipeline key: " + key).c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+        if (key == "name" && list->kind != YamlNode::Kind::Scalar) {
+            rac_error_set_details("name must be a scalar");
             return RAC_ERROR_INVALID_FORMAT;
         }
         if (key == "options") {
@@ -817,6 +830,38 @@ bool parse_vector_store(const std::string& s, runanywhere::v1::VectorStore* out)
     return false;
 }
 
+// Strict numeric parse for the retrieval tuning keys: the whole scalar must be a finite
+// number in the classic "C" locale. to_float()/to_int() fall back to 0 on garbage, which
+// would now be forwarded as an explicit 0 (and bm25_b = 0 is a legal value).
+bool parse_tuning_float(const std::string& s, float* out) {
+    std::istringstream stream(s);
+    stream.imbue(std::locale::classic());
+    float value = 0.0f;
+    if (!(stream >> value) || stream.peek() != std::char_traits<char>::eof() ||
+        !std::isfinite(value)) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+bool parse_tuning_int(const std::string& s, int32_t* out) {
+    std::istringstream stream(s);
+    stream.imbue(std::locale::classic());
+    int32_t value = 0;
+    if (!(stream >> value) || stream.peek() != std::char_traits<char>::eof()) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+rac_result_t reject_tuning_value(const char* key, const std::string& scalar) {
+    rac_error_set_details(
+        ("rag." + std::string(key) + " must be a number, got '" + scalar + "'").c_str());
+    return RAC_ERROR_INVALID_FORMAT;
+}
+
 rac_result_t populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
     if (auto n = node.find("embed_model_id"))
         cfg->set_embed_model_id(n->scalar);
@@ -840,12 +885,24 @@ rac_result_t populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg)
         cfg->set_retrieve_k(to_int(n->scalar));
     if (auto n = node.find("rerank_top"))
         cfg->set_rerank_top(to_int(n->scalar));
-    if (auto n = node.find("bm25_k1"))
-        cfg->set_bm25_k1(to_float(n->scalar));
-    if (auto n = node.find("bm25_b"))
-        cfg->set_bm25_b(to_float(n->scalar));
-    if (auto n = node.find("rrf_k"))
-        cfg->set_rrf_k(to_int(n->scalar));
+    if (auto n = node.find("bm25_k1")) {
+        float value = 0.0f;
+        if (!parse_tuning_float(n->scalar, &value))
+            return reject_tuning_value("bm25_k1", n->scalar);
+        cfg->set_bm25_k1(value);
+    }
+    if (auto n = node.find("bm25_b")) {
+        float value = 0.0f;
+        if (!parse_tuning_float(n->scalar, &value))
+            return reject_tuning_value("bm25_b", n->scalar);
+        cfg->set_bm25_b(value);
+    }
+    if (auto n = node.find("rrf_k")) {
+        int32_t value = 0;
+        if (!parse_tuning_int(n->scalar, &value))
+            return reject_tuning_value("rrf_k", n->scalar);
+        cfg->set_rrf_k(value);
+    }
     if (auto n = node.find("prompt_template"))
         cfg->set_prompt_template(n->scalar);
     return RAC_SUCCESS;

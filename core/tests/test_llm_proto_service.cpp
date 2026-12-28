@@ -1134,6 +1134,91 @@ int test_structured_stream_proto_reports_removed() {
     return 0;
 }
 
+// Collects the generation lifecycle events published while a request runs.
+struct CapturedGenerationEvents {
+    std::vector<runanywhere::v1::GenerationEventKind> kinds;
+    std::string failed_error;
+};
+
+void generation_event_callback(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* capture = static_cast<CapturedGenerationEvents*>(user_data);
+    runanywhere::v1::SDKEvent event;
+    if (!event.ParseFromArray(bytes, static_cast<int>(size)) || !event.has_generation()) {
+        return;
+    }
+    capture->kinds.push_back(event.generation().kind());
+    if (event.generation().kind() == runanywhere::v1::GENERATION_EVENT_KIND_FAILED) {
+        capture->failed_error = event.generation().error();
+    }
+}
+
+int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) {
+    const std::string schema = "{\"type\": \"object\"";
+    runanywhere::v1::LLMGenerateRequest request;
+    request.set_request_id("rejected-schema");
+    auto* message = request.add_messages();
+    message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
+    message->set_content("answer as json");
+    request.mutable_options()->mutable_structured_output()->set_schema(schema);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "rejected-schema request serializes");
+
+    const std::vector<runanywhere::v1::GenerationEventKind> started_then_failed = {
+        runanywhere::v1::GENERATION_EVENT_KIND_STARTED,
+        runanywhere::v1::GENERATION_EVENT_KIND_FAILED};
+    std::string compile_error;
+    using UnaryFn = rac_result_t (*)(const uint8_t*, size_t, rac_proto_buffer_t*);
+    const UnaryFn unary_paths[] = {rac_llm_generate_proto, rac_llm_generate_from_context_proto};
+    for (const UnaryFn generate : unary_paths) {
+        CHECK(load_mock_model(registry), "mock lifecycle LLM loads for a rejected schema");
+        CapturedGenerationEvents events;
+        const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc = generate(bytes.data(), bytes.size(), &out);
+        rac_sdk_event_unsubscribe(subscription);
+        CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected schema returns invalid argument");
+        compile_error = out.error_message != nullptr ? out.error_message : "";
+        CHECK(!compile_error.empty(), "rejected schema returns the compile message");
+        CHECK(events.kinds == started_then_failed,
+              "rejected schema ends the started event with one failed event");
+        CHECK(events.failed_error == compile_error, "failed event carries the compile message");
+        rac_proto_buffer_free(&out);
+        cleanup_environment();
+    }
+
+    CHECK(load_mock_model(registry), "mock lifecycle LLM loads for a rejected stream schema");
+    CapturedGenerationEvents events;
+    const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
+    CapturedStream capture;
+    rac_error_set_details("details of an earlier failure");
+    const rac_result_t rc =
+        rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected stream schema returns invalid argument");
+    CHECK(events.kinds == started_then_failed,
+          "rejected stream schema ends the started event with one failed event");
+    CHECK(events.failed_error == compile_error,
+          "failed event of the stream carries the compile message");
+    runanywhere::v1::LLMStreamEvent terminal;
+    CHECK(capture.events.size() == 1 &&
+              terminal.ParseFromArray(capture.events[0].data(),
+                                      static_cast<int>(capture.events[0].size())),
+          "rejected stream schema emits only the terminal event");
+    CHECK(terminal.event_kind() == runanywhere::v1::LLM_STREAM_EVENT_KIND_ERROR,
+          "rejected stream schema ends with an error event");
+    CHECK(terminal.error().message() == compile_error,
+          "stream error event carries the compile message");
+    CHECK(terminal.error().c_abi_code() == RAC_ERROR_INVALID_ARGUMENT,
+          "stream error event carries the returned error code");
+    CHECK(terminal.error().nested_message().empty() &&
+              terminal.result().error().nested_message().empty(),
+          "stream error event carries no details of an earlier failure");
+    CHECK(terminal.request_id() == "rejected-schema", "stream error event keeps the request id");
+    cleanup_environment();
+    return 0;
+}
+
 int test_cancel_stream(rac_model_registry_handle_t registry) {
     CHECK(load_mock_model(registry), "mock lifecycle LLM loads for cancel");
     {
@@ -1210,6 +1295,7 @@ int main() {
         test_hidden_thinking_counts_toward_length(registry);
         test_structured_generate_proto_reports_removed();
         test_structured_stream_proto_reports_removed();
+        test_rejected_schema_publishes_failed(registry);
         test_cancel_stream(registry);
 
         cleanup_environment();

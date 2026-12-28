@@ -13,6 +13,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -103,6 +104,9 @@ std::atomic<int> g_dummy_llm_post_cancel_result{RAC_ERROR_CANCELLED};
 std::atomic<int> g_dummy_llm_consumer_stop_result{RAC_ERROR_CANCELLED};
 std::atomic<bool> g_dummy_llm_callback_after_consumer_stop{false};
 std::atomic<bool> g_dummy_embeddings_block{false};
+std::atomic<bool> g_dummy_embeddings_block_batch{false};
+std::atomic<int> g_dummy_embeddings_fail_count{0};
+std::atomic<bool> g_dummy_embeddings_throw_once{false};
 // What RAG said the texts of its last embed and embed_batch calls are for.
 std::atomic<int32_t> g_dummy_embed_input_type{-1};
 std::atomic<int32_t> g_dummy_embed_batch_input_type{-1};
@@ -474,6 +478,10 @@ rac_result_t dummy_embeddings_embed(void* impl, const char* text,
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    if (g_dummy_embeddings_fail_count.load(std::memory_order_acquire) > 0) {
+        g_dummy_embeddings_fail_count.fetch_sub(1, std::memory_order_acq_rel);
+        return RAC_ERROR_PROCESSING_FAILED;
+    }
     if (text && g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
         g_dummy_embeddings_last_texts.emplace_back(text);
     }
@@ -487,6 +495,19 @@ rac_result_t dummy_embeddings_embed_batch(void* impl, const char* const* texts, 
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
     g_dummy_embed_batch_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += static_cast<int>(count);
+    if (g_dummy_embeddings_block_batch.exchange(false, std::memory_order_acq_rel)) {
+        g_dummy_embeddings_started.store(true, std::memory_order_release);
+        while (!g_dummy_embeddings_release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (g_dummy_embeddings_throw_once.exchange(false, std::memory_order_acq_rel)) {
+        throw std::runtime_error("simulated embedding exception");
+    }
+    if (g_dummy_embeddings_fail_count.load(std::memory_order_acquire) > 0) {
+        g_dummy_embeddings_fail_count.fetch_sub(1, std::memory_order_acq_rel);
+        return RAC_ERROR_PROCESSING_FAILED;
+    }
     if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
         for (size_t i = 0; i < count; ++i) {
             if (texts && texts[i]) {
@@ -1056,6 +1077,48 @@ int test_vlm_stream_without_tokens_falls_back() {
     return 0;
 }
 
+// Single-shot VLM results cross the same proto string boundary as streamed
+// tokens: an invalid byte has to become U+FFFD and an unfinished last
+// character has to be dropped instead of failing the caller's decode.
+rac_result_t invalid_utf8_vlm_process(void* impl, const rac_vlm_image_t* image, const char* prompt,
+                                      const rac_vlm_options_t* options,
+                                      rac_vlm_result_t* out_result) {
+    if (!impl || !image || !prompt || !options || !out_result)
+        return RAC_ERROR_NULL_POINTER;
+    static_cast<DummyVlm*>(impl)->last_temperature = options->temperature;
+    const std::string text = "a\xFF" "b\xF0\x9F";
+    out_result->text = rac_strdup(text.c_str());
+    out_result->prompt_tokens = 2;
+    out_result->image_tokens = 256;
+    out_result->completion_tokens = 3;
+    out_result->total_tokens = 5;
+    return out_result->text ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+}
+
+int test_vlm_generate_repairs_invalid_utf8() {
+    rac_sdk_event_clear_queue();
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process = invalid_utf8_vlm_process;
+    rac_engine_vtable_t vtable{};
+    auto registry = load_mock_vlm("mock-vlm-single-utf8", &ops, &vtable);
+
+    const auto request_bytes = vlm_stream_request_bytes("vlm-single-utf8");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc =
+        rac_vlm_generate_proto(request_bytes.data(), request_bytes.size(), &out);
+    runanywhere::v1::VLMResult result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result),
+          "single-shot VLM result with invalid UTF-8 parses");
+    CHECK(result.text() == "a\xEF\xBF\xBD" "b",
+          "single-shot VLM result replaces invalid byte and drops unfinished tail");
+    rac_proto_buffer_free(&out);
+
+    unload_mock_vlm("mock-vlm-single-utf8", registry);
+    return 0;
+}
+
 // VLM token events land in proto string fields, so an invalid byte has to be
 // replaced and a split character rejoined before delivery. The final result
 // carries the same repaired text; the dangling tail at the end is dropped.
@@ -1219,6 +1282,83 @@ int test_vlm_component_stream_chunks_are_valid_utf8() {
     CHECK(lead_capture.result_text == "ok\xEF\xBF\xBD\xEF\xBF\xBD",
           "component stream result keeps both replaced lead bytes");
 
+    rac_vlm_component_destroy(component);
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+
+// Options the last capture_vlm_process call received.
+rac_vlm_options_t g_last_vlm_process_options{};
+bool g_vlm_process_got_options = false;
+
+rac_result_t capture_vlm_process(void* impl, const rac_vlm_image_t* image, const char* prompt,
+                                 const rac_vlm_options_t* options, rac_vlm_result_t* out_result) {
+    g_vlm_process_got_options = options != nullptr;
+    if (options != nullptr) {
+        g_last_vlm_process_options = *options;
+    }
+    return dummy_vlm_process(impl, image, prompt, options, out_result);
+}
+
+int test_vlm_component_null_options_use_defaults() {
+    auto root = temp_root("vlm-null-options");
+    auto model_path = root / "model.gguf";
+    write_file(model_path, "GGUFmodel");
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process = capture_vlm_process;
+    rac_engine_vtable_t vtable = make_vtable("llamacpp", nullptr, nullptr, &ops);
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&vtable) == RAC_SUCCESS, "null-options plugin registers");
+
+    rac_model_info_t model{};
+    model.id = const_cast<char*>("advanced.vlm.null-options");
+    model.name = const_cast<char*>("Advanced VLM NULL options");
+    model.category = RAC_MODEL_CATEGORY_MULTIMODAL;
+    model.format = RAC_MODEL_FORMAT_GGUF;
+    model.framework = RAC_FRAMEWORK_LLAMACPP;
+    std::string root_string = root.string();
+    model.local_path = const_cast<char*>(root_string.c_str());
+    CHECK(rac_register_model(&model) == RAC_SUCCESS, "null-options model registers globally");
+
+    rac_handle_t component = nullptr;
+    CHECK(rac_vlm_component_create(&component) == RAC_SUCCESS && component != nullptr,
+          "null-options component creates");
+    const std::string model_path_string = model_path.string();
+    CHECK(rac_vlm_component_load_model(component, model_path_string.c_str(), nullptr,
+                                       "advanced.vlm.null-options",
+                                       "Advanced VLM NULL options") == RAC_SUCCESS,
+          "null-options component model loads");
+
+    rac_vlm_image_t image{};
+    image.format = RAC_VLM_IMAGE_FORMAT_FILE_PATH;
+    image.file_path = "/tmp/test-image.png";
+    rac_vlm_result_t result{};
+    g_vlm_process_got_options = false;
+    CHECK(rac_vlm_component_process(component, &image, "describe", nullptr, &result) ==
+              RAC_SUCCESS,
+          "process with NULL options succeeds");
+    CHECK(g_vlm_process_got_options, "process with NULL options passes the component defaults");
+
+    const rac_vlm_options_t& got = g_last_vlm_process_options;
+    const rac_vlm_options_t& want = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(got.top_k == want.top_k, "NULL options use the default top_k");
+    CHECK(got.seed == want.seed, "NULL options use the default seed");
+    CHECK(got.repetition_penalty == want.repetition_penalty,
+          "NULL options use the default repetition_penalty");
+    CHECK(got.min_p == want.min_p, "NULL options use the default min_p");
+    CHECK(got.model_family == want.model_family, "NULL options use the default model_family");
+    CHECK(got.custom_chat_template == nullptr && got.image_marker_override == nullptr,
+          "NULL options carry no chat template or image marker");
+    CHECK(got.emit_image_embeddings == RAC_FALSE, "NULL options do not emit image embeddings");
+    CHECK(got.max_tokens == 2048 && got.temperature == 0.7f && got.top_p == 0.9f,
+          "NULL options keep the component's own sampling defaults");
+    CHECK(got.stop_sequences == nullptr && got.num_stop_sequences == 0 &&
+              got.streaming_enabled == RAC_TRUE && got.system_prompt == nullptr &&
+              got.max_image_size == 0 && got.n_threads == 0 && got.use_gpu == RAC_TRUE,
+          "NULL options keep the fields the component already set");
+
+    rac_vlm_result_free(&result);
     rac_vlm_component_destroy(component);
     (void)rac_plugin_unregister("llamacpp");
     return 0;
@@ -2246,6 +2386,165 @@ int test_rag_missing_embedding_model_id_fails() {
     return 0;
 }
 
+int test_rag_dedup_reservation_lifecycle() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS,
+          "register onnx plugin for dedup reservation lifecycle test");
+
+    auto root = temp_root("rag-dedup-reservation");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    write_file(embedding_path, "ONNXembed");
+    std::string embedding_path_str = embedding_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.dedup-reservation");
+    embedding_model.name = const_cast<char*>("RAG Dedup Reservation Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "RAG dedup reservation embedding model registers");
+
+    runanywhere::v1::RAGConfiguration config;
+    config.set_embedding_model_id("rag.embedding.dedup-reservation");
+    config.set_embedding_dimension(3);
+    config.set_top_k(4);
+    config.set_score_threshold(0.0f);
+    config.set_chunk_size(256);
+    config.set_chunk_overlap(0);
+    std::vector<uint8_t> config_bytes;
+    CHECK(serialize(config, &config_bytes), "dedup reservation RAGConfiguration serializes");
+
+    rac_handle_t session = nullptr;
+    CHECK(rac_rag_session_create_proto(config_bytes.data(), config_bytes.size(), &session) ==
+                  RAC_SUCCESS &&
+              session != nullptr,
+          "dedup reservation RAG session creates");
+
+    auto ingest_doc = [&](const std::string& id, const std::string& text,
+                          runanywhere::v1::RAGStatistics* out_stats) -> rac_result_t {
+        runanywhere::v1::RAGDocument doc;
+        doc.set_id(id);
+        doc.set_text(text);
+        std::vector<uint8_t> doc_bytes;
+        serialize(doc, &doc_bytes);
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_rag_ingest_proto(session, doc_bytes.data(), doc_bytes.size(), &out);
+        if (rc == RAC_SUCCESS && out_stats != nullptr) {
+            parse_buffer(out, out_stats);
+        }
+        rac_proto_buffer_free(&out);
+        return rc;
+    };
+
+    // Case 1: Matching ingest waits on a pending first ingest, does not report
+    // premature success when the first fails, and retries to index the text.
+    const std::string retry_text = "Retryable document for pending reservation test.";
+    g_dummy_embeddings_started.store(false, std::memory_order_release);
+    g_dummy_embeddings_release.store(false, std::memory_order_release);
+    g_dummy_embeddings_block_batch.store(true, std::memory_order_release);
+    g_dummy_embeddings_fail_count.store(2, std::memory_order_release);
+
+    std::atomic<rac_result_t> first_rc{RAC_SUCCESS};
+    std::thread first_ingest(
+        [&] { first_rc.store(ingest_doc("retry-1", retry_text, nullptr), std::memory_order_release); });
+    for (int i = 0; i < 1000 && !g_dummy_embeddings_started.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(g_dummy_embeddings_started.load(std::memory_order_acquire),
+          "dedup reservation first ingest enters embedding");
+
+    std::atomic<bool> second_done{false};
+    std::atomic<rac_result_t> second_rc{RAC_ERROR_INTERNAL};
+    runanywhere::v1::RAGStatistics second_stats;
+    std::thread second_ingest([&] {
+        second_rc.store(ingest_doc("retry-2", retry_text, &second_stats),
+                        std::memory_order_release);
+        second_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(!second_done.load(std::memory_order_acquire),
+          "dedup reservation matching ingest waits while first is pending");
+
+    g_dummy_embeddings_release.store(true, std::memory_order_release);
+    first_ingest.join();
+    second_ingest.join();
+    g_dummy_embeddings_fail_count.store(0, std::memory_order_release);
+    g_dummy_embeddings_block_batch.store(false, std::memory_order_release);
+
+    CHECK(first_rc.load(std::memory_order_acquire) != RAC_SUCCESS,
+          "dedup reservation first ingest fails as injected");
+    CHECK(second_rc.load(std::memory_order_acquire) == RAC_SUCCESS,
+          "dedup reservation waiting ingest retries and succeeds");
+    CHECK(second_stats.indexed_chunks() > 0,
+          "dedup reservation retried ingest actually indexes chunks");
+
+    // Case 2: Exception during embedding releases the pending reservation so a
+    // subsequent ingest of the same text succeeds instead of being skipped.
+    const std::string throw_text = "Document that triggers an embedding exception once.";
+    const int64_t chunks_before_throw = second_stats.indexed_chunks();
+    g_dummy_embeddings_throw_once.store(true, std::memory_order_release);
+    CHECK(ingest_doc("throw-1", throw_text, nullptr) == RAC_ERROR_PROCESSING_FAILED,
+          "dedup reservation surfaces embedding exception");
+    runanywhere::v1::RAGStatistics after_throw_retry;
+    CHECK(ingest_doc("throw-2", throw_text, &after_throw_retry) == RAC_SUCCESS,
+          "dedup reservation retry after exception succeeds");
+    CHECK(after_throw_retry.indexed_chunks() > chunks_before_throw,
+          "dedup reservation retry after exception indexes chunks");
+
+    // Case 3: An ingest started before clear() cannot commit stale chunks or
+    // remove a newer reservation created for the same content hash after clear().
+    const std::string clear_text = "Document cleared while first ingest is in flight.";
+    g_dummy_embeddings_started.store(false, std::memory_order_release);
+    g_dummy_embeddings_release.store(false, std::memory_order_release);
+    g_dummy_embeddings_block_batch.store(true, std::memory_order_release);
+
+    std::atomic<rac_result_t> stale_rc{RAC_SUCCESS};
+    std::thread stale_ingest([&] {
+        stale_rc.store(ingest_doc("stale-1", clear_text, nullptr), std::memory_order_release);
+    });
+    for (int i = 0; i < 1000 && !g_dummy_embeddings_started.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(g_dummy_embeddings_started.load(std::memory_order_acquire),
+          "dedup reservation pre-clear ingest enters embedding");
+
+    rac_proto_buffer_t clear_out;
+    rac_proto_buffer_init(&clear_out);
+    CHECK(rac_rag_clear_proto(session, &clear_out) == RAC_SUCCESS,
+          "dedup reservation clear succeeds while ingest is pending");
+    rac_proto_buffer_free(&clear_out);
+
+    runanywhere::v1::RAGStatistics post_clear_stats;
+    CHECK(ingest_doc("fresh-2", clear_text, &post_clear_stats) == RAC_SUCCESS &&
+              post_clear_stats.indexed_chunks() > 0,
+          "dedup reservation post-clear ingest commits new entry");
+
+    g_dummy_embeddings_release.store(true, std::memory_order_release);
+    stale_ingest.join();
+    g_dummy_embeddings_block_batch.store(false, std::memory_order_release);
+
+    CHECK(stale_rc.load(std::memory_order_acquire) != RAC_SUCCESS,
+          "dedup reservation pre-clear ingest aborts without committing stale chunks");
+
+    runanywhere::v1::RAGStatistics dedup_after_stale;
+    CHECK(ingest_doc("fresh-3", clear_text, &dedup_after_stale) == RAC_SUCCESS &&
+              dedup_after_stale.indexed_chunks() == post_clear_stats.indexed_chunks(),
+          "dedup reservation pre-clear abort preserves post-clear committed entry");
+
+    rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
+    return 0;
+}
+
 int test_rag_dedup_preserves_document_scopes() {
     g_dummy_embedding_output_dimension = 3;
     g_dummy_embedding_reported_dimension = 0;
@@ -2897,6 +3196,40 @@ int test_rag_search_retrieval_only() {
     CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rag.search rejects non-finite bm25_k1");
     rac_proto_buffer_free(&out);
 
+    // Per-query top_k / score_threshold are bounded like the session config. top_k == 0 keeps
+    // meaning "use the session default", which every SDK sends when the caller leaves it unset.
+    const auto search_with =
+        [&](const runanywhere::v1::RAGRetrievalOptions& retrieval) -> rac_result_t {
+        runanywhere::v1::RAGSearchRequest request;
+        request.set_query("Where does RAG live?");
+        *request.mutable_retrieval() = retrieval;
+        std::vector<uint8_t> request_bytes;
+        if (!serialize(request, &request_bytes))
+            return RAC_ERROR_PROCESSING_FAILED;
+        rac_proto_buffer_t response_buffer;
+        rac_proto_buffer_init(&response_buffer);
+        const rac_result_t result = rac_rag_search_proto(full_session, request_bytes.data(),
+                                                         request_bytes.size(), &response_buffer);
+        rac_proto_buffer_free(&response_buffer);
+        return result;
+    };
+    runanywhere::v1::RAGRetrievalOptions negative_top_k;
+    negative_top_k.set_top_k(-1);
+    CHECK(search_with(negative_top_k) == RAC_ERROR_INVALID_ARGUMENT,
+          "rag.search rejects a negative per-query top_k");
+    runanywhere::v1::RAGRetrievalOptions oversized_threshold;
+    oversized_threshold.set_score_threshold(1.5f);
+    CHECK(search_with(oversized_threshold) == RAC_ERROR_INVALID_ARGUMENT,
+          "rag.search rejects a per-query score_threshold above 1");
+    runanywhere::v1::RAGRetrievalOptions nan_threshold;
+    nan_threshold.set_score_threshold(std::numeric_limits<float>::quiet_NaN());
+    CHECK(search_with(nan_threshold) == RAC_ERROR_INVALID_ARGUMENT,
+          "rag.search rejects a NaN per-query score_threshold");
+    runanywhere::v1::RAGRetrievalOptions default_top_k;
+    default_top_k.set_top_k(0);
+    CHECK(search_with(default_top_k) == RAC_SUCCESS,
+          "rag.search accepts top_k 0 as the session-default sentinel");
+
     rac_rag_session_destroy_proto(full_session);
     (void)rac_plugin_unregister("onnx");
     (void)rac_plugin_unregister("llamacpp");
@@ -3104,17 +3437,20 @@ int main() {
     try {
         test_missing_component_and_parse_error();
         test_vlm_raw_image_proto_adapter_validation();
+        test_vlm_generate_repairs_invalid_utf8();
         test_vlm_process_stream_events();
         test_vlm_stream_decode_rate_excludes_prefill();
         test_vlm_stream_without_tokens_falls_back();
         test_vlm_stream_chunks_are_valid_utf8();
         test_vlm_component_stream_chunks_are_valid_utf8();
+        test_vlm_component_null_options_use_defaults();
         test_vlm_companion_resolution();
         test_embeddings_mocked_result();
         test_embeddings_options_mapping();
         test_embeddings_vector_mapping();
         test_diffusion_progress_cancel_and_unsupported();
         test_rag_ingest_query_mocked_path();
+        test_rag_dedup_reservation_lifecycle();
         test_rag_nul_byte_sanitization();
         test_rag_dedup_preserves_document_scopes();
         test_rag_search_retrieval_only();

@@ -77,17 +77,13 @@ struct rac_vlm_component {
     rac_vlm_component() : lifecycle(nullptr) {
         config = RAC_VLM_CONFIG_DEFAULT;
 
-        // Initialize default options
+        // Start from the shared defaults so every field is set (these options
+        // are used whenever process() gets NULL options), then keep this
+        // component's own sampling defaults.
+        default_options = RAC_VLM_OPTIONS_DEFAULT;
         default_options.max_tokens = 2048;
         default_options.temperature = 0.7f;
         default_options.top_p = 0.9f;
-        default_options.stop_sequences = nullptr;
-        default_options.num_stop_sequences = 0;
-        default_options.streaming_enabled = RAC_TRUE;
-        default_options.system_prompt = nullptr;
-        default_options.max_image_size = 0;
-        default_options.n_threads = 0;
-        default_options.use_gpu = RAC_TRUE;
     }
 };
 
@@ -1375,10 +1371,13 @@ rac_result_t rac_vlm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         rc = rac_proto_buffer_set_error(out_result, RAC_ERROR_ENCODING_ERROR,
                                         "failed to encode VLMResult");
     } else {
-        // The streaming verb filters sentinels per token; this one published the
-        // engine's answer verbatim, so a trailing `<end_of_utterance>` reached
-        // chat-with-image intact. Same filter, applied to the whole answer.
-        result.set_text(rac::tokens::strip_special_tokens(result.text()));
+        // The streaming verb filters sentinels per token and repairs UTF-8
+        // before delivery; this one published the engine's answer verbatim, so
+        // a trailing `<end_of_utterance>` or a reply cut mid-character reached
+        // the proto boundary as-is. Apply the same filter and repair here.
+        std::string text = rac::tokens::strip_special_tokens(result.text());
+        text.resize(text.size() - rac::tokens::incomplete_utf8_tail(text));
+        result.set_text(rac::utf8::replace_invalid(text));
         rc = copy_proto(result, out_result);
     }
     // Prefer the decoded dimensions from the backend (the caller's rac_vlm_image
