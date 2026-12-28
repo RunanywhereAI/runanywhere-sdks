@@ -51,6 +51,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -4668,7 +4669,17 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSdkEventPublishFailu
 }
 
 static jobject g_download_proto_listener = nullptr;
+// Leaf lock for g_download_proto_listener. download_proto_jni_callback takes it
+// while the native progress-sink mutex is held, so never call into the native
+// download API with it locked.
 static std::mutex g_download_proto_listener_mutex;
+// Serializes racDownloadSetProgressProtoCallback so the stored listener and the
+// native sink always change together. Lock order: setter -> native progress sink
+// -> listener. The progress path never takes this one.
+static std::mutex g_download_proto_setter_mutex;
+// True while this thread runs the listener. The native progress-sink mutex is
+// held then, so the setter can't run on this thread.
+static thread_local bool t_in_download_proto_callback = false;
 
 static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto_size,
                                         void* user_data) {
@@ -4680,7 +4691,9 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
             listener = env->NewLocalRef(g_download_proto_listener);
         }
     }
+    t_in_download_proto_callback = true;
     invokeProtoListener(env, listener, proto_bytes, proto_size, "downloadProtoCallback");
+    t_in_download_proto_callback = false;
     if (env != nullptr && listener != nullptr) {
         env->DeleteLocalRef(listener);
     }
@@ -4689,31 +4702,45 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
 JNIEXPORT jint JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDownloadSetProgressProtoCallback(
     JNIEnv* env, jclass clazz, jobject listener) {
-    std::lock_guard<std::mutex> lock(g_download_proto_listener_mutex);
-    if (g_download_proto_listener != nullptr) {
-        env->DeleteGlobalRef(g_download_proto_listener);
-        g_download_proto_listener = nullptr;
+    // Called from onProgress, this would wait for the progress-sink mutex that
+    // the same thread already holds.
+    if (t_in_download_proto_callback) {
+        LOGe("racDownloadSetProgressProtoCallback: not allowed from the progress callback");
+        return RAC_ERROR_INVALID_STATE;
     }
-    if (listener == nullptr) {
-        return static_cast<jint>(rac_download_set_progress_proto_callback(nullptr, nullptr));
-    }
-    jobject listenerRef = env->NewGlobalRef(listener);
-    if (listenerRef == nullptr) {
-        if (env->ExceptionCheck() == JNI_TRUE) {
-            env->ExceptionClear();
+    std::lock_guard<std::mutex> setter_lock(g_download_proto_setter_mutex);
+
+    // Create the new reference before touching the current listener, so a failure
+    // here leaves the existing registration working.
+    jobject listenerRef = nullptr;
+    if (listener != nullptr) {
+        listenerRef = env->NewGlobalRef(listener);
+        if (listenerRef == nullptr) {
+            jniClearPendingException(env);
+            LOGe("racDownloadSetProgressProtoCallback: failed to create global reference");
+            return RAC_ERROR_OUT_OF_MEMORY;
         }
-        rac_download_set_progress_proto_callback(nullptr, nullptr);
-        LOGe("racDownloadSetProgressProtoCallback: failed to create global reference");
-        return RAC_ERROR_OUT_OF_MEMORY;
     }
-    const rac_result_t rc =
-        rac_download_set_progress_proto_callback(download_proto_jni_callback, nullptr);
-    if (rc != RAC_SUCCESS) {
-        env->DeleteGlobalRef(listenerRef);
-        return static_cast<jint>(rc);
+
+    const auto swap_listener = [](jobject next) {
+        std::lock_guard<std::mutex> lock(g_download_proto_listener_mutex);
+        std::swap(g_download_proto_listener, next);
+        return next;
+    };
+
+    // The native setter waits for an in-flight progress emission, and that
+    // emission needs g_download_proto_listener_mutex, so call it unlocked.
+    jobject retired = swap_listener(listenerRef);
+    const rac_result_t rc = rac_download_set_progress_proto_callback(
+        listenerRef != nullptr ? download_proto_jni_callback : nullptr, nullptr);
+    if (rc != RAC_SUCCESS && listenerRef != nullptr) {
+        // Registration failed: put the previous listener back and drop the new one.
+        retired = swap_listener(retired);
     }
-    g_download_proto_listener = listenerRef;
-    return static_cast<jint>(RAC_SUCCESS);
+    if (retired != nullptr) {
+        env->DeleteGlobalRef(retired);
+    }
+    return static_cast<jint>(rc);
 }
 
 JNIEXPORT jbyteArray JNICALL
