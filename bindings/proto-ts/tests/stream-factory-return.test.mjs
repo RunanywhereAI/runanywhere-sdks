@@ -40,8 +40,10 @@ test('return drops buffered messages and ignores callbacks during and after deta
 
 test('natural completion still drains buffered messages; transport errors still reject', async () => {
   const { iterator, send, finish } = openStream();
+  send('first message');
   send('last message');
   finish();
+  assert.deepEqual(await iterator.next(), { value: 'first message', done: false });
   assert.deepEqual(await iterator.next(), { value: 'last message', done: false });
   assert.deepEqual(await iterator.next(), end);
 
