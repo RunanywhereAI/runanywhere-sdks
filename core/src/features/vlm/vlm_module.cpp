@@ -594,7 +594,7 @@ static rac_bool_t vlm_stream_token_callback(const char* token, void* user_data) 
 
     // Forward only non-empty cleaned tokens to the user callback
     if (!cleaned.empty() && ctx->token_callback) {
-        const std::string& deliverable = ctx->utf8.feed(cleaned);
+        const std::string deliverable = rac::tokens::feed_valid_utf8(ctx->utf8, cleaned);
         if (deliverable.empty()) {
             return RAC_TRUE;
         }
@@ -682,9 +682,10 @@ extern "C" rac_result_t rac_vlm_component_process_stream(
     }
     ctx.cleaned_text.resize(ctx.cleaned_text.size() -
                             rac::tokens::incomplete_utf8_tail(ctx.cleaned_text));
+    ctx.cleaned_text = rac::utf8::replace_invalid(ctx.cleaned_text);
 
     if (token_callback) {
-        std::string deliverable = ctx.utf8.feed(held_tail);
+        std::string deliverable = rac::tokens::feed_valid_utf8(ctx.utf8, held_tail);
         deliverable += ctx.utf8.flush();
         if (!deliverable.empty()) {
             token_callback(deliverable.c_str(), user_data);
@@ -1206,7 +1207,7 @@ rac_bool_t generated_stream_token_trampoline(const char* token, void* user_data)
         }
     }
 
-    const std::string emit = ctx->utf8.feed(display);
+    const std::string emit = rac::tokens::feed_valid_utf8(ctx->utf8, display);
     if (emit.empty()) {
         return RAC_TRUE;
     }
@@ -1241,9 +1242,10 @@ void flush_held_stream_text(GeneratedStreamCtx* ctx) {
         ctx->text += tail;
         ++ctx->token_count;
     }
-    std::string emit = ctx->utf8.feed(tail);
+    std::string emit = rac::tokens::feed_valid_utf8(ctx->utf8, tail);
     emit += ctx->utf8.flush();
     ctx->text.resize(ctx->text.size() - rac::tokens::incomplete_utf8_tail(ctx->text));
+    ctx->text = rac::utf8::replace_invalid(ctx->text);
     if (emit.empty()) {
         return;
     }
