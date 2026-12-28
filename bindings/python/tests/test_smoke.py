@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import struct
-import sys
 import zlib
 
 import pytest
@@ -122,11 +121,9 @@ def test_secure_get_raises_for_a_key_that_cannot_be_read(tmp_path) -> None:
         core.secure_set("empty-key", "")
         assert core.secure_get("empty-key") == ""
 
-        # Windows cannot open a directory, and a failed open is still a miss there.
-        if sys.platform != "win32":
-            (tmp_path / "unreadable-key").mkdir()
-            with pytest.raises(SDKException):
-                core.secure_get("unreadable-key")
+        (tmp_path / "unreadable-key").mkdir()
+        with pytest.raises(SDKException):
+            core.secure_get("unreadable-key")
     finally:
         core.shutdown()
 

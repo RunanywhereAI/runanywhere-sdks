@@ -14,23 +14,24 @@ import { exists, nativeAddon } from './support';
 
 const SKIP: { skip?: string } = !exists(process.env.RUNANYWHERE_NATIVE_PATH)
   ? { skip: 'RUNANYWHERE_NATIVE_PATH unset or file missing' }
-  : process.platform === 'win32'
-    ? { skip: 'the unreadable key is a symlink loop, which needs POSIX' }
-    : {};
+  : {};
 
 test('secure.get: null for a missing key, a rejection for an unreadable one', SKIP, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-secure-'));
   const secureDir = path.join(root, 'secure');
   fs.mkdirSync(secureDir);
-  // A link to itself exists but never opens, whichever user runs the test.
-  const unreadable = (key: string) => fs.symlinkSync(key, path.join(secureDir, key));
+  // A directory on Windows and a symlink loop on POSIX both exist but cannot be opened.
+  const unreadable = (key: string) =>
+    process.platform === 'win32'
+      ? fs.mkdirSync(path.join(secureDir, key))
+      : fs.symlinkSync(key, path.join(secureDir, key));
   unreadable('locked-key');
   unreadable('runanywhere.hfToken');
 
   const sdk = createRunAnywhere(new NativeBackend(nativeAddon()));
   try {
     // initialize() reads the stored HuggingFace token, so it meets the failure first.
-    await sdk.initialize({ environment: 'development', baseDir: root, secureDir });
+    await sdk.initialize({ environment: 'production', baseDir: root, secureDir });
     assert.equal(sdk.isReady, true);
 
     assert.equal(await sdk.secure.get('no-such-key'), null);
