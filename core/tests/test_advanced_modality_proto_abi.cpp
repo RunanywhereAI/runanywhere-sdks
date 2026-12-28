@@ -1056,6 +1056,48 @@ int test_vlm_stream_without_tokens_falls_back() {
     return 0;
 }
 
+// Single-shot VLM results cross the same proto string boundary as streamed
+// tokens: an invalid byte has to become U+FFFD and an unfinished last
+// character has to be dropped instead of failing the caller's decode.
+rac_result_t invalid_utf8_vlm_process(void* impl, const rac_vlm_image_t* image, const char* prompt,
+                                      const rac_vlm_options_t* options,
+                                      rac_vlm_result_t* out_result) {
+    if (!impl || !image || !prompt || !options || !out_result)
+        return RAC_ERROR_NULL_POINTER;
+    static_cast<DummyVlm*>(impl)->last_temperature = options->temperature;
+    const std::string text = "a\xFF" "b\xF0\x9F";
+    out_result->text = rac_strdup(text.c_str());
+    out_result->prompt_tokens = 2;
+    out_result->image_tokens = 256;
+    out_result->completion_tokens = 3;
+    out_result->total_tokens = 5;
+    return out_result->text ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+}
+
+int test_vlm_generate_repairs_invalid_utf8() {
+    rac_sdk_event_clear_queue();
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process = invalid_utf8_vlm_process;
+    rac_engine_vtable_t vtable{};
+    auto registry = load_mock_vlm("mock-vlm-single-utf8", &ops, &vtable);
+
+    const auto request_bytes = vlm_stream_request_bytes("vlm-single-utf8");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc =
+        rac_vlm_generate_proto(request_bytes.data(), request_bytes.size(), &out);
+    runanywhere::v1::VLMResult result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result),
+          "single-shot VLM result with invalid UTF-8 parses");
+    CHECK(result.text() == "a\xEF\xBF\xBD" "b",
+          "single-shot VLM result replaces invalid byte and drops unfinished tail");
+    rac_proto_buffer_free(&out);
+
+    unload_mock_vlm("mock-vlm-single-utf8", registry);
+    return 0;
+}
+
 // VLM token events land in proto string fields, so an invalid byte has to be
 // replaced and a split character rejoined before delivery. The final result
 // carries the same repaired text; the dangling tail at the end is dropped.
@@ -3181,6 +3223,7 @@ int main() {
     try {
         test_missing_component_and_parse_error();
         test_vlm_raw_image_proto_adapter_validation();
+        test_vlm_generate_repairs_invalid_utf8();
         test_vlm_process_stream_events();
         test_vlm_stream_decode_rate_excludes_prefill();
         test_vlm_stream_without_tokens_falls_back();

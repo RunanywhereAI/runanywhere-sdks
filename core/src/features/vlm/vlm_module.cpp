@@ -1371,10 +1371,13 @@ rac_result_t rac_vlm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         rc = rac_proto_buffer_set_error(out_result, RAC_ERROR_ENCODING_ERROR,
                                         "failed to encode VLMResult");
     } else {
-        // The streaming verb filters sentinels per token; this one published the
-        // engine's answer verbatim, so a trailing `<end_of_utterance>` reached
-        // chat-with-image intact. Same filter, applied to the whole answer.
-        result.set_text(rac::tokens::strip_special_tokens(result.text()));
+        // The streaming verb filters sentinels per token and repairs UTF-8
+        // before delivery; this one published the engine's answer verbatim, so
+        // a trailing `<end_of_utterance>` or a reply cut mid-character reached
+        // the proto boundary as-is. Apply the same filter and repair here.
+        std::string text = rac::tokens::strip_special_tokens(result.text());
+        text.resize(text.size() - rac::tokens::incomplete_utf8_tail(text));
+        result.set_text(rac::utf8::replace_invalid(text));
         rc = copy_proto(result, out_result);
     }
     // Prefer the decoded dimensions from the backend (the caller's rac_vlm_image
