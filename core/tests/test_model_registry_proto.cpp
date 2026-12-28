@@ -854,6 +854,7 @@ struct PruneFixture {
             auto& self = *static_cast<PruneFixture*>(data);
             ++self.probes;
             if (self.unreadable_path == path) {
+                self.after_probe(path);
                 return RAC_ERROR_FILE_READ_FAILED;
             }
             std::error_code ec;
@@ -1028,6 +1029,7 @@ int test_prune_preserves_nested_artifacts_and_inconclusive_reads() {
         fixture.unreadable_path = unreadable;
         runanywhere::v1::ModelRegistryRefreshResult result;
         ASSERT_TRUE(fixture.refresh(&result));
+        ASSERT_EQ(result.warnings_size(), 0);
         const auto& refreshed = result.models().models(0);
         ASSERT_EQ(refreshed.local_path(), model.local_path());
         ASSERT_EQ(refreshed.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
@@ -1176,6 +1178,72 @@ int test_prune_rechecks_same_path_concurrent_completion() {
             ASSERT_EQ(refreshed.multi_file().files(0).local_path(),
                       model.multi_file().files(0).local_path());
         }
+        ASSERT_EQ(result.warnings_size(), 1);
+        ASSERT_TRUE(result.warnings(0).find("orphan pruning was deferred") != std::string::npos);
+    }
+    return 0;
+}
+
+int test_prune_ignores_non_candidates_during_active_write() {
+    PruneFixture fixture;
+    auto builtin_uri = prune_model("builtin-uri", "builtin://system");
+    auto builtin_source = prune_model("builtin-source", fixture.path("source"));
+    builtin_source.set_source(runanywhere::v1::MODEL_SOURCE_BUILT_IN);
+    auto empty = prune_model("empty", "");
+    for (const auto& model : {builtin_uri, builtin_source, empty}) {
+        ASSERT_TRUE(register_model_proto(fixture.registry, model));
+    }
+    {
+        rac::infra::model_registry::ArtifactWriteLease active_write;
+        fixture.probes = 0;
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(&result));
+        ASSERT_EQ(fixture.probes, 0U);
+        ASSERT_EQ(result.warnings_size(), 0);
+        ASSERT_EQ(result.models().models_size(), 3);
+    }
+    auto existing = prune_model("existing", fixture.path("existing.gguf"));
+    PruneFixture::write_file(existing.local_path());
+    ASSERT_TRUE(register_model_proto(fixture.registry, existing));
+    {
+        rac::infra::model_registry::ArtifactWriteLease active_write;
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(&result));
+        ASSERT_EQ(result.warnings_size(), 1);
+        ASSERT_TRUE(result.warnings(0).find("orphan pruning was deferred") != std::string::npos);
+    }
+    return 0;
+}
+
+int test_prune_reports_deferred_after_inconclusive_probe() {
+    for (bool writer_change : {false, true}) {
+        PruneFixture fixture;
+        auto model = prune_model("unreadable", fixture.path("unreadable.gguf"));
+        ASSERT_TRUE(register_model_proto(fixture.registry, model));
+        fixture.unreadable_path = model.local_path();
+        fixture.probe_hook_path = model.local_path();
+        rac_result_t remove_rc = RAC_ERROR_UNKNOWN;
+        fixture.probe_hook = [&] {
+            std::thread change([&] {
+                if (writer_change) {
+                    rac::infra::model_registry::ArtifactWriteLease lease;
+                } else {
+                    remove_rc = rac_model_registry_remove(fixture.registry, model.id().c_str());
+                }
+            });
+            change.join();
+        };
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(&result));
+        if (writer_change) {
+            ASSERT_EQ(result.models().models_size(), 1);
+            ASSERT_EQ(result.models().models(0).local_path(), model.local_path());
+        } else {
+            ASSERT_EQ(remove_rc, RAC_SUCCESS);
+            ASSERT_EQ(result.models().models_size(), 0);
+        }
+        ASSERT_EQ(result.warnings_size(), 1);
+        ASSERT_TRUE(result.warnings(0).find("orphan pruning was deferred") != std::string::npos);
     }
     return 0;
 }
@@ -1280,6 +1348,8 @@ int main() {
         RUN(test_prune_empty_and_partial_only_directories);
         RUN(test_prune_serialization_failure_preserves_runtime_and_snapshot);
         RUN(test_prune_rechecks_same_path_concurrent_completion);
+        RUN(test_prune_ignores_non_candidates_during_active_write);
+        RUN(test_prune_reports_deferred_after_inconclusive_probe);
 #else
         RUN(test_proto_abi_reports_unavailable_without_protobuf);
 #endif
