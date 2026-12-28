@@ -652,6 +652,7 @@ class CrossWasmRAGProvider implements RAGProvider {
   async ragCreatePipeline(config: RAGConfiguration): Promise<void> {
     validateNativeRAGConfiguration(config, 'RAG.createPipeline');
     rejectCrossWasmRerank(config);
+    validateCrossWasmRetrievalBounds(config, 'RAG.createPipeline', 1);
     if (!config.llmModelId.trim()) {
       throw SDKException.backendNotAvailable(
         'RAG.createPipeline',
@@ -776,7 +777,9 @@ class CrossWasmRAGProvider implements RAGProvider {
     query: string,
     queryOptions: RAGQueryOptions,
     version: number,
+    feature: 'RAG.query' | 'RAG.queryStream' | 'RAG.search',
   ): Promise<RAGSearchResult[]> {
+    validateCrossWasmRetrievalBounds(queryOptions.retrieval, feature);
     const queryEmbedding = await Embeddings.embed(query, this.config.embeddingModelId);
     this.assertCurrent(version, 'RAG.retrieve');
     const queryVector = queryEmbedding.vectors[0];
@@ -822,9 +825,9 @@ class CrossWasmRAGProvider implements RAGProvider {
     const queryOptions = makeRAGQuery(
       query,
       this.config,
-      topK ? { retrieval: { topK, enableMultiQuery: false } } : {},
+      topK !== undefined ? { retrieval: { topK, enableMultiQuery: false } } : {},
     );
-    return this.retrieve(query, queryOptions, this.lifecycleVersion);
+    return this.retrieve(query, queryOptions, this.lifecycleVersion, 'RAG.search');
   }
 
   /**
@@ -851,7 +854,7 @@ class CrossWasmRAGProvider implements RAGProvider {
 
     const retrievalStarted = nowMs();
     const queryOptions = makeRAGQuery(query, this.config, options);
-    const retrievedChunks = await this.retrieve(query, queryOptions, version);
+    const retrievedChunks = await this.retrieve(query, queryOptions, version, feature);
     const retrievalTimeMs = nowMs() - retrievalStarted;
     if (retrievedChunks.length === 0) {
       // `RAGResult.totalTimeMs` was deleted outright (idl/rag.proto):
@@ -1253,6 +1256,7 @@ async function ensureProviderForExecutionPlan(
   }
   // Check before the current provider is torn down or a new one is registered.
   rejectCrossWasmRerank(config);
+  validateCrossWasmRetrievalBounds(config, 'RAG.createPipeline', 1);
 
   const current = _provider;
   if (current?.providerKind === 'cross-wasm') return;
@@ -1556,6 +1560,42 @@ function rejectRerankerModel(
   }
 }
 
+const INT32_MAX = 2 ** 31 - 1;
+
+/**
+ * Validate `topK` and `scoreThreshold` for the cross-WASM provider and pipeline
+ * config. Mirrors C++ `validate_retrieval_bounds` / `validate_rag_configuration`:
+ * per-query `topK` must be an int32 >= 0 (0 uses the session default), session
+ * `topK` must be an int32 >= 1, and `scoreThreshold` must be finite within 0..1.
+ */
+function validateCrossWasmRetrievalBounds(
+  values: { topK?: number; scoreThreshold?: number } | undefined,
+  feature: string,
+  minTopK: 0 | 1 = 0,
+): void {
+  if (!values) return;
+  const { topK, scoreThreshold } = values;
+  if (
+    topK !== undefined
+    && (!Number.isInteger(topK) || topK < minTopK || topK > INT32_MAX)
+  ) {
+    const requirement = minTopK === 1
+      ? 'an int32 integer >= 1'
+      : 'an int32 integer >= 0 (0 uses the session default)';
+    throw SDKException.invalidConfiguration(
+      `${feature}: topK must be ${requirement}; got ${String(topK)}`,
+    );
+  }
+  if (
+    scoreThreshold !== undefined
+    && (!Number.isFinite(scoreThreshold) || scoreThreshold < 0 || scoreThreshold > 1)
+  ) {
+    throw SDKException.invalidConfiguration(
+      `${feature}: scoreThreshold must be a finite number within 0..1; got ${String(scoreThreshold)}`,
+    );
+  }
+}
+
 function rejectCrossWasmRerank(config: RAGConfiguration): void {
   if (config.rerankResults) {
     throw SDKException.fromCode(
@@ -1829,11 +1869,12 @@ export async function ragCreatePipeline(
   llmModelId?: string,
   baseConfiguration?: Partial<RAGConfiguration>,
 ): Promise<void> {
+  const rawConfig = typeof configOrEmbeddingModelId === 'string'
+    ? baseConfiguration
+    : configOrEmbeddingModelId;
   // Check before any model loads or the current provider is swapped out.
-  rejectRerankerModel(
-    typeof configOrEmbeddingModelId === 'string' ? baseConfiguration : configOrEmbeddingModelId,
-    'RAG.createPipeline',
-  );
+  rejectRerankerModel(rawConfig, 'RAG.createPipeline');
+  validateCrossWasmRetrievalBounds(rawConfig, 'RAG.createPipeline', 1);
   const config = typeof configOrEmbeddingModelId === 'string'
     ? await ragResolvedConfiguration(
       configOrEmbeddingModelId,

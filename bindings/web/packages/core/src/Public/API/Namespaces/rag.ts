@@ -58,6 +58,32 @@ function isRagQueryOptions(
   return 'retrieval' in options || 'generation' in options;
 }
 
+const INT32_MAX = 2 ** 31 - 1;
+const INT32_MIN = -(2 ** 31);
+
+function assertValidTopK(
+  topK: number | undefined,
+  field: string,
+  minTopK: 0 | 1 = 0,
+): void {
+  if (topK !== undefined && (!Number.isInteger(topK) || topK < minTopK || topK > INT32_MAX)) {
+    throw SDKException.invalidConfiguration(
+      `${field} must be an int32 integer >= ${minTopK}; got ${String(topK)}`,
+    );
+  }
+}
+
+function assertValidSimilarityThreshold(
+  threshold: number | undefined,
+  field: string,
+): void {
+  if (threshold !== undefined && (!Number.isFinite(threshold) || threshold < 0 || threshold > 1)) {
+    throw SDKException.invalidConfiguration(
+      `${field} must be a finite number within 0..1; got ${String(threshold)}`,
+    );
+  }
+}
+
 /**
  * Normalize a `query`/`queryStream` call's options into the provider's
  * override shape. `LlmOptions` is accepted directly as a deprecated v3
@@ -72,8 +98,13 @@ function normalizeQueryOptions(options?: RagQueryOptions | LlmOptions): RAGQuery
         `RagRetrievalOptions.vectorStore must be 'usearch' (the only on-device store); got ${String(vectorStore)}`,
       );
     }
+    assertValidTopK(options.retrieval?.topK, 'RagRetrievalOptions.topK');
+    assertValidSimilarityThreshold(
+      options.retrieval?.similarityThreshold,
+      'RagRetrievalOptions.similarityThreshold',
+    );
     const rrfK = options.retrieval?.rrfK;
-    if (rrfK !== undefined && (!Number.isInteger(rrfK) || rrfK < -(2 ** 31) || rrfK >= 2 ** 31)) {
+    if (rrfK !== undefined && (!Number.isInteger(rrfK) || rrfK < INT32_MIN || rrfK > INT32_MAX)) {
       throw SDKException.invalidConfiguration(
         `RagRetrievalOptions.rrfK must be an int32 integer; got ${String(rrfK)}`,
       );
@@ -99,6 +130,8 @@ function toProtoConfig(
   llmModel: ModelRef | undefined,
   config: RagConfig | undefined,
 ) {
+  assertValidTopK(config?.topK, 'RagConfig.topK', 1);
+  assertValidSimilarityThreshold(config?.similarityThreshold, 'RagConfig.similarityThreshold');
   const defaults = optionDefaults.rag();
   // `RAGConfiguration.indexPath`/`.persistIndex` were deleted outright
   // (idl/rag.proto) with no replacement -- the RAG index is in-memory only
@@ -132,6 +165,7 @@ function createSession(): RagSession {
 
     async search(query: string, topK?: number): Promise<Match[]> {
       requireOpen(session, 'search');
+      assertValidTopK(topK, 'topK');
       return (await ragSearch(query, topK)).map(toMatch);
     },
 
@@ -227,8 +261,9 @@ export const rag = {
         'A RAG session is already open. Close it before opening another; the Web index is process-wide.',
       );
     }
+    const protoConfig = toProtoConfig(embeddingModel, llmModel, config);
     await ensureReady();
-    await ragCreatePipeline(toProtoConfig(embeddingModel, llmModel, config));
+    await ragCreatePipeline(protoConfig);
     const session = createSession();
     openSession = session;
     return session;
