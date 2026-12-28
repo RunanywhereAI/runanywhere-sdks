@@ -266,58 +266,43 @@ export class EventBus {
     return {
       [Symbol.asyncIterator]: (): AsyncIterator<SDKEventMessage> => {
         const queue: SDKEventMessage[] = [];
-        let resolver:
-          | ((value: IteratorResult<SDKEventMessage>) => void)
-          | null = null;
+        const waiters: Array<(result: IteratorResult<SDKEventMessage>) => void> = [];
         let isClosed = false;
 
+        const receive = (event: SDKEventMessage) => {
+          if (isClosed) return;
+          const waiter = waiters.shift();
+          if (waiter) {
+            waiter({ value: event, done: false });
+          } else {
+            queue.push(event);
+          }
+        };
         const unsubscribe = category === undefined
-          ? this.on((event) => {
-            if (resolver) {
-              resolver({ value: event, done: false });
-              resolver = null;
-            } else {
-              queue.push(event);
-            }
-          })
-          : this.on(category, (event) => {
-            if (resolver) {
-              resolver({ value: event, done: false });
-              resolver = null;
-            } else {
-              queue.push(event);
-            }
-          });
+          ? this.on(receive)
+          : this.on(category, receive);
 
         return {
           async next(): Promise<IteratorResult<SDKEventMessage>> {
+            if (isClosed) return { value: undefined, done: true };
             if (queue.length > 0) {
               return { value: queue.shift()!, done: false };
             }
-            if (isClosed) {
-              return {
-                value: undefined as unknown as SDKEventMessage,
-                done: true,
-              };
-            }
             return new Promise<IteratorResult<SDKEventMessage>>((resolve) => {
-              resolver = resolve;
+              waiters.push(resolve);
             });
           },
           async return(): Promise<IteratorResult<SDKEventMessage>> {
-            isClosed = true;
-            unsubscribe();
-            if (resolver) {
-              resolver({
-                value: undefined as unknown as SDKEventMessage,
-                done: true,
-              });
-              resolver = null;
+            if (!isClosed) {
+              isClosed = true;
+              unsubscribe();
+              queue.length = 0;
+              for (const resolve of waiters) {
+                resolve({ value: undefined, done: true });
+              }
+              waiters.length = 0;
             }
-            return {
-              value: undefined as unknown as SDKEventMessage,
-              done: true,
-            };
+            return { value: undefined, done: true };
           },
         };
       },
