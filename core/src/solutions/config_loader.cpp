@@ -584,7 +584,13 @@ bool validate_typed_fields(const YamlNode& item, const std::string& key, size_t 
     std::unordered_set<std::string_view> seen;
     for (const auto& [field, value] : item.mapping) {
         std::string error;
-        if (key == "operators" && field == "device") {
+        const bool string_field =
+            (key == "operators" && (field == "name" || field == "type" ||
+                                    field == "pinned_engine" || field == "model_id")) ||
+            (key == "edges" && (field == "from" || field == "to"));
+        if (string_field && value->kind != YamlNode::Kind::Scalar) {
+            error = " must be a scalar";
+        } else if (key == "operators" && field == "device") {
             if (parse_device(value->scalar) == runanywhere::v1::DEVICE_AFFINITY_UNSPECIFIED)
                 error = " must be cpu, gpu, ane, npu or any";
         } else if (key == "edges" && field == "policy") {
@@ -696,6 +702,10 @@ rac_result_t populate_pipeline(const YamlNode& root, runanywhere::v1::PipelineSp
     for (const auto& [key, list] : root.mapping) {
         if (!seen.insert(key).second) {
             rac_error_set_details(("duplicate pipeline key: " + key).c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+        if (key == "name" && list->kind != YamlNode::Kind::Scalar) {
+            rac_error_set_details("name must be a scalar");
             return RAC_ERROR_INVALID_FORMAT;
         }
         if (key == "options") {
