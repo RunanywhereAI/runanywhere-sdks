@@ -69,6 +69,7 @@ typedef struct rac_tool_calling_options {
     const char* system_prompt;
     rac_bool_t replace_system_prompt;
     rac_bool_t keep_tools_available;
+    rac_bool_t parallel_tool_calls;
     rac_tool_call_format_t format;
 } rac_tool_calling_options_t;
 
@@ -81,6 +82,7 @@ typedef struct rac_tool_calling_options {
         RAC_NULL,               /* system_prompt */                 \
         0,                      /* replace_system_prompt = false */ \
         0,                      /* keep_tools_available = false */  \
+        0,                      /* parallel_tool_calls = false */   \
         RAC_TOOL_FORMAT_DEFAULT /* format */                        \
     }
 

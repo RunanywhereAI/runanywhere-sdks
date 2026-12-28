@@ -2226,13 +2226,20 @@ static json compact_tool_argument_placeholder(const json& parameter) {
     return "<value from user request>";
 }
 
+// The bare-Pythonic grammar (QHexRT) caps output at one call per turn, so the
+// parallel wording must stay off for that format even when the caller opts in.
+static bool prompt_allows_parallel_calls(const rac_tool_calling_options_t& options) {
+    return options.parallel_tool_calls == RAC_TRUE && options.format != RAC_TOOL_FORMAT_PYTHONIC;
+}
+
 // A SPECIFIC decision already knows which tool must be called. Reusing the
 // generic prompt adds unrelated weather/math/time rules and examples, which
 // wastes context and encourages small thinking models to explain before they
 // emit the call. Keep this route schema-driven and deliberately terse.
 static std::string compact_specific_tool_prompt(const std::string& user_prompt,
                                                 const runanywhere::v1::ToolDefinition& tool,
-                                                rac_tool_call_format_t format) {
+                                                rac_tool_call_format_t format,
+                                                bool parallel_tool_calls) {
     const json legacy_params = parameters_json_schema_to_legacy_array(tool.parameters());
 
     std::string call_example;
@@ -2286,7 +2293,11 @@ static std::string compact_specific_tool_prompt(const std::string& user_prompt,
     prompt.reserve(user_prompt.size() + call_example.size() + 384);
     prompt += "# TOOL\n";
     prompt += tool_definition_proto_to_json(tool).dump();
-    prompt += "\n\nOutput exactly one tool call now. Do not explain, reason, or answer.\n";
+    if (parallel_tool_calls) {
+        prompt += "\n\nOutput one or more tool calls now. Do not explain, reason, or answer.\n";
+    } else {
+        prompt += "\n\nOutput exactly one tool call now. Do not explain, reason, or answer.\n";
+    }
     prompt +=
         "Use the exact tool and argument names above. Fill required values from the user "
         "request.\n";
@@ -2360,6 +2371,7 @@ tool_calling_options_from_proto(const runanywhere::v1::ToolCallingOptions& proto
     if (proto.has_max_tool_calls() && proto.max_tool_calls() > 0) {
         converted.options.max_tool_calls = proto.max_tool_calls();
     }
+    converted.options.parallel_tool_calls = proto.parallel_tool_calls() ? RAC_TRUE : RAC_FALSE;
     converted.tool_choice = proto.tool_choice();
     if (proto.has_forced_tool_name()) {
         converted.forced_tool_name = proto.forced_tool_name();
@@ -2701,6 +2713,11 @@ extern "C" rac_result_t rac_tool_call_parse_proto(const uint8_t* request_proto_b
                                       "unexpected tool-call parsing failure");
 }
 
+static rac_result_t format_prompt_json_with_format_impl(const char* tools_json,
+                                                        rac_tool_call_format_t format,
+                                                        bool parallel_tool_calls,
+                                                        char** out_prompt);
+
 // Shared implementation for rac_tool_call_format_prompt_proto and its grammar variant.
 // format_override == RAC_TOOL_FORMAT_COUNT means "use the caller's declared format";
 // any other value forces that format (RUN-80: grammar backends force bare-Pythonic).
@@ -2787,7 +2804,8 @@ static rac_result_t format_prompt_proto_impl(const uint8_t* request_proto_bytes,
     } else if (request.tool_results_size() == 0) {
         if (specific_tool) {
             const std::string compact_prompt = compact_specific_tool_prompt(
-                request.user_prompt(), *specific_tool, converted.options.format);
+                request.user_prompt(), *specific_tool, converted.options.format,
+                prompt_allows_parallel_calls(converted.options));
             RAC_LOG_INFO("ToolCalling",
                          "Generated compact SPECIFIC prompt tool='%s' format=%d bytes=%zu",
                          specific_tool->name().c_str(), static_cast<int>(converted.options.format),
@@ -2795,8 +2813,9 @@ static rac_result_t format_prompt_proto_impl(const uint8_t* request_proto_bytes,
             prompt.reset(dup_owned_string(compact_prompt));
             rc = prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
         } else if (request.user_prompt().empty()) {
-            rc = rac_tool_call_format_prompt_json_with_format_name(
-                effective_tools_json.c_str(), converted.format_key.c_str(), prompt.out());
+            rc = format_prompt_json_with_format_impl(
+                effective_tools_json.c_str(), converted.options.format,
+                prompt_allows_parallel_calls(converted.options), prompt.out());
         } else {
             rc = rac_tool_call_build_initial_prompt(request.user_prompt().c_str(),
                                                     effective_tools_json.c_str(),
@@ -2812,9 +2831,9 @@ static rac_result_t format_prompt_proto_impl(const uint8_t* request_proto_bytes,
         std::string tools_prompt;
         OwnedCString tools_prompt_raw;
         if (keep_tools == RAC_TRUE) {
-            const rac_result_t tools_rc = rac_tool_call_format_prompt_json_with_format_name(
-                effective_tools_json.c_str(), converted.format_key.c_str(),
-                tools_prompt_raw.out());
+            const rac_result_t tools_rc = format_prompt_json_with_format_impl(
+                effective_tools_json.c_str(), converted.options.format,
+                prompt_allows_parallel_calls(converted.options), tools_prompt_raw.out());
             if (tools_rc != RAC_SUCCESS) {
                 return set_tool_prompt_format_proto_error(
                     out_result, converted.format_key, "tool prompt formatting failed", tools_rc);
@@ -2876,7 +2895,11 @@ static rac_result_t format_prompt_proto_impl(const uint8_t* request_proto_bytes,
         request.tool_results_size() == 0 &&
         converted.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED) {
         std::string firm = prompt.get();
-        firm += "\n\nYou must call exactly one tool now.";
+        if (prompt_allows_parallel_calls(converted.options)) {
+            firm += "\n\nYou must call one or more tools now.";
+        } else {
+            firm += "\n\nYou must call exactly one tool now.";
+        }
         prompt.reset(dup_owned_string(firm));
         rc = prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
     }
@@ -3510,7 +3533,8 @@ static std::string current_utc_date() {
  *
  * Returns the format-specific syntax, examples, and rules.
  */
-static std::string get_format_instructions(rac_tool_call_format_t format) {
+static std::string get_format_instructions(rac_tool_call_format_t format,
+                                           bool parallel_tool_calls) {
     std::string instructions;
 
     // Neutral, tool-agnostic guidance (RUN-80): describes HOW to call a tool when
@@ -3520,7 +3544,11 @@ static std::string get_format_instructions(rac_tool_call_format_t format) {
         case RAC_TOOL_FORMAT_LFM2:
             // Liquid AI LFM2 format
             instructions += "TOOL CALLING FORMAT (LFM2):\n";
-            instructions += "To call a tool, output exactly one call in this format:\n";
+            if (parallel_tool_calls) {
+                instructions += "To call a tool, output one or more calls in this format:\n";
+            } else {
+                instructions += "To call a tool, output exactly one call in this format:\n";
+            }
             instructions +=
                 "<|tool_call_start|>[<tool_name>(<param>=\"<value>\")]<|tool_call_end|>\n\n";
 
@@ -3552,7 +3580,11 @@ static std::string get_format_instructions(rac_tool_call_format_t format) {
         default:
             // Default SDK format
             instructions += "TOOL CALLING FORMAT:\n";
-            instructions += "To call a tool, output exactly one call in this format:\n";
+            if (parallel_tool_calls) {
+                instructions += "To call a tool, output one or more calls in this format:\n";
+            } else {
+                instructions += "To call a tool, output exactly one call in this format:\n";
+            }
             instructions +=
                 "<tool_call>{\"tool\": \"<tool_name>\", \"arguments\": {\"<param>\": "
                 "\"<value>\"}}</tool_call>\n\n";
@@ -3671,7 +3703,7 @@ rac_tool_call_format_prompt_with_format(const rac_tool_definition_t* definitions
     }
 
     // Add format-specific instructions
-    prompt += get_format_instructions(actual_format);
+    prompt += get_format_instructions(actual_format, /*parallel_tool_calls=*/false);
 
     *out_prompt = static_cast<char*>(malloc(prompt.size() + 1));
     if (!*out_prompt) {
@@ -3686,9 +3718,10 @@ rac_tool_call_format_prompt_with_format(const rac_tool_definition_t* definitions
     return RAC_ERROR_INTERNAL;
 }
 
-extern "C" rac_result_t rac_tool_call_format_prompt_json_with_format(const char* tools_json,
-                                                                     rac_tool_call_format_t format,
-                                                                     char** out_prompt) try {
+static rac_result_t format_prompt_json_with_format_impl(const char* tools_json,
+                                                        rac_tool_call_format_t format,
+                                                        bool parallel_tool_calls,
+                                                        char** out_prompt) try {
     if (!out_prompt) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -3704,6 +3737,8 @@ extern "C" rac_result_t rac_tool_call_format_prompt_json_with_format(const char*
     }
 
     rac_tool_call_format_t actual_format = format;
+    const bool allow_parallel =
+        parallel_tool_calls && actual_format != RAC_TOOL_FORMAT_PYTHONIC;
 
     std::string prompt;
     prompt.reserve(1024 + strlen(tools_json));
@@ -3726,6 +3761,11 @@ extern "C" rac_result_t rac_tool_call_format_prompt_json_with_format(const char*
     // is additive and tool-agnostic.
     prompt += "- Call a tool only when it is needed to answer; otherwise reply normally.\n";
     prompt += "- Use only the tools listed above, with their exact names and parameters.\n";
+    if (allow_parallel) {
+        prompt +=
+            "- You may call one or more tools in the same reply; put each call in its own call "
+            "format.\n";
+    }
     prompt +=
         "- Any date argument MUST be derived from the Current date above or from a date the "
         "user explicitly stated. NEVER guess or recall dates from memory.\n";
@@ -3757,6 +3797,13 @@ extern "C" rac_result_t rac_tool_call_format_prompt_json_with_format(const char*
     return RAC_ERROR_OUT_OF_MEMORY;
 } catch (...) {
     return RAC_ERROR_INTERNAL;
+}
+
+extern "C" rac_result_t rac_tool_call_format_prompt_json_with_format(const char* tools_json,
+                                                                     rac_tool_call_format_t format,
+                                                                     char** out_prompt) {
+    return format_prompt_json_with_format_impl(tools_json, format,
+                                               /*parallel_tool_calls=*/false, out_prompt);
 }
 
 // =============================================================================
@@ -3801,8 +3848,9 @@ rac_tool_call_build_initial_prompt(const char* user_prompt, const char* tools_js
 
     // Format tools prompt with the specified format
     OwnedCString tools_prompt;
-    rac_result_t result =
-        rac_tool_call_format_prompt_json_with_format(tools_json, format, tools_prompt.out());
+    rac_result_t result = format_prompt_json_with_format_impl(
+        tools_json, format, options != nullptr && options->parallel_tool_calls == RAC_TRUE,
+        tools_prompt.out());
     if (result != RAC_SUCCESS) {
         return result;
     }
