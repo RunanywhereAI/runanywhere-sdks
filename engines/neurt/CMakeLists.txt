@@ -214,6 +214,8 @@ else()
     target_include_directories(runanywhere_neurt PRIVATE
         ${RAC_COMMONS_ROOT_DIR}/include)
     target_link_libraries(runanywhere_neurt PUBLIC rac_backend_neurt rac_commons)
+    # The packages ship this carrier beside its engine and rac_commons.
+    rac_apply_shared_sidecar_rpath(runanywhere_neurt)
     install(TARGETS runanywhere_neurt LIBRARY DESTINATION lib)
 endif()
 

@@ -620,7 +620,8 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         std::string response;
         rac_result_t rc = RAC_SUCCESS;
         auto step_generation = rac::llm::tool_calling::generation_for_tool_step(
-            ctx.generation, iteration, ctx.has_tool_choice, ctx.tool_choice, ctx.format);
+            ctx.generation, iteration, ctx.has_tool_choice, ctx.tool_choice, ctx.format,
+            ctx.parallel_tool_calls);
         // Tools are "live" this turn when the model may still call one: not vetoed by
         // tool_choice=NONE and not a pure post-call synthesis turn. Drives BOTH the QHexRT
         // grammar gate and the tool-decision system hint below; the shared predicate keeps
