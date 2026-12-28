@@ -2353,6 +2353,11 @@ int test_rag_dedup_preserves_document_scopes() {
     CHECK(resp_b.chunks_size() == 1 &&
               resp_b.chunks(0).text().find("content-addressed") != std::string::npos,
           "dedup scope search finds shared chunk under second document scope");
+    CHECK(resp_b.chunks_size() == 1 && resp_b.chunks(0).source_document() == "scope-b/doc-2",
+          "dedup scope search reports second document_id for alias scope");
+    CHECK(resp_b.chunks_size() == 1 && resp_b.chunks(0).metadata().count("label") > 0 &&
+              resp_b.chunks(0).metadata().at("label") == "second",
+          "dedup scope search overlays second document metadata for alias scope");
 
     runanywhere::v1::RAGSearchResponse resp_c;
     search_scoped("scope-c/", &resp_c);

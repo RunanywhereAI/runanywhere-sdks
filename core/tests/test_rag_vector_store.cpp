@@ -119,14 +119,17 @@ int main() {
               "linking to missing chunk returns false");
         const auto stored = store.get_chunk("chunk_0");
         CHECK(stored.has_value(), "linked chunk is retrievable");
-        CHECK(stored->metadata["document_id"] == "doc-a", "primary document_id stays intact");
-        CHECK(stored->metadata["document_ids"].size() == 2 &&
-                  stored->metadata["document_ids"][0] == "doc-a" &&
-                  stored->metadata["document_ids"][1] == "doc-b",
-              "document_ids stores unique linked ids in order");
-        CHECK(stored->metadata["document_aliases"].size() == 1 &&
-                  stored->metadata["document_aliases"][0]["label"] == "second",
-              "document_aliases stores linked metadata without duplicates");
+        if (stored.has_value()) {
+            CHECK(stored->metadata["document_id"] == "doc-a", "primary document_id stays intact");
+            CHECK(stored->metadata["document_ids"].size() == 2 &&
+                      stored->metadata["document_ids"][0] == "doc-a" &&
+                      stored->metadata["document_ids"][1] == "doc-b",
+                  "document_ids stores unique linked ids in order");
+            CHECK(stored->metadata["document_aliases"].size() == 1 &&
+                      stored->metadata["document_aliases"][0]["document_id"] == "doc-b" &&
+                      stored->metadata["document_aliases"][0]["label"] == "second",
+                  "document_aliases stores linked metadata without duplicates");
+        }
     }
 
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);
