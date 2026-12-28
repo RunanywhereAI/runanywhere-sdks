@@ -922,6 +922,66 @@ int test_forced_tool_name_only_is_narrowed_and_independently_budgeted() {
     return 0;
 }
 
+// #1415: a forced parallel decision can emit two calls back to back. The
+// closing-tag stop and the 192-token cap are single-call safeguards and must
+// not truncate the batch.
+int test_parallel_specific_runs_consecutive_calls() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)"
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Osaka"}}</tool_call>)",
+        "Tokyo and Osaka are both sunny.",
+    });
+
+    auto request = make_request("Weather in Tokyo and Osaka?");
+    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+    request.mutable_options()->set_forced_tool_name("get_weather");
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    ExecutorState exec;
+    {
+        std::lock_guard<std::mutex> lg(exec.mu);
+        exec.result_jsons = {R"({"temp":25})", R"({"temp":27})"};
+    }
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS, "parallel SPECIFIC run_loop returns RAC_SUCCESS");
+
+    runanywhere::v1::ToolCallingResult result;
+    if (out.data && out.size > 0) {
+        (void)result.ParseFromArray(out.data, static_cast<int>(out.size));
+    }
+    CHECK(result.is_complete(), "parallel SPECIFIC run_loop completes");
+    CHECK(result.tool_calls_size() == 2, "both forced calls are recorded");
+    CHECK(result.tool_results_size() == 2, "both forced call results are recorded");
+    CHECK(exec.invocation_count == 2, "executor invoked once per forced call");
+    if (exec.received_calls.size() == 2) {
+        CHECK(exec.received_calls[0].arguments_json().find("Tokyo") != std::string::npos,
+              "first forced call reaches executor");
+        CHECK(exec.received_calls[1].arguments_json().find("Osaka") != std::string::npos,
+              "second forced call reaches executor");
+    }
+    CHECK(result.text() == "Tokyo and Osaka are both sunny.", "synthesis text is preserved");
+    CHECK(generate_calls() == 2, "decision plus one synthesis generation");
+
+    const auto captures = generation_captures();
+    CHECK(captures.size() == 2, "both generations captured");
+    if (captures.size() == 2) {
+        CHECK(captures[0].max_tokens == 512, "parallel decision skips the 192-token cap");
+        CHECK(captures[0].stop_sequences.empty(), "parallel decision has no closing-tag stop");
+        CHECK(captures[1].max_tokens == 512, "synthesis keeps the default token budget");
+        CHECK(captures[1].stop_sequences.empty(), "synthesis has no decision stop");
+    }
+
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
 int test_none_vetoes_forced_tool_name() {
     if (!load_mock_llm())
         return 1;
@@ -2505,6 +2565,7 @@ int main() {
         test_nested_tool_data_arguments_string_still_executes();
         test_grammar_backend_ignores_collision_inside_think_block();
         test_forced_tool_name_only_is_narrowed_and_independently_budgeted();
+        fail_count += test_parallel_specific_runs_consecutive_calls();
         test_none_vetoes_forced_tool_name();
         test_none_blocks_hallucinated_call_when_validation_disabled();
         test_forced_target_blocks_wrong_call_when_validation_disabled();
