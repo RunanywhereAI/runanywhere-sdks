@@ -251,7 +251,9 @@ const storage = {
 /**
  * Browser-only acceleration control. Not part of the cross-SDK spec: on Web the
  * execution mode selects an entirely different WASM artifact, so it is a
- * runtime switch rather than a per-load flag.
+ * runtime switch rather than a per-load flag. When a llama.cpp BackendWorker
+ * owns the model it keeps its current device and the request only changes the
+ * preference; direct main-thread sessions can still switch the module.
  */
 const runtime = {
   /** Acceleration the SDK will prefer for the next model load. */
@@ -274,7 +276,11 @@ const runtime = {
   get modalities(): typeof Runtime.modalities {
     return Runtime.modalities;
   },
-  /** Switch acceleration, reloading the affected WASM artifact. */
+  /**
+   * Switch acceleration. A direct main-thread session reloads the affected
+   * WASM artifact; a model-owning llama.cpp BackendWorker keeps its device and
+   * only records the preference for subsequent startup.
+   */
   async setAcceleration(mode: RuntimeAccelerationMode): Promise<void> {
     if (mode === 'auto') {
       Runtime.preferred = 'auto';
