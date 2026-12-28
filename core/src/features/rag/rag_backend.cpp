@@ -450,7 +450,15 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
     }
 
     if (bm25_index_ && !bm25_chunks.empty()) {
-        bm25_index_->add_chunks_batch(bm25_chunks);
+        try {
+            bm25_index_->add_chunks_batch(bm25_chunks);
+        } catch (...) {
+            for (const auto& chunk : doc_chunks) {
+                bm25_index_->remove_chunk(chunk.id);
+                vector_store_->remove_chunk(chunk.id);
+            }
+            throw;
+        }
     }
 
     auto& entry = existing->second;
