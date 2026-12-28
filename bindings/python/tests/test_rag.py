@@ -269,6 +269,7 @@ def test_query_threads_bm25_rrf_and_vector_store_into_the_proto(rag_core) -> Non
         (RagRetrievalOptions(rrf_k=2.5), r"rrf_k.*2\.5"),  # type: ignore[arg-type]
         (RagRetrievalOptions(rrf_k=float("nan")), r"rrf_k.*nan"),  # type: ignore[arg-type]
         (RagRetrievalOptions(rrf_k=2**31), r"rrf_k.*int32"),
+        (RagRetrievalOptions(rrf_k=10**5000), r"rrf_k.*int32"),
         (RagRetrievalOptions(vector_store=7), r"vector_store"),  # type: ignore[arg-type]
         (RagRetrievalOptions(vector_store=True), r"vector_store"),  # type: ignore[arg-type]
         (RagRetrievalOptions(vector_store=1), r"vector_store"),  # type: ignore[arg-type]

@@ -3,9 +3,16 @@
 
 #include <string>
 
+#include "features/common/utf8_decode.h"
+
 namespace rac {
 namespace tokens {
 
+// Number of trailing bytes that form a valid but unfinished RFC 3629 sequence.
+// A trailing byte that cannot start a well-formed character (0xC0, 0xC1,
+// 0xF5..0xFF) or a second byte outside the lead's narrower range is not held:
+// feed() hands those bytes on so the caller replaces them with U+FFFD instead
+// of dropping them at the end of the stream.
 inline size_t incomplete_utf8_tail(const std::string& text) {
     const size_t n = text.size();
     const size_t limit = n < 3 ? n : 3;
@@ -14,15 +21,24 @@ inline size_t incomplete_utf8_tail(const std::string& text) {
         if ((c & 0xC0) == 0x80)
             continue;
         size_t need = 0;
-        if ((c & 0xE0) == 0xC0)
+        if (c >= 0xC2 && c <= 0xDF)
             need = 2;
-        else if ((c & 0xF0) == 0xE0)
+        else if (c >= 0xE0 && c <= 0xEF)
             need = 3;
-        else if ((c & 0xF8) == 0xF0)
+        else if (c >= 0xF0 && c <= 0xF4)
             need = 4;
         else
             return 0;
-        return back < need ? back : 0;
+        if (back >= need)
+            return 0;
+        if (back >= 2) {
+            const unsigned char second = static_cast<unsigned char>(text[n - back + 1]);
+            if ((c == 0xE0 && second < 0xA0) || (c == 0xED && second > 0x9F) ||
+                (c == 0xF0 && second < 0x90) || (c == 0xF4 && second > 0x8F)) {
+                return 0;
+            }
+        }
+        return back;
     }
     return 0;
 }
@@ -54,6 +70,14 @@ class Utf8Assembler {
     std::string pending_;
     std::string out_;
 };
+
+// Feed `chunk` to the assembler and replace any byte that cannot be part of a
+// well-formed character, so a chunk handed to a callback or a proto string field
+// is valid UTF-8. Bytes of a character split across chunks stay in the assembler
+// until the rest arrives.
+inline std::string feed_valid_utf8(Utf8Assembler& assembler, const std::string& chunk) {
+    return rac::utf8::replace_invalid(assembler.feed(chunk));
+}
 
 }  // namespace tokens
 }  // namespace rac

@@ -35,5 +35,7 @@ should return the refreshed model rows as the result of this operation. With `pr
 commons clears download state for models whose recorded path no longer exists, or still exists
 but holds no finished artifact or fails the completeness check (never deleting files), and returns
 a warning when the platform adapter lacks `file_exists`; Web forces it
-off because native probes see only MEMFS, not OPFS. Python's local catalog remains
-process-local; refresh reconciles the shared native registry and does not rebuild that catalog.
+off because native probes see only MEMFS, not OPFS. Refreshes with `prune_orphans` defer pruning
+while model artifacts or registry state change concurrently and return a warning when any prune is
+deferred. Python's local catalog remains process-local; refresh reconciles the shared native registry and
+does not rebuild that catalog.

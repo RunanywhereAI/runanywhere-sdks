@@ -156,3 +156,144 @@ describe('toProgressEvent', () => {
     });
   });
 });
+
+describe('toLoadedModel fallbackReason', () => {
+  const dummyResolved = {
+    requestedBackend: { backend: 'onnx' as const },
+  };
+  // Speech acceleration is unset under test, so an explicit request on an ONNX
+  // load cannot be confirmed and yields the accelerator-miss reason.
+  const unmetResolved = { ...dummyResolved, accelerator: 'gpu' as const };
+  const acceleratorMiss =
+    'accelerator "gpu" could not be confirmed: the ONNX/Sherpa backend reports no device diagnostics.';
+
+  it('surfaces native fallbackReason on LoadedModel', async () => {
+    const loaded = await __testing__.toLoadedModel(
+      'model-1',
+      ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      dummyResolved,
+      InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      {
+        modelId: 'model-1',
+        category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        resolvedPath: '/models/model-1.gguf',
+        loadedAtUnixMs: 1234567890,
+        warnings: [],
+        alreadyLoaded: false,
+        resolvedArtifacts: [],
+        fallbackReason: 'ONNX WebGPU not available; fell back to llama.cpp',
+      },
+    );
+
+    expect(loaded.fallbackReason).toBe('ONNX WebGPU not available; fell back to llama.cpp');
+  });
+
+  it('falls back to warnings[0] when fallbackReason is absent', async () => {
+    const loaded = await __testing__.toLoadedModel(
+      'model-2',
+      ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      dummyResolved,
+      InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      {
+        modelId: 'model-2',
+        category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        resolvedPath: '/models/model-2.gguf',
+        loadedAtUnixMs: 1234567890,
+        warnings: ['Skipped onnx backend preference because wasm not registered'],
+        alreadyLoaded: false,
+        resolvedArtifacts: [],
+      },
+    );
+
+    expect(loaded.fallbackReason).toBe(
+      'Skipped onnx backend preference because wasm not registered',
+    );
+  });
+
+  it('asserts the native fallbackReason wins over the accelerator-miss reason', async () => {
+    const loaded = await __testing__.toLoadedModel(
+      'model-3',
+      ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      unmetResolved,
+      InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+      {
+        modelId: 'model-3',
+        category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+        resolvedPath: '/models/model-3.gguf',
+        loadedAtUnixMs: 1234567890,
+        warnings: ['Warning: backend preference skipped'],
+        alreadyLoaded: false,
+        resolvedArtifacts: [],
+        fallbackReason: 'Specific load fallback reason',
+      },
+    );
+
+    expect(loaded.fallbackReason).toBe('Specific load fallback reason');
+  });
+
+  it('keeps the accelerator-miss reason over a native warning when fallbackReason is unset', async () => {
+    const loaded = await __testing__.toLoadedModel(
+      'model-4',
+      ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      unmetResolved,
+      InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+      {
+        modelId: 'model-4',
+        category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+        resolvedPath: '/models/model-4.gguf',
+        loadedAtUnixMs: 1234567890,
+        warnings: ['Warning: backend preference skipped'],
+        alreadyLoaded: false,
+        resolvedArtifacts: [],
+      },
+    );
+
+    expect(loaded.fallbackReason).toBe(acceleratorMiss);
+  });
+
+  it('uses the accelerator-miss reason when native result has no fallbackReason or warnings', async () => {
+    const loaded = await __testing__.toLoadedModel(
+      'model-5',
+      ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      unmetResolved,
+      InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+      {
+        modelId: 'model-5',
+        category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_ONNX,
+        resolvedPath: '/models/model-5.gguf',
+        loadedAtUnixMs: 1234567890,
+        warnings: [],
+        alreadyLoaded: false,
+        resolvedArtifacts: [],
+      },
+    );
+
+    expect(loaded.fallbackReason).toBe(acceleratorMiss);
+  });
+
+  it('leaves fallbackReason undefined when there is no native or accelerator-miss reason', async () => {
+    const loaded = await __testing__.toLoadedModel(
+      'model-6',
+      ModelCategory.MODEL_CATEGORY_LANGUAGE,
+      dummyResolved,
+      InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      {
+        modelId: 'model-6',
+        category: ModelCategory.MODEL_CATEGORY_LANGUAGE,
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        resolvedPath: '/models/model-6.gguf',
+        loadedAtUnixMs: 1234567890,
+        warnings: [],
+        alreadyLoaded: false,
+        resolvedArtifacts: [],
+      },
+    );
+
+    expect(loaded.fallbackReason).toBeUndefined();
+  });
+});

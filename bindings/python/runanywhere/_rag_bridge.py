@@ -113,7 +113,8 @@ def _int32_option(name: str, value: Any) -> int:
         raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must be an int, got {value!r}")
     as_int = int(value)
     if not -(2**31) <= as_int < 2**31:
-        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must fit int32, got {as_int}")
+        # Not named: formatting an int past Python's digit limit raises a bare ValueError.
+        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must fit int32")
     return as_int
 
 

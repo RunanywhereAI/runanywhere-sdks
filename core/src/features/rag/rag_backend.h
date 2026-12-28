@@ -169,8 +169,9 @@ class RAGBackend {
     // session creation, or validates an explicit/previously resolved value.
     bool ensure_embedding_dimension_locked(size_t actual_dimension, std::string* out_error);
 
-    std::vector<float> embed_text(const std::string& text) const;
-    std::vector<std::vector<float>> embed_texts_batch(const std::vector<std::string>& texts) const;
+    std::vector<float> embed_text(const std::string& text,
+                                  rac_embeddings_input_type_t input_type) const;
+    std::vector<std::vector<float>> embed_documents(const std::vector<std::string>& texts) const;
 
     std::vector<SearchResult> search_with_embedding(const std::string& query_text, size_t top_k,
                                                     size_t embedding_dimension,
@@ -178,8 +179,8 @@ class RAGBackend {
 
     std::vector<SearchResult>
     fuse_results(const std::vector<SearchResult>& dense_results,
-                 const std::vector<std::pair<std::string, float>>& bm25_results,
-                 size_t top_k) const;
+                 const std::vector<std::pair<std::string, float>>& bm25_results, size_t top_k,
+                 int32_t rrf_k) const;
 
     RAGBackendConfig config_;
     std::unique_ptr<VectorStoreUSearch> vector_store_;
