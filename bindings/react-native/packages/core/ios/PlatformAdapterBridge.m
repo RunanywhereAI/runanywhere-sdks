@@ -945,17 +945,24 @@ void PlatformAdapter_listDirectory(const char* dirPath,
 
             NSString* fullPath = [pathStr stringByAppendingPathComponent:entryName];
             const char* fullPathFs = [fullPath fileSystemRepresentation];
+            bool isDanglingSymlink = false;
             struct stat childInfo;
             if (!fullPathFs || stat(fullPathFs, &childInfo) != 0) {
                 if (fullPathFs && (errno == ENOENT || errno == ENOTDIR) &&
                     lstat(fullPathFs, &childInfo) == 0) {
                     // Dangling symlink: a non-directory entry.
+                    isDanglingSymlink = true;
                 } else {
                     *outResult = -184;
                     return;
                 }
             }
             const BOOL entryIsDir = S_ISDIR(childInfo.st_mode);
+            if (!isDanglingSymlink && !entryIsDir && !S_ISREG(childInfo.st_mode)) {
+                NSLog(@"[PlatformAdapterBridge] listDirectory: unsupported entry type in %@", pathStr);
+                *outResult = -184;
+                return;
+            }
 
             memset(outEntries[written].name, 0, PLATFORM_DIRECTORY_ENTRY_NAME_MAX);
             memcpy(outEntries[written].name, utf8Name, nameLen);

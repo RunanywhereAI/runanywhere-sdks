@@ -26,12 +26,19 @@
 #include "rac/plugin/rac_plugin_entry.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
+#include "rac/features/diffusion/rac_diffusion_proto_adapters.h"
+#include "rac/features/embeddings/rac_embeddings_proto_adapters.h"
+#include "rac/features/stt/rac_stt_proto_adapters.h"
+#include "rac/features/vlm/rac_vlm_proto_adapters.h"
+
 #include "diffusion_options.pb.h"
 #include "embeddings_options.pb.h"
+#include "llm_options.pb.h"
 #include "model_types.pb.h"
 #include "stt_options.pb.h"
 #include "tts_options.pb.h"
 #include "vad_options.pb.h"
+#include "vlm_options.pb.h"
 #endif
 
 #if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
@@ -696,6 +703,156 @@ int test_portable_source_blockers() {
     return 0;
 }
 
+// The options adapters report their failures by kind: a null destination is
+// NULL_POINTER, a malformed request is DECODING_ERROR, and a failed allocation
+// is OUT_OF_MEMORY, so a caller can tell a bad request from memory pressure.
+int test_options_adapter_result_codes() {
+    runanywhere::v1::STTOptions stt;
+    CHECK(rac::foundation::rac_stt_options_from_proto(stt, nullptr) == RAC_ERROR_NULL_POINTER,
+          "STT options adapter rejects a null destination");
+
+    // normalize=false is written before the n_threads check rejects the
+    // request, so this also proves out is reset rather than left half-written.
+    runanywhere::v1::EmbeddingsOptions embeddings;
+    embeddings.set_normalize(false);
+    embeddings.set_n_threads(-1);
+    rac_embeddings_options_t embeddings_raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    const rac_embeddings_options_t embeddings_defaults = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(embeddings, &embeddings_raw) ==
+                  RAC_ERROR_DECODING_ERROR &&
+              embeddings_raw.normalize == embeddings_defaults.normalize,
+          "embeddings options adapter reports an out-of-range value as DECODING_ERROR and "
+          "resets out");
+
+    // An image that is not a PNG/JPEG container is a malformed request, not an
+    // allocation failure.
+    runanywhere::v1::DiffusionGenerationOptions bad_image;
+    bad_image.set_prompt("a cat");
+    bad_image.set_image("not-an-image");
+    bad_image.set_image_media_type("image/png");
+    rac_diffusion_options_t diffusion_raw = RAC_DIFFUSION_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_diffusion_options_from_proto(bad_image, &diffusion_raw) ==
+                  RAC_ERROR_DECODING_ERROR &&
+              diffusion_raw.prompt == nullptr && diffusion_raw.input_image_data == nullptr,
+          "diffusion options adapter reports a mismatched image as DECODING_ERROR");
+
+    runanywhere::v1::DiffusionGenerationOptions mask_only;
+    mask_only.set_prompt("a cat");
+    mask_only.set_width(768);
+    mask_only.set_mask_image("\x89PNG\r\n\x1a\n");
+    const auto& defaults = RAC_DIFFUSION_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_diffusion_options_from_proto(mask_only, &diffusion_raw) ==
+                  RAC_ERROR_DECODING_ERROR &&
+              diffusion_raw.prompt == defaults.prompt &&
+              diffusion_raw.input_image_data == defaults.input_image_data &&
+              diffusion_raw.input_image_size == defaults.input_image_size &&
+              diffusion_raw.mask_data == defaults.mask_data &&
+              diffusion_raw.mask_size == defaults.mask_size &&
+              diffusion_raw.width == defaults.width && diffusion_raw.mode == defaults.mode,
+          "diffusion options adapter rejects a mask without an image and resets out");
+
+#if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
+    {
+        runanywhere::v1::DiffusionGenerationOptions oom_prompt;
+        oom_prompt.set_prompt(kOomSentinel);
+        diffusion_raw = RAC_DIFFUSION_OPTIONS_DEFAULT;
+        CHECK(rac::foundation::rac_diffusion_options_from_proto(oom_prompt, &diffusion_raw) ==
+                      RAC_ERROR_OUT_OF_MEMORY &&
+                  diffusion_raw.prompt == nullptr,
+              "diffusion prompt allocation failure is OUT_OF_MEMORY");
+
+        // The prompt copy succeeds first, so this also proves it is released.
+        runanywhere::v1::DiffusionGenerationOptions oom_negative;
+        oom_negative.set_prompt("a cat");
+        oom_negative.set_negative_prompt(kOomSentinel);
+        diffusion_raw = RAC_DIFFUSION_OPTIONS_DEFAULT;
+        CHECK(rac::foundation::rac_diffusion_options_from_proto(oom_negative, &diffusion_raw) ==
+                      RAC_ERROR_OUT_OF_MEMORY &&
+                  diffusion_raw.prompt == nullptr && diffusion_raw.negative_prompt == nullptr,
+              "diffusion negative-prompt allocation failure is OUT_OF_MEMORY with no leftovers");
+    }
+    {
+        runanywhere::v1::LLMGenerationOptions oom_system;
+        oom_system.set_system_prompt(kOomSentinel);
+        rac_vlm_options_t vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+        CHECK(rac::foundation::rac_vlm_options_from_proto(oom_system, nullptr, &vlm_raw) ==
+                      RAC_ERROR_OUT_OF_MEMORY &&
+                  vlm_raw.system_prompt == nullptr,
+              "VLM system-prompt allocation failure is OUT_OF_MEMORY");
+
+        // The chat template is allocated before the marker override fails.
+        runanywhere::v1::LLMGenerationOptions plain;
+        runanywhere::v1::VLMVisionOptions oom_marker;
+        oom_marker.mutable_custom_chat_template()->set_template_text("{{prompt}}");
+        oom_marker.set_image_marker_override(kOomSentinel);
+        vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+        CHECK(rac::foundation::rac_vlm_options_from_proto(plain, &oom_marker, &vlm_raw) ==
+                      RAC_ERROR_OUT_OF_MEMORY &&
+                  vlm_raw.custom_chat_template == nullptr &&
+                  vlm_raw.image_marker_override == nullptr,
+              "VLM marker-override allocation failure is OUT_OF_MEMORY with no leftovers");
+
+        runanywhere::v1::LLMGenerationOptions oom_stop;
+        oom_stop.set_system_prompt("be brief");
+        oom_stop.add_stop_sequences(kOomSentinel);
+        vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+        CHECK(rac::foundation::rac_vlm_options_from_proto(oom_stop, nullptr, &vlm_raw) ==
+                      RAC_ERROR_OUT_OF_MEMORY &&
+                  vlm_raw.system_prompt == nullptr && vlm_raw.stop_sequences == nullptr,
+              "VLM stop-sequence allocation failure is OUT_OF_MEMORY with no leftovers");
+    }
+#endif
+    return 0;
+}
+
+// idl/llm_options.proto: an explicit top_p of 0 reaches the VLM engine, while
+// max_output_tokens and repeat_penalty have no usable zero, so 0 keeps the
+// RAC_VLM_OPTIONS_DEFAULT value, the same as an absent field.
+int test_vlm_options_explicit_zero() {
+    const rac_vlm_options_t defaults = RAC_VLM_OPTIONS_DEFAULT;
+    runanywhere::v1::LLMGenerationOptions zeros;
+    zeros.set_max_output_tokens(0);
+    zeros.set_top_p(0.0f);
+    zeros.set_repeat_penalty(0.0f);
+    rac_vlm_options_t vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(zeros, nullptr, &vlm_raw) == RAC_SUCCESS,
+          "VLM options adapter accepts explicit zeros");
+    CHECK(vlm_raw.top_p == 0.0f, "VLM options adapter honours an explicit top_p of 0");
+    CHECK(vlm_raw.max_tokens == defaults.max_tokens,
+          "VLM options adapter keeps the default max_tokens for max_output_tokens 0");
+    CHECK(vlm_raw.repetition_penalty == defaults.repetition_penalty,
+          "VLM options adapter keeps the default repetition_penalty for repeat_penalty 0");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+
+    runanywhere::v1::LLMGenerationOptions values;
+    values.set_max_output_tokens(64);
+    values.set_top_p(0.5f);
+    values.set_repeat_penalty(1.3f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(values, nullptr, &vlm_raw) == RAC_SUCCESS &&
+              vlm_raw.max_tokens == 64 && vlm_raw.top_p == 0.5f &&
+              vlm_raw.repetition_penalty == 1.3f,
+          "VLM options adapter forwards non-zero values");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+
+    runanywhere::v1::LLMGenerationOptions out_of_range;
+    out_of_range.set_top_p(-0.5f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(out_of_range, nullptr, &vlm_raw) ==
+                  RAC_SUCCESS &&
+              vlm_raw.top_p == 0.0f,
+          "VLM options adapter clamps a negative top_p to 0");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+    out_of_range.set_top_p(1.5f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(out_of_range, nullptr, &vlm_raw) ==
+                  RAC_SUCCESS &&
+              vlm_raw.top_p == 1.0f,
+          "VLM options adapter clamps a top_p above 1 to 1");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+    return 0;
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -718,6 +875,8 @@ int main() {
 
         test_lifecycle_proto_operations(registry);
         test_portable_source_blockers();
+        test_options_adapter_result_codes();
+        test_vlm_options_explicit_zero();
 
         rac_model_lifecycle_reset();
         rac_plugin_unregister("onnx");

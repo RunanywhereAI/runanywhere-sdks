@@ -41,14 +41,32 @@ function assertOk(op: string, rc: number): void {
   }
 }
 
-function isRagSolutionYaml(yaml: string): boolean {
-  return /^\s*rag\s*:/m.test(yaml);
-}
+// rac_solution_kind_t in rac_solution.h. Each module has its own heap, so
+// classify before choosing the host and never pass pointers between them.
+function solutionKindFromYaml(yaml: string, m: EmscriptenRunanywhereModule): SolutionKind {
+  if (typeof m._rac_solution_classify_yaml !== 'function') {
+    throw SDKException.backendNotAvailable(
+      'Solutions',
+      'Update the Web WASM build to include rac_solution_classify_yaml.',
+    );
+  }
 
-function solutionKindFromYaml(yaml: string): SolutionKind {
-  if (isRagSolutionYaml(yaml)) return 'rag';
-  if (/^\s*voice_agent\s*:/m.test(yaml)) return 'voice-agent';
-  return 'generic';
+  const yamlLen = m.lengthBytesUTF8(yaml) + 1;
+  const kindPtr = m._malloc(4 + yamlLen);
+  if (!kindPtr) throw new Error('Failed to allocate solution YAML');
+  try {
+    const yamlPtr = kindPtr + 4;
+    m.stringToUTF8(yaml, yamlPtr, yamlLen);
+    assertOk('classify_yaml', m._rac_solution_classify_yaml(yamlPtr, kindPtr));
+    switch (heapU32(m)[kindPtr >>> 2]) {
+      case 1: return 'generic';
+      case 2: return 'rag';
+      case 3: return 'voice-agent';
+      default: throw new Error('rac_solution_classify_yaml returned an unknown kind');
+    }
+  } finally {
+    m._free(kindPtr);
+  }
 }
 
 function solutionKindFromConfig(config: SolutionConfig): SolutionKind {
@@ -224,12 +242,14 @@ export const SolutionAdapter = {
     };
 
     if (yaml !== undefined) {
-      const kind = solutionKindFromYaml(yaml);
+      const parser = SolutionModuleCoordinator.resolve('generic', module).hostModule;
+      const kind = solutionKindFromYaml(yaml, parser);
       const isRag = kind === 'rag';
       const selectedModule = SolutionModuleCoordinator.resolve(kind, module).hostModule;
       return createFromYaml(
         yaml,
         requireSolutionModule(selectedModule, isRag ? 'RAG solution YAML' : 'Solutions'),
+        isRag,
       );
     }
 
@@ -344,10 +364,11 @@ function createFromProto(
 function createFromYaml(
   yaml: string,
   module: EmscriptenRunanywhereModule,
+  isRag: boolean,
 ): SolutionHandle {
   const m = module;
 
-  if (isRagSolutionYaml(yaml) && !moduleSupportsRAG(m)) {
+  if (isRag && !moduleSupportsRAG(m)) {
     throw SDKException.backendNotAvailable(
       'RAG solution YAML',
       'RAG solution YAML is unavailable in this Web WASM build because the native ' +
@@ -356,9 +377,10 @@ function createFromYaml(
   }
 
   const yamlLen = m.lengthBytesUTF8(yaml) + 1;
-  const yamlPtr = m._malloc(yamlLen);
-  const outHandlePtr = m._malloc(4);
+  const outHandlePtr = m._malloc(4 + yamlLen);
+  if (!outHandlePtr) throw new Error('Failed to allocate solution YAML');
   try {
+    const yamlPtr = outHandlePtr + 4;
     m.stringToUTF8(yaml, yamlPtr, yamlLen);
     heapU32(m)[outHandlePtr >>> 2] = 0;
 
@@ -373,7 +395,6 @@ function createFromYaml(
     }
     return new SolutionHandle(handle, m);
   } finally {
-    m._free(yamlPtr);
     m._free(outHandlePtr);
   }
 }

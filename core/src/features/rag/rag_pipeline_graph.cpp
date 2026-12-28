@@ -34,9 +34,11 @@ namespace {
 // ---------------------------------------------------------------------------
 
 // Embed a single query string; returns an empty vector on failure.
-std::vector<float> embed_one(rac_handle_t embeddings_handle, const std::string& text) {
+std::vector<float> embed_query(rac_handle_t embeddings_handle, const std::string& text) {
+    rac_embeddings_options_t options = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    options.input_type = RAC_EMBEDDINGS_INPUT_TYPE_QUERY;
     rac_embeddings_result_t er = {};
-    const rac_result_t st = rac_embeddings_embed(embeddings_handle, text.c_str(), nullptr, &er);
+    const rac_result_t st = rac_embeddings_embed(embeddings_handle, text.c_str(), &options, &er);
     std::vector<float> v;
     if (st == RAC_SUCCESS && er.num_embeddings > 0 && er.embeddings) {
         v.assign(er.embeddings[0].data, er.embeddings[0].data + er.embeddings[0].dimension);
@@ -250,7 +252,7 @@ rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_
             if (cancelled())
                 return RAC_ERROR_CANCELLED;
             const std::string& q = queries[qi];
-            const std::vector<float> emb = embed_one(embeddings_handle, q);
+            const std::vector<float> emb = embed_query(embeddings_handle, q);
             if (cancelled())
                 return RAC_ERROR_CANCELLED;
             if (emb.size() != embed_dim) {
