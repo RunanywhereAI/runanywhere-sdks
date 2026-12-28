@@ -795,9 +795,7 @@ int test_structured_stream_proto_reports_removed() {
 
 // Collects the generation lifecycle events published while a request runs.
 struct CapturedGenerationEvents {
-    int started{0};
-    int failed{0};
-    int completed{0};
+    std::vector<runanywhere::v1::GenerationEventKind> kinds;
     std::string failed_error;
 };
 
@@ -807,19 +805,9 @@ void generation_event_callback(const uint8_t* bytes, size_t size, void* user_dat
     if (!event.ParseFromArray(bytes, static_cast<int>(size)) || !event.has_generation()) {
         return;
     }
-    switch (event.generation().kind()) {
-        case runanywhere::v1::GENERATION_EVENT_KIND_STARTED:
-            ++capture->started;
-            break;
-        case runanywhere::v1::GENERATION_EVENT_KIND_FAILED:
-            ++capture->failed;
-            capture->failed_error = event.generation().error();
-            break;
-        case runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED:
-            ++capture->completed;
-            break;
-        default:
-            break;
+    capture->kinds.push_back(event.generation().kind());
+    if (event.generation().kind() == runanywhere::v1::GENERATION_EVENT_KIND_FAILED) {
+        capture->failed_error = event.generation().error();
     }
 }
 
@@ -834,6 +822,9 @@ int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) 
     std::vector<uint8_t> bytes;
     CHECK(serialize(request, &bytes), "rejected-schema request serializes");
 
+    const std::vector<runanywhere::v1::GenerationEventKind> started_then_failed = {
+        runanywhere::v1::GENERATION_EVENT_KIND_STARTED,
+        runanywhere::v1::GENERATION_EVENT_KIND_FAILED};
     std::string compile_error;
     using UnaryFn = rac_result_t (*)(const uint8_t*, size_t, rac_proto_buffer_t*);
     const UnaryFn unary_paths[] = {rac_llm_generate_proto, rac_llm_generate_from_context_proto};
@@ -848,7 +839,7 @@ int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) 
         CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected schema returns invalid argument");
         compile_error = out.error_message != nullptr ? out.error_message : "";
         CHECK(!compile_error.empty(), "rejected schema returns the compile message");
-        CHECK(events.started == 1 && events.failed == 1 && events.completed == 0,
+        CHECK(events.kinds == started_then_failed,
               "rejected schema ends the started event with one failed event");
         CHECK(events.failed_error == compile_error, "failed event carries the compile message");
         rac_proto_buffer_free(&out);
@@ -859,11 +850,12 @@ int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) 
     CapturedGenerationEvents events;
     const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
     CapturedStream capture;
+    rac_error_set_details("details of an earlier failure");
     const rac_result_t rc =
         rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
     rac_sdk_event_unsubscribe(subscription);
     CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected stream schema returns invalid argument");
-    CHECK(events.started == 1 && events.failed == 1 && events.completed == 0,
+    CHECK(events.kinds == started_then_failed,
           "rejected stream schema ends the started event with one failed event");
     CHECK(events.failed_error == compile_error,
           "failed event of the stream carries the compile message");
@@ -878,6 +870,9 @@ int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) 
           "stream error event carries the compile message");
     CHECK(terminal.error().c_abi_code() == RAC_ERROR_INVALID_ARGUMENT,
           "stream error event carries the returned error code");
+    CHECK(terminal.error().nested_message().empty() &&
+              terminal.result().error().nested_message().empty(),
+          "stream error event carries no details of an earlier failure");
     CHECK(terminal.request_id() == "rejected-schema", "stream error event keeps the request id");
     cleanup_environment();
     return 0;

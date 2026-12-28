@@ -2582,6 +2582,9 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     ctx.request_id = request.request_id();
     ctx.conversation_id = request.conversation_id();
     if (!structured_error.empty()) {
+        // The terminal event copies the thread's last error details, which can
+        // still hold the details of an earlier failure.
+        rac_error_clear_details();
         dispatch_terminal_once(&ctx, "error", structured_error.c_str(), RAC_ERROR_INVALID_ARGUMENT);
         fail_rejected_schema(&ref, prompt, structured_error);
         return RAC_ERROR_INVALID_ARGUMENT;
