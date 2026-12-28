@@ -333,10 +333,9 @@ export interface LlmNamespace {
   /**
    * Generate JSON for `schema`. Only the llama.cpp engine constrains decoding to
    * the schema; other engines (QHexRT on `win32-arm64`) generate unconstrained.
-   * The promise rejects when the output does not parse or does not match the
-   * schema. That check covers `type`, `enum`, `properties`, `required`,
-   * `additionalProperties: false` and `items`. When decoding is unconstrained,
-   * validate other keywords such as `const`, `anyOf` and `maxItems` yourself.
+   * The promise rejects when the output does not parse or fails the SDK's schema
+   * check. That check covers only part of JSON Schema, on every engine, so
+   * validate `value` yourself if you rely on the full schema.
    */
   generateStructured<T = unknown>(
     prompt: string,
