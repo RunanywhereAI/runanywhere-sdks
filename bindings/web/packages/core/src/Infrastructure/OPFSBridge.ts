@@ -1346,6 +1346,27 @@ export class OPFSBridge {
   }
 
   /**
+   * Remove a file from each given module's private MEMFS only, leaving any
+   * persisted OPFS copy untouched. Best-effort: a missing file is ignored.
+   */
+  static removeFromMEMFS(modules: ModuleLike[], path: string): void {
+    for (const module of modules) {
+      const fs = getFS(module);
+      if (!fs) continue;
+      try {
+        if (fs.analyzePath && !fs.analyzePath(path)?.exists) continue;
+        fs.unlink(path);
+      } catch (err) {
+        logger.debug(
+          `removeFromMEMFS: MEMFS unlink failed for '${path}': ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+  }
+
+  /**
    * Remove a download partial from every module's MEMFS and from OPFS.
    *
    * The native SDKs delete an oversize partial with a plain `unlink` on the
@@ -1357,20 +1378,7 @@ export class OPFSBridge {
    * filesystem is not an error.
    */
   static async removeFile(modules: ModuleLike[], path: string): Promise<void> {
-    for (const module of modules) {
-      const fs = getFS(module);
-      if (!fs) continue;
-      try {
-        if (fs.analyzePath && !fs.analyzePath(path)?.exists) continue;
-        fs.unlink(path);
-      } catch (err) {
-        logger.debug(
-          `removeFile: MEMFS unlink failed for '${path}': ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
+    OPFSBridge.removeFromMEMFS(modules, path);
 
     const segments = pathToOPFSSegments(path);
     if (!segments || !isOPFSSupported()) return;
