@@ -1534,6 +1534,68 @@ TEST(yaml_pipeline_accepts_explicit_empty_lists) {
     CHECK(spec.options().strict_validation());
 }
 
+TEST(yaml_pipeline_rejects_flow_blocks_and_list_items) {
+    for (const auto* yaml :
+         {"options:\n  {strict_validation: true}\n",
+          "operators:\n- name: src\n  params:\n    [size: 3]\n",
+          "operators:\n- {name: src, type: source}\n", "edges:\n- [from: src.out, to: snk.in]\n",
+          "operators:\n-\n  {name: src}\n", "operators:\n- name: src\n  {type: source}\n"}) {
+        PipelineSpec spec;
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(spec.operators_size() == 0);
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(yaml_pipeline_rejects_indentation_after_inline_item_values) {
+    for (const auto* yaml : {"operators:\n- name: src\n  params: {}\n    size: 3\n",
+                             "operators:\n- params: {}\n    type: source\n",
+                             "operators:\n- name: src\n    model_id: demo\n"}) {
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains("unexpected indentation"));
+        CHECK(spec.operators_size() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+
+    PipelineSpec spec;
+    const char* aligned = "operators:\n  -   params: {}\n      name: src\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(aligned, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src");
+}
+
+TEST(yaml_pipeline_empty_mappings_and_quoted_settings) {
+    PipelineSpec spec;
+    const char* yaml = "operators:\n- name: src\n  'params': {}\noptions: {} # defaults\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().empty());
+    CHECK(spec.has_options());
+    CHECK(spec.options().ByteSizeLong() == 0);
+
+    const char* quoted =
+        "operators:\n- 'params':\n    '{key}': '{}'\noptions:\n  \"strict_validation\": true\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(quoted, &spec) == RAC_SUCCESS);
+    CHECK(spec.options().strict_validation());
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().contains("{key}"));
+    CHECK(spec.operators(0).params().at("{key}") == "{}");
+
+    for (const auto* invalid :
+         {"options: '{}'\n", "operators:\n- params: \"{}\"\n",
+          "operators: []\n\"operators\":\n- name: src\n",
+          "options:\n  strict_validation: true\n  'strict_validation': false\n"}) {
+        CHECK(rac::solutions::load_pipeline_from_yaml(invalid, &spec) == RAC_ERROR_INVALID_FORMAT);
+    }
+}
+
 TEST(yaml_sequences_at_mapping_key_indent) {
     const char* yaml =
         "operators:\n"
@@ -2097,6 +2159,9 @@ int main() {
     run_test_yaml_pipeline_rejects_duplicate_top_level_keys();
     run_test_yaml_pipeline_accepts_boolean_aliases_and_integer_budget();
     run_test_yaml_pipeline_accepts_explicit_empty_lists();
+    run_test_yaml_pipeline_rejects_flow_blocks_and_list_items();
+    run_test_yaml_pipeline_rejects_indentation_after_inline_item_values();
+    run_test_yaml_pipeline_empty_mappings_and_quoted_settings();
     run_test_yaml_sequences_at_mapping_key_indent();
     run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
     run_test_yaml_rejects_unread_sequence_after_scalar();

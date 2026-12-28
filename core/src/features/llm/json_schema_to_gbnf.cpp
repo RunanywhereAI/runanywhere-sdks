@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -62,6 +63,8 @@ struct Builder {
     std::map<std::string, int> used_order;
     int used_seq = 0;
     int counter = 0;
+    int array_item_rules = 0;
+    std::string error;
 
     void mark_used(const char* name) {
         if (used_order.find(name) == used_order.end()) {
@@ -84,6 +87,9 @@ struct Builder {
                 }
                 first = false;
                 rhs << build(sub);
+                if (!error.empty()) {
+                    return {};
+                }
             }
             rules.push_back(name + " ::= " + rhs.str());
             return name;
@@ -129,26 +135,53 @@ struct Builder {
                 first = false;
                 parts << lit(std::string("\"") + it.key() + "\"") << " ws \":\" ws "
                       << build(it.value());
+                if (!error.empty()) {
+                    return {};
+                }
             }
             rules.push_back(name + " ::= \"{\" ws " + parts.str() + " ws \"}\"");
             return name;
         }
 
         if (type == "array") {
+            int max_items = -1;
+            if (s.contains("maxItems") && s["maxItems"].is_number()) {
+                const double floored = std::floor(s["maxItems"].get<double>());
+                if (!std::isfinite(floored) ||
+                    floored < static_cast<double>(std::numeric_limits<int>::min())) {
+                    error = "maxItems " + s["maxItems"].dump() +
+                            " is out of the supported int range";
+                    return {};
+                }
+                if (floored > kMaxArrayItemRules) {
+                    error = "maxItems " + s["maxItems"].dump() +
+                            " exceeds the supported maximum of " +
+                            std::to_string(kMaxArrayItemRules);
+                    return {};
+                }
+                max_items = static_cast<int>(floored);
+                if (max_items > 0) {
+                    if (array_item_rules + max_items > kMaxArrayItemRules) {
+                        error = "maxItems values across arrays exceed the supported maximum of " +
+                                std::to_string(kMaxArrayItemRules);
+                        return {};
+                    }
+                    array_item_rules += max_items;
+                }
+            }
+
             std::string item = "string";
             if (s.contains("items")) {
                 item = build(s["items"]);
+                if (!error.empty()) {
+                    return {};
+                }
             } else {
                 mark_used("string");
             }
             const std::string name = "arr" + std::to_string(counter++);
             mark_used("ws");
 
-            int max_items = -1;
-            if (s.contains("maxItems") && s["maxItems"].is_number() &&
-                !s["maxItems"].is_boolean()) {
-                max_items = static_cast<int>(std::floor(s["maxItems"].get<double>()));
-            }
             if (max_items < 0) {
                 rules.push_back(name + " ::= \"[\" ws ( " + item + " ( ws \",\" ws " + item +
                                 " )* )? ws \"]\"");
@@ -239,6 +272,12 @@ bool json_schema_to_gbnf(const std::string& schema_json, std::string* out_gramma
     try {
         Builder b;
         const std::string root = b.build(schema);
+        if (!b.error.empty()) {
+            if (out_error) {
+                *out_error = b.error;
+            }
+            return false;
+        }
         *out_grammar = b.finish(root);
         return true;
     } catch (const json::type_error& error) {

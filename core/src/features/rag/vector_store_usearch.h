@@ -89,6 +89,12 @@ class VectorStoreUSearch {
     std::optional<DocumentChunk> get_chunk(const std::string& chunk_id) const;
 
     /**
+     * @brief Link an additional document's ID/metadata to an existing chunk
+     *        when deduplicated content shares the same embedding.
+     */
+    bool link_document(const std::string& chunk_id, const nlohmann::json& metadata);
+
+    /**
      * @brief Remove a chunk by ID
      */
     bool remove_chunk(const std::string& chunk_id);
