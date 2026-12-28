@@ -37,10 +37,16 @@ private fun <M : Message<M, *>> decodeOrNull(
  * Thin generated-proto facade over the canonical SDKEvent stream.
  */
 object CppBridgeSDKEventStream {
+    /**
+     * Subscribes [onEvent] to the SDK event stream. It may run on a native thread; an exception
+     * it throws is logged and dropped, and later events still arrive.
+     */
     fun subscribe(onEvent: (SDKEvent) -> Unit): Long =
         RunAnywhereBridge.racSdkEventSubscribe(
             NativeProtoProgressListener { bytes ->
-                decodeOrNull(SDKEvent.ADAPTER, bytes, "sdkEventCallback")?.also(onEvent)
+                decodeOrNull(SDKEvent.ADAPTER, bytes, "sdkEventCallback")?.let { event ->
+                    invokeListener("sdkEventCallback", Unit) { onEvent(event) }
+                }
                 true
             },
         )
