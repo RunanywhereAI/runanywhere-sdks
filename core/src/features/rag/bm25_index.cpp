@@ -165,8 +165,8 @@ void BM25Index::remove_chunk(const std::string& chunk_id) {
     if (len_it != chunk_lengths_.end()) {
         total_length_ -= len_it->second;
         chunk_lengths_.erase(len_it);
+        --total_chunks_;
     }
-    --total_chunks_;
 
     avg_chunk_length_ = (total_chunks_ > 0) ? static_cast<double>(total_length_) /
                                                   static_cast<double>(total_chunks_)

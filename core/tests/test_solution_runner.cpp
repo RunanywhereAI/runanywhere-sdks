@@ -1506,6 +1506,52 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(yaml_pipeline_requires_scalar_string_fields) {
+    const struct {
+        const char* yaml;
+        const char* path;
+    } cases[] = {
+        {"name:\n  id: demo\noperators: []", "name"},
+        {"name: []\noperators: []", "name"},
+        {"operators:\n- name: src\n- name: [gen]", "operators[1].name"},
+        {"operators:\n- type:\n    - generate_text", "operators[0].type"},
+        {"operators:\n- pinned_engine: {}", "operators[0].pinned_engine"},
+        {"operators:\n- name: gen\n  type: generate_text\n  model_id:\n    id: demo",
+         "operators[0].model_id"},
+        {"operators:\n- model_id: {id: demo}", "operators[0].model_id"},
+        {"operators:\n- model_id:", "operators[0].model_id"},
+        {"edges:\n- from:\n    port: out", "edges[0].from"},
+        {"edges:\n- to:\n  - sink.in", "edges[0].to"},
+    };
+    for (const auto& c : cases) {
+        const auto error = std::string(c.path) + " must be a scalar";
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(c.yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error.c_str()));
+        CHECK(spec.ByteSizeLong() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(c.yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error.c_str()));
+        CHECK(handle == nullptr);
+    }
+
+    PipelineSpec spec;
+    const char* yaml =
+        "name: '[]'\noperators:\n- name: gen\n  type: generate_text\n"
+        "  model_id: '{id: demo}'\n  pinned_engine: ''\n  extra: [ignored]\n"
+        "edges:\n- from: 'gen.out'\n  to: \"[sink.in]\"\n  extra:\n    id: ignored\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.name() == "[]");
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).model_id() == "{id: demo}");
+    CHECK(spec.operators(0).pinned_engine().empty());
+    CHECK(spec.edges_size() == 1);
+    CHECK(spec.edges(0).to() == "[sink.in]");
+}
+
 TEST(yaml_pipeline_preserves_typed_fields_and_defaults) {
     const char* yaml =
         "operators:\n- name: src\n- device: CPU\n- device: gpu\n- device: AnE\n"
@@ -2253,6 +2299,7 @@ int main() {
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
+    run_test_yaml_pipeline_requires_scalar_string_fields();
     run_test_yaml_pipeline_preserves_typed_fields_and_defaults();
     run_test_yaml_pipeline_rejects_malformed_settings();
     run_test_yaml_pipeline_rejects_duplicate_top_level_keys();
