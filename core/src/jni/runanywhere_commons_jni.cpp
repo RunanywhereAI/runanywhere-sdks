@@ -1391,11 +1391,9 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
             if (env->ExceptionCheck() == JNI_TRUE) {
                 env->ExceptionClear();
             }
-            std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
-            out_entries[i].is_dir = RAC_FALSE;
-            out_entries[i].size_bytes = 0;
             env->DeleteLocalRef(entryObj);
-            continue;
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
         }
 
         const auto resolve_field = [&](const char* name, const char* sig) -> jfieldID {
@@ -1411,12 +1409,10 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
         jfieldID sizeField = resolve_field("sizeBytes", "J");
 
         if (nameField == nullptr || isDirField == nullptr || sizeField == nullptr) {
-            std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
-            out_entries[i].is_dir = RAC_FALSE;
-            out_entries[i].size_bytes = 0;
             env->DeleteLocalRef(entryClass);
             env->DeleteLocalRef(entryObj);
-            continue;
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
         }
 
         jstring jName = static_cast<jstring>(env->GetObjectField(entryObj, nameField));
@@ -4331,8 +4327,6 @@ static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_direct
         jboolean isDir = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_is_directory, jPath);
         if (!jniClearPendingException(env)) {
             *out_is_directory = isDir ? RAC_TRUE : RAC_FALSE;
-        }
-    }
         }
     }
 
