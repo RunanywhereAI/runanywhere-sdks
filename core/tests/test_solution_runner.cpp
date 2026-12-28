@@ -1130,6 +1130,29 @@ TEST(rag_solution_compiles) {
 }
 
 // ---------------------------------------------------------------------------
+// 10a. An unknown rag.vector_store token fails at load time instead of being
+//      dropped as if the key were absent (issue #1114).
+// ---------------------------------------------------------------------------
+TEST(rag_yaml_unknown_vector_store_is_a_load_error) {
+    SolutionConfig typo_store_cfg;
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  vector_store: usearchh\n",
+                                                  &typo_store_cfg) == RAC_ERROR_INVALID_FORMAT);
+    const char* typo_details = rac_error_get_details();
+    CHECK(typo_details != nullptr &&
+          std::string(typo_details).find("usearchh") != std::string::npos);
+
+    SolutionConfig usearch_cfg;
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  vector_store: usearch\n",
+                                                  &usearch_cfg) == RAC_SUCCESS);
+    CHECK(usearch_cfg.rag().vector_store() == runanywhere::v1::VECTOR_STORE_USEARCH);
+}
+
+// ---------------------------------------------------------------------------
 // 10b. RAG retrieval tuning knobs reach the graph.
 //      config_loader.cpp parses vector_store / bm25_k1 / bm25_b / rrf_k out of
 //      the solution YAML. vector_store is the sharpest of the four: dropping
@@ -1509,6 +1532,68 @@ TEST(yaml_pipeline_accepts_explicit_empty_lists) {
     CHECK(spec.operators(0).params().contains("text"));
     CHECK(spec.operators(0).params().at("text") == "[]");
     CHECK(spec.options().strict_validation());
+}
+
+TEST(yaml_pipeline_rejects_flow_blocks_and_list_items) {
+    for (const auto* yaml :
+         {"options:\n  {strict_validation: true}\n",
+          "operators:\n- name: src\n  params:\n    [size: 3]\n",
+          "operators:\n- {name: src, type: source}\n", "edges:\n- [from: src.out, to: snk.in]\n",
+          "operators:\n-\n  {name: src}\n", "operators:\n- name: src\n  {type: source}\n"}) {
+        PipelineSpec spec;
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(spec.operators_size() == 0);
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(yaml_pipeline_rejects_indentation_after_inline_item_values) {
+    for (const auto* yaml : {"operators:\n- name: src\n  params: {}\n    size: 3\n",
+                             "operators:\n- params: {}\n    type: source\n",
+                             "operators:\n- name: src\n    model_id: demo\n"}) {
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains("unexpected indentation"));
+        CHECK(spec.operators_size() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+
+    PipelineSpec spec;
+    const char* aligned = "operators:\n  -   params: {}\n      name: src\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(aligned, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src");
+}
+
+TEST(yaml_pipeline_empty_mappings_and_quoted_settings) {
+    PipelineSpec spec;
+    const char* yaml = "operators:\n- name: src\n  'params': {}\noptions: {} # defaults\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().empty());
+    CHECK(spec.has_options());
+    CHECK(spec.options().ByteSizeLong() == 0);
+
+    const char* quoted =
+        "operators:\n- 'params':\n    '{key}': '{}'\noptions:\n  \"strict_validation\": true\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(quoted, &spec) == RAC_SUCCESS);
+    CHECK(spec.options().strict_validation());
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().contains("{key}"));
+    CHECK(spec.operators(0).params().at("{key}") == "{}");
+
+    for (const auto* invalid :
+         {"options: '{}'\n", "operators:\n- params: \"{}\"\n",
+          "operators: []\n\"operators\":\n- name: src\n",
+          "options:\n  strict_validation: true\n  'strict_validation': false\n"}) {
+        CHECK(rac::solutions::load_pipeline_from_yaml(invalid, &spec) == RAC_ERROR_INVALID_FORMAT);
+    }
 }
 
 TEST(yaml_sequences_at_mapping_key_indent) {
@@ -1975,6 +2060,8 @@ TEST(retrieve_rejects_malformed_params) {
         {"bm25_k1", "inf", "fully-numeric"},
         {"bm25_b", "100", "0.0...1.0"},
         {"rrf_k", "-5", "rrf_k"},
+        {"rrf_k", "0", "rrf_k"},
+        {"bm25_k1", "0", "bm25_k1"},
         {"bm25_b", "-0.5", "0.0...1.0"},
         {"k", "0", "'k' must be >= 1"},
         {"similarity_threshold", "1.5", "similarity_threshold"},
@@ -2059,6 +2146,7 @@ int main() {
     run_test_voice_agent_solution_compiles();
     run_test_voice_agent_explicit_zero_temperature_reaches_llm_operator();
     run_test_rag_solution_compiles();
+    run_test_rag_yaml_unknown_vector_store_is_a_load_error();
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
@@ -2071,6 +2159,9 @@ int main() {
     run_test_yaml_pipeline_rejects_duplicate_top_level_keys();
     run_test_yaml_pipeline_accepts_boolean_aliases_and_integer_budget();
     run_test_yaml_pipeline_accepts_explicit_empty_lists();
+    run_test_yaml_pipeline_rejects_flow_blocks_and_list_items();
+    run_test_yaml_pipeline_rejects_indentation_after_inline_item_values();
+    run_test_yaml_pipeline_empty_mappings_and_quoted_settings();
     run_test_yaml_sequences_at_mapping_key_indent();
     run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
     run_test_yaml_rejects_unread_sequence_after_scalar();

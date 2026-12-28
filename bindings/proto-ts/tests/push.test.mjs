@@ -15,7 +15,9 @@ import {
   deferStream,
   forEachStream,
   iterableFromSubscription,
+  mapStream,
   pushStream,
+  streamOf,
 } from '../src/streams/push.ts';
 
 describe('AsyncQueue.fail', () => {
@@ -100,6 +102,34 @@ describe('pushStream', () => {
     assert.equal(cancels, 1);
   });
 
+  it('return before the first read prevents producer startup', async () => {
+    let starts = 0;
+    let cancels = 0;
+    const stream = pushStream(
+      () => { starts++; },
+      () => { cancels++; },
+    );
+
+    await stream.return();
+    assert.deepEqual(await stream.next(), { value: undefined, done: true });
+    assert.equal(starts, 0);
+    assert.equal(cancels, 0);
+  });
+
+  it('return after the first read still cancels the active producer', async () => {
+    let cancels = 0;
+    const stream = pushStream(
+      sink => { sink.push('first'); },
+      () => { cancels++; },
+    );
+
+    assert.deepEqual(await stream.next(), { value: 'first', done: false });
+    await stream.return();
+    await stream.return();
+    assert.deepEqual(await stream.next(), { value: undefined, done: true });
+    assert.equal(cancels, 1);
+  });
+
   it('delivers a producer rejection to the consumer', async () => {
     const failure = new Error('producer failed');
     const iterator = pushStream(async () => { throw failure; });
@@ -145,6 +175,82 @@ describe('iterableFromSubscription', () => {
     await iterator.return();
     assert.deepEqual(await pending, { value: undefined, done: true });
     assert.equal(unsubscriptions, 1);
+  });
+});
+
+describe('mapStream', () => {
+  it('skips undefined results but keeps falsy values in order', async () => {
+    const source = streamOf([0, 1, false, 1, '', 1]);
+    const mapped = mapStream(source, value => value === 1 ? undefined : value);
+
+    assert.deepEqual(await Array.fromAsync(mapped), [0, false, '']);
+  });
+
+  it('rejects the current read when the transform throws', async () => {
+    const failure = new Error('invalid event');
+    const mapped = mapStream(streamOf([1]), () => { throw failure; });
+
+    await assert.rejects(mapped.next(), failure);
+  });
+
+  it('forwards return to the source after a read', async () => {
+    let closed = false;
+    async function* source() {
+      try {
+        yield 1;
+      } finally {
+        closed = true;
+      }
+    }
+
+    const mapped = mapStream(source(), value => value * 2);
+    assert.deepEqual(await mapped.next(), { value: 2, done: false });
+    await mapped.return();
+    assert.equal(closed, true);
+  });
+});
+
+describe('deferStream', () => {
+  it('uses one factory result through completion', async () => {
+    let calls = 0;
+    const stream = deferStream(async () => {
+      calls++;
+      return streamOf(['first', 'second']);
+    });
+
+    assert.deepEqual(await Array.fromAsync(stream), ['first', 'second']);
+    assert.equal(calls, 1);
+  });
+
+  it('rejects the read when setup fails and retries setup on the next read', async () => {
+    const failure = new Error('setup failed');
+    let calls = 0;
+    const stream = deferStream(async () => {
+      calls++;
+      if (calls === 1) throw failure;
+      return streamOf(['ready']);
+    });
+
+    await assert.rejects(stream.next(), failure);
+    assert.deepEqual(await stream.next(), { value: 'ready', done: false });
+    assert.equal(calls, 2);
+    assert.equal((await stream.next()).done, true);
+    assert.equal(calls, 2);
+  });
+
+  it('closes the active inner stream only once', async () => {
+    let closes = 0;
+    const stream = deferStream(async () => ({
+      [Symbol.asyncIterator]() { return this; },
+      async next() { return { value: 1, done: false }; },
+      async return() { closes++; return { done: true }; },
+    }));
+
+    assert.deepEqual(await stream.next(), { value: 1, done: false });
+    await stream.return();
+    await stream.return();
+    assert.equal(closes, 1);
+    assert.equal((await stream.next()).done, true);
   });
 });
 
@@ -324,5 +430,34 @@ describe('AsyncQueue stream views', () => {
     queue.push(2);
     assert.deepEqual(await selected, { value: 1, done: false });
     assert.deepEqual(await view.next(), { value: 2, done: false });
+  });
+});
+
+describe('mapStream overlapping reads', () => {
+  it('keeps the first mapped value with the first reader across a dropped event', async () => {
+    let emit;
+    const source = iterableFromSubscription(listener => {
+      emit = listener;
+      return () => {};
+    });
+    const stream = mapStream(source, value => value > 0 ? value : undefined);
+    const reads = [stream.next(), stream.next()];
+    emit(0);
+    emit(1);
+    emit(2);
+    assert.deepEqual(await Promise.all(reads), [item(1), item(2)]);
+    await stream.return();
+  });
+
+  it('withdraws queued reads without closing a reusable source view', async () => {
+    const queue = new AsyncQueue();
+    const stream = mapStream(queue, value => value);
+    const reads = [stream.next(), stream.next(), stream.next()];
+    await stream.return();
+    queue.push(4);
+    const next = stream.next();
+    queue.complete();
+    assert.deepEqual(await Promise.all(reads), [done, done, done]);
+    assert.deepEqual(await next, item(4));
   });
 });

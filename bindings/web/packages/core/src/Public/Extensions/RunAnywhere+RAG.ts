@@ -651,6 +651,7 @@ class CrossWasmRAGProvider implements RAGProvider {
 
   async ragCreatePipeline(config: RAGConfiguration): Promise<void> {
     validateNativeRAGConfiguration(config, 'RAG.createPipeline');
+    rejectCrossWasmRerank(config);
     if (!config.llmModelId.trim()) {
       throw SDKException.backendNotAvailable(
         'RAG.createPipeline',
@@ -1249,6 +1250,8 @@ async function ensureProviderForExecutionPlan(
         + 'are not both registered).',
     );
   }
+  // Check before the current provider is torn down or a new one is registered.
+  rejectCrossWasmRerank(config);
 
   const current = _provider;
   if (current?.providerKind === 'cross-wasm') return;
@@ -1429,13 +1432,15 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
       tokenCount: end - start,
     });
     if (end === tokens.length) break;
-    // Next window starts at the earliest token whose tail up to `end` fits the overlap budget,
-    // counting the separators between the tail's tokens the same way the window does.
+    // Reserve room for the first unseen token and its separator so overlap alone
+    // can never fill the next window.
+    const nextToken = tokens[end]!;
+    const overlapBudget = Math.min(overlap, size - nextToken.gapWeight - nextToken.weight);
     let next = end;
     let tail = 0;
     while (next > start + 1) {
       const cost = tokens[next - 1]!.weight + (next < end ? tokens[next]!.gapWeight : 0);
-      if (tail + cost > overlap) break;
+      if (tail + cost > overlapBudget) break;
       tail += cost;
       next--;
     }
@@ -1530,6 +1535,34 @@ function validateNativeRAGConfiguration(config: RAGConfiguration, feature: strin
       'Native Web RAG session creation requires RAGConfiguration.embeddingModelId or an explicit RAG.setSessionHandle(...).',
     );
   }
+  rejectRerankerModel(config, feature);
+}
+
+/**
+ * Commons rejects `rerankerModelId` too (rac_rag_proto_abi.cpp), but the
+ * cross-WASM provider never calls native session create.
+ */
+function rejectRerankerModel(
+  config: Partial<RAGConfiguration> | undefined,
+  feature: string,
+): void {
+  if (config?.rerankerModelId) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'RAGConfiguration.rerankerModelId is not supported yet. Leave it empty.',
+      feature,
+    );
+  }
+}
+
+function rejectCrossWasmRerank(config: RAGConfiguration): void {
+  if (config.rerankResults) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'The cross-WASM Web RAG provider does not support RAGConfiguration.rerankResults.',
+      'RAG.createPipeline',
+    );
+  }
 }
 
 export function createDefaultRAGConfiguration(
@@ -1576,6 +1609,10 @@ function makeRAGQuery(
       enableMultiQuery: options.retrieval?.enableMultiQuery ?? retrievalDefaults.enableMultiQuery,
       multiQueryCount: options.retrieval?.multiQueryCount ?? retrievalDefaults.multiQueryCount,
       scopePrefix: options.retrieval?.scopePrefix,
+      bm25K1: options.retrieval?.bm25K1,
+      bm25B: options.retrieval?.bm25B,
+      rrfK: options.retrieval?.rrfK,
+      vectorStore: options.retrieval?.vectorStore,
     },
   };
 }
@@ -1773,6 +1810,11 @@ export async function ragCreatePipeline(
   llmModelId?: string,
   baseConfiguration?: Partial<RAGConfiguration>,
 ): Promise<void> {
+  // Check before any model loads or the current provider is swapped out.
+  rejectRerankerModel(
+    typeof configOrEmbeddingModelId === 'string' ? baseConfiguration : configOrEmbeddingModelId,
+    'RAG.createPipeline',
+  );
   const config = typeof configOrEmbeddingModelId === 'string'
     ? await ragResolvedConfiguration(
       configOrEmbeddingModelId,

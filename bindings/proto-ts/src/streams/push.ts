@@ -271,16 +271,34 @@ export function mapStream<T, U>(
   transform: (value: T) => U | undefined,
 ): AsyncIterableIterator<U> {
   const iterator = source[Symbol.asyncIterator]();
+  let tail: Promise<void> | undefined;
+  let generation = 0;
   return bridgeIterator<U>(
     async (): Promise<IteratorResult<U>> => {
-      for (;;) {
-        const step = await iterator.next();
-        if (step.done) return doneResult<U>();
-        const mapped = transform(step.value);
-        if (mapped !== undefined) return { value: mapped, done: false };
+      // Reserve this turn before touching the source: the first read can
+      // subscribe synchronously, and a dropped event must not give up its turn.
+      const previous = tail;
+      const current = generation;
+      let release!: () => void;
+      const turn = tail = new Promise<void>(resolve => { release = resolve; });
+      try {
+        if (previous) await previous;
+        while (current === generation) {
+          const step = await iterator.next();
+          if (step.done) break;
+          const mapped = transform(step.value);
+          if (mapped !== undefined) return { value: mapped, done: false };
+        }
+        return doneResult<U>();
+      } finally {
+        if (tail === turn) tail = undefined;
+        release();
       }
     },
     async (): Promise<IteratorResult<U>> => {
+      // Only withdraw reads made before return; a reusable source view may
+      // still accept a new explicit next() after its pending reads are gone.
+      generation++;
       await iterator.return?.();
       return doneResult<U>();
     },

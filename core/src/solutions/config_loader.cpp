@@ -17,7 +17,7 @@
 //   * Comments — from `#` to end of line.
 //
 // Unsupported (and intentionally so, to keep the parser ~250 LoC):
-//   * Flow style, except unquoted [] for empty operators and edges
+//   * Flow style, except inline [] for empty lists and {} for empty settings
 //     (unsupported examples: `{a: 1, b: 2}`, `[1, 2]`)
 //   * Anchors/aliases, folded/literal block scalars, tags.
 //   * Multi-document streams.
@@ -292,8 +292,7 @@ class YamlParser {
         return out;
     }
 
-    // Keep unquoted [] distinct from "[]" so only pipeline lists can accept
-    // the empty sequence. Other scalar consumers still get the raw text.
+    // Distinguish inline [] and {} from quoted scalars before unquoting.
     static YamlNodePtr parse_value(const std::string& value) {
         auto node = YamlNode::make_scalar(unquote(value));
         if (value.starts_with('[') || value.starts_with('{'))
@@ -339,7 +338,13 @@ class YamlParser {
 
     // In block YAML a mapping colon must be followed by whitespace or end of line.
     // Skip the opening quoted token so even ": " inside a scalar stays literal.
-    static size_t mapping_colon(std::string_view text) {
+    static size_t mapping_colon(std::string_view text, std::string* err) {
+        // A colon inside a flow collection cannot introduce a block mapping.
+        if (text.starts_with('{') || text.starts_with('[')) {
+            if (err)
+                *err = "unsupported flow collection, use a block mapping or sequence";
+            return std::string_view::npos;
+        }
         const char quote = text.empty() ? '\0' : text.front();
         bool quoted = quote == '"' || quote == '\'';
         for (size_t i = quoted ? 1 : 0; i < text.size(); ++i) {
@@ -383,34 +388,39 @@ class YamlParser {
             // Three flavours: "- scalar", "- key: value" (inline map
             // starting element), or "-" followed by indented block.
             if (!after.empty()) {
-                const auto colon = mapping_colon(after);
+                const auto colon = mapping_colon(after, err);
                 if (colon != std::string::npos) {
-                    // Element is a mapping. Re-emit the current key/value
-                    // pair and let parse_mapping handle the remainder.
+                    // The first key sets the column for the rest of this item.
+                    const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
                     auto map = YamlNode::make_mapping();
                     std::string key = unquote(strip(after.substr(0, colon)));
                     std::string val = strip(after.substr(colon + 1));
                     if (val.empty()) {
-                        const int key_indent = indent + 1 + leading_spaces(trimmed.substr(1));
                         map->mapping.emplace_back(std::move(key),
                                                   parse_key_child(idx, key_indent, err, key));
                     } else {
                         map->mapping.emplace_back(std::move(key), parse_value(val));
                     }
-                    // Continue parsing additional keys that belong to
-                    // the same sequence element (indent > list indent).
+                    // parse_key_child already consumed any valid nested block.
                     while (idx < lines_.size() && (!err || err->empty())) {
                         if (is_blank(lines_[idx])) {
                             ++idx;
                             continue;
                         }
                         const int ii = leading_spaces(lines_[idx]);
+                        if (ii <= indent)
+                            break;
+                        if (ii != key_indent) {
+                            if (err)
+                                *err = "unexpected indentation";
+                            return node;
+                        }
                         const std::string tt = strip(lines_[idx]);
-                        if (ii <= indent || tt.starts_with("- ") || tt == "-") {
+                        if (tt.starts_with("- ") || tt == "-") {
                             break;
                         }
                         // Sub-key of the same element.
-                        auto cc = mapping_colon(tt);
+                        auto cc = mapping_colon(tt, err);
                         if (cc == std::string::npos)
                             break;
                         std::string k2 = unquote(strip(tt.substr(0, cc)));
@@ -433,7 +443,7 @@ class YamlParser {
                     leading_spaces(lines_[idx]) > indent) {
                     const auto child = strip(lines_[idx]);
                     if (!child.starts_with("- ") && child != "-" &&
-                        mapping_colon(child) == std::string::npos) {
+                        mapping_colon(child, err) == std::string::npos) {
                         node->sequence.push_back(YamlNode::make_scalar(unquote(child)));
                         ++idx;
                     } else {
@@ -474,7 +484,7 @@ class YamlParser {
             const std::string trimmed = strip(lines_[idx]);
             if (trimmed.starts_with("- ") || trimmed == "-")
                 break;
-            auto colon = mapping_colon(trimmed);
+            auto colon = mapping_colon(trimmed, err);
             if (colon == std::string::npos)
                 break;
             std::string key = unquote(strip(trimmed.substr(0, colon)));
@@ -655,6 +665,8 @@ bool parse_options(const YamlNode& node, runanywhere::v1::PipelineOptions* opts)
 }
 
 bool validate_settings(const YamlNode& settings, const std::string& path) {
+    if (settings.kind == YamlNode::Kind::FlowCollection && settings.scalar == "{}")
+        return true;
     if (settings.kind != YamlNode::Kind::Mapping) {
         rac_error_set_details((path + " must be a block mapping").c_str());
         return false;
@@ -790,24 +802,38 @@ void populate_voice_agent(const YamlNode& node, runanywhere::v1::VoiceAgentConfi
             to_bool(n->scalar));
 }
 
-runanywhere::v1::VectorStore parse_vector_store(const std::string& s) {
+// Maps the YAML token to its enum. An unrecognised token is an error, not UNSPECIFIED: a typo
+// like `usearchh` would otherwise look exactly like the key being absent.
+bool parse_vector_store(const std::string& s, runanywhere::v1::VectorStore* out) {
     using runanywhere::v1::VectorStore;
-    if (s == "usearch")
-        return VectorStore::VECTOR_STORE_USEARCH;
-    if (s == "pgvector")
-        return VectorStore::VECTOR_STORE_PGVECTOR;
-    return VectorStore::VECTOR_STORE_UNSPECIFIED;
+    if (s == "usearch") {
+        *out = VectorStore::VECTOR_STORE_USEARCH;
+        return true;
+    }
+    if (s == "pgvector") {
+        *out = VectorStore::VECTOR_STORE_PGVECTOR;
+        return true;
+    }
+    return false;
 }
 
-void populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
+rac_result_t populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
     if (auto n = node.find("embed_model_id"))
         cfg->set_embed_model_id(n->scalar);
     if (auto n = node.find("rerank_model_id"))
         cfg->set_rerank_model_id(n->scalar);
     if (auto n = node.find("llm_model_id"))
         cfg->set_llm_model_id(n->scalar);
-    if (auto n = node.find("vector_store"))
-        cfg->set_vector_store(parse_vector_store(n->scalar));
+    if (auto n = node.find("vector_store")) {
+        runanywhere::v1::VectorStore store = runanywhere::v1::VECTOR_STORE_UNSPECIFIED;
+        if (!parse_vector_store(n->scalar, &store)) {
+            rac_error_set_details(("rag.vector_store must be one of: usearch, pgvector, got '" +
+                                   n->scalar + "'")
+                                      .c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        }
+        cfg->set_vector_store(store);
+    }
     if (auto n = node.find("vector_store_path"))
         cfg->set_vector_store_path(n->scalar);
     if (auto n = node.find("retrieve_k"))
@@ -822,6 +848,7 @@ void populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg) {
         cfg->set_rrf_k(to_int(n->scalar));
     if (auto n = node.find("prompt_template"))
         cfg->set_prompt_template(n->scalar);
+    return RAC_SUCCESS;
 }
 
 rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionConfig* cfg) {
@@ -834,8 +861,7 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
         return RAC_SUCCESS;
     }
     if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
-        populate_rag(*n, cfg->mutable_rag());
-        return RAC_SUCCESS;
+        return populate_rag(*n, cfg->mutable_rag());
     }
     // As before, unsupported siblings do not invalidate a supported mapping.
     for (const auto* key : {"agent_loop", "time_series"}) {

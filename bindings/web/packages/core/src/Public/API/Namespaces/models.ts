@@ -12,6 +12,7 @@ import {
   ModelRegistryStatus,
   type InferenceFramework,
   type ModelInfo,
+  type ModelLoadResult,
 } from '@runanywhere/proto-ts/model_types';
 import { DownloadState, type DownloadProgress } from '@runanywhere/proto-ts/download_service';
 import { SDKException } from '../../../Foundation/SDKException.js';
@@ -296,6 +297,7 @@ async function toLoadedModel(
   category: ModelCategory,
   resolved: ResolvedLoadOptions,
   framework?: InferenceFramework,
+  result?: ModelLoadResult | null,
 ): Promise<LoadedModel> {
   // Report the device of the backend that actually serves this model — llama
   // reads its runtime mode (worker health when the worker owns the load),
@@ -318,7 +320,9 @@ async function toLoadedModel(
     actualDevice,
     runtimeVersion: undefined,
     abiVersion: undefined,
-    fallbackReason,
+    // Core also adds a generic advisory warning whenever contextLength is set, so a
+    // warning is the last resort and never hides a known accelerator miss.
+    fallbackReason: result?.fallbackReason ?? fallbackReason ?? result?.warnings?.[0],
     close(): Promise<void> {
       return models.unload(id);
     },
@@ -553,7 +557,7 @@ export const models = {
         ? new SDKException(result.error)
         : SDKException.processingFailed(`Loading '${id}' failed.`);
     }
-    return toLoadedModel(id, result.category, resolved, result.framework);
+    return toLoadedModel(id, result.category, resolved, result.framework, result);
   },
 
   /**
@@ -710,6 +714,7 @@ export const __testing__ = {
   resolveLoadOptions,
   toProgressEvent,
   validateLoadOptions,
+  toLoadedModel,
   probeAvailableRamBytes,
   probeAvailableStorageBytes,
   KNOWN_EXHAUSTED_BYTES_SENTINEL,
