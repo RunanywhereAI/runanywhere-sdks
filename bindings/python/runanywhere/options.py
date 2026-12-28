@@ -31,7 +31,6 @@ __all__ = [
     "RagConfig",
     "RagQueryOptions",
     "RagRetrievalOptions",
-    "RagVectorStore",
     "ReasoningMode",
     "ReasoningOptions",
     "SegmentationOptions",
@@ -82,9 +81,9 @@ class StructuredOutput:
 
 
 class StructuredOutputMode(IntEnum):
-    """Enforcement level ``llm.generate_structured`` applies to its schema."""
+    """Enforcement level for structured output; Python supports only CONSTRAINED."""
 
-    #: Engine-constrained decoding; fails preflight until wired in.
+    #: Engine-constrained decoding.
     CONSTRAINED = 0
     #: Generate freely, then validate against the schema.
     VALIDATION_ONLY = 1
@@ -206,7 +205,7 @@ class EmbedOptions:
     """Embedding controls."""
 
     normalize: bool = True
-    pooling: PoolingMode = PoolingMode.MEAN
+    pooling: Optional[PoolingMode] = None
     model: Optional[str] = None
 
 
@@ -300,25 +299,12 @@ class RagConfig:
     persist_path: Optional[str] = None
 
 
-class RagVectorStore(IntEnum):
-    """Vector store backing RAG retrieval; only the in-process store exists on-device."""
-
-    USEARCH = 1
-
-
 @dataclass
 class RagRetrievalOptions:
     """Per-query retrieval overrides for ``RagSession.query``/``query_stream``."""
 
     top_k: Optional[int] = None
     similarity_threshold: Optional[float] = None
-    #: BM25 term-frequency saturation; finite and ``> 0`` (0 is rejected). ``None`` uses the session default.
-    bm25_k1: Optional[float] = None
-    #: BM25 document-length normalization in ``0..1``. ``None`` uses the session default.
-    bm25_b: Optional[float] = None
-    #: Reciprocal-rank-fusion constant, ``> 0`` (0 is rejected). ``None`` uses the session default.
-    rrf_k: Optional[int] = None
-    vector_store: Optional[RagVectorStore] = None
 
 
 @dataclass

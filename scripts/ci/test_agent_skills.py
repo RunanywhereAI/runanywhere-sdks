@@ -28,8 +28,18 @@ CASES: list[tuple[str, str, bool]] = [
     ("absolute path into a personal home directory", "~/.ssh/config", False),
     ("mesh-VPN / Tailscale hostname", "win-arm64.tail1234.ts.net", True),
     ("mesh-VPN / Tailscale hostname", "the host entry in ~/.ssh/config", False),
+    ("concrete ssh target (user@host)", "ssh deploy@win-box", True),
+    ("concrete ssh target (user@host)", "ssh -A deploy@win-box", True),
+    ("concrete ssh target (user@host)", 'ssh "$WIN_BOX" uname -a', False),
+    ("~/.ssh config coordinates", "HostName 10.0.0.5", True),
+    ("~/.ssh config coordinates", "  IdentityFile ~/.ssh/key", True),
+    ("~/.ssh config coordinates", "look for the HostName line in the host entry", False),
     ("ssh private key filename", "id_ed25519_runner", True),
+    ("ssh private key filename", "the key the ssh config selects", False),
     ("private key material", "-----BEGIN OPENSSH PRIVATE KEY-----", True),
+    ("private key material", "-----BEGIN PUBLIC KEY-----", False),
+    ("self-hosted runner name", "the runner (`win-arm64-box`)", True),
+    ("self-hosted runner name", "runs-on: [self-hosted, windows, arm64]", False),
     ("RFC1918 / link-local address", "192.168.1.20", True),
     ("RFC1918 / link-local address", "8.8.8.8", False),
 ]
@@ -37,6 +47,11 @@ CASES: list[tuple[str, str, bool]] = [
 
 def main() -> int:
     failures: list[str] = []
+    for label in RULES:
+        for want in (True, False):
+            if not any(l == label and w == want for l, _s, w in CASES):
+                kind = "positive" if want else "negative"
+                failures.append(f"{label}: no {kind} case")
     for label, sample, want in CASES:
         pattern = RULES.get(label)
         if pattern is None:

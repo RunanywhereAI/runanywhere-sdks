@@ -319,21 +319,27 @@ class ChatViewModel extends ChangeNotifier {
 
   // --- Generation paths -----------------------------------------------------
 
-  /// Only thinking-capable models get a reasoning config — the runtime's
-  /// no-think prefill leaks as literal text on non-thinking models. Thought
-  /// tokens only emit when includeInOutput is set, so the "show thinking"
-  /// toggle maps to it (Android/iOS example parity).
-  sdk.ReasoningOptions? _reasoningOptions(bool thinkingModeEnabled) {
-    if (!_loadedModelSupportsThinking) return null;
-    if (!thinkingModeEnabled) {
+  /// Only models with a thinking switch are told not to think — the runtime's
+  /// no-think prefill leaks as literal text on the others, which can still
+  /// reason. Thought tokens only emit when includeInOutput is set, so the
+  /// "show thinking" toggle maps to it (Android/iOS example parity).
+  sdk.ReasoningOptions _reasoningOptions(bool thinkingModeEnabled) {
+    if (_loadedModelSupportsThinking && !thinkingModeEnabled) {
       return const sdk.ReasoningOptions(
         mode: sdk.ReasoningMode.REASONING_MODE_OFF,
       );
     }
     return sdk.ReasoningOptions(
-      includeInOutput: true,
+      includeInOutput: thinkingModeEnabled,
       pattern: _loadedModelThinkingPattern?.openTag,
     );
+  }
+
+  /// The reasoning to keep from a finished reply. The final result carries it
+  /// even when includeInOutput is off, so the user's choice is applied here.
+  String? _shownReasoning(String? reasoning, sdk.LlmOptions options) {
+    final show = options.reasoning?.includeInOutput ?? false;
+    return show && reasoning != null && reasoning.isNotEmpty ? reasoning : null;
   }
 
   Future<void> _generateWithToolCalling(
@@ -390,20 +396,19 @@ class ChatViewModel extends ChangeNotifier {
         );
       }
 
+      final thinking = _shownReasoning(result.thinkingContent, options);
       final analytics = MessageAnalytics(
         messageId: assistantMessage.id,
         modelName: modelName,
         totalGenerationTime: _elapsedGenerationSeconds(),
         outputTokens: result.usage.outputTokens,
         tokensPerSecond: result.usage.decodeTokensPerSecond,
+        wasThinkingMode: thinking != null,
       );
 
       final finalMessage = _messages[messageIndex].copyWith(
         content: result.text,
-        thinkingContent:
-            result.hasThinkingContent() && result.thinkingContent.isNotEmpty
-            ? result.thinkingContent
-            : null,
+        thinkingContent: thinking,
         analytics: analytics,
         toolCallInfo: toolCallInfo,
       );
@@ -481,6 +486,10 @@ class ChatViewModel extends ChangeNotifier {
         }
       }
 
+      final thinking = _shownReasoning(
+        result?.thinkingText ?? thoughts.toString(),
+        options,
+      );
       final analytics = MessageAnalytics(
         messageId: assistantMessage.id,
         modelName: modelName,
@@ -490,11 +499,9 @@ class ChatViewModel extends ChangeNotifier {
         totalGenerationTime: _elapsedGenerationSeconds(),
         outputTokens: result?.outputTokens ?? 0,
         tokensPerSecond: result?.tokensPerSecond ?? 0,
-        wasThinkingMode: thoughts.isNotEmpty,
+        wasThinkingMode: thinking != null,
       );
 
-      final thinking = result?.thinkingText ??
-          (thoughts.isEmpty ? null : thoughts.toString());
       final finalMessage = _messages[messageIndex].copyWith(
         content: result?.text ?? answer.toString(),
         thinkingContent: thinking,
@@ -520,6 +527,7 @@ class ChatViewModel extends ChangeNotifier {
 
     try {
       final result = await sdk.RunAnywhere.llm.generate(prompt, options: options);
+      final thinking = _shownReasoning(result.thinkingText, options);
 
       final analytics = MessageAnalytics(
         messageId: DateTime.now().millisecondsSinceEpoch.toString(),
@@ -530,14 +538,14 @@ class ChatViewModel extends ChangeNotifier {
         totalGenerationTime: _elapsedGenerationSeconds(),
         outputTokens: result.outputTokens,
         tokensPerSecond: result.tokensPerSecond,
-        wasThinkingMode: result.thinkingText != null,
+        wasThinkingMode: thinking != null,
       );
 
       final assistantMessage = ChatMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: sdk.MessageRole.MESSAGE_ROLE_ASSISTANT,
         content: result.text,
-        thinkingContent: result.thinkingText,
+        thinkingContent: thinking,
         timestamp: DateTime.now(),
         analytics: analytics,
       );
