@@ -40,7 +40,9 @@ void fill_cfg(qhx_gen_cfg* cfg, const rac_llm_options_t* o) {
     if (o->max_tokens > 0) cfg->max_new_tokens = o->max_tokens;
     cfg->temperature = o->temperature;
     cfg->top_p = o->top_p;
-    if (o->top_k > 0) cfg->top_k = o->top_k;
+    // 0 is a valid top_k: rac_llm_types.h documents it as "disabled", so pass it
+    // on. A negative value keeps the runtime default.
+    if (o->top_k >= 0) cfg->top_k = o->top_k;
     if (o->repetition_penalty > 0.0f) cfg->repetition_penalty = o->repetition_penalty;
     cfg->min_p = o->min_p;
     // >0 like the VLM path: <=0 means "unset/random" (rejects a negative

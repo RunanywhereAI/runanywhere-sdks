@@ -188,6 +188,8 @@ class Llm:
         """
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
+        if opts.structured_output is not None:
+            _require_constrained_mode(opts.structured_output.mode)
         opts.structured_output = StructuredOutput(schema=schema)
         opts.tools = []
         opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
@@ -205,6 +207,8 @@ class Llm:
         """Async form of :meth:`generate_structured`."""
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
+        if opts.structured_output is not None:
+            _require_constrained_mode(opts.structured_output.mode)
         opts.structured_output = StructuredOutput(schema=schema)
         opts.tools = []
         opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
@@ -339,6 +343,7 @@ def _structured(result: GenerationResult) -> StructuredResult:
         value=value,
         raw=result.text,
         valid=valid,
+        mode=StructuredOutputMode.CONSTRAINED,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         time_to_first_token_ms=result.time_to_first_token_ms,

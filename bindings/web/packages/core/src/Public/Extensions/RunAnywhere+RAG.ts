@@ -651,6 +651,7 @@ class CrossWasmRAGProvider implements RAGProvider {
 
   async ragCreatePipeline(config: RAGConfiguration): Promise<void> {
     validateNativeRAGConfiguration(config, 'RAG.createPipeline');
+    rejectCrossWasmRerank(config);
     if (!config.llmModelId.trim()) {
       throw SDKException.backendNotAvailable(
         'RAG.createPipeline',
@@ -837,6 +838,7 @@ class CrossWasmRAGProvider implements RAGProvider {
     feature: 'RAG.query' | 'RAG.queryStream',
   ): Promise<CrossWasmPreparedQuery> {
     this.requireInitialized(feature);
+    assertNativeOnlyRetrievalKnobsUnset(options, feature);
     const version = this.lifecycleVersion;
     const query = question.trim();
     if (!query) {
@@ -1249,6 +1251,8 @@ async function ensureProviderForExecutionPlan(
         + 'are not both registered).',
     );
   }
+  // Check before the current provider is torn down or a new one is registered.
+  rejectCrossWasmRerank(config);
 
   const current = _provider;
   if (current?.providerKind === 'cross-wasm') return;
@@ -1532,6 +1536,34 @@ function validateNativeRAGConfiguration(config: RAGConfiguration, feature: strin
       'Native Web RAG session creation requires RAGConfiguration.embeddingModelId or an explicit RAG.setSessionHandle(...).',
     );
   }
+  rejectRerankerModel(config, feature);
+}
+
+/**
+ * Commons rejects `rerankerModelId` too (rac_rag_proto_abi.cpp), but the
+ * cross-WASM provider never calls native session create.
+ */
+function rejectRerankerModel(
+  config: Partial<RAGConfiguration> | undefined,
+  feature: string,
+): void {
+  if (config?.rerankerModelId) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'RAGConfiguration.rerankerModelId is not supported yet. Leave it empty.',
+      feature,
+    );
+  }
+}
+
+function rejectCrossWasmRerank(config: RAGConfiguration): void {
+  if (config.rerankResults) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'The cross-WASM Web RAG provider does not support RAGConfiguration.rerankResults.',
+      'RAG.createPipeline',
+    );
+  }
 }
 
 export function createDefaultRAGConfiguration(
@@ -1584,6 +1616,24 @@ function makeRAGQuery(
       vectorStore: options.retrieval?.vectorStore,
     },
   };
+}
+
+/**
+ * The cross-WASM provider ranks by embedding cosine similarity in TypeScript, so the
+ * BM25 / RRF / vector-store knobs would change nothing there. Fail loudly instead of
+ * silently ignoring them; only the native `wasm-session` provider honors them.
+ */
+function assertNativeOnlyRetrievalKnobsUnset(options: RAGQueryOverrides, feature: string): void {
+  const retrieval = options.retrieval;
+  if (!retrieval) return;
+  const set = (
+    ['bm25K1', 'bm25B', 'rrfK', 'vectorStore'] as const
+  ).filter((key) => retrieval[key] !== undefined);
+  if (set.length === 0) return;
+  throw SDKException.invalidConfiguration(
+    `${feature}: ${set.join(', ')} require the native RAG session provider; the active `
+      + "'cross-wasm' provider ranks by embedding similarity only and cannot honor them.",
+  );
 }
 
 function makeRAGSearchRequest(
@@ -1779,6 +1829,11 @@ export async function ragCreatePipeline(
   llmModelId?: string,
   baseConfiguration?: Partial<RAGConfiguration>,
 ): Promise<void> {
+  // Check before any model loads or the current provider is swapped out.
+  rejectRerankerModel(
+    typeof configOrEmbeddingModelId === 'string' ? baseConfiguration : configOrEmbeddingModelId,
+    'RAG.createPipeline',
+  );
   const config = typeof configOrEmbeddingModelId === 'string'
     ? await ragResolvedConfiguration(
       configOrEmbeddingModelId,

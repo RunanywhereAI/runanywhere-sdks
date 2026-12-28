@@ -15,7 +15,9 @@
  *     owns memory (char `*`, uint8_t `*` with size, T `*` with count), the
  *     adapter uses rac_alloc / rac_strdup so the caller can release with the
  *     matching `_free` helper (or rac_free + rac_free per element).
- *   - NULL inputs return false. Destinations are cleared/zeroed on failure.
+ *   - A NULL pointer for a required input or destination fails the call. On
+ *     failure, partial allocations are released, and other fields are
+ *     unspecified unless the adapter says otherwise.
  */
 
 // Pull in <cstddef> (and friends) BEFORE the protobuf-bearing header so newer
@@ -831,6 +833,8 @@ rac_result_t rac_diffusion_options_from_proto(
     // image/mask_image (renamed from input_image/mask_image) are `optional
     // bytes`; mode is inferred from presence, not read off a deleted
     // DiffusionMode field.
+    if (in.has_mask_image() && !in.has_image())
+        return fail(RAC_ERROR_DECODING_ERROR);
     out->mode = diffusion_mode_from_presence(in.has_image(), in.has_mask_image());
     if (in.has_image() && !in.image().empty()) {
         // Shared across SDKs: reject non-PNG/JPEG payloads before engine dispatch

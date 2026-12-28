@@ -37,16 +37,43 @@ private fun <M : Message<M, *>> decodeOrNull(
 }
 
 /**
+ * Runs a caller-supplied listener from a native callback. Such callbacks often run on a
+ * native thread with no Java caller to receive an exception, so log it and return [fallback].
+ */
+internal inline fun <T> invokeListener(
+    operation: String,
+    fallback: T,
+    block: () -> T,
+): T =
+    try {
+        block()
+    } catch (e: Exception) {
+        CppBridgePlatformAdapter.logCallback(
+            CppBridgePlatformAdapter.LogLevel.ERROR,
+            "CppBridgeListener",
+            "$operation listener threw ${e::class.java.name}: ${e.message}",
+        )
+        fallback
+    }
+
+/**
  * Thin generated-proto facade over the canonical download workflow ABI.
  *
  * Mirrors iOS [CppBridge+Download.swift](../../../../../../../../../../../../bindings/swift/Sources/RunAnywhere/Foundation/Bridge/Extensions/CppBridge+Download.swift).
  */
 object CppBridgeDownload {
+    /**
+     * Registers the process-wide download progress listener, or clears it when [onProgress] is null.
+     *
+     * [onProgress] runs on a native download thread. An exception it throws is logged and
+     * dropped, and later progress updates still arrive.
+     */
     fun setProgressCallback(onProgress: ((DownloadProgress) -> Boolean)?): Int {
         val listener =
             onProgress?.let {
                 NativeProtoProgressListener { bytes ->
-                    decodeOrNull(DownloadProgress.ADAPTER, bytes, "downloadProgressCallback")?.let(it) ?: false
+                    val progress = decodeOrNull(DownloadProgress.ADAPTER, bytes, "downloadProgressCallback")
+                    progress != null && invokeListener("downloadProgressCallback", false) { it(progress) }
                 }
             }
         return RunAnywhereBridge.racDownloadSetProgressProtoCallback(listener)

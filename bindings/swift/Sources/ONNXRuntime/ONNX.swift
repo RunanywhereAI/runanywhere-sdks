@@ -138,6 +138,11 @@ public enum ONNX {
 
     /// Unregister the ONNX backend from C++ registry.
     ///
+    /// Local flags are cleared only once the native side confirms the backend is
+    /// gone (`RAC_SUCCESS` / `RAC_ERROR_MODULE_NOT_FOUND` / `RAC_ERROR_NOT_FOUND`).
+    /// `RAC_ERROR_PLUGIN_BUSY` means a loaded model still leases the plugin, so
+    /// the registration stays in place for a retry after the model is unloaded.
+    ///
     /// `@MainActor` so the `isRegistered` / `isSherpaRegistered` static flags
     /// stay in the same isolation domain as `register(priority:)` and the
     /// `autoRegister` Task hop. Without this annotation, a teardown call on
@@ -151,6 +156,10 @@ public enum ONNX {
             if result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND || result == RAC_ERROR_NOT_FOUND {
                 isSherpaRegistered = false
                 logger.info("Sherpa engine plugin unregistered")
+            } else if result == RAC_ERROR_PLUGIN_BUSY {
+                logger.warning(
+                    "Sherpa engine plugin still leased by a loaded model; unload it and retry unregistration"
+                )
             } else {
                 let errorMsg = String(cString: rac_error_message(result))
                 logger.warning("Sherpa unregistration failed: \(errorMsg) — keeping flag set for re-register")
@@ -163,6 +172,10 @@ public enum ONNX {
         if result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND || result == RAC_ERROR_NOT_FOUND {
             isRegistered = false
             logger.info("ONNX backend unregistered")
+        } else if result == RAC_ERROR_PLUGIN_BUSY {
+            logger.warning(
+                "ONNX backend still leased by a loaded model; unload it and retry unregistration"
+            )
         } else {
             let errorMsg = String(cString: rac_error_message(result))
             logger.warning("ONNX unregistration failed: \(errorMsg) — keeping flag set for re-register")
