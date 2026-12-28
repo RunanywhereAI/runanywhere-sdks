@@ -1066,6 +1066,12 @@ if(TARGET rac_backend_rag)
     rac_link_archive_deps(test_advanced_modality_proto_abi)
     target_compile_features(test_advanced_modality_proto_abi PRIVATE cxx_std_17)
     rac_test_define_have_protobuf(test_advanced_modality_proto_abi)
+    # The retrieve-operator test drives a Solutions pipeline over a real RAG
+    # session, so it needs the Solutions runtime in rac_commons.
+    if(RAC_SOLUTIONS_RUNTIME_ENABLED)
+        target_compile_definitions(test_advanced_modality_proto_abi PRIVATE
+            RAC_TEST_HAVE_SOLUTIONS=1)
+    endif()
     add_test(NAME advanced_modality_proto_abi_tests COMMAND test_advanced_modality_proto_abi)
 endif()
 
