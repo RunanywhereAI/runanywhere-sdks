@@ -310,6 +310,15 @@ rac_result_t rac_diffusion_stream_start_proto(rac_handle_t handle,
             const rac_result_t convert_rc =
                 rac::foundation::rac_diffusion_options_from_proto(request.options(), &options);
             if (convert_rc != RAC_SUCCESS) {
+                {
+                    std::lock_guard<std::mutex> lock(g_mu());
+                    auto it = g_sessions().find(session_id);
+                    if (it == g_sessions().end() ||
+                        it->second.is_cancelled.load(std::memory_order_acquire)) {
+                        erase_session_locked(session_id, handle);
+                        return;
+                    }
+                }
                 rac::diffusion::dispatch_diffusion_stream_event(
                     handle, runanywhere::v1::DIFFUSION_STREAM_EVENT_KIND_ERROR, nullptr, nullptr,
                     "failed to convert DiffusionGenerationOptions",
