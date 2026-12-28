@@ -12,7 +12,6 @@
 #include "rac/features/tts/rac_tts_service.h"
 #include "rac/features/vad/rac_vad_service.h"
 
-#include <memory>
 #include <mutex>
 
 namespace rac::lifecycle {
@@ -91,9 +90,11 @@ void release_lifecycle_tts(LifecycleTtsRef* ref);
 rac_result_t acquire_lifecycle_vad(LifecycleVadRef* out_ref);
 void release_lifecycle_vad(LifecycleVadRef* ref);
 
-// The loaded model behind an acquired VAD ref. Distinct per load, so a reload
-// is told apart even if the backend reuses an impl address. Empty when unknown.
-std::shared_ptr<const void> lifecycle_vad_owner(const LifecycleVadRef& ref);
+// Threshold state of the model behind an acquired VAD ref; read and write it
+// with lifecycle_vad_mutex() held. Valid until the ref is released. Null when
+// the ref is not acquired.
+struct VadThresholdState;
+VadThresholdState* lifecycle_vad_threshold_state(const LifecycleVadRef& ref);
 
 // Serializes the lifecycle-loaded VAD detector's threshold changes with the
 // process calls that depend on them: lifecycle process and configure

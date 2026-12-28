@@ -14,6 +14,7 @@
  */
 
 #include "rac_vad_service_internal.h"
+#include "vad_lifecycle_threshold.h"
 #include "vad_threshold_registry.h"
 
 #include <algorithm>
@@ -61,7 +62,7 @@
 // INTERNAL STRUCTURES
 // =============================================================================
 
-static constexpr float kDefaultModelVadThreshold = 0.5f;
+using rac::lifecycle::kDefaultModelVadThreshold;
 
 struct rac_vad_component {
     /** Energy VAD service handle (built-in fallback) */
@@ -1407,73 +1408,19 @@ namespace rac::lifecycle {
 
 namespace {
 
-// Threshold state of the lifecycle-loaded detector. Keyed by the loaded model
-// (lifecycle_vad_owner), so a reload starts untouched even when the backend
-// reuses an impl address. Guarded by lifecycle_vad_mutex().
-//
-// A per-request override is applied lazily and never undone right after its
-// request: on some backends (Sherpa) set_threshold rebuilds the detector and
-// drops its buffered audio and speech state, so restoring after every request
-// would break continuity across consecutive chunks. Instead `applied` tracks
-// the value the detector is at, set_threshold is skipped when it already
-// matches, and the configured value is put back only before a request that
-// needs it.
-struct VadThresholdBaseline {
-    std::weak_ptr<const void> owner;
-    // The value requests without an override run at once anything has set the
-    // threshold: the last one rac_vad_configure_lifecycle_proto applied, or
-    // kDefaultModelVadThreshold (as on the component path). The VAD ops have no
-    // getter, so a never-configured detector's starting value can't be read
-    // back after an override. kDefaultModelVadThreshold stands in for it: it is
-    // Sherpa's starting threshold (rac_vad_sherpa.h), and Sherpa is the only
-    // backend that implements set_threshold, so the only one an override can
-    // move. A backend that starts elsewhere would need a get_threshold op.
-    float threshold = kDefaultModelVadThreshold;
-    enum class Applied {
-        // Nothing has called set_threshold since load: the detector is at the
-        // backend's own starting value, whatever that is. Requests without an
-        // override run there unchanged (as before #896); an override must set.
-        kUntouched,
-        // The detector is at `applied`.
-        kKnown,
-        // A set_threshold failed, so the detector's value is unknown: the next
-        // request sets it again.
-        kUnknown,
-    };
-    Applied state = Applied::kUntouched;
-    float applied = kDefaultModelVadThreshold;
-};
-
-VadThresholdBaseline& vad_threshold_baseline() {
-    static VadThresholdBaseline baseline;
-    return baseline;
-}
-
-// Points the baseline at ref's detector, resetting it if it was recorded for a
-// different (or since unloaded) model.
-VadThresholdBaseline& vad_threshold_baseline_for(const LifecycleVadRef& ref) {
-    VadThresholdBaseline& baseline = vad_threshold_baseline();
-    const std::shared_ptr<const void> owner = lifecycle_vad_owner(ref);
-    if (!owner || baseline.owner.lock() != owner) {
-        baseline = VadThresholdBaseline{};
-        baseline.owner = owner;
-    }
-    return baseline;
-}
-
 // Puts ref's detector at @p threshold, skipping set_threshold (and the
 // detector rebuild it can cause) when it is already there.
-rac_result_t apply_vad_threshold(const LifecycleVadRef& ref, VadThresholdBaseline& baseline,
+rac_result_t apply_vad_threshold(const LifecycleVadRef& ref, VadThresholdState& state,
                                  float threshold) {
-    using Applied = VadThresholdBaseline::Applied;
-    if (baseline.state == Applied::kKnown && baseline.applied == threshold) {
+    using Applied = VadThresholdState::Applied;
+    if (state.status == Applied::kKnown && state.applied == threshold) {
         return RAC_SUCCESS;
     }
     const rac_result_t rc = ref.ops && ref.ops->set_threshold
                                 ? ref.ops->set_threshold(ref.impl, threshold)
                                 : RAC_ERROR_NOT_SUPPORTED;
-    baseline.applied = threshold;
-    baseline.state = rc == RAC_SUCCESS ? Applied::kKnown : Applied::kUnknown;
+    state.applied = threshold;
+    state.status = rc == RAC_SUCCESS ? Applied::kKnown : Applied::kUnknown;
     return rc;
 }
 
@@ -1485,13 +1432,16 @@ std::mutex& lifecycle_vad_mutex() {
 }
 
 rac_result_t lifecycle_vad_settle_threshold(const LifecycleVadRef& ref) {
-    VadThresholdBaseline& baseline = vad_threshold_baseline_for(ref);
-    if (baseline.state == VadThresholdBaseline::Applied::kUntouched) {
+    VadThresholdState* state = lifecycle_vad_threshold_state(ref);
+    if (!state) {
+        return RAC_ERROR_INVALID_HANDLE;
+    }
+    if (state->status == VadThresholdState::Applied::kUntouched) {
         // Nothing has moved the detector off its starting value, so there is
         // nothing to put back (and nothing is required of the backend).
         return RAC_SUCCESS;
     }
-    return apply_vad_threshold(ref, baseline, baseline.threshold);
+    return apply_vad_threshold(ref, *state, state->configured);
 }
 
 }  // namespace rac::lifecycle
@@ -1502,11 +1452,12 @@ namespace {
 
 // With lifecycle_vad_mutex() held: put ref's detector at a request's
 // activation_threshold override. It stays there until a request that needs a
-// different value (see VadThresholdBaseline).
+// different value (see VadThresholdState).
 rac_result_t apply_lifecycle_vad_override(const rac::lifecycle::LifecycleVadRef& ref,
                                           float threshold) {
-    auto& baseline = rac::lifecycle::vad_threshold_baseline_for(ref);
-    return rac::lifecycle::apply_vad_threshold(ref, baseline, threshold);
+    auto* state = rac::lifecycle::lifecycle_vad_threshold_state(ref);
+    return state ? rac::lifecycle::apply_vad_threshold(ref, *state, threshold)
+                 : RAC_ERROR_INVALID_HANDLE;
 }
 
 // With lifecycle_vad_mutex() held: configure called set_threshold(@p threshold)
@@ -1514,14 +1465,17 @@ rac_result_t apply_lifecycle_vad_override(const rac::lifecycle::LifecycleVadRef&
 // without an override run at; on failure the detector's value is unknown.
 void record_lifecycle_vad_configure(const rac::lifecycle::LifecycleVadRef& ref, float threshold,
                                     rac_result_t rc) {
-    auto& baseline = rac::lifecycle::vad_threshold_baseline_for(ref);
-    using Applied = rac::lifecycle::VadThresholdBaseline::Applied;
+    auto* state = rac::lifecycle::lifecycle_vad_threshold_state(ref);
+    if (!state) {
+        return;
+    }
+    using Applied = rac::lifecycle::VadThresholdState::Applied;
     if (rc == RAC_SUCCESS) {
-        baseline.threshold = threshold;
-        baseline.applied = threshold;
-        baseline.state = Applied::kKnown;
+        state->configured = threshold;
+        state->applied = threshold;
+        state->status = Applied::kKnown;
     } else {
-        baseline.state = Applied::kUnknown;
+        state->status = Applied::kUnknown;
     }
 }
 

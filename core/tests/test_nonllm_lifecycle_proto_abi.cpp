@@ -10,9 +10,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "features/rac_nonllm_lifecycle_bridge.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_model_lifecycle.h"
 #include "rac/features/diffusion/rac_diffusion_service.h"
@@ -743,6 +746,78 @@ int test_lifecycle_proto_operations(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+// A load makes the new model visible before the old model's calls have drained,
+// so one of them can still run after the new model was configured. It must not
+// disturb the new model's configured threshold.
+int test_vad_threshold_survives_late_call_on_replaced_model(rac_model_registry_handle_t registry) {
+    constexpr const char* kNextModel = "lifecycle.vad.next";
+    CHECK(register_model(
+              registry,
+              build_model(kNextModel, runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION)),
+          "replacement VAD model registers");
+    CHECK(load_model(registry, "lifecycle.vad"), "first VAD model loads");
+    rac::lifecycle::LifecycleVadRef old_ref;
+    CHECK(rac::lifecycle::acquire_lifecycle_vad(&old_ref) == RAC_SUCCESS,
+          "first VAD model is acquired");
+
+    // The load returns only once old_ref is released.
+    bool next_loaded = false;
+    std::thread loader([&] { next_loaded = load_model(registry, kNextModel); });
+    bool next_visible = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!next_visible && std::chrono::steady_clock::now() < deadline) {
+        rac::lifecycle::LifecycleVadRef ref;
+        if (rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS) {
+            next_visible = ref.model_id && std::string(ref.model_id) == kNextModel;
+            rac::lifecycle::release_lifecycle_vad(&ref);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    runanywhere::v1::VADConfiguration config;
+    config.set_activation_threshold(0.3f);
+    std::vector<uint8_t> bytes;
+    serialize(config, &bytes);
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t configure_rc =
+        rac_vad_configure_lifecycle_proto(bytes.data(), bytes.size(), &out);
+    rac_proto_buffer_free(&out);
+    {
+        std::lock_guard<std::mutex> lock(rac::lifecycle::lifecycle_vad_mutex());
+        (void)rac::lifecycle::lifecycle_vad_settle_threshold(old_ref);
+    }
+    rac::lifecycle::release_lifecycle_vad(&old_ref);
+    loader.join();
+    CHECK(next_visible && next_loaded, "replacement VAD model loads while the old one is in use");
+    CHECK(configure_rc == RAC_SUCCESS, "replacement VAD model is configured at 0.3");
+
+    // The samples average 0.4: speech at the configured 0.3, silence at the 0.5
+    // default a lost configuration would fall back to.
+    const float samples[] = {0.4f, -0.4f, 0.4f, -0.4f};
+    runanywhere::v1::VADProcessRequest request;
+    request.mutable_audio()->set_audio_data(reinterpret_cast<const char*>(samples),
+                                            sizeof(samples));
+    request.mutable_audio()->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+    request.mutable_audio()->set_sample_rate(16000);
+    request.mutable_audio()->set_channels(1);
+    const auto hears_speech = [&](const char* label) {
+        runanywhere::v1::VADResult result;
+        serialize(request, &bytes);
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc = rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result), label);
+        rac_proto_buffer_free(&out);
+        return result.is_speech();
+    };
+    request.mutable_options()->set_activation_threshold(0.6f);
+    CHECK(!hears_speech("VAD override request succeeds"), "the 0.6 override applies");
+    request.clear_options();
+    CHECK(hears_speech("VAD request without override succeeds"),
+          "a late call on the old model leaves the new model's configured 0.3 in place");
+    return 0;
+}
+
 int test_portable_source_blockers() {
     runanywhere::v1::STTTranscriptionRequest stt_request;
     stt_request.mutable_audio()->set_file_uri("file:///tmp/audio.wav");
@@ -793,6 +868,7 @@ int main() {
               "model registry creates");
 
         test_lifecycle_proto_operations(registry);
+        test_vad_threshold_survives_late_call_on_replaced_model(registry);
         test_portable_source_blockers();
 
         rac_model_lifecycle_reset();

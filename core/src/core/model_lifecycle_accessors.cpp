@@ -387,15 +387,15 @@ void release_lifecycle_vad(LifecycleVadRef* ref) {
 #endif
 }
 
-std::shared_ptr<const void> lifecycle_vad_owner(const LifecycleVadRef& ref) {
+VadThresholdState* lifecycle_vad_threshold_state(const LifecycleVadRef& ref) {
 #if defined(RAC_HAVE_PROTOBUF)
     if (!ref.opaque) {
-        return {};
+        return nullptr;
     }
-    return *static_cast<const std::shared_ptr<LoadedModel>*>(ref.opaque);
+    return &(*static_cast<const std::shared_ptr<LoadedModel>*>(ref.opaque))->vad_threshold;
 #else
     (void)ref;
-    return {};
+    return nullptr;
 #endif
 }
 
