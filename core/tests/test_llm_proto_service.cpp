@@ -643,6 +643,26 @@ void test_scalar_json_responses() {
         const bool scalar = std::string_view(type) == "string";
         check_constraint(scalar ? R"("ok")" : "{}", graph.c_str(), false, nullptr, true);
     }
+    const auto* recursive =
+        R"({"$ref":"#/$defs/A","$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}}})";
+    check_constraint("[[[]]]", recursive, true);
+    const auto deep = std::string(150, '[') + std::string(150, ']');
+    check_constraint(deep.c_str(), recursive, false, nullptr, true);
+    const auto* node =
+        R"({"$ref":"#/$defs/N","$defs":{"N":{"type":"object","properties":{"next":{"$ref":"#/$defs/N"}}}}})";
+    check_constraint(R"({"next":{}})", node, true);
+    std::string chain = "{}";
+    for (int i = 0; i < 150; ++i)
+        chain = R"({"next":)" + chain + "}";
+    check_constraint(chain.c_str(), node, false, nullptr, true);
+    const auto* nested = R"({"properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"const":1}}})";
+    check_constraint(R"({"a":1})", nested, true);
+    check_constraint(R"({"a":2})", nested, false);
+    const auto* alternatives =
+        R"({"items":{"$ref":"#/$defs/A"},"$defs":{"A":{"oneOf":[{"type":"number"},{"const":1}]}}})";
+    check_constraint("[2]", alternatives, true);
+    check_constraint("[1]", alternatives, false);
+    check_constraint("[3]", R"({"items":{"anyOf":[{"const":1},{"const":2}]}})", false);
     const auto* property =
         R"({"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"integer"}}})";
     check_constraint(R"({"a":"x"})", property, false);

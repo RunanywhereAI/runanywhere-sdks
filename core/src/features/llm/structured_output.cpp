@@ -153,6 +153,8 @@ static bool json_matches_schema_type(const json& value, const std::string& type)
 // Shared across branches so repeated references cannot expand exponentially.
 // Count each occurrence independently to retain oneOf multiplicity.
 struct ReferenceBudget {
+    // Limit stack use independently of total work across sibling branches.
+    static constexpr size_t max_depth = 128;
     size_t remaining = 4096;
     bool exhausted = false;
 };
@@ -186,11 +188,14 @@ static std::vector<const json*> root_schemas(ReferenceBudget& budget, const json
     return chain;
 }
 
-static void validate_json_against_schema(ReferenceBudget& budget, const json& document,
-                                         const json& value, const json& schema,
-                                         const std::string& path, std::vector<std::string>* errors,
+static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
+                                         const json& document, const json& value,
+                                         const json& schema, const std::string& path,
+                                         std::vector<std::string>* errors,
                                          bool* unsupported = nullptr, bool resolved_ref = false,
                                          std::vector<const json*> ancestors = {}) {
+    if (depth >= ReferenceBudget::max_depth)
+        budget.exhausted = true;
     if (budget.exhausted)
         return;
     if (!resolved_ref && schema.contains("$ref")) {
@@ -209,8 +214,8 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
             }
             if (part == &schema && roots.size() == 1)
                 break;  // Keep legacy behavior for a broken or cyclic reference.
-            validate_json_against_schema(budget, document, value, *part, path, errors, unsupported,
-                                         true, ancestors);
+            validate_json_against_schema(budget, depth + 1, document, value, *part, path, errors,
+                                         unsupported, true, ancestors);
         }
         if (roots.size() > 1)
             return;
@@ -250,9 +255,7 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
         }
     }
 
-    // Scalar documents are new to extraction. Do not silently accept constraints
-    // the lightweight validator cannot evaluate.
-    if (path == "$" && value.is_primitive()) {
+    if (value.is_primitive()) {
         for (auto it = schema.begin(); it != schema.end(); ++it) {
             const auto& key = it.key();
             if ((resolved_ref && key == "$ref") || key == "$defs" || key == "definitions") {
@@ -278,7 +281,7 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
                     bool unknown = false;
                     auto active = ancestors;
                     active.push_back(&schema);
-                    validate_json_against_schema(budget, document, value, branch, path,
+                    validate_json_against_schema(budget, depth + 1, document, value, branch, path,
                                                  &branch_errors, &unknown, false,
                                                  std::move(active));
                     if (budget.exhausted)
@@ -298,18 +301,19 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
                     return;
                 }
                 if (matches == 0 || (key == "oneOf" && matches != 1)) {
-                    errors->push_back("$ does not satisfy " + key);
+                    errors->push_back(path + " does not satisfy " + key);
                     return;
                 }
             } else if (key == "const") {
                 if (value != it.value()) {
-                    errors->emplace_back("$ does not match const");
+                    errors->push_back(path + " does not match const");
                     return;
                 }
-            } else if (key != "type" && key != "enum" && key != "title" && key != "description" &&
-                       key != "default" && key != "examples" && key != "$schema" && key != "$id" &&
-                       key != "$comment" && key != "properties" && key != "required" &&
-                       key != "additionalProperties" && key != "items") {
+            } else if (path == "$" && key != "type" && key != "enum" && key != "title" &&
+                       key != "description" && key != "default" && key != "examples" &&
+                       key != "$schema" && key != "$id" && key != "$comment" &&
+                       key != "properties" && key != "required" && key != "additionalProperties" &&
+                       key != "items") {
                 if (unsupported) {
                     *unsupported = true;
                 }
@@ -362,8 +366,8 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
 
         for (auto it = properties.begin(); it != properties.end(); ++it) {
             if (value.contains(it.key())) {
-                validate_json_against_schema(budget, document, value.at(it.key()), it.value(),
-                                             path + "." + it.key(), errors);
+                validate_json_against_schema(budget, depth + 1, document, value.at(it.key()),
+                                             it.value(), path + "." + it.key(), errors);
             }
         }
 
@@ -394,7 +398,7 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
     if (value.is_array() && schema.contains("items")) {
         const json& item_schema = schema["items"];
         for (size_t i = 0; i < value.size(); ++i) {
-            validate_json_against_schema(budget, document, value[i], item_schema,
+            validate_json_against_schema(budget, depth + 1, document, value[i], item_schema,
                                          path + "[" + std::to_string(i) + "]", errors);
         }
     }
@@ -403,6 +407,8 @@ static void validate_json_against_schema(ReferenceBudget& budget, const json& do
 // Preserve a complete scalar unless every alternative requires a container.
 static bool requires_container(ReferenceBudget& budget, const json& document, const json& start,
                                std::vector<const json*> ancestors = {}) {
+    if (ancestors.size() >= ReferenceBudget::max_depth)
+        budget.exhausted = true;
     if (budget.exhausted ||
         std::find(ancestors.begin(), ancestors.end(), &start) != ancestors.end())
         return true;
@@ -1059,7 +1065,7 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
     }
 
     if (schema.is_object()) {
-        validate_json_against_schema(budget, schema, parsed, schema, "$", &errors);
+        validate_json_against_schema(budget, 0, schema, parsed, schema, "$", &errors);
         if (budget.exhausted)
             errors.emplace_back(limit_error);
     }
