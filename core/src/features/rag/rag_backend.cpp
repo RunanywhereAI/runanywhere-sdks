@@ -180,12 +180,17 @@ bool RAGBackend::ensure_embedding_dimension_locked(size_t actual_dimension,
     return true;
 }
 
-std::vector<float> RAGBackend::embed_text(const std::string& text) const {
+std::vector<float> RAGBackend::embed_text(const std::string& text,
+                                          rac_embeddings_input_type_t input_type) const {
     if (!embeddings_service_)
         return {};
 
+    rac_embeddings_options_t options = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    options.input_type = input_type;
+
     rac_embeddings_result_t result = {};
-    rac_result_t status = rac_embeddings_embed(embeddings_service_, text.c_str(), nullptr, &result);
+    rac_result_t status =
+        rac_embeddings_embed(embeddings_service_, text.c_str(), &options, &result);
 
     if (status != RAC_SUCCESS || result.num_embeddings == 0 || !result.embeddings) {
         rac_embeddings_result_free(&result);
@@ -200,7 +205,7 @@ std::vector<float> RAGBackend::embed_text(const std::string& text) const {
 }
 
 std::vector<std::vector<float>>
-RAGBackend::embed_texts_batch(const std::vector<std::string>& texts) const {
+RAGBackend::embed_documents(const std::vector<std::string>& texts) const {
     if (!embeddings_service_ || texts.empty())
         return {};
 
@@ -210,9 +215,11 @@ RAGBackend::embed_texts_batch(const std::vector<std::string>& texts) const {
         c_texts.push_back(t.c_str());
     }
 
+    rac_embeddings_options_t options = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    options.input_type = RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT;
     rac_embeddings_result_t result = {};
     rac_result_t status = rac_embeddings_embed_batch(embeddings_service_, c_texts.data(),
-                                                     c_texts.size(), nullptr, &result);
+                                                     c_texts.size(), &options, &result);
 
     if (status != RAC_SUCCESS || result.num_embeddings == 0 || !result.embeddings) {
         rac_embeddings_result_free(&result);
@@ -270,13 +277,13 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         chunk_texts.push_back(chunk_obj.text);
     }
 
-    auto embeddings = embed_texts_batch(chunk_texts);
+    auto embeddings = embed_documents(chunk_texts);
 
     if (embeddings.empty()) {
         LOGI("Batch embedding unavailable, falling back to single embedding");
         embeddings.reserve(chunks.size());
         for (const auto& chunk_obj : chunks) {
-            embeddings.push_back(embed_text(chunk_obj.text));
+            embeddings.push_back(embed_text(chunk_obj.text, RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT));
         }
     }
 
@@ -399,7 +406,7 @@ std::vector<SearchResult> RAGBackend::search_with_embedding(const std::string& q
         return {};
 
     try {
-        auto query_embedding = embed_text(query_text);
+        auto query_embedding = embed_text(query_text, RAC_EMBEDDINGS_INPUT_TYPE_QUERY);
 
         if (query_embedding.size() != embedding_dimension) {
             LOGE("Query embedding dimension mismatch");
@@ -411,10 +418,11 @@ std::vector<SearchResult> RAGBackend::search_with_embedding(const std::string& q
         // BM25 keyword search
         std::vector<std::pair<std::string, float>> bm25_results;
         if (bm25_index_) {
-            bm25_results = bm25_index_->search(query_text, top_k);
+            // Same session tuning the query path uses, so this route cannot silently diverge.
+            bm25_results = bm25_index_->search(query_text, top_k, config_.bm25_k1, config_.bm25_b);
         }
 
-        auto fused = fuse_results(dense_results, bm25_results, top_k);
+        auto fused = fuse_results(dense_results, bm25_results, top_k, config_.rrf_k);
         LOGI("Hybrid search: %zu dense, %zu bm25, %zu fused", dense_results.size(),
              bm25_results.size(), fused.size());
 
@@ -433,9 +441,14 @@ std::vector<SearchResult> RAGBackend::search_with_embedding(const std::string& q
 std::vector<SearchResult>
 RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
                          const std::vector<std::pair<std::string, float>>& bm25_results,
-                         size_t top_k) const {
-    static constexpr float kRRFConstant = 60.0f;
-    static constexpr float kMaxRRFScore = 2.0f / 61.0f;
+                         size_t top_k, int32_t rrf_k) const {
+    // rrf_k <= 0 means "unset": fall back to the classic RRF constant of 60.
+    // Accumulate in double, like fuse_rankings: with a large rrf_k adjacent float
+    // denominators round to the same value and would tie unrelated candidates.
+    const double kRRFConstant = rrf_k > 0 ? static_cast<double>(rrf_k) : 60.0;
+    // Best achievable fused score: rank 1 in both lists, so the normaliser must follow the same
+    // constant as the rank terms rather than the hardcoded 60.
+    const double kMaxRRFScore = 2.0 / (kRRFConstant + 1.0);
 
     if (bm25_results.empty())
         return dense_results;
@@ -443,19 +456,19 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
     size_t missing_rank = top_k + 1;
 
     // Build RRF scores: chunk_id -> accumulated rrf score
-    std::unordered_map<std::string, float> rrf_scores;
+    std::unordered_map<std::string, double> rrf_scores;
 
     for (size_t i = 0; i < dense_results.size(); ++i) {
-        float rank_score = 1.0f / (kRRFConstant + static_cast<float>(i + 1));
+        double rank_score = 1.0 / (kRRFConstant + static_cast<double>(i + 1));
         rrf_scores[dense_results[i].id] += rank_score;
     }
 
     for (size_t i = 0; i < bm25_results.size(); ++i) {
-        float rank_score = 1.0f / (kRRFConstant + static_cast<float>(i + 1));
+        double rank_score = 1.0 / (kRRFConstant + static_cast<double>(i + 1));
         rrf_scores[bm25_results[i].first] += rank_score;
     }
 
-    float missing_score = 1.0f / (kRRFConstant + static_cast<float>(missing_rank));
+    double missing_score = 1.0 / (kRRFConstant + static_cast<double>(missing_rank));
 
     std::unordered_set<std::string> dense_ids;
     for (const auto& r : dense_results)
@@ -479,13 +492,15 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
         dense_map[r.id] = &r;
     }
 
-    std::vector<std::pair<std::string, float>> sorted_ids;
+    std::vector<std::pair<std::string, double>> sorted_ids;
     sorted_ids.reserve(rrf_scores.size());
     for (const auto& [id, score] : rrf_scores) {
         sorted_ids.emplace_back(id, score);
     }
-    std::sort(sorted_ids.begin(), sorted_ids.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
+    // Ties break on id so the order never depends on unordered_map iteration.
+    std::sort(sorted_ids.begin(), sorted_ids.end(), [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
 
     if (sorted_ids.size() > top_k) {
         sorted_ids.resize(top_k);
@@ -495,18 +510,17 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
     fused.reserve(sorted_ids.size());
 
     for (const auto& [id, rrf_score] : sorted_ids) {
-        float normalized = rrf_score / kMaxRRFScore;
-        normalized = std::min(1.0f, std::max(0.0f, normalized));
+        const double normalized = std::min(1.0, std::max(0.0, rrf_score / kMaxRRFScore));
 
         auto dense_it = dense_map.find(id);
         if (dense_it != dense_map.end()) {
             SearchResult result = *(dense_it->second);
-            result.score = normalized;
+            result.score = static_cast<float>(normalized);
             fused.push_back(std::move(result));
         } else {
             SearchResult result;
             result.id = id;
-            result.score = normalized;
+            result.score = static_cast<float>(normalized);
 
             if (vector_store_) {
                 auto chunk = vector_store_->get_chunk(id);
@@ -578,6 +592,9 @@ rac_result_t RAGBackend::query(const std::string& question, const rac_llm_option
         g_in.max_context_tokens = config_.max_context_tokens;
         g_in.prompt_template = config_.prompt_template;
         g_in.rerank = config_.rerank;
+        g_in.bm25_k1 = config_.bm25_k1;
+        g_in.bm25_b = config_.bm25_b;
+        g_in.rrf_k = config_.rrf_k;
     }
 
     // Per-query overrides from RAGQueryOptions (idl/rag.proto). Zero/unset
@@ -596,6 +613,15 @@ rac_result_t RAGBackend::query(const std::string& question, const rac_llm_option
             g_in.multi_query_count = static_cast<size_t>(overrides->multi_query_count);
         }
         g_in.scope_prefix = overrides->scope_prefix;
+        if (overrides->bm25_k1 > 0.0f) {
+            g_in.bm25_k1 = overrides->bm25_k1;
+        }
+        if (overrides->bm25_b >= 0.0f) {
+            g_in.bm25_b = overrides->bm25_b;
+        }
+        if (overrides->rrf_k > 0) {
+            g_in.rrf_k = overrides->rrf_k;
+        }
     }
 
     g_in.question = question;
@@ -703,6 +729,9 @@ rac_result_t RAGBackend::retrieve(const std::string& question,
         g_in.max_context_tokens = config_.max_context_tokens;
         g_in.prompt_template = config_.prompt_template;
         g_in.rerank = config_.rerank;
+        g_in.bm25_k1 = config_.bm25_k1;
+        g_in.bm25_b = config_.bm25_b;
+        g_in.rrf_k = config_.rrf_k;
         wants_llm_features = config_.rerank;
     }
 
@@ -718,6 +747,15 @@ rac_result_t RAGBackend::retrieve(const std::string& question,
             g_in.multi_query_count = static_cast<size_t>(overrides->multi_query_count);
         }
         g_in.scope_prefix = overrides->scope_prefix;
+        if (overrides->bm25_k1 > 0.0f) {
+            g_in.bm25_k1 = overrides->bm25_k1;
+        }
+        if (overrides->bm25_b >= 0.0f) {
+            g_in.bm25_b = overrides->bm25_b;
+        }
+        if (overrides->rrf_k > 0) {
+            g_in.rrf_k = overrides->rrf_k;
+        }
         wants_llm_features = wants_llm_features || overrides->enable_multi_query;
     }
 

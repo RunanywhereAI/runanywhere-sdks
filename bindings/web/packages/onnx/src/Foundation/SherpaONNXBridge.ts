@@ -249,7 +249,15 @@ export class SherpaONNXBridge {
       }
     }
 
-    if (module) unregisterWasmModule(module);
+    if (module) {
+      try {
+        unregisterWasmModule(module);
+      } catch (err) {
+        logger.warning(
+          `unregisterWasmModule threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

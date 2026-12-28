@@ -18,6 +18,8 @@
 
 #include "features/llm/llm_thinking_stream_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
+#include "features/llm/tool_calling_key_repair_internal.h"
+#include "features/llm/utf8_internal.h"
 #include "rac/features/llm/rac_tool_calling.h"
 
 namespace rac::server {
@@ -33,6 +35,35 @@ int64_t timestamp() {
 void require(bool valid, const std::string& message) {
     if (!valid)
         throw std::invalid_argument(message);
+}
+
+void eraseNull(Json& object, const char* key) {
+    if (!object.is_object())
+        return;
+    const auto it = object.find(key);
+    if (it != object.end() && it->is_null())
+        object.erase(it);
+}
+
+// Null means omitted for these optional fields. They are listed by name because a
+// null elsewhere can carry meaning, such as in a tool's JSON schema.
+void eraseNullNestedFields(Json& request) {
+    if (request.contains("messages")) {
+        for (auto& message : request["messages"]) {
+            eraseNull(message, "name");
+            eraseNull(message, "tool_calls");
+        }
+    }
+    if (request.contains("stream_options"))
+        eraseNull(request["stream_options"], "include_usage");
+    if (request.contains("tools")) {
+        for (auto& tool : request["tools"]) {
+            if (!tool.is_object() || !tool.contains("function"))
+                continue;
+            eraseNull(tool["function"], "description");
+            eraseNull(tool["function"], "parameters");
+        }
+    }
 }
 
 void validateRequest(const Json& request) {
@@ -202,10 +233,16 @@ Json responseMessage(const std::string& raw, const Json& request) {
     std::vector<rac::llm::ThinkingStreamSegment> parts;
     splitter.push(raw, &parts);
     splitter.flush(&parts);
-    std::string content, reasoning;
+    std::string raw_content, raw_reasoning;
     for (const auto& part : parts) {
-        (part.channel == rac::llm::ThinkingChannel::kReasoning ? reasoning : content) += part.text;
+        (part.channel == rac::llm::ThinkingChannel::kReasoning ? raw_reasoning : raw_content) +=
+            part.text;
     }
+    // ToolParseRequest.text is a proto3 string, so the parser rejects invalid
+    // UTF-8 before it can read the output as ordinary text. Repair the model
+    // bytes once, after the split and before the parser and response see them.
+    const std::string content = rac::llm::sanitize_utf8(raw_content);
+    const std::string reasoning = rac::llm::sanitize_utf8(raw_reasoning);
     Json message = {{"role", "assistant"}, {"content", content}};
     if (!reasoning.empty())
         message["reasoning_content"] = reasoning;
@@ -214,11 +251,19 @@ Json responseMessage(const std::string& raw, const Json& request) {
     if (tools.empty() || choice == "none")
         return message;
 
-    runanywhere::v1::ToolParseRequest parseRequest;
     // Some models omit the advertised wrapper but still return exactly its JSON
     // payload. Normalize that envelope before reusing the SDK parser.
     const auto bareCall = Json::parse(content, nullptr, false);
-    if (bareCall.is_object() && bareCall.contains("tool") && bareCall.contains("arguments")) {
+    const bool bare = bareCall.is_object() && bareCall.contains("tool") &&
+                      bareCall.contains("arguments");
+    // Repair turns keys that differ only in invalid bytes into one U+FFFD key;
+    // the parser's collision check needs the original bytes to reject them.
+    if (rac::llm::tool_calling::default_call_has_repaired_key_collision(raw_content) ||
+        (bare && rac::llm::tool_calling::has_repaired_key_collision(raw_content, true))) {
+        throw std::runtime_error("Model generated an incomplete or invalid tool call");
+    }
+    runanywhere::v1::ToolParseRequest parseRequest;
+    if (bare) {
         parseRequest.set_text("<tool_call>" + content + "</tool_call>");
     } else {
         parseRequest.set_text(content);
@@ -427,6 +472,7 @@ void OpenAIHandler::handleChatCompletions(const httplib::Request& req, httplib::
         if (request.is_object()) {
             for (auto it = request.begin(); it != request.end();)
                 it = it->is_null() ? request.erase(it) : std::next(it);
+            eraseNullNestedFields(request);
         }
         validateRequest(request);
         if (request.contains("model") && request["model"] != modelId_) {

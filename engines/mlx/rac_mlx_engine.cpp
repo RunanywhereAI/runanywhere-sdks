@@ -123,7 +123,9 @@ const char* chat_role_name(runanywhere::v1::MessageRole role) {
 
 ra_mlx_chat_options_view_t make_options_view(const runanywhere::v1::LLMGenerationOptions& options) {
     ra_mlx_chat_options_view_t view = {};
-    view.has_max_output_tokens = options.has_max_output_tokens() ? RAC_TRUE : RAC_FALSE;
+    // max_output_tokens and repeat_penalty have no usable zero, so 0 reads as
+    // absent and keeps the default (idl/llm_options.proto).
+    view.has_max_output_tokens = options.max_output_tokens() > 0 ? RAC_TRUE : RAC_FALSE;
     view.max_output_tokens = options.max_output_tokens();
     view.has_temperature = options.has_temperature() ? RAC_TRUE : RAC_FALSE;
     view.temperature = options.temperature();
@@ -131,7 +133,7 @@ ra_mlx_chat_options_view_t make_options_view(const runanywhere::v1::LLMGeneratio
     view.top_p = options.top_p();
     view.has_top_k = options.has_top_k() ? RAC_TRUE : RAC_FALSE;
     view.top_k = options.top_k();
-    view.has_repeat_penalty = options.has_repeat_penalty() ? RAC_TRUE : RAC_FALSE;
+    view.has_repeat_penalty = options.repeat_penalty() > 0.0f ? RAC_TRUE : RAC_FALSE;
     view.repeat_penalty = options.repeat_penalty();
     view.has_seed = options.has_seed() ? RAC_TRUE : RAC_FALSE;
     view.seed = options.seed();
@@ -742,17 +744,6 @@ rac_result_t decision_decide(void* impl, const char* state,
     if (!state || !questions || !out_result || question_count == 0) {
         return RAC_ERROR_NULL_POINTER;
     }
-    // The MLX clef port renders the same prompt wording as the llamacpp engine,
-    // so it serves the same contract version. Sourced from the shared constant
-    // until the checkpoint config carries its own.
-    const uint32_t served_prompt_format_version =
-        rac_decision_default_prompt_format_version();
-    if (options != nullptr && options->prompt_format_version != 0 &&
-        served_prompt_format_version != options->prompt_format_version) {
-        RAC_LOG_ERROR(LOG_CAT, "request pins prompt format %u, model serves %u",
-                      options->prompt_format_version, served_prompt_format_version);
-        return RAC_ERROR_NOT_SUPPORTED;
-    }
     rac_mlx_callbacks_t callbacks = {};
     if (!runanywhere::commons::mlx::snapshot_callbacks(&callbacks) ||
         callbacks.decision == nullptr) {
@@ -776,6 +767,16 @@ rac_result_t decision_decide(void* impl, const char* state,
         return RAC_ERROR_INFERENCE_FAILED;
     }
 
+    // Swift refuses a pin before it runs the model. An older Swift runtime does
+    // not, and reports no version, so the pin is checked here as well.
+    if (options != nullptr && options->prompt_format_version != 0 &&
+        options->prompt_format_version != out_result->prompt_format_version) {
+        RAC_LOG_ERROR(LOG_CAT, "request pins prompt format %u, model serves %u",
+                      options->prompt_format_version, out_result->prompt_format_version);
+        rac_decision_result_free(out_result);
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
+
     // The Swift frontend fills the plain per-option probabilities; the shared
     // answer fields (id / type / choice / noul / score / confidence / legend)
     // are derived here so MLX and llamacpp cannot drift on the wire contract.
@@ -792,7 +793,12 @@ rac_result_t decision_decide(void* impl, const char* state,
         }
         const std::vector<float> probabilities(answer.probabilities,
                                                answer.probabilities + question.option_count);
+        // Set by Swift only when the checkpoint has its own value; 0 = derive it.
+        const float reported_confidence = answer.confidence;
         decision_fill_answer(question, probabilities, answer);
+        if (reported_confidence > 0.0f) {
+            answer.confidence = reported_confidence;
+        }
         if (question.type == RAC_DECISION_QUESTION_SCORE && answer.legend == nullptr) {
             answer.legend = static_cast<char**>(std::calloc(question.option_count, sizeof(char*)));
             if (answer.legend != nullptr) {
@@ -817,7 +823,6 @@ rac_result_t decision_decide(void* impl, const char* state,
     out_result->processing_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now() - started)
                                          .count();
-    out_result->prompt_format_version = served_prompt_format_version;
     return RAC_SUCCESS;
 }
 
