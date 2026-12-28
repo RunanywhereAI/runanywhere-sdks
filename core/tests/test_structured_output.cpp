@@ -298,6 +298,14 @@ int test_prepare_prompt_proto_nullable_schema_by_mode() {
             ASSERT_TRUE(!result.has_error());
             ASSERT_EQ_STR(result.json_schema().c_str(), options->schema().c_str());
             ASSERT_SUBSTR(result.prepared_prompt().c_str(), options->schema().c_str());
+            ASSERT_SUBSTR(result.system_prompt().c_str(), options->schema().c_str());
+            ASSERT_SUBSTR(result.prepared_prompt().c_str(), "Return a value");
+            for (const auto* prompt : {&result.prepared_prompt(), &result.system_prompt()}) {
+                ASSERT_TRUE(prompt->find("JSON object") == std::string::npos);
+                ASSERT_TRUE(prompt->find("begin with the character {") == std::string::npos);
+                ASSERT_TRUE(prompt->find("with { and end with }") == std::string::npos);
+                ASSERT_SUBSTR(prompt->c_str(), "JSON value");
+            }
         } else {
             ASSERT_EQ_INT(result.error().code(), runanywhere::v1::ERROR_CODE_INVALID_ARGUMENT);
             ASSERT_EQ_INT(result.error().c_abi_code(), RAC_ERROR_INVALID_ARGUMENT);
