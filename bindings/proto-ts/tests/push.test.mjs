@@ -404,3 +404,32 @@ describe('AsyncQueue stream views', () => {
     assert.deepEqual(await view.next(), { value: 2, done: false });
   });
 });
+
+describe('mapStream overlapping reads', () => {
+  it('keeps the first mapped value with the first reader across a dropped event', async () => {
+    let emit;
+    const source = iterableFromSubscription(listener => {
+      emit = listener;
+      return () => {};
+    });
+    const stream = mapStream(source, value => value > 0 ? value : undefined);
+    const reads = [stream.next(), stream.next()];
+    emit(0);
+    emit(1);
+    emit(2);
+    assert.deepEqual(await Promise.all(reads), [item(1), item(2)]);
+    await stream.return();
+  });
+
+  it('withdraws queued reads without closing a reusable source view', async () => {
+    const queue = new AsyncQueue();
+    const stream = mapStream(queue, value => value);
+    const reads = [stream.next(), stream.next(), stream.next()];
+    await stream.return();
+    queue.push(4);
+    const next = stream.next();
+    queue.complete();
+    assert.deepEqual(await Promise.all(reads), [done, done, done]);
+    assert.deepEqual(await next, item(4));
+  });
+});
