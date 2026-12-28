@@ -13,6 +13,7 @@ const DIRECTORY_MODE = 0o040000;
 interface FakeMemfsModule {
   module: ModuleLike;
   files: Map<string, Uint8Array>;
+  directories: Set<string>;
   writeFile: (path: string, data: Uint8Array) => void;
 }
 
@@ -169,6 +170,34 @@ describe('OPFSBridge multi-module hydration', () => {
     // Missing paths are ignored without throwing.
     expect(() => OPFSBridge.removeFromMEMFS([module], '/opfs/Models/missing.gguf')).not.toThrow();
   });
+
+  it('recursively removes extracted directory trees from MEMFS only', () => {
+    const dirPath = '/opfs/Models/archive';
+    const nestedDir = `${dirPath}/sub`;
+    const fileA = `${dirPath}/model.onnx`;
+    const fileB = `${nestedDir}/tokens.txt`;
+    const removeEntry = vi.fn();
+    OPFSBridge.setPersistentRoot({
+      kind: 'directory',
+      name: 'root',
+      getDirectoryHandle: vi.fn().mockResolvedValue({ removeEntry }),
+    } as unknown as FileSystemDirectoryHandle);
+
+    const { module, files, directories } = createMemfsModule({
+      [fileA]: new Uint8Array([1, 2]),
+      [fileB]: new Uint8Array([3, 4]),
+    });
+    directories.add(dirPath);
+    directories.add(nestedDir);
+
+    OPFSBridge.removeFromMEMFS([module], dirPath);
+
+    expect(files.has(fileA)).toBe(false);
+    expect(files.has(fileB)).toBe(false);
+    expect(directories.has(nestedDir)).toBe(false);
+    expect(directories.has(dirPath)).toBe(false);
+    expect(removeEntry).not.toHaveBeenCalled();
+  });
 });
 
 function installPersistentFile(bytes: Uint8Array): ReturnType<typeof vi.fn> {
@@ -266,6 +295,21 @@ function createMemfsModule(
     unlink(path: string): void {
       files.delete(path);
     },
+    rmdir(path: string): void {
+      directories.delete(path);
+    },
+    readdir(path: string): string[] {
+      const prefix = path.endsWith('/') ? path : `${path}/`;
+      const entries = new Set<string>(['.', '..']);
+      for (const candidate of [...files.keys(), ...directories]) {
+        if (!candidate.startsWith(prefix)) continue;
+        const rest = candidate.slice(prefix.length);
+        if (!rest) continue;
+        const child = rest.split('/')[0];
+        if (child) entries.add(child);
+      }
+      return Array.from(entries);
+    },
     stat(path: string): { size: number; mode: number } {
       const bytes = files.get(path);
       if (bytes) return { size: bytes.byteLength, mode: FILE_MODE };
@@ -279,6 +323,7 @@ function createMemfsModule(
   return {
     module: { FS: fs },
     files,
+    directories,
     writeFile,
   };
 }
