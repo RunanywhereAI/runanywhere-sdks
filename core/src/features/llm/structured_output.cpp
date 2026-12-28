@@ -148,9 +148,32 @@ static bool json_matches_schema_type(const json& value, const std::string& type)
     return true;
 }
 
+// Follow only root references within this document. Keep the original schema
+// on a broken or cyclic chain, and retain each link for sibling constraints.
+static std::vector<const json*> root_schemas(const json& document) {
+    std::vector<const json*> chain{&document};
+    while (chain.back()->contains("$ref")) {
+        const auto& ref = chain.back()->at("$ref");
+        if (!ref.is_string() || ref.get_ref<const std::string&>().compare(0, 2, "#/") != 0) {
+            return {&document};
+        }
+        try {
+            const auto& target = document.at(json::json_pointer(ref.get<std::string>().substr(1)));
+            if (!target.is_object() ||
+                std::find(chain.begin(), chain.end(), &target) != chain.end()) {
+                return {&document};
+            }
+            chain.push_back(&target);
+        } catch (const json::exception&) {
+            return {&document};
+        }
+    }
+    return chain;
+}
+
 static void validate_json_against_schema(const json& value, const json& schema,
                                          const std::string& path, std::vector<std::string>* errors,
-                                         bool* unsupported = nullptr) {
+                                         bool* unsupported = nullptr, bool resolved_ref = false) {
     if (!schema.is_object()) {
         return;
     }
@@ -191,6 +214,9 @@ static void validate_json_against_schema(const json& value, const json& schema,
     if (path == "$" && value.is_primitive()) {
         for (auto it = schema.begin(); it != schema.end(); ++it) {
             const auto& key = it.key();
+            if ((resolved_ref && key == "$ref") || key == "$defs" || key == "definitions") {
+                continue;
+            }
             if (key == "anyOf" || key == "oneOf") {
                 if (!it->is_array() || it->empty()) {
                     errors->push_back(key + " requires a nonempty array");
@@ -323,7 +349,7 @@ static bool requires_container(const json& schema) {
                                  std::all_of(type->begin(), type->end(), is_container)))) {
         return true;
     }
-    // References are not resolved here. Keep legacy extraction for those schemas.
+    // Unresolved and nested references retain legacy extraction.
     if (schema.contains("$ref")) {
         return true;
     }
@@ -355,11 +381,12 @@ static bool requires_container(const json& schema) {
 }
 
 static const char* expected_json_root_name(const char* json_schema) {
-    json schema;
-    if (!json_schema || !parse_json_value(json_schema, &schema) || !schema.is_object()) {
+    json document;
+    if (!json_schema || !parse_json_value(json_schema, &document) || !document.is_object()) {
         return "object";
     }
 
+    const auto& schema = *root_schemas(document).back();
     const auto type_it = schema.find("type");
     if (type_it != schema.end() && type_it->is_string()) {
         const std::string type = type_it->get<std::string>();
@@ -927,9 +954,10 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
         (!parse_json_value(config->json_schema, &schema) || !schema.is_object())) {
         errors.emplace_back("JSON schema is invalid");
     }
+    const auto roots = root_schemas(schema);
     char* extracted = nullptr;
     const rac_result_t extract_result =
-        extract_json(text, &extracted, nullptr, !requires_container(schema));
+        extract_json(text, &extracted, nullptr, !requires_container(*roots.back()));
     if (extract_result != RAC_SUCCESS || !extracted) {
         errors.emplace_back(out_result->contains_json == RAC_TRUE
                                 ? "JSON candidate failed to parse"
@@ -955,7 +983,10 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
     }
 
     if (schema.is_object()) {
-        validate_json_against_schema(parsed, schema, "$", &errors);
+        for (const auto* root : roots) {
+            validate_json_against_schema(parsed, *root, "$", &errors, nullptr,
+                                         root != roots.back());
+        }
     }
 
     out_result->is_valid = errors.empty() ? RAC_TRUE : RAC_FALSE;

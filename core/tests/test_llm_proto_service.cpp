@@ -629,6 +629,23 @@ void test_scalar_json_responses() {
               "validate root constraints and extracted JSON");
         rac_proto_buffer_free(&out);
     };
+    const auto* city = R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})";
+    check_constraint(R"("Paris")", city, true, R"("Paris")");
+    check_constraint("42", city, false);
+    check_constraint("{}", city, false);
+    check_constraint(
+        R"("Paris")",
+        R"({"$ref":"#/definitions/a~1b","definitions":{"a/b":{"$ref":"#/definitions/name"},"name":{"type":"string"}}})",
+        true);
+    check_constraint(
+        R"("Paris")",
+        R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}},"enum":["Rome"]})", false);
+    check_constraint(R"("Result: []")",
+                     R"({"$ref":"#/definitions/list","definitions":{"list":{"type":"array"}}})",
+                     true, "[]");
+    check_constraint(R"("Result: {}")", R"({"$ref":"#/$defs/missing"})", true, "{}");
+    check_constraint(R"("Result: {}")",
+                     R"({"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}})", true, "{}");
     check_constraint("42", R"({"const":42})", true);
     check_constraint("43", R"({"const":42})", false);
     check_constraint("true", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", false);
@@ -760,7 +777,8 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     check_prompt(instructions, instructions);
     for (const auto* schema :
-         {R"({"type":"string"})", R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
+         {R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",
+          R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
         structured->set_schema(schema);
         std::vector<uint8_t> bytes;
         CHECK(serialize(request, &bytes), "serialize non-object schema");
