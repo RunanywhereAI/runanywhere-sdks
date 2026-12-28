@@ -28,6 +28,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
@@ -65,11 +66,11 @@ public class VoiceSession internal constructor(
     private var micDriver: VoiceAgentMicDriver? = null
 
     /**
-     * Playout phase reported by the mic driver. Kept off the core's stream on
+     * Watcher failures and playout phases reported locally. Kept off the core's stream on
      * purpose: the core emits `PLAYING_TTS` before synthesis and hands the audio
      * back for the platform to play, so it cannot say when sound starts or stops.
      */
-    private val playbackPhase =
+    private val localEvents =
         MutableSharedFlow<VoiceEvent>(replay = 0, extraBufferCapacity = 8)
 
     /**
@@ -77,16 +78,20 @@ public class VoiceSession internal constructor(
      *
      * Merges the core's own voice events with the driver's real playout phase, so
      * a subscriber is told "speaking" exactly while the reply is audible — and is
-     * told when it stops. Mirrors Swift `VoiceSession.events`.
+     * told when it stops. Collection fails with
+     * [IllegalStateException] if native stream registration is refused.
      */
     public val events: Flow<VoiceEvent> =
         merge(
             VoiceAgentStreamAdapter(handle).stream().mapNotNull { it.toVoiceEvent() },
-            playbackPhase,
+            localEvents,
         )
 
     /**
      * Open the microphone and begin taking turns.
+     *
+     * If the barge-in watcher fails asynchronously, the session stops capture,
+     * logs the failure and reports it to active [events] collectors.
      *
      * @throws SDKException when audio capture cannot start.
      */
@@ -94,10 +99,11 @@ public class VoiceSession internal constructor(
         if (micJob?.isActive == true) return
         val driver =
             VoiceAgentMicDriver(handle) { phase ->
-                playbackPhase.tryEmit(VoiceEvent.AgentStateChanged(phase))
+                localEvents.tryEmit(VoiceEvent.AgentStateChanged(phase))
             }
         micDriver = driver
-        micJob = scope.launch(Dispatchers.IO) { driver.run() }
+        val capture = scope.launch(Dispatchers.IO) { driver.run() }
+        micJob = capture
 
         // Speaking over the agent: the core decides whether an onset inside the audible window
         // is a real interruption or the microphone hearing the loudspeaker, and says so with
@@ -107,15 +113,21 @@ public class VoiceSession internal constructor(
         // `VoiceSession.start`.
         bargeInJob =
             scope.launch {
-                VoiceAgentStreamAdapter(handle).stream().collect { proto ->
-                    if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
-                        return@collect
+                VoiceAgentStreamAdapter(handle)
+                    .stream()
+                    .catch { error ->
+                        capture.cancelAndJoin()
+                        voiceLogger.error("Barge-in watcher failed", throwable = error)
+                        localEvents.emit(VoiceEvent.Error(error.message ?: "Barge-in watcher failed", recoverable = false))
+                    }.collect { proto ->
+                        if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
+                            return@collect
+                        }
+                        voiceLogger.info("User barge-in: stopping playout, turn handed back")
+                        // The frames queued behind the onset are the rest of the user's sentence,
+                        // so they are kept — dropping them would clip the turn that caused this.
+                        micDriver?.stopPlayback(discardPendingInput = false)
                     }
-                    voiceLogger.info("User barge-in: stopping playout, turn handed back")
-                    // The frames queued behind the onset are the rest of the user's sentence,
-                    // so they are kept — dropping them would clip the turn that caused this.
-                    micDriver?.stopPlayback(discardPendingInput = false)
-                }
             }
     }
 
