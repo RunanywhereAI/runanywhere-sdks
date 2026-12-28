@@ -119,11 +119,18 @@ void BM25Index::add_chunk(const std::string& chunk_id, const std::string& text) 
 
 void BM25Index::add_chunks_batch(const std::vector<std::pair<std::string, std::string>>& chunks) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Recompute avg_chunk_length_ while mutex_ is held even if a later chunk throws.
+    struct AvgLengthGuard {
+        BM25Index* index;
+        ~AvgLengthGuard() {
+            index->avg_chunk_length_ =
+                (index->total_chunks_ > 0) ? static_cast<double>(index->total_length_) /
+                                                 static_cast<double>(index->total_chunks_)
+                                           : 0.0;
+        }
+    } avg_guard{this};
     for (const auto& [chunk_id, text] : chunks) {
         add_chunk_locked(chunk_id, text);
-    }
-    if (total_chunks_ > 0) {
-        avg_chunk_length_ = static_cast<double>(total_length_) / static_cast<double>(total_chunks_);
     }
     LOGI("BM25 batch added, total chunks: %zu", total_chunks_);
 }
