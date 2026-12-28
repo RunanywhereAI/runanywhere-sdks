@@ -5186,34 +5186,34 @@ Java_com_runanywhere_sdk_adapters_VoiceAgentStreamAdapter_00024JniBridge_nativeR
     // 1. Global-ref the lambda so it survives past this thunk.
     jobject lambdaRef = env->NewGlobalRef(kotlinCallback);
     if (!lambdaRef) {
-        LOGe("VoiceAgentStream nativeRegisterCallback: NewGlobalRef(callback) failed");
         jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: NewGlobalRef(callback) failed");
         return 0;
     }
 
     // 2. Resolve + cache Function1.invoke(Object). Every failed lookup clears
-    //    its pending exception so it cannot leak into the next JNI call on
-    //    this thread.
+    //    its pending exception before logging: LOGe calls back into Java, and
+    //    no JNI call is allowed while an exception is pending.
     jclass localFunction1 = env->FindClass("kotlin/jvm/functions/Function1");
     if (!localFunction1) {
-        LOGe("VoiceAgentStream nativeRegisterCallback: FindClass(Function1) failed");
         jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: FindClass(Function1) failed");
         env->DeleteGlobalRef(lambdaRef);
         return 0;
     }
     jclass function1Cls = reinterpret_cast<jclass>(env->NewGlobalRef(localFunction1));
     env->DeleteLocalRef(localFunction1);
     if (!function1Cls) {
-        LOGe("VoiceAgentStream nativeRegisterCallback: NewGlobalRef(Function1) failed");
         jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: NewGlobalRef(Function1) failed");
         env->DeleteGlobalRef(lambdaRef);
         return 0;
     }
     jmethodID invokeMid =
         env->GetMethodID(function1Cls, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!invokeMid) {
-        LOGe("VoiceAgentStream nativeRegisterCallback: GetMethodID(invoke) failed");
         jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: GetMethodID(invoke) failed");
         env->DeleteGlobalRef(lambdaRef);
         env->DeleteGlobalRef(function1Cls);
         return 0;
@@ -5346,34 +5346,34 @@ Java_com_runanywhere_sdk_adapters_LLMStreamAdapter_00024JniBridge_nativeRegister
     // 1. Global-ref the lambda so it survives past this thunk.
     jobject lambdaRef = env->NewGlobalRef(kotlinCallback);
     if (!lambdaRef) {
-        LOGe("LLMStream nativeRegisterCallback: NewGlobalRef(callback) failed");
         jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: NewGlobalRef(callback) failed");
         return 0;
     }
 
     // 2. Resolve + cache Function1.invoke(Object). Every failed lookup clears
-    //    its pending exception so it cannot leak into the next JNI call on
-    //    this thread.
+    //    its pending exception before logging: LOGe calls back into Java, and
+    //    no JNI call is allowed while an exception is pending.
     jclass localFunction1 = env->FindClass("kotlin/jvm/functions/Function1");
     if (!localFunction1) {
-        LOGe("LLMStream nativeRegisterCallback: FindClass(Function1) failed");
         jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: FindClass(Function1) failed");
         env->DeleteGlobalRef(lambdaRef);
         return 0;
     }
     jclass function1Cls = reinterpret_cast<jclass>(env->NewGlobalRef(localFunction1));
     env->DeleteLocalRef(localFunction1);
     if (!function1Cls) {
-        LOGe("LLMStream nativeRegisterCallback: NewGlobalRef(Function1) failed");
         jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: NewGlobalRef(Function1) failed");
         env->DeleteGlobalRef(lambdaRef);
         return 0;
     }
     jmethodID invokeMid =
         env->GetMethodID(function1Cls, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!invokeMid) {
-        LOGe("LLMStream nativeRegisterCallback: GetMethodID(invoke) failed");
         jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: GetMethodID(invoke) failed");
         env->DeleteGlobalRef(lambdaRef);
         env->DeleteGlobalRef(function1Cls);
         return 0;
