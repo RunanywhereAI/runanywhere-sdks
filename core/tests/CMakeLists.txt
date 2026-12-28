@@ -1067,6 +1067,7 @@ if(TARGET rac_backend_rag)
     target_compile_features(test_advanced_modality_proto_abi PRIVATE cxx_std_17)
     rac_test_define_have_protobuf(test_advanced_modality_proto_abi)
     add_test(NAME advanced_modality_proto_abi_tests COMMAND test_advanced_modality_proto_abi)
+    set_tests_properties(advanced_modality_proto_abi_tests PROPERTIES TIMEOUT 90)
 endif()
 
 # --- Lifecycle-aware LoRA proto ABI tests -----------------------------

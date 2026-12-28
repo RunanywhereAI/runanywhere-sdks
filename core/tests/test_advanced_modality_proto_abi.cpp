@@ -2445,6 +2445,18 @@ int test_rag_dedup_reservation_lifecycle() {
         return rc;
     };
 
+    auto release_and_cleanup = [&](std::thread* blocked_thread) {
+        g_dummy_embeddings_release.store(true, std::memory_order_release);
+        g_dummy_embeddings_block_batch.store(false, std::memory_order_release);
+        g_dummy_embeddings_fail_count.store(0, std::memory_order_release);
+        g_dummy_embeddings_throw_once.store(false, std::memory_order_release);
+        if (blocked_thread && blocked_thread->joinable()) {
+            blocked_thread->join();
+        }
+        rac_rag_session_destroy_proto(session);
+        (void)rac_plugin_unregister("onnx");
+    };
+
     // Case 1: Matching ingest waits on a pending first ingest, does not report
     // premature success when the first fails, and retries to index the text.
     const std::string retry_text = "Retryable document for pending reservation test.";
@@ -2461,6 +2473,10 @@ int test_rag_dedup_reservation_lifecycle() {
     }
     CHECK(g_dummy_embeddings_started.load(std::memory_order_acquire),
           "dedup reservation first ingest enters embedding");
+    if (!g_dummy_embeddings_started.load(std::memory_order_acquire)) {
+        release_and_cleanup(&first_ingest);
+        return 1;
+    }
 
     std::atomic<bool> second_done{false};
     std::atomic<rac_result_t> second_rc{RAC_ERROR_INTERNAL};
@@ -2516,6 +2532,10 @@ int test_rag_dedup_reservation_lifecycle() {
     }
     CHECK(g_dummy_embeddings_started.load(std::memory_order_acquire),
           "dedup reservation pre-clear ingest enters embedding");
+    if (!g_dummy_embeddings_started.load(std::memory_order_acquire)) {
+        release_and_cleanup(&stale_ingest);
+        return 1;
+    }
 
     rac_proto_buffer_t clear_out;
     rac_proto_buffer_init(&clear_out);
