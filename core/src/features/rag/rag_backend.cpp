@@ -292,12 +292,12 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
                 entry.documents.begin(), entry.documents.end(),
                 [&metadata](const nlohmann::json& doc_meta) { return doc_meta == metadata; });
             if (!meta_recorded) {
-                entry.documents.push_back(metadata);
                 if (vector_store_ && !entry.chunk_ids.empty()) {
                     for (const auto& chunk_id : entry.chunk_ids) {
                         vector_store_->link_document(chunk_id, metadata);
                     }
                 }
+                entry.documents.push_back(metadata);
             }
             return true;
         }
