@@ -148,6 +148,11 @@ export default defineConfig({
 
 Your deployment must serve every canonical `.js`/`.wasm` pair as real static files — never as an SPA HTML fallback. Threaded Emscripten workers require the canonical `.js` glue files at runtime.
 
+Deploy and roll back the Web SDK and its WASM assets together.
+
+- Older JavaScript with newer WASM can skip backend checks for quoted solution keys. Update the Web SDK.
+- Newer JavaScript fails to load solution YAML if older WASM lacks the `rac_solution_classify_yaml` export. Update the WASM assets.
+
 ## Example applications
 
 The in-repo minimal harness — one prompt, one streamed answer — is the fastest way to check an SDK change in a browser:

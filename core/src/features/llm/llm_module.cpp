@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1595,23 +1596,25 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     const bool has_options = request.has_options();
     const auto& opts = request.options();
 
-    // max_output_tokens proto3 zero means "unset → engine default".
+    // max_output_tokens: 0 means the default, the same as an absent field
+    // (idl/llm_options.proto). A zero-token budget is not a usable request.
     if (has_options && opts.max_output_tokens() > 0) {
         options.max_tokens = opts.max_output_tokens();
     }
 
-    // temperature: when the canonical LLMGenerationOptions is set, pass its value through
-    // unconditionally so the documented greedy-decoding sentinel (0.0) reaches the engine
-    // (idl/llm_options.proto:49).
-    if (has_options) {
+    // temperature is `optional` (idl/llm_options.proto): an absent field keeps the
+    // RAC_LLM_OPTIONS_DEFAULT value (0.7), while an explicit 0.0 still reaches the engine
+    // as the documented greedy-decoding request.
+    if (has_options && opts.has_temperature()) {
         options.temperature = std::clamp(opts.temperature(), 0.0f, 2.0f);
     }
 
-    // top_p: proto3 zero is the unset sentinel, 1.0 means no truncation
-    // (idl/llm_options.proto:53). Gate the canonical field so an options
-    // envelope carrying only another knob does not override top_p with zero.
-    if (has_options && opts.top_p() > 0.0f) {
-        options.top_p = opts.top_p();
+    // top_p is `optional`: an absent field keeps the default (1.0, no
+    // truncation), while an explicit 0 is honoured and keeps only the most
+    // likely token. Clamped to [0, 1] as the RAG adapter does; a non-finite
+    // value keeps the default.
+    if (has_options && opts.has_top_p() && std::isfinite(opts.top_p())) {
+        options.top_p = std::clamp(opts.top_p(), 0.0f, 1.0f);
     }
 
     // Thread the remaining sampling knobs the proto exposes
@@ -1620,9 +1623,8 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     // rename). For every field except repeat_penalty, top_k and min_p the
     // proto3 zero IS the documented "disabled" sentinel, so passing it through
     // is identical to the struct default. repeat_penalty uses 1.0 = "no
-    // penalty"; proto3 zero means unset, so only override when positive
-    // (mirrors Swift's RALLMTypes+CppBridge defaults, which carry
-    // repeatPenalty=1.0).
+    // penalty"; the penalty divides logits, so 0 is not a usable value and
+    // means the default, the same as an absent field (idl/llm_options.proto).
     // top_k and min_p are `optional` with IDL defaults (40 / 0.05) that are ON,
     // so an absent field keeps RAC_LLM_OPTIONS_DEFAULT while an explicit 0 still
     // disables the sampler (matches the RAG and VLM adapters).
@@ -1638,7 +1640,9 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     if (has_options && opts.has_min_p()) {
         options.min_p = opts.min_p();
     }
-    options.seed = has_options ? opts.seed() : 0;
+    if (has_options && opts.has_seed()) {
+        options.seed = opts.seed();
+    }
     // n_threads was deleted from LLMGenerationOptions (idl/llm_options.proto):
     // thread count is now a load-time-only decision the engine makes when it
     // builds its thread pool at model load, not a per-request override.

@@ -438,9 +438,8 @@ if(SHERPA_ONNX_AVAILABLE AND DEFINED SHERPA_HEADER_PATH)
     if(SHERPA_RESULT_HAS_YS_LOG_PROBS)
         set(SHERPA_HEADER_HAS_YS_LOG_PROBS 1)
     endif()
-    # Pinned Android 1.13.2 headers omit newer stream/TTS helpers that macOS/WASM
-    # local trees may already expose. Header-text probes avoid linking vendor libs
-    # during configure.
+    # Vendor or developer-supplied header trees may omit newer stream/TTS helpers.
+    # Header-text probes avoid linking vendor libs during configure.
     set(_SHERPA_C_API_H "${SHERPA_HEADER_PATH}/sherpa-onnx/c-api/c-api.h")
     if(EXISTS "${_SHERPA_C_API_H}")
         file(READ "${_SHERPA_C_API_H}" _SHERPA_C_API_TEXT)
