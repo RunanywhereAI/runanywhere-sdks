@@ -102,6 +102,34 @@ describe('pushStream', () => {
     assert.equal(cancels, 1);
   });
 
+  it('return before the first read prevents producer startup', async () => {
+    let starts = 0;
+    let cancels = 0;
+    const stream = pushStream(
+      () => { starts++; },
+      () => { cancels++; },
+    );
+
+    await stream.return();
+    assert.deepEqual(await stream.next(), { value: undefined, done: true });
+    assert.equal(starts, 0);
+    assert.equal(cancels, 0);
+  });
+
+  it('return after the first read still cancels the active producer', async () => {
+    let cancels = 0;
+    const stream = pushStream(
+      sink => { sink.push('first'); },
+      () => { cancels++; },
+    );
+
+    assert.deepEqual(await stream.next(), { value: 'first', done: false });
+    await stream.return();
+    await stream.return();
+    assert.deepEqual(await stream.next(), { value: undefined, done: true });
+    assert.equal(cancels, 1);
+  });
+
   it('delivers a producer rejection to the consumer', async () => {
     const failure = new Error('producer failed');
     const iterator = pushStream(async () => { throw failure; });
@@ -402,5 +430,34 @@ describe('AsyncQueue stream views', () => {
     queue.push(2);
     assert.deepEqual(await selected, { value: 1, done: false });
     assert.deepEqual(await view.next(), { value: 2, done: false });
+  });
+});
+
+describe('mapStream overlapping reads', () => {
+  it('keeps the first mapped value with the first reader across a dropped event', async () => {
+    let emit;
+    const source = iterableFromSubscription(listener => {
+      emit = listener;
+      return () => {};
+    });
+    const stream = mapStream(source, value => value > 0 ? value : undefined);
+    const reads = [stream.next(), stream.next()];
+    emit(0);
+    emit(1);
+    emit(2);
+    assert.deepEqual(await Promise.all(reads), [item(1), item(2)]);
+    await stream.return();
+  });
+
+  it('withdraws queued reads without closing a reusable source view', async () => {
+    const queue = new AsyncQueue();
+    const stream = mapStream(queue, value => value);
+    const reads = [stream.next(), stream.next(), stream.next()];
+    await stream.return();
+    queue.push(4);
+    const next = stream.next();
+    queue.complete();
+    assert.deepEqual(await Promise.all(reads), [done, done, done]);
+    assert.deepEqual(await next, item(4));
   });
 });
