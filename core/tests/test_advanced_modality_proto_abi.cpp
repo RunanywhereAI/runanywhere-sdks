@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -101,12 +102,31 @@ std::atomic<int> g_dummy_llm_post_cancel_result{RAC_ERROR_CANCELLED};
 std::atomic<int> g_dummy_llm_consumer_stop_result{RAC_ERROR_CANCELLED};
 std::atomic<bool> g_dummy_llm_callback_after_consumer_stop{false};
 std::atomic<bool> g_dummy_embeddings_block{false};
+// What RAG said the texts of its last embed and embed_batch calls are for.
+std::atomic<int32_t> g_dummy_embed_input_type{-1};
+std::atomic<int32_t> g_dummy_embed_batch_input_type{-1};
 std::atomic<bool> g_dummy_embeddings_started{false};
 std::atomic<bool> g_dummy_embeddings_release{false};
 float g_dummy_llm_last_temperature = -1.0f;
 int32_t g_dummy_llm_last_max_tokens = 0;
 int32_t g_dummy_llm_last_top_k = -1;
+float g_dummy_llm_last_top_p = -1.0f;
+float g_dummy_llm_last_repetition_penalty = -1.0f;
+float g_dummy_llm_last_frequency_penalty = -1.0f;
+float g_dummy_llm_last_presence_penalty = -1.0f;
+float g_dummy_llm_last_min_p = -1.0f;
+int64_t g_dummy_llm_last_seed = -1;
+std::vector<std::string> g_dummy_llm_last_stop_sequences;
 rac_bool_t g_dummy_llm_last_disable_thinking = RAC_FALSE;
+// The non-streaming op is what the RAG reranker's relevance scorer calls, as
+// opposed to the streaming op above, which produces the answer.
+int g_dummy_llm_generate_calls = 0;
+size_t g_dummy_llm_generate_last_num_stop_sequences = 0;
+float g_dummy_llm_generate_last_repetition_penalty = -1.0f;
+float g_dummy_llm_generate_last_frequency_penalty = -1.0f;
+float g_dummy_llm_generate_last_presence_penalty = -1.0f;
+float g_dummy_llm_generate_last_min_p = -1.0f;
+int64_t g_dummy_llm_generate_last_seed = -1;
 std::string g_dummy_llm_stream_response;
 
 bool serialize(const google::protobuf::MessageLite& message, std::vector<uint8_t>* out) {
@@ -400,9 +420,11 @@ rac_result_t dummy_embeddings_initialize(void*, const char*) {
     return RAC_SUCCESS;
 }
 
-rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embeddings_options_t*,
+rac_result_t dummy_embeddings_embed(void* impl, const char* text,
+                                    const rac_embeddings_options_t* options,
                                     rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
+    g_dummy_embed_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += 1;
     if (g_dummy_embeddings_block.load(std::memory_order_acquire)) {
         g_dummy_embeddings_started.store(true, std::memory_order_release);
@@ -415,9 +437,10 @@ rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embe
 }
 
 rac_result_t dummy_embeddings_embed_batch(void* impl, const char* const* texts, size_t count,
-                                          const rac_embeddings_options_t*,
+                                          const rac_embeddings_options_t* options,
                                           rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
+    g_dummy_embed_batch_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += static_cast<int>(count);
     return fill_embeddings(texts, count, embeddings->output_dimension, out_result);
 }
@@ -487,8 +510,17 @@ rac_result_t dummy_llm_initialize(void*, const char*) {
     return RAC_SUCCESS;
 }
 
-rac_result_t dummy_llm_generate(void*, const char*, const rac_llm_options_t*,
+rac_result_t dummy_llm_generate(void*, const char*, const rac_llm_options_t* options,
                                 rac_llm_result_t* out_result) {
+    ++g_dummy_llm_generate_calls;
+    if (options) {
+        g_dummy_llm_generate_last_num_stop_sequences = options->num_stop_sequences;
+        g_dummy_llm_generate_last_repetition_penalty = options->repetition_penalty;
+        g_dummy_llm_generate_last_frequency_penalty = options->frequency_penalty;
+        g_dummy_llm_generate_last_presence_penalty = options->presence_penalty;
+        g_dummy_llm_generate_last_min_p = options->min_p;
+        g_dummy_llm_generate_last_seed = options->seed;
+    }
     out_result->text = rac_strdup("mock answer");
     out_result->completion_tokens = 2;
     out_result->total_tokens = 2;
@@ -505,6 +537,17 @@ rac_result_t dummy_llm_stream(void* impl, const char*, const rac_llm_options_t* 
         g_dummy_llm_last_temperature = options->temperature;
         g_dummy_llm_last_max_tokens = options->max_tokens;
         g_dummy_llm_last_top_k = options->top_k;
+        g_dummy_llm_last_top_p = options->top_p;
+        g_dummy_llm_last_repetition_penalty = options->repetition_penalty;
+        g_dummy_llm_last_frequency_penalty = options->frequency_penalty;
+        g_dummy_llm_last_presence_penalty = options->presence_penalty;
+        g_dummy_llm_last_min_p = options->min_p;
+        g_dummy_llm_last_seed = options->seed;
+        // Copy the strings: the pointers are only valid for the duration of the call.
+        g_dummy_llm_last_stop_sequences.clear();
+        for (size_t i = 0; i < options->num_stop_sequences; ++i) {
+            g_dummy_llm_last_stop_sequences.emplace_back(options->stop_sequences[i]);
+        }
         g_dummy_llm_last_disable_thinking = options->disable_thinking;
     }
     if (g_dummy_llm_block_stream.load(std::memory_order_acquire)) {
@@ -1038,7 +1081,7 @@ int test_embeddings_options_mapping() {
     options.set_batch_size(32);
 
     rac_embeddings_options_t raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions maps to the C ABI");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2,
           "normalize_mode maps exactly");
@@ -1053,7 +1096,7 @@ int test_embeddings_options_mapping() {
     runanywhere::v1::EmbeddingsOptions no_normalize;
     no_normalize.set_normalize(false);
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(no_normalize, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(no_normalize, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions with normalize=false maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_NONE,
           "an explicit normalize=false reaches the C ABI as NONE");
@@ -1061,22 +1104,57 @@ int test_embeddings_options_mapping() {
     runanywhere::v1::EmbeddingsOptions yes_normalize;
     yes_normalize.set_normalize(true);
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(yes_normalize, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(yes_normalize, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions with normalize=true maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2,
           "an explicit normalize=true stays L2");
 
     runanywhere::v1::EmbeddingsOptions defaults;
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(defaults, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(defaults, &raw) == RAC_SUCCESS,
           "default EmbeddingsOptions maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2 && raw.pooling == -1 && raw.n_threads == 0 &&
               raw.truncate == -1 && raw.batch_size == 0,
           "unset exact overrides retain backend defaults");
 
     options.set_n_threads(-1);
-    CHECK(!rac::foundation::rac_embeddings_options_from_proto(options, &raw),
-          "negative embedding thread override is rejected");
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw) ==
+              RAC_ERROR_DECODING_ERROR,
+          "negative embedding thread override is rejected as a decoding error");
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, nullptr) ==
+              RAC_ERROR_NULL_POINTER,
+          "null embeddings options destination is rejected");
+    return 0;
+}
+
+int test_embeddings_vector_mapping() {
+    runanywhere::v1::EmbeddingVector proto;
+    proto.add_values(1.5f);
+    CHECK(!rac::foundation::rac_embedding_vector_from_proto(proto, nullptr),
+          "null destination rejected for embedding vector adapter");
+
+    runanywhere::v1::EmbeddingVector empty_proto;
+    rac_embedding_vector_t empty_vec{};
+    empty_vec.dimension = 42;
+    CHECK(rac::foundation::rac_embedding_vector_from_proto(empty_proto, &empty_vec),
+          "empty embedding vector maps successfully");
+    CHECK(empty_vec.dimension == 0 && empty_vec.data == nullptr,
+          "empty embedding vector sets zero dimension and null data");
+
+    runanywhere::v1::EmbeddingVector non_empty_proto;
+    non_empty_proto.add_values(0.5f);
+    non_empty_proto.add_values(-1.25f);
+    non_empty_proto.add_values(2.0f);
+    rac_embedding_vector_t vec{};
+    CHECK(rac::foundation::rac_embedding_vector_from_proto(non_empty_proto, &vec),
+          "non-empty embedding vector maps successfully");
+    CHECK(vec.dimension == 3 && vec.data != nullptr,
+          "non-empty embedding vector preserves dimension and allocates data");
+    if (vec.data) {
+        CHECK(vec.data[0] == 0.5f && vec.data[1] == -1.25f && vec.data[2] == 2.0f,
+              "embedding vector values match proto");
+        rac_free(vec.data);
+    }
     return 0;
 }
 
@@ -1220,6 +1298,8 @@ int test_rag_ingest_query_mocked_path() {
     runanywhere::v1::RAGStatistics stats;
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &stats), "RAG ingest returns statistics");
     CHECK(stats.indexed_chunks() >= 1, "RAG ingest indexes chunks");
+    CHECK(g_dummy_embed_batch_input_type == RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT,
+          "RAG embeds chunks as documents");
     rac_proto_buffer_free(&out);
     // Bespoke RAG ingestion publishes the canonical SDKEvent
     // capability lifecycle (matches what an L5 solution composing
@@ -1244,6 +1324,8 @@ int test_rag_ingest_query_mocked_path() {
     runanywhere::v1::RAGResult result;
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result), "RAG query returns RAGResult");
     CHECK(result.answer() == "mock answer", "RAG query uses mocked LLM path");
+    CHECK(g_dummy_embed_input_type == RAC_EMBEDDINGS_INPUT_TYPE_QUERY,
+          "RAG embeds the question as a query");
     CHECK(g_dummy_llm_last_max_tokens == 32, "RAG query preserves bounded token budget");
     CHECK(g_dummy_llm_last_temperature == 0.0f, "RAG query preserves greedy temperature");
     CHECK(g_dummy_llm_last_disable_thinking == RAC_TRUE, "RAG query forwards thinking suppression");
@@ -1300,6 +1382,216 @@ int test_rag_ingest_query_mocked_path() {
     CHECK(g_dummy_llm_last_top_k == 0, "RAG query honours an explicit top_k of 0");
     rac_proto_buffer_free(&out);
     rac_sdk_event_clear_queue();
+
+    // The rest of the generation knobs are `optional` in llm_options.proto too,
+    // so the same contract holds for each of them: ABSENT keeps the default
+    // (RAG's own 512 tokens and top_p 0.9 where it has them) and any value the
+    // caller sets, including 0, is honoured verbatim.
+    //
+    // Runs one RAG query over `target` and drops the result; the mocked LLM
+    // records the options it was called with in the g_dummy_llm_* globals.
+    auto run_query = [](rac_handle_t target, const runanywhere::v1::RAGQueryOptions& options) {
+        std::vector<uint8_t> bytes;
+        if (!serialize(options, &bytes))
+            return RAC_ERROR_INVALID_ARGUMENT;
+        rac_proto_buffer_t buffer;
+        rac_proto_buffer_init(&buffer);
+        const rac_result_t status =
+            rac_rag_query_proto(target, bytes.data(), bytes.size(), &buffer);
+        rac_proto_buffer_free(&buffer);
+        rac_sdk_event_clear_queue();
+        return status;
+    };
+    auto reset_answer_captures = [] {
+        g_dummy_llm_last_max_tokens = -1;
+        g_dummy_llm_last_top_p = -1.0f;
+        g_dummy_llm_last_repetition_penalty = -1.0f;
+        g_dummy_llm_last_frequency_penalty = -1.0f;
+        g_dummy_llm_last_presence_penalty = -1.0f;
+        g_dummy_llm_last_min_p = -1.0f;
+        g_dummy_llm_last_seed = -1;
+        g_dummy_llm_last_stop_sequences.assign(1, "not-captured");
+    };
+
+    // A generation submessage that sets only a temperature makes the message
+    // present while leaving every other knob absent.
+    runanywhere::v1::RAGQueryOptions unset_knobs;
+    unset_knobs.set_query("Where does RAG live?");
+    unset_knobs.mutable_generation()->set_temperature(0.2f);
+    reset_answer_captures();
+    CHECK(run_query(session, unset_knobs) == RAC_SUCCESS,
+          "RAG query with only a temperature succeeds");
+    CHECK(g_dummy_llm_last_max_tokens == 512,
+          "RAG query falls back to 512 tokens when max_output_tokens is unset");
+    CHECK(g_dummy_llm_last_top_p == 0.9f, "RAG query falls back to top_p 0.9 when it is unset");
+    CHECK(g_dummy_llm_last_repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "RAG query keeps the default repeat_penalty when it is unset");
+    CHECK(g_dummy_llm_last_frequency_penalty == RAC_LLM_OPTIONS_DEFAULT.frequency_penalty,
+          "RAG query keeps the default frequency_penalty when it is unset");
+    CHECK(g_dummy_llm_last_presence_penalty == RAC_LLM_OPTIONS_DEFAULT.presence_penalty,
+          "RAG query keeps the default presence_penalty when it is unset");
+    CHECK(g_dummy_llm_last_min_p == RAC_LLM_OPTIONS_DEFAULT.min_p,
+          "RAG query keeps the default min_p when it is unset");
+    CHECK(g_dummy_llm_last_seed == RAC_LLM_OPTIONS_DEFAULT.seed,
+          "RAG query keeps the default seed when it is unset");
+    CHECK(g_dummy_llm_last_stop_sequences.empty(), "RAG query invents no stop sequences");
+
+    // 0 is a legal explicit top_p, so a value-based sentinel (`> 0`) that
+    // rewrote it to the RAG default would satisfy the unset case above while
+    // discarding the caller's request. max_output_tokens and repeat_penalty
+    // have no usable zero, so 0 keeps the default there (idl/llm_options.proto).
+    runanywhere::v1::RAGQueryOptions explicit_zero_knobs;
+    explicit_zero_knobs.set_query("Where does RAG live?");
+    explicit_zero_knobs.mutable_generation()->set_max_output_tokens(0);
+    explicit_zero_knobs.mutable_generation()->set_top_p(0.0f);
+    explicit_zero_knobs.mutable_generation()->set_repeat_penalty(0.0f);
+    reset_answer_captures();
+    CHECK(run_query(session, explicit_zero_knobs) == RAC_SUCCESS,
+          "RAG query with explicit zero knobs succeeds");
+    CHECK(g_dummy_llm_last_max_tokens == 512,
+          "RAG query keeps the 512-token default for max_output_tokens 0");
+    CHECK(g_dummy_llm_last_top_p == 0.0f, "RAG query honours an explicit top_p of 0");
+    CHECK(g_dummy_llm_last_repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "RAG query keeps the default repeat_penalty for 0");
+
+    // Knobs that had no route into the RAG answer call now reach it.
+    runanywhere::v1::RAGQueryOptions forwarded_knobs;
+    forwarded_knobs.set_query("Where does RAG live?");
+    forwarded_knobs.mutable_generation()->set_repeat_penalty(1.3f);
+    forwarded_knobs.mutable_generation()->set_frequency_penalty(0.4f);
+    forwarded_knobs.mutable_generation()->set_presence_penalty(0.2f);
+    forwarded_knobs.mutable_generation()->set_min_p(0.1f);
+    forwarded_knobs.mutable_generation()->set_seed(1234);
+    forwarded_knobs.mutable_generation()->add_stop_sequences("END");
+    forwarded_knobs.mutable_generation()->add_stop_sequences("###");
+    reset_answer_captures();
+    CHECK(run_query(session, forwarded_knobs) == RAC_SUCCESS,
+          "RAG query with extra knobs succeeds");
+    CHECK(g_dummy_llm_last_repetition_penalty == 1.3f, "RAG query forwards repeat_penalty");
+    CHECK(g_dummy_llm_last_frequency_penalty == 0.4f, "RAG query forwards frequency_penalty");
+    CHECK(g_dummy_llm_last_presence_penalty == 0.2f, "RAG query forwards presence_penalty");
+    CHECK(g_dummy_llm_last_min_p == 0.1f, "RAG query forwards min_p");
+    CHECK(g_dummy_llm_last_seed == 1234, "RAG query forwards seed");
+    CHECK((g_dummy_llm_last_stop_sequences == std::vector<std::string>{"END", "###"}),
+          "RAG query forwards stop_sequences in order");
+
+    // An empty stop string matches at offset 0 on an engine that does a plain
+    // substring search, so it would end the answer on the first token. The
+    // other proto adapters drop empty elements; the RAG path has to as well.
+    runanywhere::v1::RAGQueryOptions empty_stop_knobs;
+    empty_stop_knobs.set_query("Where does RAG live?");
+    empty_stop_knobs.mutable_generation()->add_stop_sequences("");
+    empty_stop_knobs.mutable_generation()->add_stop_sequences("END");
+    empty_stop_knobs.mutable_generation()->add_stop_sequences("");
+    reset_answer_captures();
+    CHECK(run_query(session, empty_stop_knobs) == RAC_SUCCESS,
+          "RAG query with empty stop sequences succeeds");
+    CHECK((g_dummy_llm_last_stop_sequences == std::vector<std::string>{"END"}),
+          "RAG query drops empty stop sequences and keeps the rest");
+    runanywhere::v1::RAGQueryOptions only_empty_stop_knobs;
+    only_empty_stop_knobs.set_query("Where does RAG live?");
+    only_empty_stop_knobs.mutable_generation()->add_stop_sequences("");
+    reset_answer_captures();
+    CHECK(run_query(session, only_empty_stop_knobs) == RAC_SUCCESS,
+          "RAG query with only an empty stop sequence succeeds");
+    CHECK(g_dummy_llm_last_stop_sequences.empty(),
+          "RAG query passes no stop sequences when every one is empty");
+
+    // top_p is a probability mass, so an out-of-range value stays in [0, 1].
+    runanywhere::v1::RAGQueryOptions high_top_p_knobs;
+    high_top_p_knobs.set_query("Where does RAG live?");
+    high_top_p_knobs.mutable_generation()->set_top_p(1.5f);
+    reset_answer_captures();
+    CHECK(run_query(session, high_top_p_knobs) == RAC_SUCCESS,
+          "RAG query with a high top_p succeeds");
+    CHECK(g_dummy_llm_last_top_p == 1.0f, "RAG query clamps a top_p above 1 to 1");
+    runanywhere::v1::RAGQueryOptions negative_top_p_knobs;
+    negative_top_p_knobs.set_query("Where does RAG live?");
+    negative_top_p_knobs.mutable_generation()->set_top_p(-0.5f);
+    reset_answer_captures();
+    CHECK(run_query(session, negative_top_p_knobs) == RAC_SUCCESS,
+          "RAG query with a negative top_p succeeds");
+    CHECK(g_dummy_llm_last_top_p == 0.0f, "RAG query clamps a negative top_p to 0");
+
+    // std::clamp returns NaN unchanged, so a non-finite top_p is rejected up
+    // front instead of reaching the engine outside the [0, 1] guarantee.
+    for (const float non_finite : {std::numeric_limits<float>::quiet_NaN(),
+                                   std::numeric_limits<float>::infinity()}) {
+        runanywhere::v1::RAGQueryOptions non_finite_top_p_knobs;
+        non_finite_top_p_knobs.set_query("Where does RAG live?");
+        non_finite_top_p_knobs.mutable_generation()->set_top_p(non_finite);
+        reset_answer_captures();
+        CHECK(run_query(session, non_finite_top_p_knobs) == RAC_ERROR_INVALID_ARGUMENT,
+              "RAG query rejects a non-finite top_p");
+        CHECK(g_dummy_llm_last_top_p == -1.0f,
+              "RAG query never calls the engine with a non-finite top_p");
+    }
+
+    // The reranker's relevance scorer is an internal call that reuses the
+    // query's options. It has to keep scoring with its own settings: a stop
+    // sequence the caller set for the answer can cut the "<index>: <score>"
+    // lines short, and a penalty skews the digits.
+    runanywhere::v1::RAGConfiguration rerank_config = config;
+    rerank_config.set_top_k(2);
+    rerank_config.set_rerank_results(true);
+    std::vector<uint8_t> rerank_config_bytes;
+    CHECK(serialize(rerank_config, &rerank_config_bytes), "reranking RAGConfiguration serializes");
+    rac_handle_t rerank_session = nullptr;
+    CHECK(rac_rag_session_create_proto(rerank_config_bytes.data(), rerank_config_bytes.size(),
+                                       &rerank_session) == RAC_SUCCESS &&
+              rerank_session != nullptr,
+          "reranking RAG session creates from proto");
+    for (const char* doc_id : {"rerank-doc-1", "rerank-doc-2"}) {
+        runanywhere::v1::RAGDocument rerank_document;
+        rerank_document.set_id(doc_id);
+        rerank_document.set_text(std::string("Document ") + doc_id + " describes RAG in C++.");
+        std::vector<uint8_t> rerank_document_bytes;
+        CHECK(serialize(rerank_document, &rerank_document_bytes),
+              "reranking RAGDocument serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_rag_ingest_proto(rerank_session, rerank_document_bytes.data(),
+                                   rerank_document_bytes.size(), &out) == RAC_SUCCESS,
+              "reranking RAG session ingests a document");
+        rac_proto_buffer_free(&out);
+    }
+    rac_sdk_event_clear_queue();
+
+    runanywhere::v1::RAGQueryOptions rerank_query;
+    rerank_query.set_query("Where does RAG live?");
+    rerank_query.mutable_generation()->set_repeat_penalty(1.3f);
+    rerank_query.mutable_generation()->set_frequency_penalty(0.4f);
+    rerank_query.mutable_generation()->set_presence_penalty(0.2f);
+    rerank_query.mutable_generation()->set_min_p(0.1f);
+    rerank_query.mutable_generation()->set_seed(99);
+    rerank_query.mutable_generation()->add_stop_sequences("END");
+    g_dummy_llm_generate_calls = 0;
+    g_dummy_llm_generate_last_num_stop_sequences = 99;
+    g_dummy_llm_generate_last_repetition_penalty = -1.0f;
+    g_dummy_llm_generate_last_frequency_penalty = -1.0f;
+    g_dummy_llm_generate_last_presence_penalty = -1.0f;
+    g_dummy_llm_generate_last_min_p = -1.0f;
+    g_dummy_llm_generate_last_seed = -1;
+    reset_answer_captures();
+    CHECK(run_query(rerank_session, rerank_query) == RAC_SUCCESS, "reranking RAG query succeeds");
+    CHECK(g_dummy_llm_generate_calls >= 1,
+          "the reranker scores the retrieved chunks through the LLM");
+    CHECK(g_dummy_llm_generate_last_num_stop_sequences == 0,
+          "the reranker's scorer does not inherit the answer's stop sequences");
+    CHECK(g_dummy_llm_generate_last_repetition_penalty ==
+              RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "the reranker's scorer does not inherit the answer's repeat_penalty");
+    CHECK(g_dummy_llm_generate_last_frequency_penalty == RAC_LLM_OPTIONS_DEFAULT.frequency_penalty,
+          "the reranker's scorer does not inherit the answer's frequency_penalty");
+    CHECK(g_dummy_llm_generate_last_presence_penalty == RAC_LLM_OPTIONS_DEFAULT.presence_penalty,
+          "the reranker's scorer does not inherit the answer's presence_penalty");
+    CHECK(g_dummy_llm_generate_last_min_p == RAC_LLM_OPTIONS_DEFAULT.min_p,
+          "the reranker's scorer does not inherit the answer's min_p");
+    CHECK(g_dummy_llm_generate_last_seed == RAC_LLM_OPTIONS_DEFAULT.seed,
+          "the reranker's scorer does not inherit the answer's seed");
+    CHECK((g_dummy_llm_last_stop_sequences == std::vector<std::string>{"END"}),
+          "the answer call still receives the caller's stop sequences");
+    CHECK(g_dummy_llm_last_seed == 99, "the answer call still receives the caller's seed");
+    rac_rag_session_destroy_proto(rerank_session);
 
     // A token-limited thinking phase may omit its closing tag. The RAG result
     // must keep that private content out of answer while retaining typed
@@ -1935,6 +2227,125 @@ int test_rag_search_retrieval_only() {
     CHECK(query_result.answer() == "mock answer", "rag.query still invokes the LLM");
     rac_proto_buffer_free(&out);
 
+    // VECTOR_STORE_PGVECTOR rejection check at session create and search
+    runanywhere::v1::RAGConfiguration pgvector_config = full_config;
+    pgvector_config.set_vector_store(runanywhere::v1::VECTOR_STORE_PGVECTOR);
+    std::vector<uint8_t> pgv_bytes;
+    CHECK(serialize(pgvector_config, &pgv_bytes), "pgvector RAGConfiguration serializes");
+    rac_handle_t pgv_session = nullptr;
+    rc = rac_rag_session_create_proto(pgv_bytes.data(), pgv_bytes.size(), &pgv_session);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "VECTOR_STORE_PGVECTOR is rejected at session creation");
+
+    runanywhere::v1::RAGSearchRequest pgv_search;
+    pgv_search.set_query("Where does RAG live?");
+    pgv_search.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_PGVECTOR);
+    std::vector<uint8_t> pgv_search_bytes;
+    CHECK(serialize(pgv_search, &pgv_search_bytes), "pgvector search request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, pgv_search_bytes.data(), pgv_search_bytes.size(), &out);
+    CHECK(rc == RAC_ERROR_NOT_SUPPORTED, "VECTOR_STORE_PGVECTOR is rejected in rag.search");
+    rac_proto_buffer_free(&out);
+
+    // proto3 keeps unknown enum numbers; they must be rejected, not run against USearch.
+    runanywhere::v1::RAGSearchRequest unknown_store_search = pgv_search;
+    unknown_store_search.mutable_retrieval()->set_vector_store(
+        static_cast<runanywhere::v1::VectorStore>(42));
+    std::vector<uint8_t> unknown_store_bytes;
+    CHECK(serialize(unknown_store_search, &unknown_store_bytes),
+          "unknown vector_store search request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, unknown_store_bytes.data(), unknown_store_bytes.size(),
+                              &out);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "unknown vector_store value is rejected in rag.search");
+    rac_proto_buffer_free(&out);
+
+    // BM25 and RRF retrieval tuning options are accepted on RAGSearchRequest
+    runanywhere::v1::RAGSearchRequest tuned_search;
+    tuned_search.set_query("Where does RAG live?");
+    tuned_search.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_USEARCH);
+    tuned_search.mutable_retrieval()->set_bm25_k1(1.5f);
+    tuned_search.mutable_retrieval()->set_bm25_b(0.8f);
+    tuned_search.mutable_retrieval()->set_rrf_k(30);
+    std::vector<uint8_t> tuned_search_bytes;
+    CHECK(serialize(tuned_search, &tuned_search_bytes), "tuned RAGSearchRequest serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, tuned_search_bytes.data(), tuned_search_bytes.size(), &out);
+    CHECK(rc == RAC_SUCCESS, "rag.search with custom BM25/RRF params succeeds");
+    rac_proto_buffer_free(&out);
+
+    // The knobs must measurably change retrieval, not only be accepted. Two more chunks that
+    // match the query term: "tune/long" repeats it in a long chunk, "tune/short" is the bare
+    // term. Turning off BM25 length normalization (bm25_b = 0) moves the long chunk to the top
+    // of the BM25 ranking, and a small rrf_k reshapes every fused score.
+    for (const auto& [doc_id, doc_text] : std::vector<std::pair<std::string, std::string>>{
+             {"tune/long",
+              "RAG RAG one two three four five six seven eight nine ten eleven twelve thirteen "
+              "fourteen fifteen sixteen seventeen eighteen"},
+             {"tune/short", "RAG"}}) {
+        runanywhere::v1::RAGDocument tuning_doc;
+        tuning_doc.set_id(doc_id);
+        tuning_doc.set_text(doc_text);
+        std::vector<uint8_t> tuning_doc_bytes;
+        CHECK(serialize(tuning_doc, &tuning_doc_bytes), "tuning corpus document serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_rag_ingest_proto(full_session, tuning_doc_bytes.data(), tuning_doc_bytes.size(),
+                                   &out) == RAC_SUCCESS,
+              "tuning corpus document ingests");
+        rac_proto_buffer_free(&out);
+    }
+    const auto fused_scores = [&](const runanywhere::v1::RAGRetrievalOptions& retrieval) {
+        runanywhere::v1::RAGSearchRequest request;
+        request.set_query("Where does RAG live?");
+        *request.mutable_retrieval() = retrieval;
+        request.mutable_retrieval()->set_top_k(4);
+        std::map<std::string, float> scores;
+        std::vector<uint8_t> request_bytes;
+        if (!serialize(request, &request_bytes))
+            return scores;
+        rac_proto_buffer_t response_buffer;
+        rac_proto_buffer_init(&response_buffer);
+        runanywhere::v1::RAGSearchResponse response;
+        if (rac_rag_search_proto(full_session, request_bytes.data(), request_bytes.size(),
+                                 &response_buffer) == RAC_SUCCESS &&
+            parse_buffer(response_buffer, &response)) {
+            for (const auto& chunk : response.chunks())
+                scores[chunk.text()] = chunk.score();
+        }
+        rac_proto_buffer_free(&response_buffer);
+        return scores;
+    };
+    const auto default_scores = fused_scores(runanywhere::v1::RAGRetrievalOptions());
+    runanywhere::v1::RAGRetrievalOptions small_rrf_k;
+    small_rrf_k.set_rrf_k(1);
+    runanywhere::v1::RAGRetrievalOptions no_length_norm;
+    no_length_norm.set_bm25_b(0.0f);
+    const auto small_rrf_k_scores = fused_scores(small_rrf_k);
+    const auto no_length_norm_scores = fused_scores(no_length_norm);
+    CHECK(default_scores.size() == 3 && small_rrf_k_scores.size() == 3 &&
+              no_length_norm_scores.size() == 3,
+          "tuning searches return the three matching chunks");
+    CHECK(small_rrf_k_scores != default_scores, "rrf_k = 1 changes the fused scores");
+    CHECK(no_length_norm_scores != default_scores, "bm25_b = 0 changes the fused scores");
+
+    // Out-of-range / non-finite BM25 tuning is rejected, not silently dropped at scoring.
+    runanywhere::v1::RAGSearchRequest bad_b_search = tuned_search;
+    bad_b_search.mutable_retrieval()->set_bm25_b(100.0f);
+    std::vector<uint8_t> bad_b_bytes;
+    CHECK(serialize(bad_b_search, &bad_b_bytes), "bm25_b out-of-range request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, bad_b_bytes.data(), bad_b_bytes.size(), &out);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rag.search rejects bm25_b outside [0, 1]");
+    rac_proto_buffer_free(&out);
+
+    runanywhere::v1::RAGSearchRequest inf_k1_search = tuned_search;
+    inf_k1_search.mutable_retrieval()->set_bm25_k1(std::numeric_limits<float>::infinity());
+    std::vector<uint8_t> inf_k1_bytes;
+    CHECK(serialize(inf_k1_search, &inf_k1_bytes), "bm25_k1 infinite request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(full_session, inf_k1_bytes.data(), inf_k1_bytes.size(), &out);
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rag.search rejects non-finite bm25_k1");
+    rac_proto_buffer_free(&out);
+
     rac_rag_session_destroy_proto(full_session);
     (void)rac_plugin_unregister("onnx");
     (void)rac_plugin_unregister("llamacpp");
@@ -2148,6 +2559,7 @@ int main() {
         test_vlm_companion_resolution();
         test_embeddings_mocked_result();
         test_embeddings_options_mapping();
+        test_embeddings_vector_mapping();
         test_diffusion_progress_cancel_and_unsupported();
         test_rag_ingest_query_mocked_path();
         test_rag_search_retrieval_only();

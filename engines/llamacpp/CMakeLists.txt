@@ -31,12 +31,15 @@ if(NOT RAC_LLAMACPP_GIT_REPOSITORY)
 endif()
 message(STATUS "llama.cpp source: ${RAC_LLAMACPP_GIT_REPOSITORY} @ ${RAC_LLAMACPP_VERSION}")
 
+# core.longpaths: llama.cpp's web UI, which we never build, has file paths that
+# pass Windows' 260-character limit inside our build tree and fail the checkout.
 FetchContent_Declare(
     llamacpp
     GIT_REPOSITORY ${RAC_LLAMACPP_GIT_REPOSITORY}
     GIT_TAG        ${RAC_LLAMACPP_VERSION}
     GIT_SHALLOW    TRUE
     GIT_PROGRESS   TRUE
+    GIT_CONFIG     core.longpaths=true
 )
 
 # Configure llama.cpp build options
@@ -157,6 +160,10 @@ elseif(RAC_PLATFORM_LINUX)
         set(GGML_NEON ON CACHE BOOL "" FORCE)
         message(STATUS "Enabling NEON for Linux aarch64")
     endif()
+    # SVE stays OFF: ggml's SVE probe (cntb in ggml_cpu_init) faults with
+    # SIGILL on non-SVE cores (Apple Silicon VMs, Pi, older Graviton), and
+    # the kit must run on all of them. NEON above is the portable baseline.
+    set(GGML_SVE OFF CACHE BOOL "" FORCE)
 elseif(RAC_PLATFORM_WINDOWS)
     # Windows: Vulkan is the default GPU backend (AMD / Intel / NVIDIA) and
     # degrades to CPU when the SDK is absent. CUDA remains a separate opt-in
@@ -171,7 +178,28 @@ elseif(RAC_PLATFORM_WINDOWS)
     set(GGML_KOMPUTE OFF CACHE BOOL "" FORCE)
     set(GGML_RPC OFF CACHE BOOL "" FORCE)
     set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    # No SVE on Windows ARM: Snapdragon has none, and an SVE probe in
+    # ggml_cpu_init would SIGILL there (seen on Linux ARM64). NEON is the
+    # portable baseline; GGML_NATIVE below only gates the NEON probe.
+    set(GGML_SVE OFF CACHE BOOL "" FORCE)
+    # MSVC targeting ARM has no -mcpu/-march: ggml (upstream #28362) selects
+    # NEON features by probing the host at configure time, and that probe only
+    # runs when GGML_NATIVE is ON — with it OFF ggml FATAL_ERRORs ("MSVC on ARM
+    # requires GGML_NATIVE=ON"). The probe executes ARM binaries, which is only
+    # valid for a native target; x64-on-ARM (Prism) and x64-on-x64 stay OFF.
+    # Detected from the compiler's target, not the host: CMAKE_SYSTEM_PROCESSOR
+    # is ARM64 even for the x64 kit built on a Snapdragon box.
+    if(MSVC
+       AND (CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64"
+            OR (NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID
+                AND CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]64|aarch64"
+                AND NOT CMAKE_CXX_COMPILER MATCHES "[/\\\\]Hostx64[/\\\\]x64[/\\\\]"
+                AND NOT CMAKE_CXX_COMPILER MATCHES "[/\\\\]x64[/\\\\]cl\\.exe$")))
+        set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+        message(STATUS "llama.cpp: native ARM64 MSVC — GGML_NATIVE=ON for the NEON probe")
+    else()
+        set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    endif()
     if(RAC_GPU_CUDA)
         set(GGML_CUDA ON CACHE BOOL "" FORCE)
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -183,48 +211,27 @@ elseif(RAC_PLATFORM_WINDOWS)
         message(STATUS "Configuring llama.cpp for Windows (no CUDA; Vulkan=${GGML_VULKAN})")
     endif()
 
-    # ggml's MSVC ARM backend is an explicit FATAL_ERROR ("use clang").
-    # Windows-on-ARM hosts still report CMAKE_SYSTEM_PROCESSOR=ARM64 even
-    # when vcvarsall amd64 has selected Hostx64/x64/cl.exe, which is how
-    # the cpp-desktop-windows-x64 kit is built on Snapdragon boxes under
-    # Prism. Force AMD64 so ggml takes the AVX path, not ARM.
-    if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]|aarch64")
-        if(CMAKE_CXX_COMPILER MATCHES "[/\\\\]Hostx64[/\\\\]x64[/\\\\]"
-           OR CMAKE_CXX_COMPILER MATCHES "[/\\\\]x64[/\\\\]cl\\.exe$"
-           OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
-            set(CMAKE_SYSTEM_PROCESSOR AMD64)
-            message(STATUS "llama.cpp: x64 MSVC on ARM host — CMAKE_SYSTEM_PROCESSOR=AMD64")
-        else()
-            message(FATAL_ERROR
-                "llama.cpp cannot be built with MSVC targeting ARM. "
-                "Use vcvarsall amd64 (x64 kit under Prism) or clang, "
-                "or set RAC_BACKEND_LLAMACPP=OFF.")
-        endif()
+    # An ARM64 host can build two different targets:
+    #   * the x64 kit under Prism — vcvarsall amd64 selects Hostx64/x64/cl.exe
+    #     while CMAKE_SYSTEM_PROCESSOR still reports ARM64. Force AMD64 so ggml
+    #     takes the AVX path, not ARM.
+    #   * the native ARM64 kit — an ARM64 compiler on an ARM64 host. ggml used
+    #     to FATAL_ERROR on this ("MSVC is not supported for ARM, use clang");
+    #     the fork now carries upstream #28362 (0c6a6a7c), which probes the
+    #     host for NEON features instead of requiring -mcpu. Nothing to force;
+    #     GGML_NATIVE=ON (set above) drives the probe.
+    if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]|aarch64"
+       AND (CMAKE_CXX_COMPILER MATCHES "[/\\\\]Hostx64[/\\\\]x64[/\\\\]"
+            OR CMAKE_CXX_COMPILER MATCHES "[/\\\\]x64[/\\\\]cl\\.exe$"
+            OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"))
+        set(CMAKE_SYSTEM_PROCESSOR AMD64)
+        message(STATUS "llama.cpp: x64 MSVC on ARM host — CMAKE_SYSTEM_PROCESSOR=AMD64")
     endif()
 endif()
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Force static libraries for llama.cpp" FORCE)
 
 FetchContent_MakeAvailable(llamacpp)
-
-# =============================================================================
-# Decision-model support probe
-# =============================================================================
-# The decision engine op needs both the joint decision head model and the
-# per-token span API from llama.cpp. Older pinned revisions of the fork have
-# neither, so the op is only built when both are present. The probe reads the
-# fetched source tree; a miss keeps the engine's decision_ops slot NULL, which
-# the registry already treats as "this engine does not serve the primitive".
-file(READ "${llamacpp_SOURCE_DIR}/include/llama.h" _rac_llama_public_header)
-if(_rac_llama_public_header MATCHES "llama_batch_set_decision_order")
-    set(RAC_LLAMACPP_HAS_DECISION ON)
-else()
-    set(RAC_LLAMACPP_HAS_DECISION OFF)
-    message(STATUS
-        "llama.cpp @ ${RAC_LLAMACPP_VERSION} has no decision span API — "
-        "the llamacpp decision_ops slot stays NULL (pin a fork revision with "
-        "the decision support to enable it).")
-endif()
 
 # Android: map POSIX_MADV_* to MADV_* to avoid missing constants
 if(RAC_PLATFORM_ANDROID)
@@ -272,18 +279,21 @@ set(LLAMACPP_BACKEND_SOURCES
     # plugin entry). Extracted from the (now-deleted) VLM register file when
     # the two plugin entries were unified.
     rac_llamacpp_vlm_ops.cpp
+    # Joint decision scoring (state + typed questions -> calibrated answers).
+    # See decision_prompt.h for the span construction.
+    rac_decision_llamacpp.cpp
+    d1_decision.cpp
+    chat_format.cpp
+    embedding_windows.cpp
 )
 
-# Joint decision scoring (state + typed questions -> calibrated answers). Only
-# builds against a fork revision that carries the decision head + span API; the
-# probe above decides. See decision_prompt.h for the span construction.
-if(RAC_LLAMACPP_HAS_DECISION)
-    list(APPEND LLAMACPP_BACKEND_SOURCES rac_decision_llamacpp.cpp)
-endif()
-
 set(LLAMACPP_BACKEND_HEADERS
+    chat_format.h
+    embedding_prefix.h
+    embedding_windows.h
     llamacpp_backend.h
     llamacpp_logging.h
+    llamacpp_sampling_options.h
     llamacpp_stop_helpers.h
 )
 
@@ -291,26 +301,33 @@ set(LLAMACPP_BACKEND_HEADERS
 # that supports both LLM and VLM modalities. The two are exposed through
 # a single unified plugin vtable, not two separate plugins.
 #
-# Add mtmd sources from llama.cpp tools directory. mtmd-image.cpp carries
+# Add mtmd sources from llama.cpp tools directory: MTMD_CORE_SOURCES of
+# tools/mtmd/CMakeLists.txt without the ffmpeg video decoder. mtmd-image.cpp carries
 # the `mtmd_image_preprocessor_*` vtables that mtmd.cpp references during
 # `mtmd_context::init_vision()`; without it ld.lld on Linux/Android complains:
 #   ld.lld: error: undefined symbol: vtable for
 #     mtmd_image_preprocessor_{llava_uhd,step3vl,idefics3,internvl}
 list(APPEND LLAMACPP_BACKEND_SOURCES
+    ${llamacpp_SOURCE_DIR}/vendor/hash/hash.cpp
+    ${llamacpp_SOURCE_DIR}/vendor/hash/sha256/sha256.c
+    ${llamacpp_SOURCE_DIR}/vendor/wuffs/wuffs-image.c
+    ${llamacpp_SOURCE_DIR}/vendor/wuffs/wuffs-v0.4-impl.c
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd.cpp
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-helper.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-helper-gen.cpp
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-audio.cpp
     ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-image.cpp
-    ${llamacpp_SOURCE_DIR}/tools/mtmd/clip.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-model.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-subcontext.cpp
+    ${llamacpp_SOURCE_DIR}/tools/mtmd/mtmd-graph.cpp
 )
 
 # Glob every mtmd model implementation upstream ships. The hand-curated list
 # drifts each llama.cpp bump (b9180 adds deepseekocr / dotsocr / gemma4a /
 # gemma4v / granite-speech / hunyuanocr / mimovl / qwen3a / step3vl / yasa2
-# etc.). On Linux/Android the resulting clip_image_build_graph references
-# unconditionally need every clip_graph_<name>::* vtable to be present at
-# link time, otherwise ld.lld bails with
-#   ld.lld: error: undefined symbol: vtable for clip_graph_<name>
+# etc.). On Linux/Android the graph builder unconditionally needs the vtable
+# of every model graph at link time, otherwise ld.lld bails with an undefined
+# symbol error.
 # `CONFIGURE_DEPENDS` re-globs when the directory changes; it is best-effort
 # on Visual Studio / Xcode generators but reliable on Ninja (which RAC's
 # CMakePresets use). Developers running an Xcode-driven CMake build for
@@ -367,12 +384,11 @@ rac_add_engine_plugin(llamacpp
                         ${RAC_COMMONS_ROOT_DIR}/src   # core/internal/platform_compat.h (POSIX dirent/stat shim on MSVC)
                         ${CMAKE_CURRENT_SOURCE_DIR}/..  # engines/ — for engines/common/*.h
                         ${llamacpp_SOURCE_DIR}/include
-                        ${llamacpp_SOURCE_DIR}/src    # llama-adapter.h for LoRA introspection
+                        ${llamacpp_SOURCE_DIR}/src    # llama-adapter.h (LoRA introspection), llama-ext.h (decision spans)
                         ${llamacpp_SOURCE_DIR}/common
                         ${llamacpp_SOURCE_DIR}/ggml/include
                         ${llamacpp_SOURCE_DIR}/vendor # nlohmann/json.hpp
     COMPILE_DEFINITIONS RAC_LLAMACPP_BUILDING
-                        $<$<BOOL:${RAC_LLAMACPP_HAS_DECISION}>:RAC_LLAMACPP_HAS_DECISION=1>
     AVAILABILITY        PUBLIC
     PACKAGE_OWNER       runanywhere
     PACKAGE_NAME        runanywhere_llamacpp
@@ -383,6 +399,7 @@ rac_add_engine_plugin(llamacpp
 target_include_directories(rac_backend_llamacpp PRIVATE
     ${llamacpp_SOURCE_DIR}/tools/mtmd
     ${llamacpp_SOURCE_DIR}/tools/mtmd/models
+    ${llamacpp_SOURCE_DIR}/vendor/hash
 )
 
 # Self-registration carrier: thin shim that wraps RAC_STATIC_PLUGIN_REGISTER.
@@ -423,12 +440,6 @@ else()
         CXX_VISIBILITY_PRESET hidden
     )
     target_compile_definitions(runanywhere_llamacpp PRIVATE RAC_BUILDING_PLUGIN=1)
-    # The carrier compiles rac_plugin_entry_llamacpp.cpp itself, so it needs the
-    # same decision probe result the backend target gets — without it the entry
-    # omits RAC_PRIMITIVE_DECIDE and ships a NULL decision_ops slot.
-    if(RAC_LLAMACPP_HAS_DECISION)
-        target_compile_definitions(runanywhere_llamacpp PRIVATE RAC_LLAMACPP_HAS_DECISION=1)
-    endif()
     target_link_libraries(runanywhere_llamacpp PUBLIC
         rac_backend_llamacpp
         rac_commons

@@ -9,6 +9,7 @@
 #include <cctype>
 #include <numeric>
 
+#include "../common/utf8_decode.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/llm/rac_llm_service.h"
 
@@ -35,50 +36,15 @@ std::string flatten_and_truncate(const std::string& text, size_t max_chars) {
 
     size_t i = 0;
     while (i < text.size()) {
+        // Skip each byte that does not start a well-formed sequence (a stray
+        // continuation byte, an overlong form, a surrogate, a value past
+        // U+10FFFF or a sequence cut short), so the output is always valid.
+        const size_t cp_len = rac::utf8::sequence_length(text, i);
+        if (cp_len == 0) {
+            ++i;
+            continue;
+        }
         const unsigned char lead = static_cast<unsigned char>(text[i]);
-        size_t cp_len = 1;
-        if (lead < 0x80) {
-            cp_len = 1;
-        } else if (lead >= 0xC2 && lead <= 0xDF) {
-            cp_len = 2;
-        } else if (lead >= 0xE0 && lead <= 0xEF) {
-            cp_len = 3;
-        } else if (lead >= 0xF0 && lead <= 0xF4) {
-            cp_len = 4;
-        } else {
-            // Lone continuation byte (0x80..0xBF), overlong 2-byte lead (0xC0, 0xC1),
-            // or invalid lead (> 0xF4). Skip this malformed byte.
-            ++i;
-            continue;
-        }
-
-        if (i + cp_len > text.size()) {
-            break;
-        }
-
-        bool valid = true;
-        for (size_t k = 1; k < cp_len; ++k) {
-            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
-                valid = false;
-                break;
-            }
-        }
-        if (valid && cp_len > 1) {
-            const unsigned char second = static_cast<unsigned char>(text[i + 1]);
-            // RFC 3629 / Unicode standard bounds:
-            // 0xE0: 0xA0..0xBF (reject overlong 0xE0 0x80..0x9F)
-            // 0xED: 0x80..0x9F (reject UTF-16 surrogates U+D800..U+DFFF -> 0xED 0xA0..0xBF)
-            // 0xF0: 0x90..0xBF (reject overlong 0xF0 0x80..0x8F)
-            // 0xF4: 0x80..0x8F (reject out-of-range > U+10FFFF -> 0xF4 0x90..0xBF)
-            valid = !(lead == 0xE0 && second < 0xA0) &&
-                    !(lead == 0xED && second > 0x9F) &&
-                    !(lead == 0xF0 && second < 0x90) &&
-                    !(lead == 0xF4 && second > 0x8F);
-        }
-        if (!valid) {
-            ++i;
-            continue;
-        }
 
         if (out.size() + cp_len > max_chars) {
             break;
@@ -200,6 +166,22 @@ void rerank_llm_pointwise(rac_handle_t llm_handle, const std::string& question,
     opts.temperature = 0.0f;
     opts.max_tokens = static_cast<int32_t>(n * 8 + 16);
     opts.system_prompt = nullptr;
+    // The scorer is an internal call whose output must stay "<index>: <score>"
+    // lines. Knobs the caller set to shape the final answer -- stop sequences,
+    // penalties, a seed, a minimum probability -- have no business here: a stop
+    // sequence can cut the scores off and a penalty skews the digits, which
+    // parse_rerank_scores would then read as "no parseable scores".
+    const rac_llm_options_t defaults = RAC_LLM_OPTIONS_DEFAULT;
+    opts.stop_sequences = defaults.stop_sequences;
+    opts.num_stop_sequences = defaults.num_stop_sequences;
+    opts.repetition_penalty = defaults.repetition_penalty;
+    opts.frequency_penalty = defaults.frequency_penalty;
+    opts.presence_penalty = defaults.presence_penalty;
+    opts.min_p = defaults.min_p;
+    opts.seed = defaults.seed;
+    opts.grammar = defaults.grammar;
+    opts.history = defaults.history;
+    opts.n_history = defaults.n_history;
 
     rac_llm_result_t out = {};
     rac_result_t rc = rac_llm_generate(llm_handle, prompt.c_str(), &opts, &out);

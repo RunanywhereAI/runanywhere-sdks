@@ -53,6 +53,22 @@
 
 using namespace rac::infra::model_registry::detail;  // NOLINT(build/namespaces)
 
+struct rac_model_artifact_write {
+    rac::infra::model_registry::ArtifactWriteLease lease;
+};
+
+rac_result_t rac_model_artifact_write_begin(rac_model_artifact_write_handle_t* out_handle) {
+    if (!out_handle) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    *out_handle = new (std::nothrow) rac_model_artifact_write();
+    return *out_handle ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+}
+
+void rac_model_artifact_write_end(rac_model_artifact_write_handle_t handle) {
+    delete handle;
+}
+
 // Note: rac_strdup is declared in rac_types.h and implemented in rac_memory.cpp
 // Note: the rac_model_registry struct definition lives in model_registry_internal.h.
 
@@ -191,6 +207,7 @@ rac_result_t store_proto_snapshot_locked(rac_model_registry_handle_t handle,
         model_info_to_proto(model, &snapshot,
                             /*overwrite_artifact=*/true, overwrite_registry_state);
     }
+    invalidate_observations_locked(handle);
     if (!snapshot.SerializeToString(&handle->model_proto_bytes[model_id])) {
         handle->model_proto_bytes.erase(model_id);
         return RAC_ERROR_UNKNOWN;
@@ -210,6 +227,7 @@ rac_result_t store_parsed_proto_snapshot_locked(rac_model_registry_handle_t hand
     normalize_model_registry_state(&snapshot);
     overlay_struct_runtime_fields_to_proto(it->second, &snapshot,
                                            /*overwrite_registry_state=*/false);
+    invalidate_observations_locked(handle);
     if (!snapshot.SerializeToString(&handle->model_proto_bytes[model_id])) {
         handle->model_proto_bytes.erase(model_id);
         return RAC_ERROR_UNKNOWN;
@@ -341,6 +359,8 @@ rac_result_t save_model_info_impl(rac_model_registry_handle_t handle, const rac_
     std::lock_guard<std::mutex> lock(handle->mutex);
 
     std::string model_id = model->id;
+
+    invalidate_observations_locked(handle);
 
     auto it = handle->models.find(model_id);
     if (it != handle->models.end()) {
@@ -599,6 +619,7 @@ rac_result_t rac_model_registry_update_last_used(rac_model_registry_handle_t han
 
     rac_model_info_t* model = it->second;
     // Proto ModelInfo.last_used_at_unix_ms — milliseconds, not seconds.
+    invalidate_observations_locked(handle);
     model->last_used = rac_get_current_time_ms();
     model->usage_count++;
 
@@ -623,6 +644,7 @@ rac_result_t rac_model_registry_remove(rac_model_registry_handle_t handle, const
         return RAC_ERROR_NOT_FOUND;
     }
 
+    invalidate_observations_locked(handle);
     free_model_info(it->second);
     handle->models.erase(it);
 #ifdef RAC_HAVE_PROTOBUF
@@ -703,6 +725,7 @@ rac_result_t rac_model_registry_update_download_status(rac_model_registry_handle
         }
     }
 
+    invalidate_observations_locked(handle);
     free(model->local_path);
     model->local_path = replacement_path;
     // Proto ModelInfo.updated_at_unix_ms — milliseconds, not seconds.

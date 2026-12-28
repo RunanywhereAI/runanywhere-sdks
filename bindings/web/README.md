@@ -4,7 +4,7 @@ Strictly typed, on-device AI for browser applications. The Web SDK exposes a Swi
 
 The packages target ESM-aware browser bundlers such as Vite and webpack. They are not a server-side Node.js inference runtime.
 
-**Current release:** `0.20.11`
+**Current release:** `0.20.27`
 
 ## Packages
 
@@ -24,13 +24,13 @@ Install core plus only the backends your application needs. Pin compatible versi
 
 ```bash
 # Full SDK
-npm install @runanywhere/web@0.20.11 @runanywhere/web-llamacpp@0.20.11 @runanywhere/web-onnx@0.20.11
+npm install @runanywhere/web@0.20.27 @runanywhere/web-llamacpp@0.20.27 @runanywhere/web-onnx@0.20.27
 
 # LLM, GGUF embeddings, and VLM only
-npm install @runanywhere/web@0.20.11 @runanywhere/web-llamacpp@0.20.11
+npm install @runanywhere/web@0.20.27 @runanywhere/web-llamacpp@0.20.27
 
 # Speech and ONNX embeddings only
-npm install @runanywhere/web@0.20.11 @runanywhere/web-onnx@0.20.11
+npm install @runanywhere/web@0.20.27 @runanywhere/web-onnx@0.20.27
 ```
 
 Keep all three package versions aligned. Backend peer dependencies declare the supported core version range.
@@ -79,9 +79,9 @@ await RunAnywhere.models.refresh();
 ```
 
 Refresh rescans local files by default, does not fetch a remote catalog or prune missing files
-by default, and logs failures instead of rejecting. It is a no-op before initialization. The
-current native refresh API does not implement orphan pruning; setting `pruneOrphans: true`
-reports a warning and leaves missing-file rows unchanged.
+by default, and logs failures instead of rejecting. It is a no-op before initialization. Web
+ignores `pruneOrphans: true` with a warning: native probes see only MEMFS, so the SDK's OPFS
+hydration reconciles missing downloads instead.
 
 ## Public entrypoints
 
@@ -148,6 +148,11 @@ export default defineConfig({
 
 Your deployment must serve every canonical `.js`/`.wasm` pair as real static files — never as an SPA HTML fallback. Threaded Emscripten workers require the canonical `.js` glue files at runtime.
 
+Deploy and roll back the Web SDK and its WASM assets together.
+
+- Older JavaScript with newer WASM can skip backend checks for quoted solution keys. Update the Web SDK.
+- Newer JavaScript fails to load solution YAML if older WASM lacks the `rac_solution_classify_yaml` export. Update the WASM assets.
+
 ## Example applications
 
 The in-repo minimal harness — one prompt, one streamed answer — is the fastest way to check an SDK change in a browser:
@@ -169,7 +174,7 @@ Threaded WebAssembly uses `SharedArrayBuffer`, which browsers only expose in cro
 No. These packages target browser bundlers with WASM and OPFS. Use the Python SDK or CLI for server-side local inference.
 
 **Which package version should I pin?**  
-Use `0.20.11` for all three packages unless release notes specify otherwise. Mismatched core/backend versions may fail peer dependency checks.
+Use `0.20.27` for all three packages unless release notes specify otherwise. Mismatched core/backend versions may fail peer dependency checks.
 
 **Where are models stored?**  
 In the browser's Origin Private File System (OPFS), scoped to your origin.

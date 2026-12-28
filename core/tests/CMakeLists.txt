@@ -98,6 +98,19 @@ set(RAC_COMMONS_THIRD_PARTY_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party")
 # subdirectory of the top-level project.
 include_directories(${CMAKE_CURRENT_LIST_DIR}/../src)
 
+# --- Kotlin JNI directory probe errors -------------------------------------
+# Java's null result must not turn a denied filesystem probe into NOT_FOUND.
+add_executable(test_jni_directory_probe test_jni_directory_probe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../src/infrastructure/file_management/directory_probe.cpp)
+target_include_directories(test_jni_directory_probe PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../include
+    # directory_probe.cpp includes core/internal/platform_compat.h on Windows.
+    ${CMAKE_CURRENT_LIST_DIR}/../src
+)
+target_compile_features(test_jni_directory_probe PRIVATE cxx_std_20)
+add_test(NAME jni_directory_probe_tests COMMAND test_jni_directory_probe)
+set_tests_properties(jni_directory_probe_tests PROPERTIES SKIP_RETURN_CODE 77)
+
 # --- Kotlin JNI request cancellation admission ----------------------
 # Header-only relay used by request-scoped VLM/RAG JNI wrappers. Covers
 # cancel-before-entry ownership, backend-publication retry, and the completion
@@ -569,6 +582,24 @@ rac_link_archive_deps(test_engine_vtable)
 target_compile_features(test_engine_vtable PRIVATE cxx_std_17)
 add_test(NAME engine_vtable_tests COMMAND test_engine_vtable)
 
+# --- Segmentation confidence payload validation ----------------------------
+# Backend-neutral fake engine: confidence direct/proto paths reject malformed
+# confidence masks. Legacy direct/proto paths validate class-mask and diagnostic
+# payloads; failures release allocated outputs. No ONNX model or backend linkage
+# is required; proto cases compile only when protobuf is enabled.
+add_executable(test_segmentation_confidence test_segmentation_confidence.cpp)
+target_include_directories(test_segmentation_confidence PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(test_segmentation_confidence PRIVATE rac_commons)
+rac_link_archive_deps(test_segmentation_confidence)
+rac_test_define_have_protobuf(test_segmentation_confidence)
+target_compile_features(test_segmentation_confidence PRIVATE cxx_std_20)
+add_test(NAME segmentation_confidence_tests COMMAND test_segmentation_confidence)
+set_tests_properties(segmentation_confidence_tests PROPERTIES
+    LABELS "native;segmentation;confidence")
+
 add_executable(test_plugin_registry_isolation test_plugin_registry_isolation.cpp)
 target_include_directories(test_plugin_registry_isolation PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -602,12 +633,14 @@ target_compile_features(test_proto_buffer PRIVATE cxx_std_17)
 add_test(NAME proto_buffer_tests COMMAND test_proto_buffer)
 
 # --- rac_result_t -> RASDKError proto parity tests --------------------------
+find_package(Threads REQUIRED)
 add_executable(test_result_to_proto_error test_result_to_proto_error.cpp)
 target_include_directories(test_result_to_proto_error PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(test_result_to_proto_error PRIVATE rac_commons)
+# Threads: the detail-isolation test spawns a std::thread.
+target_link_libraries(test_result_to_proto_error PRIVATE rac_commons Threads::Threads)
 rac_link_archive_deps(test_result_to_proto_error)
 target_compile_features(test_result_to_proto_error PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_result_to_proto_error)
@@ -850,6 +883,19 @@ if(TARGET rac_backend_rag)
     target_compile_features(test_rag_fusion PRIVATE cxx_std_17)
     rac_test_define_have_protobuf(test_rag_fusion)
     add_test(NAME rag_fusion_tests COMMAND test_rag_fusion)
+
+    # Growth, removal and clear() of the USearch vector store.
+    add_executable(test_rag_vector_store test_rag_vector_store.cpp)
+    target_include_directories(test_rag_vector_store PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/core/src
+    )
+    target_link_libraries(test_rag_vector_store PRIVATE rac_commons)
+    rac_link_archive_deps(test_rag_vector_store)
+    target_compile_features(test_rag_vector_store PRIVATE cxx_std_17)
+    rac_test_define_have_protobuf(test_rag_vector_store)
+    add_test(NAME rag_vector_store_tests COMMAND test_rag_vector_store)
 endif()
 
 # End-to-end RAG test with real models (ONNX embeddings + GGUF LLM). SKIPs
@@ -973,6 +1019,14 @@ target_link_libraries(test_nonllm_lifecycle_proto_abi PRIVATE rac_commons)
 rac_link_archive_deps(test_nonllm_lifecycle_proto_abi)
 target_compile_features(test_nonllm_lifecycle_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_nonllm_lifecycle_proto_abi)
+# A static rac_commons lets the test supply its own rac_alloc/rac_free/rac_strdup
+# (rac_memory.cpp's archive member is then never pulled in) to inject allocation
+# failures; a shared library would keep binding its own copies.
+get_target_property(_rac_commons_type rac_commons TYPE)
+if(_rac_commons_type STREQUAL "STATIC_LIBRARY")
+    target_compile_definitions(test_nonllm_lifecycle_proto_abi PRIVATE
+        RAC_TEST_INTERPOSE_RAC_MEMORY=1)
+endif()
 add_test(NAME nonllm_lifecycle_proto_abi_tests COMMAND test_nonllm_lifecycle_proto_abi)
 
 # --- Standalone speaker-diarization proto/lifecycle/stream ABI tests --------
@@ -1019,6 +1073,13 @@ target_link_libraries(test_lora_proto_abi PRIVATE rac_commons)
 rac_link_archive_deps(test_lora_proto_abi)
 target_compile_features(test_lora_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_lora_proto_abi)
+get_target_property(_rac_commons_type rac_commons TYPE)
+
+if(_RAC_COMMONS_TESTS_HAVE_PROTOBUF AND
+   (_rac_commons_type STREQUAL "STATIC_LIBRARY" OR (UNIX AND NOT APPLE)))
+    target_compile_definitions(test_lora_proto_abi PRIVATE
+        RAC_TEST_INTERPOSE_RAC_MEMORY=1)
+endif()
 add_test(NAME lora_proto_abi_tests COMMAND test_lora_proto_abi)
 
 # --- Speech/VAD/voice-agent proto-byte ABI tests -----------------------------
@@ -1121,6 +1182,21 @@ rac_link_archive_deps(test_engine_uses_runtime)
 target_compile_features(test_engine_uses_runtime PRIVATE cxx_std_17)
 add_test(NAME engine_uses_runtime_tests COMMAND test_engine_uses_runtime)
 
+# Test the real engine wrappers independently of private runtimes and commons.
+# Fake only their external dependencies, including registration results.
+add_executable(test_backend_registration_results
+    test_backend_registration_results.cpp
+    ../../engines/qhexrt/rac_backend_qhexrt_register.cpp
+    ../../engines/mlx/rac_backend_mlx_register.cpp
+)
+target_include_directories(test_backend_registration_results PRIVATE
+    ../include
+    ../../engines/qhexrt/include
+)
+target_link_libraries(test_backend_registration_results PRIVATE Threads::Threads)
+target_compile_features(test_backend_registration_results PRIVATE cxx_std_20)
+add_test(NAME backend_registration_results_tests COMMAND test_backend_registration_results)
+
 # Static registration test (always built — exercises the
 # RAC_STATIC_PLUGIN_REGISTER macro independently of the dlopen path).
 add_executable(test_static_registration test_static_registration.cpp)
@@ -1162,10 +1238,22 @@ if(NOT RAC_STATIC_PLUGINS)
     target_compile_definitions(rac_test_plugin_bad_abi PRIVATE RAC_TEST_PLUGIN_FORCE_BAD_ABI=1)
     target_compile_features(rac_test_plugin_bad_abi PRIVATE cxx_std_17)
 
+    # Alias fixture: entry symbol matches the library stem, but metadata.name
+    # (the registry key) intentionally differs from the filename/entry symbol.
+    add_library(rac_test_plugin_alias SHARED fixtures/rac_test_plugin.cpp)
+    set_target_properties(rac_test_plugin_alias PROPERTIES
+        OUTPUT_NAME runanywhere_test_plugin_alias
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden)
+    target_include_directories(rac_test_plugin_alias PRIVATE ${_RAC_TEST_PLUGIN_INCLUDE_DIR})
+    target_compile_definitions(rac_test_plugin_alias PRIVATE RAC_TEST_PLUGIN_ALIAS=1)
+    target_compile_features(rac_test_plugin_alias PRIVATE cxx_std_17)
+
     # Path the test can dlopen at runtime — uses generator expression so it
     # works in single- and multi-config generators.
     set(_GAP03_FIXTURE_GOOD "$<TARGET_FILE:rac_test_plugin>")
     set(_GAP03_FIXTURE_BAD  "$<TARGET_FILE:rac_test_plugin_bad_abi>")
+    set(_GAP03_FIXTURE_ALIAS "$<TARGET_FILE:rac_test_plugin_alias>")
 
     add_executable(test_plugin_loader test_plugin_loader.cpp)
     target_include_directories(test_plugin_loader PRIVATE
@@ -1198,12 +1286,23 @@ if(NOT RAC_STATIC_PLUGINS)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/include
     )
-    target_link_libraries(test_plugin_loader_double_load PRIVATE rac_commons)
-    rac_link_archive_deps(test_plugin_loader_double_load)
-    target_compile_features(test_plugin_loader_double_load PRIVATE cxx_std_17)
+    # Compile the production registry/loader slice directly so internal lease
+    # APIs are testable on shared/DLL builds without exporting them publicly.
+    target_sources(test_plugin_loader_double_load PRIVATE
+        ../src/plugin/rac_plugin_registry.cpp
+        ../src/plugin/plugin_loader.cpp
+        ../src/plugin/plugin_availability.cpp
+        ../src/infrastructure/model_management/bundle_policy_registry.cpp
+        ../src/core/rac_memory.cpp
+        fixtures/rac_test_logger.cpp
+    )
+    target_include_directories(test_plugin_loader_double_load PRIVATE ../include ../src)
+    target_link_libraries(test_plugin_loader_double_load PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    target_compile_features(test_plugin_loader_double_load PRIVATE cxx_std_20)
     target_compile_definitions(test_plugin_loader_double_load PRIVATE
-        "RAC_TEST_PLUGIN_PATH=\"${_GAP03_FIXTURE_GOOD}\"")
-    add_dependencies(test_plugin_loader_double_load rac_test_plugin)
+        "RAC_TEST_PLUGIN_PATH=\"${_GAP03_FIXTURE_GOOD}\""
+        "RAC_TEST_PLUGIN_ALIAS_PATH=\"${_GAP03_FIXTURE_ALIAS}\"")
+    add_dependencies(test_plugin_loader_double_load rac_test_plugin rac_test_plugin_alias)
     add_test(NAME plugin_loader_double_load_tests COMMAND test_plugin_loader_double_load)
 endif()
 

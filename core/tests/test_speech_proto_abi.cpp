@@ -16,10 +16,12 @@
 #include <thread>
 #include <vector>
 
+#include "features/voice_agent/voice_agent_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/llm/rac_llm_component.h"
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/stt/rac_stt_component.h"
+#include "rac/features/stt/rac_stt_proto_adapters.h"
 #include "rac/features/stt/rac_stt_service.h"
 #include "rac/features/tts/rac_tts_component.h"
 #include "rac/features/tts/rac_tts_service.h"
@@ -29,6 +31,7 @@
 #include "rac/features/voice_agent/rac_voice_event_abi.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
+#include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/plugin/rac_engine_vtable.h"
 #include "rac/plugin/rac_plugin_entry.h"
 
@@ -670,6 +673,89 @@ int test_mocked_vad_and_activity() {
     CHECK(saw_vad_event, "VAD process publishes canonical SDKEvent VoiceEvent bytes");
     rac_vad_component_destroy(vad);
 
+    rac_handle_t threshold_vad = nullptr;
+    CHECK(rac_vad_component_create(&threshold_vad) == RAC_SUCCESS,
+          "threshold VAD component creates");
+    runanywhere::v1::VADConfiguration threshold_config;
+    threshold_config.set_sample_rate(16000);
+    threshold_config.set_activation_threshold(0.0f);
+    std::vector<uint8_t> threshold_bytes;
+    CHECK(serialize(threshold_config, &threshold_bytes),
+          "zero-threshold VADConfiguration serializes");
+    CHECK(rac_vad_component_configure_proto(threshold_vad, threshold_bytes.data(),
+                                            threshold_bytes.size()) == RAC_SUCCESS,
+          "zero-threshold VAD configure proto succeeds");
+    CHECK(rac_vad_component_get_energy_threshold(threshold_vad) == 0.0f,
+          "explicit 0.0 activation_threshold reaches the detector");
+    threshold_config.clear_activation_threshold();
+    CHECK(serialize(threshold_config, &threshold_bytes),
+          "unset-threshold VADConfiguration serializes");
+    CHECK(rac_vad_component_configure_proto(threshold_vad, threshold_bytes.data(),
+                                            threshold_bytes.size()) == RAC_SUCCESS,
+          "unset-threshold VAD configure proto succeeds");
+    CHECK(rac_vad_component_get_energy_threshold(threshold_vad) == RAC_VAD_DEFAULT_ENERGY_THRESHOLD,
+          "unset activation_threshold falls back to the default");
+
+    const float invalid_thresholds[] = {std::nanf(""), INFINITY, -0.1f, 1.5f};
+    for (const float invalid : invalid_thresholds) {
+        threshold_config.set_activation_threshold(invalid);
+        CHECK(serialize(threshold_config, &threshold_bytes),
+              "invalid-threshold VADConfiguration serializes");
+        CHECK(rac_vad_component_configure_proto(threshold_vad, threshold_bytes.data(),
+                                                threshold_bytes.size()) ==
+                  RAC_ERROR_INVALID_PARAMETER,
+              "component configure rejects a NaN or out-of-range activation_threshold");
+        CHECK(rac_vad_component_set_energy_threshold(threshold_vad, invalid) ==
+                  RAC_ERROR_INVALID_PARAMETER,
+              "set_energy_threshold rejects a NaN or out-of-range threshold");
+        rac_proto_buffer_t rejected;
+        rac_proto_buffer_init(&rejected);
+        CHECK(rac_vad_configure_lifecycle_proto(threshold_bytes.data(), threshold_bytes.size(),
+                                                &rejected) == RAC_ERROR_INVALID_PARAMETER,
+              "lifecycle configure rejects a NaN or out-of-range activation_threshold");
+        rac_proto_buffer_free(&rejected);
+    }
+    CHECK(rac_vad_component_get_energy_threshold(threshold_vad) == RAC_VAD_DEFAULT_ENERGY_THRESHOLD,
+          "a rejected activation_threshold leaves the configured threshold untouched");
+
+    threshold_config.set_activation_threshold(0.0f);
+    CHECK(serialize(threshold_config, &threshold_bytes),
+          "zero-threshold VADConfiguration serializes");
+    CHECK(rac_vad_component_configure_proto(threshold_vad, threshold_bytes.data(),
+                                            threshold_bytes.size()) == RAC_SUCCESS &&
+              rac_vad_component_initialize(threshold_vad) == RAC_SUCCESS,
+          "zero-threshold VAD configures and initializes");
+    const float quiet[] = {0.001f, -0.001f, 0.001f, -0.001f};
+    runanywhere::v1::VADProcessRequest quiet_request;
+    quiet_request.mutable_audio()->set_audio_data(quiet, sizeof(quiet));
+    quiet_request.mutable_audio()->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+    std::vector<uint8_t> quiet_bytes;
+    CHECK(serialize(quiet_request, &quiet_bytes), "quiet VADProcessRequest serializes");
+    rac_proto_buffer_t quiet_out;
+    rac_proto_buffer_init(&quiet_out);
+    runanywhere::v1::VADResult quiet_result;
+    CHECK(rac_vad_component_process_proto(threshold_vad, quiet_bytes.data(), quiet_bytes.size(),
+                                          &quiet_out) == RAC_SUCCESS &&
+              parse_buffer(quiet_out, &quiet_result),
+          "zero-threshold VAD processes a quiet frame");
+    CHECK(quiet_result.probability() == (quiet_result.is_speech() ? 1.0f : 0.0f),
+          "confidence is computed against the configured 0.0 threshold, not the default");
+    rac_proto_buffer_free(&quiet_out);
+
+    quiet_request.mutable_options()->set_activation_threshold(std::nanf(""));
+    CHECK(serialize(quiet_request, &quiet_bytes), "NaN-override VADProcessRequest serializes");
+    rac_proto_buffer_init(&quiet_out);
+    CHECK(rac_vad_component_process_proto(threshold_vad, quiet_bytes.data(), quiet_bytes.size(),
+                                          &quiet_out) == RAC_ERROR_INVALID_PARAMETER,
+          "component process rejects a NaN activation_threshold override");
+    rac_proto_buffer_free(&quiet_out);
+    rac_proto_buffer_init(&quiet_out);
+    CHECK(rac_vad_process_lifecycle_proto(quiet_bytes.data(), quiet_bytes.size(), &quiet_out) ==
+              RAC_ERROR_INVALID_PARAMETER,
+          "lifecycle process rejects a NaN activation_threshold override");
+    rac_proto_buffer_free(&quiet_out);
+    rac_vad_component_destroy(threshold_vad);
+
     rac_handle_t energy_vad = nullptr;
     CHECK(rac_vad_component_create(&energy_vad) == RAC_SUCCESS, "energy VAD component creates");
     runanywhere::v1::VADConfiguration config;
@@ -728,6 +814,89 @@ bool saw_turn_kind(const VoiceCapture& capture, runanywhere::v1::TurnLifecycleEv
         }
     }
     return false;
+}
+
+struct VadActivityCounts {
+    int started = 0;
+    int ended = 0;
+};
+
+// Calibration takes 20 frames; after it, one loud frame starts speech.
+void calibrate_then_speak(rac_handle_t vad) {
+    const std::vector<float> silence(1600, 0.0f);
+    const std::vector<float> loud(1600, 0.5f);
+    rac_bool_t is_speech = RAC_FALSE;
+    for (int i = 0; i < 20; ++i) {
+        (void)rac_vad_component_process(vad, silence.data(), silence.size(), &is_speech);
+    }
+    (void)rac_vad_component_process(vad, loud.data(), loud.size(), &is_speech);
+}
+
+int test_vad_reconfigure_after_initialize() {
+    rac_voice_agent_handle_t agent = nullptr;
+    CHECK(rac_voice_agent_create_standalone(&agent) == RAC_SUCCESS, "reconfigure agent creates");
+    rac_voice_agent_config_t agent_config = RAC_VOICE_AGENT_CONFIG_DEFAULT;
+    agent_config.vad_config.energy_threshold = 0.25f;
+    CHECK(rac_voice_agent_initialize(agent, &agent_config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(agent->vad_handle) == 0.25f,
+          "voice agent applies its first VAD threshold");
+    CHECK(rac_voice_agent_cleanup(agent) == RAC_SUCCESS, "voice agent cleans up");
+    agent_config.vad_config.energy_threshold = 0.5f;
+    CHECK(rac_voice_agent_initialize(agent, &agent_config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(agent->vad_handle) == 0.5f,
+          "re-initializing a voice agent changes the detector's threshold");
+    rac_voice_agent_destroy(agent);
+
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "reconfigure VAD creates");
+    VadActivityCounts counts;
+    auto on_activity = [](rac_speech_activity_t activity, void* user_data) {
+        auto* c = static_cast<VadActivityCounts*>(user_data);
+        ++(activity == RAC_SPEECH_STARTED ? c->started : c->ended);
+    };
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_set_activity_callback(vad, on_activity, &counts) == RAC_SUCCESS &&
+              rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "reconfigure VAD initializes");
+    calibrate_then_speak(vad);
+    CHECK(counts.started == 1 && counts.ended == 0, "speech is active before reconfiguring");
+
+    rac_vad_config_t rejected = config;
+    rejected.sample_rate = 0;
+    CHECK(rac_vad_component_configure(vad, &rejected) == RAC_ERROR_INVALID_PARAMETER &&
+              rac_vad_component_is_speech_active(vad) == RAC_TRUE && counts.ended == 0,
+          "a rejected config leaves the running detector alone");
+
+    // Development managers send each event as soon as a callback exists.
+    std::string telemetry;
+    auto on_telemetry = [](void* user_data, const char*, const char* body, size_t size,
+                           rac_bool_t) {
+        static_cast<std::string*>(user_data)->append(body, size);
+    };
+    auto* manager =
+        rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "vad-device", "test", "0.20.0");
+    rac_telemetry_manager_set_http_callback(manager, on_telemetry, &telemetry);
+    rac_events_set_telemetry_sink(manager);
+    config.sample_rate = 8000;
+    config.energy_threshold = 0.5f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(vad) == 0.5f,
+          "configure rebuilds an initialized detector");
+    rac_events_set_telemetry_sink(nullptr);
+    rac_telemetry_manager_destroy(manager);
+    CHECK(counts.ended == 1 && rac_vad_component_is_speech_active(vad) == RAC_FALSE,
+          "the replaced detector ends its open utterance once");
+    CHECK(telemetry.find("\"sample_rate\":16000") != std::string::npos &&
+              telemetry.find("\"sample_rate\":8000") == std::string::npos,
+          "the final speech-ended event keeps the old sample rate");
+
+    calibrate_then_speak(vad);
+    CHECK(counts.started == 2, "the replacement detector reports activity");
+    rac_vad_component_destroy(vad);
+    return 0;
 }
 
 int test_voice_agent_proto_sequence_and_component_failure() {
@@ -1106,6 +1275,107 @@ int test_voice_agent_d7_component_create_destroy_proto() {
           "D-7 component_destroy_proto accepts handle");
     CHECK(rac_voice_agent_component_destroy_proto(nullptr) == RAC_SUCCESS,
           "D-7 component_destroy_proto is null-safe");
+
+    runanywhere::v1::VoiceAgentComposeConfig config;
+    config.mutable_vad_config()->set_activation_threshold(0.02f);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(config, &bytes), "VoiceAgentComposeConfig serializes");
+    rac_voice_agent_handle_t configured = nullptr;
+    CHECK(rac_voice_agent_component_create_proto(bytes.data(), bytes.size(), &configured) ==
+              RAC_SUCCESS,
+          "D-7 component_create_proto with a VAD config succeeds");
+    CHECK(rac_vad_component_get_energy_threshold(configured->vad_handle) == 0.02f,
+          "D-7 create applies activation_threshold to the VAD component");
+    rac_voice_agent_component_destroy_proto(configured);
+
+    config.mutable_vad_config()->set_activation_threshold(1.5f);
+    CHECK(serialize(config, &bytes), "out-of-range VoiceAgentComposeConfig serializes");
+    rac_voice_agent_handle_t rejected = nullptr;
+    CHECK(rac_voice_agent_component_create_proto(bytes.data(), bytes.size(), &rejected) ==
+              RAC_ERROR_INVALID_PARAMETER,
+          "D-7 create reports an invalid VAD config");
+    CHECK(rac_voice_agent_create_standalone(&rejected) == RAC_SUCCESS, "voice agent creates");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    CHECK(rac_voice_agent_initialize_proto(rejected, bytes.data(), bytes.size(), &out) ==
+              RAC_ERROR_INVALID_PARAMETER,
+          "initialize_proto reports an invalid VAD config");
+    rac_proto_buffer_free(&out);
+    rac_voice_agent_destroy(rejected);
+    return 0;
+}
+
+int test_stt_proto_adapters_mapping() {
+    // 1. rac_stt_word_from_proto
+    runanywhere::v1::WordTimestamp word_proto;
+    word_proto.set_word("hello");
+    word_proto.set_start_ms(100);
+    word_proto.set_end_ms(250);
+    word_proto.set_confidence(0.95f);
+
+    CHECK(!rac::foundation::rac_stt_word_from_proto(word_proto, nullptr),
+          "stt word adapter rejects null destination");
+
+    rac_stt_word_t word{};
+    CHECK(rac::foundation::rac_stt_word_from_proto(word_proto, &word),
+          "stt word adapter maps valid proto");
+    CHECK(word.text != nullptr && std::strcmp(word.text, "hello") == 0,
+          "stt word text matches");
+    CHECK(word.start_ms == 100 && word.end_ms == 250 && word.confidence == 0.95f,
+          "stt word timings and confidence match");
+    rac_free(const_cast<char*>(word.text));
+
+    // Empty word still allocates valid non-null empty C-string
+    runanywhere::v1::WordTimestamp empty_word_proto;
+    word = {};
+    CHECK(rac::foundation::rac_stt_word_from_proto(empty_word_proto, &word),
+          "stt word adapter maps empty word proto");
+    CHECK(word.text != nullptr && word.text[0] == '\0',
+          "stt word adapter provides non-null empty string");
+    rac_free(const_cast<char*>(word.text));
+
+    // 2. rac_transcription_metadata_from_proto
+    runanywhere::v1::TranscriptionMetadata meta_proto;
+    meta_proto.set_model_id("whisper-base");
+    meta_proto.set_processing_time_ms(120);
+
+    CHECK(!rac::foundation::rac_transcription_metadata_from_proto(meta_proto, nullptr),
+          "transcription metadata adapter rejects null destination");
+
+    rac_transcription_metadata_t meta{};
+    CHECK(rac::foundation::rac_transcription_metadata_from_proto(meta_proto, &meta),
+          "transcription metadata adapter maps valid proto");
+    CHECK(meta.model_id != nullptr && std::strcmp(meta.model_id, "whisper-base") == 0,
+          "transcription metadata model_id matches");
+    CHECK(meta.processing_time_ms == 120 && meta.audio_length_ms == 0,
+          "transcription metadata processing_time_ms matches and audio_length_ms is 0");
+    rac_free(const_cast<char*>(meta.model_id));
+
+    // Empty model_id leaves model_id as nullptr
+    runanywhere::v1::TranscriptionMetadata empty_meta_proto;
+    meta = {};
+    CHECK(rac::foundation::rac_transcription_metadata_from_proto(empty_meta_proto, &meta),
+          "transcription metadata adapter maps empty model_id proto");
+    CHECK(meta.model_id == nullptr,
+          "transcription metadata empty model_id maps to nullptr");
+
+    // 3. rac_transcription_alternative_from_proto
+    runanywhere::v1::TranscriptionAlternative alt_proto;
+    alt_proto.set_text("alternative text");
+    alt_proto.set_confidence(0.88f);
+
+    CHECK(!rac::foundation::rac_transcription_alternative_from_proto(alt_proto, nullptr),
+          "transcription alternative adapter rejects null destination");
+
+    rac_transcription_alternative_t alt{};
+    CHECK(rac::foundation::rac_transcription_alternative_from_proto(alt_proto, &alt),
+          "transcription alternative adapter maps valid proto");
+    CHECK(alt.text != nullptr && std::strcmp(alt.text, "alternative text") == 0,
+          "transcription alternative text matches");
+    CHECK(alt.confidence == 0.88f,
+          "transcription alternative confidence matches");
+    rac_free(const_cast<char*>(alt.text));
+
     return 0;
 }
 
@@ -1127,6 +1397,7 @@ int main() {
         test_mocked_stt();
         test_mocked_tts();
         test_mocked_vad_and_activity();
+        test_vad_reconfigure_after_initialize();
         test_voice_agent_proto_sequence_and_component_failure();
         test_voice_agent_d7_process_turn_proto_full_flow();
         test_voice_agent_d7_queued_cancel_and_next_request_isolation();
@@ -1134,6 +1405,7 @@ int main() {
         test_voice_agent_d7_transcribe_proto();
         test_voice_agent_d7_synthesize_speech_proto();
         test_voice_agent_d7_component_create_destroy_proto();
+        test_stt_proto_adapters_mapping();
         rac_plugin_unregister("llamacpp");
         rac_plugin_unregister("onnx");
         std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);

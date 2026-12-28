@@ -729,7 +729,6 @@ class CrossWasmRAGProvider implements RAGProvider {
       );
     }
 
-    this.removeDocumentInternal(normalized.id);
     const nextChunks = textChunks.map((chunk, index): CrossWasmRAGChunk => ({
       id: `${normalized.id}:chunk-${index}`,
       documentId: normalized.id,
@@ -745,7 +744,12 @@ class CrossWasmRAGProvider implements RAGProvider {
       endOffset: chunk.endOffset,
       tokenCount: chunk.tokenCount,
     }));
-    this.chunks.push(...nextChunks);
+    // Build the replacement index fully before touching state, so a failure
+    // anywhere above leaves the previously ingested version intact (#1129).
+    const retained = this.chunks.filter((chunk) => chunk.documentId !== normalized.id);
+    for (const chunk of nextChunks) retained.push(chunk);
+    this.chunks = retained;
+    this.documents.delete(normalized.id);
     this.documents.set(normalized.id, {
       id: normalized.id,
       name: normalized.name,
@@ -1288,25 +1292,154 @@ interface SplitRAGChunk {
   tokenCount: number;
 }
 
+interface RAGTokenSpan {
+  startOffset: number;
+  endOffset: number;
+  /** Budget units this token costs: 1 for an ordinary word, its code-point count for a space-free script run. */
+  weight: number;
+  /** True when the token is charged per code point (a space-free script run, or a piece of a split oversized run). */
+  perCodePoint: boolean;
+  /**
+   * Budget units charged for the whitespace between the previous token and this one when both
+   * land in the same chunk: the separator's code-point count when either neighbour is charged
+   * per code point, 0 between ordinary words (which are counted as words, not code points), and
+   * 0 for the first token or for pieces of the same whitespace-free run.
+   */
+  gapWeight: number;
+}
+
+/** Scripts written without inter-word spaces, so one whitespace run can hold many words. */
+const SCRIPT_FREE_SPACE_CHARS =
+  '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Myanmar}\\p{Script=Khmer}\\p{Script=Tibetan}';
+const SCRIPT_FREE_SPACE_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_CHARS}]`, 'u');
+// Inside a word that holds one of these scripts, a run also takes the kana and
+// Han marks and letters that have no script of their own: ideographic tone marks,
+// combining (han)dakuten, 〆, kana repeat marks, 〼, ー, and the halfwidth ｰ ﾞ ﾟ.
+// Listed by hand because Script_Extensions would also pull in characters Latin
+// and Cyrillic words use (ʼ, combining tilde, dot below).
+const SCRIPT_FREE_SPACE_RUN_CHARS =
+  SCRIPT_FREE_SPACE_CHARS + '\\u302A-\\u302D\\u3099-\\u309A\\u3006\\u3031-\\u3035\\u303C\\u30FC\\uFF70\\uFF9E\\uFF9F';
+const SCRIPT_FREE_SPACE_RUN_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_RUN_CHARS}]`, 'u');
+// Splits a whitespace-free word into runs of letters, marks and digits outside
+// the run set above, and runs of space-free script text with any punctuation.
+// A word beside CJK stays one piece even with letters outside ASCII
+// ("Pokémon", "Müller", "Москва"), while CJK punctuation stays in the script
+// run, which is charged per code point. Marks after script text or punctuation
+// (variation selectors like U+FE0F) stay with it.
+const SCRIPT_FREE_SPACE_PIECES_REGEX = new RegExp(
+  `(?:(?![${SCRIPT_FREE_SPACE_RUN_CHARS}])[\\p{L}\\p{M}\\p{N}])+|(?:(?:[${SCRIPT_FREE_SPACE_RUN_CHARS}]|[^\\p{L}\\p{M}\\p{N}])\\p{M}*)+`,
+  'gu',
+);
+
+/**
+ * Counts the number of Unicode code points in a string, correctly counting surrogate pairs as one code point.
+ */
+function countCodePoints(str: string): number {
+  let count = 0;
+  for (const char of str) {
+    if (char) count++;
+  }
+  return count;
+}
+
+/**
+ * Splits input text into sliding-window chunks bounded by token count and chunk overlap.
+ * Uses whitespace tokenization for spaced text and splits oversized tokens (such as CJK,
+ * Thai, or long whitespace-free strings exceeding the budget) by Unicode code
+ * points without breaking surrogate pairs. Ordinary words cost one budget unit; space-free
+ * script runs cost one unit per code point, and so does the whitespace between two tokens
+ * when either of them is charged per code point. A chunk of space-free script text therefore
+ * never exceeds `size` code points of raw text, separators included, however those runs are
+ * distributed across lines — matching the C++ core, which counts separators toward its budget
+ * (#1130). Iteratively appends chunks to avoid stack limits.
+ */
 function splitRAGText(text: string, requestedSize: number, requestedOverlap: number): SplitRAGChunk[] {
   const matches = [...text.matchAll(/\S+/g)];
   if (matches.length === 0) return [];
   const size = Math.max(1, Math.floor(requestedSize));
   const overlap = Math.min(Math.max(0, Math.floor(requestedOverlap)), size - 1);
-  const stride = Math.max(1, size - overlap);
+
+  // In whitespace-delimited scripts (English, etc.), each non-whitespace sequence
+  // is roughly one token. In scripts without spaces (CJK, Thai, Lao, Myanmar, Khmer, Tibetan, etc.)
+  // or for oversized runs (long URLs, base64 blobs, or non-spaced words), a single regex
+  // match can exceed the chunk size budget. We enforce a character/code-point
+  // limit by splitting any token whose code-point count exceeds `size` when it represents a
+  // space-free script, or is an oversized run (> 40 code points)
+  // on Unicode code-point boundaries (preventing surrogate pair corruption). Ordinary spaced words
+  // within or slightly exceeding tiny budgets remain atomic tokens, matching the C++ core separator-first behavior.
+  const tokens: RAGTokenSpan[] = [];
+  const pushToken = (startOffset: number, endOffset: number, weight: number, perCodePoint: boolean): void => {
+    const prev = tokens[tokens.length - 1];
+    const gapWeight =
+      prev !== undefined && prev.endOffset < startOffset && (prev.perCodePoint || perCodePoint)
+        ? countCodePoints(text.slice(prev.endOffset, startOffset))
+        : 0;
+    tokens.push({ startOffset, endOffset, weight, perCodePoint, gapWeight });
+  };
+  for (const match of matches) {
+    const matchStart = match.index ?? 0;
+    // A whitespace-free word that mixes a space-free script with other words is cut into word
+    // pieces and script pieces first, so a word beside CJK text is never clipped (#922).
+    const holdsScript = SCRIPT_FREE_SPACE_REGEX.test(match[0]);
+    const pieces = holdsScript
+      ? [...match[0].matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => ({
+          text: m[0],
+          offset: m.index ?? 0,
+        }))
+      : [{ text: match[0], offset: 0 }];
+    for (const piece of pieces) {
+      const pieceText = piece.text;
+      const pieceStart = matchStart + piece.offset;
+      const cpCount = countCodePoints(pieceText);
+      const isScriptRun = holdsScript && SCRIPT_FREE_SPACE_RUN_REGEX.test(pieceText);
+      const isOversized = cpCount > size && (isScriptRun || cpCount > 40);
+
+      if (!isOversized) {
+        pushToken(pieceStart, pieceStart + pieceText.length, isScriptRun ? cpCount : 1, isScriptRun);
+      } else {
+        let currentOffset = pieceStart;
+        for (const char of pieceText) {
+          pushToken(currentOffset, currentOffset + char.length, 1, true);
+          currentOffset += char.length;
+        }
+      }
+    }
+  }
+
+  if (tokens.length === 0) return [];
+
   const chunks: SplitRAGChunk[] = [];
-  for (let start = 0; start < matches.length; start += stride) {
-    const end = Math.min(matches.length, start + size);
-    const startOffset = matches[start]!.index ?? 0;
-    const last = matches[end - 1]!;
-    const endOffset = (last.index ?? 0) + last[0].length;
+  let start = 0;
+  while (start < tokens.length) {
+    let end = start;
+    let used = 0;
+    while (end < tokens.length) {
+      // The separator before `end` is only charged once a token precedes it in this window.
+      const cost = tokens[end]!.weight + (end > start ? tokens[end]!.gapWeight : 0);
+      if (end > start && used + cost > size) break;
+      used += cost;
+      end++;
+    }
+    const startOffset = tokens[start]!.startOffset;
+    const endOffset = tokens[end - 1]!.endOffset;
     chunks.push({
       text: text.slice(startOffset, endOffset),
       startOffset,
       endOffset,
       tokenCount: end - start,
     });
-    if (end === matches.length) break;
+    if (end === tokens.length) break;
+    // Next window starts at the earliest token whose tail up to `end` fits the overlap budget,
+    // counting the separators between the tail's tokens the same way the window does.
+    let next = end;
+    let tail = 0;
+    while (next > start + 1) {
+      const cost = tokens[next - 1]!.weight + (next < end ? tokens[next]!.gapWeight : 0);
+      if (tail + cost > overlap) break;
+      tail += cost;
+      next--;
+    }
+    start = next;
   }
   return chunks;
 }
@@ -1319,13 +1452,38 @@ function boundedRAGContext(chunks: RAGSearchResult[], requestedMaxTokens: number
   // always just this array's position, so the 1-based index reconstructs it
   // exactly.
   chunks.forEach((chunk, index) => {
-    const available = maxTokens - used;
+    let available = maxTokens - used;
     if (available <= 0) return;
     const words = chunk.text.split(/\s+/).filter(Boolean);
-    const text = words.slice(0, available).join(' ');
+    const kept: string[] = [];
+    // A script-free run costs one budget unit per code point, so a long CJK run inside a
+    // multi-word chunk cannot bypass the budget (#922); ordinary words cost one unit each.
+    for (const word of words) {
+      if (available <= 0) break;
+      // Same piece split as the chunker: a word mixing other text with a script-free run is costed
+      // piece by piece, so the word part is kept whole and the CJK part is charged per code point.
+      const holdsScript = SCRIPT_FREE_SPACE_REGEX.test(word);
+      const pieces = holdsScript
+        ? [...word.matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => m[0])
+        : [word];
+      let keptWord = '';
+      for (const piece of pieces) {
+        if (available <= 0) break;
+        if (holdsScript && SCRIPT_FREE_SPACE_RUN_REGEX.test(piece)) {
+          const slice = [...piece].slice(0, available);
+          keptWord += slice.join('');
+          available -= slice.length;
+        } else {
+          keptWord += piece;
+          available -= 1;
+        }
+      }
+      if (keptWord) kept.push(keptWord);
+    }
+    const text = kept.join(' ');
     if (!text) return;
     parts.push(`[Source ${index + 1}: ${chunk.sourceDocument ?? 'Document'}]\n${text}`);
-    used += Math.min(words.length, available);
+    used = maxTokens - Math.max(available, 0);
   });
   return parts.join('\n\n');
 }
@@ -1963,6 +2121,8 @@ export const __testing__ = {
   resetFacadeState: resetRAGFacadeState,
   resolveRagExecutionPlan,
   renderRAGPrompt,
+  splitRAGText,
+  boundedRAGContext,
 };
 
 /**

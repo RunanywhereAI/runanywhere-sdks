@@ -436,13 +436,25 @@ class Embedder:
         self._handle = handle
         self._unloaded = False
 
-    def embed(self, text: str) -> np.ndarray:
+    def embed(
+        self,
+        text: str,
+        *,
+        normalize: Optional[bool] = None,
+        pooling: Optional[int] = None,
+    ) -> np.ndarray:
         """Return the embedding of ``text`` as a float32 array."""
-        return self._core.embed(self._handle, text)
+        return self._core.embed(self._handle, text, normalize, pooling)
 
-    def embed_batch(self, texts: List[str]) -> List[np.ndarray]:
+    def embed_batch(
+        self,
+        texts: List[str],
+        *,
+        normalize: Optional[bool] = None,
+        pooling: Optional[int] = None,
+    ) -> List[np.ndarray]:
         """Embed several texts, one array per input, in input order."""
-        return list(self._core.embed_batch(self._handle, texts))
+        return list(self._core.embed_batch(self._handle, texts, normalize, pooling))
 
     def unload(self) -> None:
         """Release the model. Idempotent."""
@@ -602,21 +614,48 @@ class SegmentationModel:
         pixel_format: int = 1,
         stride_bytes: int = 0,
         include_diagnostic_rgba: bool = False,
+        include_confidence: bool = False,
     ) -> dict:
-        """Segment packed RGB/RGBA pixels; returns ``{width, height, class_mask, classes}``."""
+        """Segment packed RGB/RGBA pixels; returns ``{width, height, class_mask, classes}``.
+
+        ``include_diagnostic_rgba`` requests an optional ``diagnostic_rgba`` output.
+        ``include_confidence`` requests an optional ``confidence_mask`` output: one byte
+        per source pixel (0..255), row-major like ``class_mask``, sized ``width * height``.
+        """
         if not hasattr(self._core, "segment"):
             raise _rebuild_gap(
                 "segmentation.segment", "load_segmentation_model / segment"
             )
-        return self._core.segment(
-            self._handle,
-            data,
-            width,
-            height,
-            pixel_format=pixel_format,
-            stride_bytes=stride_bytes or None,
-            include_diagnostic_rgba=include_diagnostic_rgba,
-        )
+        kwargs = {
+            "pixel_format": pixel_format,
+            "stride_bytes": stride_bytes or None,
+            "include_diagnostic_rgba": include_diagnostic_rgba,
+        }
+        if include_confidence:
+            kwargs["include_confidence"] = True
+        try:
+            return self._core.segment(self._handle, data, width, height, **kwargs)
+        except TypeError as error:
+            message = str(error)
+            signature, invoked, _ = message.partition("\nInvoked with:")
+            # Python rejects unknown keywords before entering the callable. pybind11
+            # instead lists its accepted signatures; exclude the invocation's kwargs.
+            traceback = error.__traceback__
+            unknown_keyword = (
+                traceback is not None
+                and traceback.tb_next is None
+                and "unexpected keyword argument 'include_confidence'" in message
+            )
+            legacy_pybind = (
+                signature.startswith("segment(): incompatible function arguments.")
+                and bool(invoked)
+                and "include_confidence" not in signature
+            )
+            if include_confidence and (unknown_keyword or legacy_pybind):
+                raise _rebuild_gap(
+                    "segmentation.segment", "segment(include_confidence=...)"
+                ) from error
+            raise
 
     def unload(self) -> None:
         """Release the model. Idempotent."""

@@ -792,7 +792,7 @@ All six methods are `public static` on `RunAnywhere`. None call the C ABI direct
 
 **Path:** `Public/Extensions/RunAnywhere+PluginLoader.swift` (LOC: 142)
 
-`PluginInfo` (lines 19–30) — `Sendable` struct with `name: String` (library stem) and `path: String`.
+`PluginInfo` (lines 19–30) — `Sendable` struct with `name: String` (the exact registry key returned by commons) and `path: String`.
 
 `RunAnywhere.pluginLoader` (lines 43–141) returns a `PluginLoaderNamespace()` Sendable value with a `fileprivate init()`:
 
@@ -802,7 +802,7 @@ All six methods are `public static` on `RunAnywhere`. None call the C ABI direct
 | `registeredCount: Int` | `rac_registry_plugin_count()` | Direct return |
 | `registeredNames() -> [String]` | `rac_registry_list_plugins`, `rac_registry_free_plugin_list` | Allocates a C pointer array; frees in `defer` |
 | `listLoaded() -> [PluginInfo]` | (delegates to `registeredNames()`) | Path is empty because registry does not store it |
-| `load(path:) throws -> PluginInfo` | `rac_registry_load_plugin` | Derives `name` via `URL.deletingPathExtension().lastPathComponent`; strips `lib` prefix |
+| `load(path:) throws -> PluginInfo` | `rac_registry_load_plugin_named` | Returns the exact registry key on success (including a redundant DUPLICATE/BUSY load); frees the C copy with `rac_free` |
 | `unload(name:) throws` | `rac_registry_unload_plugin` | Passes name as C string |
 
 On platforms where `dlopen` is banned (iOS, WASM), the C ABI returns `featureNotAvailable`; Swift propagates via `throwIfFailed`.
@@ -2203,18 +2203,19 @@ Swift manages this in `NativeProtoABI`:
 
 NULL fields cause C++ to fall back or return `RAC_ERROR_NOT_SUPPORTED`. See §6.5.19 for the Swift implementation of each slot.
 
-### §13.4 Plugin ABI v9 — `rac_engine_vtable_t`
+### §13.4 Plugin ABI v14 — `rac_engine_vtable_t`
 
 Every backend publishes a single `rac_engine_vtable_t`:
 
 - `rac_engine_metadata_t metadata` — `abi_version` (must equal `RAC_PLUGIN_API_VERSION`), `name`, `display_name`, `engine_version`, `priority`, `capability_flags`, optional `runtimes[]` + `formats[]`.
 - `rac_result_t (*capability_check)(void)` — called once after ABI version validation.
 - `void (*on_unload)(void)` — called on unload.
-- 10 active primitive slots: `llm_ops`, `stt_ops`, `tts_ops`, `vad_ops`, `embedding_ops`, `vlm_ops`, `diffusion_ops`, `diarization_ops`, `segmentation_ops`, `rerank_ops`. NULL means the engine does not serve that primitive. (`rerank_ops` was revived at wire value 11 in ABI v8; the original wire value 6 remains retired.)
-- One optional `get_stream_token_counts` callback. NULL means commons estimates token totals and marks them as estimated.
-- 6 `const void* reserved_slot_N` fields.
+- 13 active primitive slots: `llm_ops`, `stt_ops`, `tts_ops`, `vad_ops`, `embedding_ops`, `vlm_ops`, `diffusion_ops`, `diarization_ops`, `segmentation_ops`, `rerank_ops`, `image_embedding_ops`, `ocr_ops`, `decision_ops`. NULL means the engine does not serve that primitive. (`rerank_ops` was revived at wire value 11 in ABI v8; the original wire value 6 remains retired.)
+- 4 `const void* reserved_slot_N` fields (`reserved_slot_6`–`reserved_slot_9`).
 
-`metadata.abi_version` must equal `RAC_PLUGIN_API_VERSION` (currently `9u`); mismatch causes `RAC_ERROR_ABI_VERSION_MISMATCH`. On iOS, `RAC_STATIC_PLUGINS=ON` forces static registration via `RAC_STATIC_PLUGIN_REGISTER(name)` + `-force_load`; no `dlopen`.
+The optional `get_stream_token_counts` callback is on `rac_llm_service_ops_t`, not the vtable. NULL means commons estimates token totals and marks them as estimated.
+
+`metadata.abi_version` must equal `RAC_PLUGIN_API_VERSION` (currently `14u`); mismatch causes `RAC_ERROR_ABI_VERSION_MISMATCH`. On iOS, `RAC_STATIC_PLUGINS=ON` forces static registration via `RAC_STATIC_PLUGIN_REGISTER(name)` + `-force_load`; no `dlopen`.
 
 ### §13.5 Streaming fan-out — `HandleStreamAdapter`
 
@@ -2373,10 +2374,9 @@ The file at `bindings/swift/Package.swift` is the **local development manifest**
 - `RunAnywhereONNX` — `ONNXRuntime` only
 
 **External dependencies** (`Package.swift:48-57`):
-- `swift-crypto` ≥ 3.0.0
+- `swift-crypto` ≥ 4.5.2
 - `Files` (JohnSundell) ≥ 4.3.0
-- `DeviceKit` ≥ 5.6.0
-- `swift-protobuf` ≥ 1.27.0
+- `swift-protobuf` ≥ 1.44.0
 
 **Targets** (`Package.swift:58-234`):
 
@@ -2385,7 +2385,7 @@ The file at `bindings/swift/Package.swift` is the **local development manifest**
 | `CRACommons` | regular | `Sources/RunAnywhere/CRACommons` | `RACommonsBinary` |
 | `LlamaCPPBackend` | regular | `Sources/LlamaCPPRuntime/include` | `CRACommons`, `RABackendLlamaCPPBinary` |
 | `ONNXBackend` | regular | `Sources/ONNXRuntime/include` | `CRACommons`, `RABackendONNXBinary`, `RABackendSherpaBinary` |
-| `RunAnywhere` | regular | `Sources/RunAnywhere` | Crypto, Files, DeviceKit, SwiftProtobuf, CRACommons, RACommonsBinary |
+| `RunAnywhere` | regular | `Sources/RunAnywhere` | Crypto, Files, SwiftProtobuf, CRACommons, RACommonsBinary |
 | `LlamaCPPRuntime` | regular | `Sources/LlamaCPPRuntime` | RunAnywhere, LlamaCPPBackend, RABackendLlamaCPPBinary |
 | `ONNXRuntime` | regular | `Sources/ONNXRuntime` | RunAnywhere, ONNXBackend, RABackendONNXBinary, RABackendSherpaBinary |
 | `RunAnywhereTests` | test | `Tests/RunAnywhereTests` | RunAnywhere |
@@ -2618,7 +2618,7 @@ All files in `Generated/` are produced by `idl/codegen/generate_all.sh` and must
 - **`NativeProtoABI`** — Internal Swift `enum` (`CppBridge+NativeProtoABI.swift`) holding `load`, `require`, `withSerializedBytes`, `decode`, `free`, `invoke` helpers for the proto-byte ABI. All other slices call through this enum.
 - **`RA*` typealias prefix** — Proto-generated Swift types keep their `RA` prefix. Public extensions then declare typealiases stripping it for the caller's convenience.
 - **`RAC_STATIC_PLUGINS`** — CMake flag forcing static plugin registration on iOS/WASM. Combined with `-force_load` linker flags via `RAC_STATIC_PLUGIN_REGISTER(name)` macro.
-- **`RAC_PLUGIN_API_VERSION`** — C macro currently `9u`. `rac_engine_vtable_t.metadata.abi_version` must equal this; mismatch causes `RAC_ERROR_ABI_VERSION_MISMATCH`.
+- **`RAC_PLUGIN_API_VERSION`** — C macro currently `14u`. `rac_engine_vtable_t.metadata.abi_version` must equal this; mismatch causes `RAC_ERROR_ABI_VERSION_MISMATCH`.
 - **Proto-byte buffer** — A `rac_proto_buffer_t` filled by C++ with serialized proto bytes. Swift wraps in `Data`, deserializes to the response type, then frees via `rac_proto_buffer_free` (via `NativeProtoABI.free`).
 - **Two-phase init** — Swift SDK contract: synchronous Phase 1 (`rac_sdk_init_phase1_proto`) registers platform services and validates inputs; async Phase 2 (`rac_sdk_init_phase2_proto`) performs HTTP/auth/device registration. Phase 2 failures are non-fatal.
 - **Platform adapter IoC** — `rac_platform_adapter_t` flat C struct of function pointers. Swift populates this struct; C++ calls into it for all platform services (file I/O, Keychain, logging, clock, memory, HTTP download).
