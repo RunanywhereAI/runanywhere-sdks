@@ -90,7 +90,7 @@ object ONNX {
                     logger.info("Sherpa backend unregistered")
                 } else if (sherpaResult == RunAnywhereBridge.RAC_ERROR_PLUGIN_BUSY) {
                     logger.warning(
-                        "Sherpa backend still leased by a loaded model; unload it and retry unregistration"
+                        "Sherpa backend still leased by a loaded model; unload it and retry unregistration",
                     )
                 } else {
                     logger.warning("Sherpa unregistration failed with code: $sherpaResult")
@@ -106,7 +106,7 @@ object ONNX {
                     logger.info("ONNX backend unregistered")
                 } else if (result == RunAnywhereBridge.RAC_ERROR_PLUGIN_BUSY) {
                     logger.warning(
-                        "ONNX backend still leased by a loaded model; unload it and retry unregistration"
+                        "ONNX backend still leased by a loaded model; unload it and retry unregistration",
                     )
                 } else {
                     logger.warning("ONNX unregistration failed with code: $result")

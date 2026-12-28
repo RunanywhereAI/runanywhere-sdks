@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -106,16 +107,32 @@ rac_result_t list_directory_via_adapter(const rac_platform_adapter_t* adapter, c
         // expose entries we did not actually receive.
         count = capacity;
     }
+    if (count == capacity) {
+        // A saturated fill can hide entries added after the capacity probe.
+        // Treat it as inconclusive so the whole-tree guard preserves state.
+        out_entries->clear();
+        return RAC_ERROR_FILE_READ_FAILED;
+    }
     out_entries->resize(count);
     return RAC_SUCCESS;
 }
 
-// Check the same finished-artifact shapes for both rescan and orphan pruning.
-// Propagate unreadable directories so pruning cannot mistake an I/O failure for
-// a missing artifact.
-static rac_result_t folder_has_finished_artifact(const rac_platform_adapter_t* adapter,
-                                                 const std::string& model_path,
-                                                 bool* has_finished_artifact) {
+// Walk a model folder's bounded directory tree.
+//
+// kFinishedArtifact is the cheap rescan probe: stop at the first finished
+// artifact. kWholeTree is the pruning guard: it visits every child directory
+// (including hidden ones, which a required descriptor may live under) and
+// reports the first failed listing or exhausted bound instead of treating it as
+// absence. Both modes propagate unreadable directories so callers never mistake
+// an I/O failure for a missing artifact.
+enum class FolderWalkMode {
+    kFinishedArtifact,
+    kWholeTree,
+};
+
+static rac_result_t walk_model_folder(const rac_platform_adapter_t* adapter,
+                                      const std::string& model_path, FolderWalkMode mode,
+                                      bool* has_finished_artifact) {
     *has_finished_artifact = false;
     std::vector<std::string> pending{model_path};
     std::vector<rac_directory_entry_t> entries;
@@ -131,20 +148,28 @@ static rac_result_t folder_has_finished_artifact(const rac_platform_adapter_t* a
             }
             // The parent exists; a child disappearing during enumeration is
             // an inconclusive read, not proof that the parent path vanished.
+            if (mode == FolderWalkMode::kWholeTree) {
+                return RAC_ERROR_FILE_READ_FAILED;
+            }
             nested_error = RAC_ERROR_FILE_READ_FAILED;
             continue;
         }
-        for (const rac_directory_entry_t& child : entries) {
-            if (is_finished_artifact_entry(child)) {
-                *has_finished_artifact = true;
-                return RAC_SUCCESS;
+        if (mode == FolderWalkMode::kFinishedArtifact) {
+            for (const rac_directory_entry_t& child : entries) {
+                if (is_finished_artifact_entry(child)) {
+                    *has_finished_artifact = true;
+                    return RAC_SUCCESS;
+                }
             }
         }
         // Descriptors can name arbitrarily nested subdirectories. Bound the
         // total walk (including directory-link cycles) using the listing cap;
         // exhaustion is inconclusive, so pruning preserves the registry row.
         for (const rac_directory_entry_t& child : entries) {
-            if (child.is_dir != RAC_TRUE || child.name[0] == '\0' || child.name[0] == '.') {
+            if (child.is_dir != RAC_TRUE || child.name[0] == '\0') {
+                continue;
+            }
+            if (mode == FolderWalkMode::kFinishedArtifact && child.name[0] == '.') {
                 continue;
             }
             if (directory_count >= kRescanMaxEntryCapacity) {
@@ -154,7 +179,25 @@ static rac_result_t folder_has_finished_artifact(const rac_platform_adapter_t* a
             pending.push_back(current_path + "/" + child.name);
         }
     }
-    return nested_error;
+    return mode == FolderWalkMode::kWholeTree ? RAC_SUCCESS : nested_error;
+}
+
+// Check the same finished-artifact shapes for both rescan and orphan pruning.
+static rac_result_t folder_has_finished_artifact(const rac_platform_adapter_t* adapter,
+                                                 const std::string& model_path,
+                                                 bool* has_finished_artifact) {
+    return walk_model_folder(adapter, model_path, FolderWalkMode::kFinishedArtifact,
+                             has_finished_artifact);
+}
+
+// A failed completeness check is only prunable evidence when the whole tree is
+// enumerable. A readable root companion file can otherwise hide an unreadable
+// nested directory that holds the required weights.
+static bool folder_tree_is_fully_enumerable(const rac_platform_adapter_t* adapter,
+                                            const std::string& model_path) {
+    bool unused = false;
+    return walk_model_folder(adapter, model_path, FolderWalkMode::kWholeTree, &unused) ==
+           RAC_SUCCESS;
 }
 
 // Walk {models_dir}/{framework}/{model_id}/ and link any registry entry whose
@@ -295,7 +338,8 @@ int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle) {
 
 #ifdef RAC_HAVE_PROTOBUF
 // A false result includes inconclusive reads: only confirmed orphans may be cleared.
-static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const ModelInfo& model) {
+static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
+                                      const ModelInfo& model) {
     if (model.local_path().empty() || model_is_built_in(model) ||
         model.local_path().rfind("builtin:", 0) == 0) {
         return false;
@@ -317,6 +361,24 @@ static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const Mo
                     model_folder_is_complete(model, model.local_path())) {
                     return false;
                 }
+                // The folder is incomplete, but a failed completeness scan can
+                // also mean a nested directory was unreadable. Only prune when
+                // the whole bounded tree could be enumerated.
+                if (!folder_tree_is_fully_enumerable(adapter, model.local_path())) {
+                    RAC_LOG_WARNING("ModelRegistry",
+                                    "Skipping orphan prune for '%s': folder tree is not fully "
+                                    "enumerable",
+                                    model.id().c_str());
+                    return false;
+                }
+            } else if (!folder_tree_is_fully_enumerable(adapter, model.local_path())) {
+                // No finished artifact at the root, but the folder could still
+                // hold one under a hidden or unreadable child directory.
+                RAC_LOG_WARNING("ModelRegistry",
+                                "Skipping orphan prune for '%s': folder tree is not fully "
+                                "enumerable",
+                                model.id().c_str());
+                return false;
             }
         } else {
             // Some adapters report a non-directory file as FILE_NOT_FOUND;
@@ -353,99 +415,158 @@ static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const Mo
     return true;
 }
 
-bool clear_download_status_if_path_matches(rac_model_registry_handle_t handle,
-                                           const std::string& model_id,
-                                           const std::string& missing_path,
-                                           const rac_platform_adapter_t* adapter) {
-    std::lock_guard<std::mutex> lock(handle->mutex);
-    auto it = handle->models.find(model_id);
-    if (it == handle->models.end() || !it->second->local_path ||
-        missing_path != it->second->local_path) {
+// Allocation failure anywhere in the probe sequence is inconclusive.
+static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const ModelInfo& model) {
+    try {
+        return model_path_is_orphan_impl(adapter, model);
+    } catch (const std::bad_alloc&) {
         return false;
     }
-
-    ModelInfo snapshot = model_snapshot_locked(handle, model_id, it->second);
-    // The first probe ran without the registry mutex. A download may have
-    // completed at the same path since then, even within the same clock tick.
-    // Recheck current metadata and files while completion updates are excluded.
-    if (!model_path_is_orphan(adapter, snapshot)) {
-        return false;
-    }
-
-    rac_model_info_t cleared = *it->second;
-    cleared.local_path = nullptr;
-    cleared.updated_at = rac_get_current_time_ms();
-    overlay_struct_runtime_fields_to_proto(&cleared, &snapshot,
-                                           /*overwrite_registry_state=*/true);
-    auto* files =
-        snapshot.has_multi_file() ? snapshot.mutable_multi_file()->mutable_files() : nullptr;
-    if (snapshot.has_single_file() && snapshot.single_file().has_expected_files()) {
-        files = snapshot.mutable_single_file()->mutable_expected_files()->mutable_files();
-    } else if (snapshot.has_archive() && snapshot.archive().has_expected_files()) {
-        files = snapshot.mutable_archive()->mutable_expected_files()->mutable_files();
-    }
-    if (files) {
-        // These are runtime locations, not the destination paths/URLs needed
-        // for a retry. Keep every other descriptor field intact.
-        for (ModelFileDescriptor& file : *files) {
-            file.clear_local_path();
-        }
-    }
-    const bool committed =
-        commit_pruned_download_locked(handle, model_id, it->second, cleared.updated_at, snapshot,
-                                      [](const ModelInfo& candidate, std::string* bytes) {
-                                          return candidate.SerializeToString(bytes);
-                                      });
-    if (!committed) {
-        RAC_LOG_WARNING("ModelRegistry", "Failed to persist orphan prune for '%s'; state preserved",
-                        model_id.c_str());
-    }
-    return committed;
 }
+
+// Outcome of one orphan-prune attempt. kDeferred distinguishes an inconclusive
+// observation (active artifact writes or a concurrent revision change) from a
+// model that is simply not an orphan, so refresh can report the deferral
+// instead of silently treating it as nothing to prune.
+enum class PruneOutcome {
+    kNotOrphan,
+    kDeferred,
+    kPruned,
+    kFailed,
+};
+
+// An observation is valid only while both registry metadata and artifact
+// writers remain unchanged. The expensive probe never owns either mutex.
+static PruneOutcome prune_model_if_unchanged(rac_model_registry_handle_t handle,
+                                             const std::string& model_id,
+                                             const rac_platform_adapter_t* adapter) {
+    if (model_id.empty()) {
+        return PruneOutcome::kFailed;
+    }
+    try {
+        ModelInfo snapshot;
+        uint64_t registry_revision;
+        uint64_t filesystem_revision;
+        auto& writes = rac::infra::model_registry::artifact_write_state();
+        {
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            std::lock_guard<std::mutex> activity_lock(writes.mutex);
+            auto it = handle->models.find(model_id);
+            if (it == handle->models.end()) {
+                return PruneOutcome::kNotOrphan;
+            }
+            if (!writes.quiet() || handle->revision == std::numeric_limits<uint64_t>::max()) {
+                return PruneOutcome::kDeferred;
+            }
+            snapshot = model_snapshot_locked(handle, model_id, it->second);
+            registry_revision = handle->revision;
+            filesystem_revision = writes.revision;
+        }
+
+        if (!model_path_is_orphan(adapter, snapshot)) {
+            return PruneOutcome::kNotOrphan;
+        }
+        const std::string missing_path = snapshot.local_path();
+        // The clock is a platform callback too. Read it before reacquiring locks.
+        const int64_t updated_at = rac_get_current_time_ms();
+        snapshot.clear_local_path();
+        snapshot.set_updated_at_unix_ms(updated_at);
+        overwrite_download_state_from_local_path(&snapshot);
+        auto* files =
+            snapshot.has_multi_file() ? snapshot.mutable_multi_file()->mutable_files() : nullptr;
+        if (snapshot.has_single_file() && snapshot.single_file().has_expected_files()) {
+            files = snapshot.mutable_single_file()->mutable_expected_files()->mutable_files();
+        } else if (snapshot.has_archive() && snapshot.archive().has_expected_files()) {
+            files = snapshot.mutable_archive()->mutable_expected_files()->mutable_files();
+        }
+        if (files) {
+            for (ModelFileDescriptor& file : *files) {
+                file.clear_local_path();
+            }
+        }
+
+        // Single lock order: registry -> activity. Writers never hold the
+        // activity mutex while calling the registry or doing I/O. Holding it
+        // through commit prevents a writer starting after the final comparison.
+        bool committed;
+        {
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            std::lock_guard<std::mutex> activity_lock(writes.mutex);
+            auto it = handle->models.find(model_id);
+            if (it == handle->models.end() || !it->second->local_path) {
+                return PruneOutcome::kNotOrphan;
+            }
+            if (missing_path != it->second->local_path || handle->revision != registry_revision ||
+                !writes.quiet() || writes.revision != filesystem_revision) {
+                return PruneOutcome::kDeferred;
+            }
+            committed =
+                commit_pruned_download_locked(handle, model_id, it->second, updated_at, snapshot,
+                                              [](const ModelInfo& candidate, std::string* bytes) {
+                                                  return candidate.SerializeToString(bytes);
+                                              });
+        }
+        if (!committed) {
+            RAC_LOG_WARNING("ModelRegistry",
+                            "Failed to persist orphan prune for '%s'; state preserved",
+                            model_id.c_str());
+            return PruneOutcome::kFailed;
+        }
+        return PruneOutcome::kPruned;
+    } catch (const std::bad_alloc&) {
+        return PruneOutcome::kFailed;
+    }
+}
+
+struct OrphanPruneOutcome {
+    int32_t pruned = 0;
+    int32_t deferred = 0;
+};
 
 // Clear registry state for downloaded models whose recorded artifact path no
 // longer exists. This intentionally never removes files; it only reconciles
 // the registry with the platform filesystem.
-int32_t prune_orphans_via_platform_adapter(rac_model_registry_handle_t handle) {
+OrphanPruneOutcome prune_orphans_via_platform_adapter(rac_model_registry_handle_t handle) {
+    OrphanPruneOutcome outcome;
     if (!handle) {
-        return 0;
+        return outcome;
     }
     const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
     if (!adapter || !adapter->file_exists) {
-        return 0;
+        return outcome;
     }
 
-    std::vector<ModelInfo> models;
+    std::vector<std::string> model_ids;
     {
         std::lock_guard<std::mutex> lock(handle->mutex);
-        // Pruning reconciles all registered paths, including platform-hidden models.
-        models.reserve(handle->models.size());
+        // Include platform-hidden models. Capture a fresh observation per ID,
+        // since our own commits also advance the handle-wide revision.
+        model_ids.reserve(handle->models.size());
         for (const auto& [model_id, model_info] : handle->models) {
-            models.push_back(model_snapshot_locked(handle, model_id, model_info));
+            model_ids.push_back(model_id);
         }
     }
 
-    int32_t pruned = 0;
-    for (const ModelInfo& model : models) {
-        if (model.id().empty() || model.local_path().empty() || model_is_built_in(model) ||
-            model.local_path().rfind("builtin:", 0) == 0) {
-            continue;
-        }
-
-        if (!model_path_is_orphan(adapter, model)) {
-            continue;
-        }
-
-        if (clear_download_status_if_path_matches(handle, model.id(), model.local_path(),
-                                                  adapter)) {
-            ++pruned;
-            RAC_LOG_INFO("ModelRegistry", "Pruned vanished download for '%s'", model.id().c_str());
-        } else {
-            RAC_LOG_DEBUG("ModelRegistry", "Orphan prune skipped or not committed for '%s'",
-                          model.id().c_str());
+    for (const std::string& model_id : model_ids) {
+        switch (prune_model_if_unchanged(handle, model_id, adapter)) {
+            case PruneOutcome::kPruned:
+                ++outcome.pruned;
+                RAC_LOG_INFO("ModelRegistry", "Pruned vanished download for '%s'",
+                             model_id.c_str());
+                break;
+            case PruneOutcome::kDeferred:
+                ++outcome.deferred;
+                RAC_LOG_DEBUG("ModelRegistry",
+                              "Orphan prune deferred for '%s': model artifacts or registry "
+                              "state changed concurrently",
+                              model_id.c_str());
+                break;
+            case PruneOutcome::kFailed:
+            case PruneOutcome::kNotOrphan:
+                break;
         }
     }
-    return pruned;
+    return outcome;
 }
 #endif  // RAC_HAVE_PROTOBUF
 
@@ -508,6 +629,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     int32_t adapter_rescan_linked = 0;
     int32_t manifest_restored = 0;
     bool adapter_rescan_ran = false;
+    bool orphan_prune_deferred = false;
     if (request.rescan_local()) {
         const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
         if (adapter && adapter->file_list_directory) {
@@ -529,8 +651,9 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     if (request.prune_orphans()) {
         const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
         if (adapter && adapter->file_exists) {
-            const int32_t pruned = prune_orphans_via_platform_adapter(handle);
-            RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads", pruned);
+            const OrphanPruneOutcome prune = prune_orphans_via_platform_adapter(handle);
+            RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads", prune.pruned);
+            orphan_prune_deferred = prune.deferred > 0;
         }
     }
 
@@ -570,6 +693,10 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
                 "prune_orphans requires the platform file_exists callback "
                 "in the C ABI refresh path");
         }
+    }
+    if (orphan_prune_deferred) {
+        result.add_warnings(
+            "orphan pruning was deferred: model artifacts or registry state changed concurrently");
     }
     if (!request.catalog_uri().empty()) {
         result.add_warnings(

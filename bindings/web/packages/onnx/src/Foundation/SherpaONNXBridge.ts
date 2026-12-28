@@ -156,14 +156,19 @@ export class SherpaONNXBridge {
     return this._onnxBackendRegistered || this._sherpaBackendRegistered;
   }
 
-  /** Acquire/load the commons module and register the ONNX backend vtable. */
+  /**
+   * Acquire/load the commons module and register the ONNX backend vtable.
+   * On a module kept alive by a refused teardown, only re-register its vtables.
+   */
   async ensureLoaded(options?: SherpaONNXBridgeLoadOptions): Promise<void> {
-    if (this._loaded) return;
+    if (this._loaded && this._onnxBackendRegistered && this._sherpaBackendRegistered) return;
     if (this._loading) {
       await this._loading;
       return;
     }
-    this._loading = this._doLoad(options);
+    this._loading = this._loaded && this._module
+      ? this._registerBackends(this._module)
+      : this._doLoad(options);
     try {
       await this._loading;
     } finally {
@@ -240,7 +245,15 @@ export class SherpaONNXBridge {
       this._platformAdapter = null;
     }
 
-    if (module) unregisterWasmModule(module);
+    if (module) {
+      try {
+        unregisterWasmModule(module);
+      } catch (err) {
+        logger.warning(
+          `unregisterWasmModule threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     this._module = null;
     this._onnxBackendRegistered = false;
@@ -372,29 +385,8 @@ export class SherpaONNXBridge {
         );
       }
 
-      const onnxRegistrationStartedAt = Date.now();
-      const rc = await this._callMaybeAsync(this._module, 'rac_backend_onnx_register');
-      logTimedStep('rac_backend_onnx_register', onnxRegistrationStartedAt);
-      if (!this._isRegistrationSuccess(rc)) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          `rac_backend_onnx_register returned ${rc}.`,
-        );
-      }
-      this._onnxBackendRegistered = true;
-
-      const sherpaRegistrationStartedAt = Date.now();
-      const sherpaRc = await this._callMaybeAsync(this._module, 'rac_backend_sherpa_register');
-      logTimedStep('rac_backend_sherpa_register', sherpaRegistrationStartedAt);
-      if (!this._isRegistrationSuccess(sherpaRc)) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          `rac_backend_sherpa_register returned ${sherpaRc}.`,
-        );
-      }
-      this._sherpaBackendRegistered = true;
+      await this._registerBackends(this._module);
       this._loaded = true;
-      logger.info('ONNX + Sherpa backends registered (STT/TTS/VAD vtables installed)');
     } catch (err) {
       // Covers adapter registration, rac_init, capability registration, and
       // either backend registration. Teardown keeps
@@ -402,6 +394,35 @@ export class SherpaONNXBridge {
       this._teardown();
       throw err;
     }
+  }
+
+  /**
+   * Register both backend vtables on `module`. Safe to repeat: a vtable that is
+   * still installed reports `MODULE_ALREADY_REGISTERED`, which is success.
+   */
+  private async _registerBackends(module: CommonsModule): Promise<void> {
+    const onnxRegistrationStartedAt = Date.now();
+    const rc = await this._callMaybeAsync(module, 'rac_backend_onnx_register');
+    logTimedStep('rac_backend_onnx_register', onnxRegistrationStartedAt);
+    if (!this._isRegistrationSuccess(rc)) {
+      throw SDKException.backendNotAvailable(
+        'ONNX.register',
+        `rac_backend_onnx_register returned ${rc}.`,
+      );
+    }
+    this._onnxBackendRegistered = true;
+
+    const sherpaRegistrationStartedAt = Date.now();
+    const sherpaRc = await this._callMaybeAsync(module, 'rac_backend_sherpa_register');
+    logTimedStep('rac_backend_sherpa_register', sherpaRegistrationStartedAt);
+    if (!this._isRegistrationSuccess(sherpaRc)) {
+      throw SDKException.backendNotAvailable(
+        'ONNX.register',
+        `rac_backend_sherpa_register returned ${sherpaRc}.`,
+      );
+    }
+    this._sherpaBackendRegistered = true;
+    logger.info('ONNX + Sherpa backends registered (STT/TTS/VAD vtables installed)');
   }
 
   /**

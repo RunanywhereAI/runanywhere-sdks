@@ -1314,11 +1314,9 @@ static int64_t jni_now_ms_callback(void* user_data) {
 //      *in_out_count to the number written.
 //
 // Truncation contract (per `rac_directory_entry_t::name`): when a UTF-8 entry
-// name (+NUL) would exceed RAC_DIRECTORY_ENTRY_NAME_MAX the Kotlin callback
-// MUST skip the entry rather than truncate; we mirror that on the JNI side
-// in case the Kotlin layer ever forwards an oversized name (defensive copy
-// uses strncpy with explicit NUL-termination so we never produce a half-name
-// that aliases a different artifact).
+// name (+NUL) would exceed RAC_DIRECTORY_ENTRY_NAME_MAX the listing is
+// inconclusive. Kotlin rejects oversized names; this layer returns
+// FILE_READ_FAILED instead of emitting a half-name or a partial listing.
 static rac_result_t jni_file_list_directory_callback(const char* dir_path,
                                                      rac_directory_entry_t* out_entries,
                                                      size_t* in_out_count, void* user_data) {
@@ -1341,7 +1339,7 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         env->ExceptionClear();
-        return RAC_ERROR_INTERNAL;
+        return RAC_ERROR_FILE_READ_FAILED;
     }
     // Java's boolean existence/type probes also return false on stat errors.
     // Confirm absence before mapping null to NOT_FOUND; access/I/O failures
@@ -1359,20 +1357,19 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
         return RAC_SUCCESS;
     }
 
-    // Fill branch: write up to *in_out_count entries.
+    // Fill branch: write every entry; a short buffer is a partial listing.
     const size_t capacity = *in_out_count;
-    const size_t write_count = std::min(capacity, static_cast<size_t>(total));
+    if (static_cast<size_t>(total) > capacity) {
+        env->DeleteLocalRef(result);
+        return RAC_ERROR_FILE_READ_FAILED;
+    }
+    const size_t write_count = static_cast<size_t>(total);
 
     for (size_t i = 0; i < write_count; ++i) {
         jobject entryObj = env->GetObjectArrayElement(result, static_cast<jsize>(i));
         if (entryObj == nullptr) {
-            // Skip null slots defensively — the Kotlin contract should never
-            // emit them, but treat as a benign skip rather than abort the
-            // whole listing.
-            std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
-            out_entries[i].is_dir = RAC_FALSE;
-            out_entries[i].size_bytes = 0;
-            continue;
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
         }
 
         // Kotlin RacDirectoryEntry is a data class with `name: String`,
@@ -1390,24 +1387,34 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
 
         const char* nameChars =
             (jName != nullptr) ? env->GetStringUTFChars(jName, nullptr) : nullptr;
-        if (nameChars != nullptr) {
-            const size_t nameLen = std::strlen(nameChars);
-            if (nameLen + 1 <= RAC_DIRECTORY_ENTRY_NAME_MAX) {
-                std::memcpy(out_entries[i].name, nameChars, nameLen);
-                out_entries[i].name[nameLen] = '\0';
-            } else {
-                // Defensive: Kotlin should already have filtered oversized
-                // entries per the truncation contract. Zero-fill so we
-                // never expose a half-name to commons.
-                std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
+        if (nameChars == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
             }
+            if (jName != nullptr) {
+                env->DeleteLocalRef(jName);
+            }
+            env->DeleteLocalRef(entryClass);
+            env->DeleteLocalRef(entryObj);
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
+        }
+        const size_t nameLen = std::strlen(nameChars);
+        if (nameLen + 1 > RAC_DIRECTORY_ENTRY_NAME_MAX) {
+            RAC_LOG_WARNING("PlatformAdapter", "oversized entry in %s", dir_path);
             env->ReleaseStringUTFChars(jName, nameChars);
-        } else {
-            std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
+            env->DeleteLocalRef(jName);
+            env->DeleteLocalRef(entryClass);
+            env->DeleteLocalRef(entryObj);
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
         }
 
+        std::memcpy(out_entries[i].name, nameChars, nameLen);
+        out_entries[i].name[nameLen] = '\0';
         out_entries[i].is_dir = jIsDir ? RAC_TRUE : RAC_FALSE;
         out_entries[i].size_bytes = static_cast<int64_t>(jSize);
+        env->ReleaseStringUTFChars(jName, nameChars);
 
         if (jName != nullptr) {
             env->DeleteLocalRef(jName);
@@ -2903,9 +2910,14 @@ static rac_result_t jni_device_http_post(const char* endpoint, const char* json_
                                          rac_bool_t requires_auth,
                                          rac_device_http_response_t* out_response, void* user_data);
 
-// Static storage for device ID string (needs to persist across calls)
-// Protected by g_device_jni_state.mtx for thread safety
+// Static storage for device ID string (needs to persist across calls).
+// Guarded by its own leaf mutex rather than g_device_jni_state.mtx:
+// jni_device_get_id runs as a device-manager callback with the native
+// device-manager mutex held, so taking g_device_jni_state.mtx there would
+// invert the JNI-state -> device-manager lock order (see
+// racDeviceManagerClearCallbacks). Nothing is acquired while holding this.
 static std::string g_cached_device_id;
+static std::mutex g_cached_device_id_mtx;
 
 // Static storage for device info strings (need to persist for C callbacks)
 static struct {
@@ -3083,8 +3095,9 @@ static const char* jni_device_get_id(void* user_data) {
             return "";
         }
 
-        // Lock mutex to protect g_cached_device_id from concurrent access
-        std::lock_guard<std::mutex> lock(g_device_jni_state.mtx);
+        // Leaf lock only: this callback runs under the device-manager mutex and
+        // must never take g_device_jni_state.mtx (lock-order invariant).
+        std::lock_guard<std::mutex> lock(g_cached_device_id_mtx);
         g_cached_device_id = str;
         env->ReleaseStringUTFChars(jResult, str);
         env->DeleteLocalRef(jResult);
@@ -3300,7 +3313,11 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDeviceManagerClearCa
         // Lock order invariant shared with racDeviceManagerSetCallbacks:
         // JNI state first, then the native device-manager state. Native clear
         // is the quiescence barrier; it waits for in-flight callbacks before
-        // we release their global reference below.
+        // we release their global reference below. The reverse order must
+        // never occur: device-manager callbacks (jni_device_*) run with the
+        // device-manager mutex held and so must not take g_device_jni_state.mtx
+        // — jni_device_get_id guards its cache with g_cached_device_id_mtx,
+        // a leaf lock, instead.
         std::lock_guard<std::mutex> lock(g_device_jni_state.mtx);
         rac_device_manager_clear_callbacks();
         if (g_device_jni_state.callback_obj != nullptr) {
@@ -3312,6 +3329,7 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDeviceManagerClearCa
         g_device_jni_state.is_registered_method = nullptr;
         g_device_jni_state.set_registered_method = nullptr;
         g_device_jni_state.http_post_method = nullptr;
+        std::lock_guard<std::mutex> cache_lock(g_cached_device_id_mtx);
         g_cached_device_id.clear();
     }
     std::lock_guard<std::mutex> info_lock(g_device_info_strings.mtx);
@@ -4117,55 +4135,69 @@ static void free_directory_entry_copies(char** entries, size_t count) {
 
 // JNI file callback implementations
 static rac_result_t jni_fc_create_directory(const char* path, int recursive, void* user_data) {
+    if (path == nullptr)
+        return RAC_ERROR_NULL_POINTER;
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_create_directory == nullptr)
         return RAC_ERROR_NOT_INITIALIZED;
     jstring jPath = env->NewStringUTF(path);
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
     jint result = env->CallIntMethod(g_file_callbacks_obj, g_fc_create_directory, jPath,
                                      static_cast<jboolean>(recursive != 0));
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
-    return static_cast<rac_result_t>(result);
+    return failed ? RAC_ERROR_INTERNAL : static_cast<rac_result_t>(result);
 }
 
 static rac_result_t jni_fc_delete_path(const char* path, int recursive, void* user_data) {
+    if (path == nullptr)
+        return RAC_ERROR_NULL_POINTER;
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_delete_path == nullptr)
         return RAC_ERROR_NOT_INITIALIZED;
     jstring jPath = env->NewStringUTF(path);
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
     jint result = env->CallIntMethod(g_file_callbacks_obj, g_fc_delete_path, jPath,
                                      static_cast<jboolean>(recursive != 0));
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
-    return static_cast<rac_result_t>(result);
+    return failed ? RAC_ERROR_INTERNAL : static_cast<rac_result_t>(result);
 }
 
 static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries, size_t* out_count,
                                           void* user_data) {
+    if (out_entries != nullptr) {
+        *out_entries = nullptr;
+    }
+    if (out_count != nullptr) {
+        *out_count = 0;
+    }
     if (path == nullptr || out_entries == nullptr || out_count == nullptr) {
         return RAC_ERROR_NULL_POINTER;
     }
-    *out_entries = nullptr;
-    *out_count = 0;
 
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_list_directory == nullptr)
         return RAC_ERROR_NOT_INITIALIZED;
 
     jstring jPath = env->NewStringUTF(path);
-    if (jPath == nullptr) {
-        if (env->ExceptionCheck() == JNI_TRUE) {
-            env->ExceptionClear();
-        }
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
         return RAC_ERROR_OUT_OF_MEMORY;
     }
     jobjectArray jEntries = static_cast<jobjectArray>(
         env->CallObjectMethod(g_file_callbacks_obj, g_fc_list_directory, jPath));
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
 
-    if (env->ExceptionCheck() == JNI_TRUE) {
-        env->ExceptionClear();
-        if (jEntries != nullptr) {
-            env->DeleteLocalRef(jEntries);
-        }
+    if (failed) {
+        env->DeleteLocalRef(jEntries);
         return RAC_ERROR_INTERNAL;
     }
     if (jEntries == nullptr) {
@@ -4173,6 +4205,10 @@ static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries,
     }
 
     const jsize count = env->GetArrayLength(jEntries);
+    if (jniClearPendingException(env)) {
+        env->DeleteLocalRef(jEntries);
+        return RAC_ERROR_INTERNAL;
+    }
     if (count == 0) {
         env->DeleteLocalRef(jEntries);
         return RAC_SUCCESS;
@@ -4190,25 +4226,20 @@ static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries,
         return RAC_ERROR_OUT_OF_MEMORY;
     }
 
-    // Copy the entries transactionally: any failed JNI/string allocation
-    // frees what has already been copied and reports RAC_ERROR_OUT_OF_MEMORY
-    // instead of returning a partially initialized array or strdup(nullptr).
+    // Publish only a complete listing; any failed copy rolls back the initialized prefix.
     for (jsize i = 0; i < count; i++) {
         auto jEntry = static_cast<jstring>(env->GetObjectArrayElement(jEntries, i));
-        if (jEntry == nullptr) {
-            const bool has_exception = env->ExceptionCheck() == JNI_TRUE;
-            if (has_exception) {
-                env->ExceptionClear();
-            }
+        const bool entry_failed = jniClearPendingException(env);
+        if (entry_failed || jEntry == nullptr) {
+            env->DeleteLocalRef(jEntry);
             free_directory_entry_copies(entries, static_cast<size_t>(i));
             env->DeleteLocalRef(jEntries);
-            return has_exception ? RAC_ERROR_INTERNAL : RAC_ERROR_INVALID_ARGUMENT;
+            return entry_failed ? RAC_ERROR_INTERNAL : RAC_ERROR_INVALID_ARGUMENT;
         }
-
         const char* entryChars = env->GetStringUTFChars(jEntry, nullptr);
-        if (entryChars == nullptr) {
-            if (env->ExceptionCheck() == JNI_TRUE) {
-                env->ExceptionClear();
+        if (jniClearPendingException(env) || entryChars == nullptr) {
+            if (entryChars != nullptr) {
+                env->ReleaseStringUTFChars(jEntry, entryChars);
             }
             env->DeleteLocalRef(jEntry);
             free_directory_entry_copies(entries, static_cast<size_t>(i));
@@ -4237,19 +4268,31 @@ static void jni_fc_free_entries(char** entries, size_t count, void* user_data) {
 
 static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_directory,
                                      void* user_data) {
+    if (out_is_directory != nullptr) {
+        *out_is_directory = RAC_FALSE;
+    }
+    if (path == nullptr)
+        return RAC_FALSE;
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_path_exists == nullptr)
         return RAC_FALSE;
 
     jstring jPath = env->NewStringUTF(path);
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return RAC_FALSE;
+    }
     jboolean exists = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_path_exists, jPath);
+    if (jniClearPendingException(env)) {
+        // Do not probe the type using a method result from an exceptional call.
+        env->DeleteLocalRef(jPath);
+        return RAC_FALSE;
+    }
 
-    if (out_is_directory != nullptr && exists) {
-        if (g_fc_is_directory != nullptr) {
-            jboolean isDir = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_is_directory, jPath);
+    if (out_is_directory != nullptr && exists && g_fc_is_directory != nullptr) {
+        jboolean isDir = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_is_directory, jPath);
+        if (!jniClearPendingException(env)) {
             *out_is_directory = isDir ? RAC_TRUE : RAC_FALSE;
-        } else {
-            *out_is_directory = RAC_FALSE;
         }
     }
 
@@ -4258,28 +4301,36 @@ static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_direct
 }
 
 static int64_t jni_fc_get_file_size(const char* path, void* user_data) {
+    if (path == nullptr)
+        return -1;
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_get_file_size == nullptr)
         return -1;
     jstring jPath = env->NewStringUTF(path);
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return -1;
+    }
     jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_file_size, jPath);
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
-    return static_cast<int64_t>(size);
+    return failed ? -1 : static_cast<int64_t>(size);
 }
 
 static int64_t jni_fc_get_available_space(void* user_data) {
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_get_available_space == nullptr)
         return -1;
-    return static_cast<int64_t>(
-        env->CallLongMethod(g_file_callbacks_obj, g_fc_get_available_space));
+    const jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_available_space);
+    return jniClearPendingException(env) ? -1 : static_cast<int64_t>(size);
 }
 
 static int64_t jni_fc_get_total_space(void* user_data) {
     JNIEnv* env = getJNIEnv();
     if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_get_total_space == nullptr)
         return -1;
-    return static_cast<int64_t>(env->CallLongMethod(g_file_callbacks_obj, g_fc_get_total_space));
+    const jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_total_space);
+    return jniClearPendingException(env) ? -1 : static_cast<int64_t>(size);
 }
 
 /**
@@ -6868,6 +6919,57 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racRegistryLoadPlugin(J
     rac_result_t rc = rac_registry_load_plugin(path);
     env->ReleaseStringUTFChars(pathStr, path);
     return static_cast<jint>(rc);
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racRegistryLoadPluginNamed(
+    JNIEnv* env, jclass clazz, jstring pathStr) {
+    (void)clazz;
+    if (pathStr == nullptr)
+        return nullptr;
+    const char* path = env->GetStringUTFChars(pathStr, nullptr);
+    if (path == nullptr)
+        return nullptr;
+
+    char* name = nullptr;
+    rac_result_t rc = rac_registry_load_plugin_named(path, &name);
+    env->ReleaseStringUTFChars(pathStr, path);
+
+    jclass resultClass = env->FindClass("com/runanywhere/sdk/native/bridge/NativePluginLoadResult");
+    if (resultClass == nullptr) {
+        env->ExceptionClear();
+        rac_free(name);
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(resultClass, "<init>", "(ILjava/lang/String;)V");
+    if (ctor == nullptr) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(resultClass);
+        rac_free(name);
+        return nullptr;
+    }
+    jstring jname = env->NewStringUTF(name != nullptr ? name : "");
+    if (jname == nullptr || env->ExceptionCheck()) {
+        /* A pending OutOfMemoryError is deliberately left intact so the JVM
+         * surfaces it after the native resources are released. */
+        env->DeleteLocalRef(resultClass);
+        rac_free(name);
+        return nullptr;
+    }
+    jobject result = env->NewObject(resultClass, ctor, static_cast<jint>(rc), jname);
+    if (result == nullptr || env->ExceptionCheck()) {
+        if (result != nullptr) {
+            env->DeleteLocalRef(result);
+        }
+        env->DeleteLocalRef(jname);
+        env->DeleteLocalRef(resultClass);
+        rac_free(name);
+        return nullptr;
+    }
+    env->DeleteLocalRef(jname);
+    env->DeleteLocalRef(resultClass);
+    rac_free(name);
+    return result;
 }
 
 JNIEXPORT jint JNICALL

@@ -68,7 +68,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::registerBackend() {
     RAC_LOG_INFO(LOG_CATEGORY, "Registering ONNX backend with C++ registry...");
 
     rac_result_t result = rac_backend_onnx_register();
-    if (!rac_plugin_registration_succeeded(result)) {
+    if (!rac_plugin_registration_succeeded(result) && result != RAC_ERROR_MODULE_ALREADY_REGISTERED) {
       RAC_LOG_ERROR(LOG_CATEGORY, "ONNX registration failed with code: %d", result);
       throw std::runtime_error("ONNX registration failed with error: " + describeError(result));
     }
@@ -84,7 +84,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::registerBackend() {
     // genuine install failure, not something a redundant rac_plugin_register
     // could recover.
     rac_result_t sherpaResult = rac_backend_sherpa_register();
-    if (rac_plugin_registration_succeeded(sherpaResult)) {
+    if (rac_plugin_registration_succeeded(sherpaResult) || sherpaResult == RAC_ERROR_MODULE_ALREADY_REGISTERED) {
       isSherpaRegistered_ = true;
       RAC_LOG_INFO(LOG_CATEGORY, "Sherpa engine plugin registered (STT + TTS + VAD)");
     } else {
@@ -129,7 +129,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::unregisterBackend() {
                         "unload it and retry unregistration");
       } else {
         fullyUnregistered = false;
-        RAC_LOG_WARNING(LOG_CATEGORY, "Sherpa unregistration failed with code: %d", sherpaResult);
+        RAC_LOG_WARNING(LOG_CATEGORY, "Sherpa unregistration failed with code: %d; keeping Sherpa registered flag so re-register can retry", sherpaResult);
       }
     }
 #endif
@@ -144,7 +144,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::unregisterBackend() {
                       "ONNX backend still leased by a loaded model; "
                       "unload it and retry unregistration");
     } else {
-      RAC_LOG_ERROR(LOG_CATEGORY, "ONNX unregistration failed with code: %d", result);
+      RAC_LOG_ERROR(LOG_CATEGORY, "ONNX unregistration failed with code: %d; keeping ONNX registered flag so re-register can retry", result);
       throw std::runtime_error("ONNX unregistration failed with error: " + describeError(result));
     }
     return fullyUnregistered;
