@@ -45,6 +45,11 @@
 #include "rag.pb.h"
 #include "sdk_events.pb.h"
 #include "vlm_options.pb.h"
+#if defined(RAC_TEST_HAVE_SOLUTIONS)
+#include "pipeline.pb.h"
+#include "rac/solutions/operator_registry.hpp"
+#include "rac/solutions/solution_runner.hpp"
+#endif
 #endif
 
 namespace {
@@ -2210,6 +2215,250 @@ int test_rag_ingest_query_mocked_path() {
     return 0;
 }
 
+#if defined(RAC_TEST_HAVE_SOLUTIONS)
+class RetrieveCaptureNode final : public rac::solutions::OperatorNode {
+   public:
+    RetrieveCaptureNode(std::string name, std::shared_ptr<std::string> last)
+        : PipelineNode(std::move(name)), last_(std::move(last)) {}
+
+   protected:
+    void process(rac::solutions::Item item, OutputEdge& /*out*/) override {
+        *last_ = item.text();
+    }
+
+   private:
+    std::shared_ptr<std::string> last_;
+};
+
+// Runs query -> retrieve -> capture once against `session` and returns what
+// the retrieve operator emitted (empty when it failed).
+std::string run_retrieve_operator(rac_handle_t session, const std::string& query) {
+    auto captured = std::make_shared<std::string>();
+    auto& registry = rac::solutions::OperatorRegistry::instance();
+    rac::solutions::OperatorPortSchema capture_ports;
+    capture_ports.input_ports = {"in"};
+    capture_ports.input_port_types.emplace("in", rac::solutions::kPayloadTextUtf8);
+    registry.unregister_factory("test_retrieve_capture");
+    registry.register_factory(
+        "test_retrieve_capture",
+        [captured](const runanywhere::v1::OperatorSpec& spec) {
+            return std::make_shared<RetrieveCaptureNode>(spec.name(), captured);
+        },
+        capture_ports);
+
+    runanywhere::v1::PipelineSpec spec;
+    spec.set_name("retrieve_operator");
+    auto* src = spec.add_operators();
+    src->set_name("query");
+    src->set_type("source");
+    auto* retrieve = spec.add_operators();
+    retrieve->set_name("retrieve");
+    retrieve->set_type("retrieve");
+    (*retrieve->mutable_params())["k"] = "2";
+    auto* sink = spec.add_operators();
+    sink->set_name("capture");
+    sink->set_type("test_retrieve_capture");
+    auto* e1 = spec.add_edges();
+    e1->set_from("query.out");
+    e1->set_to("retrieve.in");
+    auto* e2 = spec.add_edges();
+    e2->set_from("retrieve.results");
+    e2->set_to("capture.in");
+
+    rac::solutions::SolutionRunner runner(spec);
+    CHECK(runner.attach_rag_session(session) == RAC_SUCCESS, "retrieve operator session attaches");
+    CHECK(runner.start() == RAC_SUCCESS, "retrieve operator pipeline starts");
+    CHECK(runner.feed(rac::solutions::Item::text(query)) == RAC_SUCCESS,
+          "retrieve operator takes the query");
+    runner.close_input();
+    runner.wait();
+    if (captured->empty()) {
+        const char* details = rac_error_get_details();
+        std::fprintf(stderr, "  retrieve operator error: %s\n", details ? details : "(none)");
+    }
+    registry.unregister_factory("test_retrieve_capture");
+    return *captured;
+}
+
+int test_retrieve_operator_searches_without_generating() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_llm_service_ops_t llm_ops = make_llm_ops(/*supports_lora=*/true);
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    rac_engine_vtable_t llamacpp = make_vtable("llamacpp", &llm_ops, nullptr, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS, "retrieve-op embeddings plugin registers");
+    CHECK(rac_plugin_register(&llamacpp) == RAC_SUCCESS, "retrieve-op LLM plugin registers");
+
+    auto root = temp_root("rag-retrieve-op");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    auto llm_path = root / "mock-llm.gguf";
+    write_file(embedding_path, "ONNXembed");
+    write_file(llm_path, "GGUFllm");
+    std::string embedding_path_str = embedding_path.string();
+    std::string llm_path_str = llm_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.retrieve-op");
+    embedding_model.name = const_cast<char*>("RAG Retrieve Operator Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "retrieve-op embedding model registers");
+
+    rac_model_info_t llm_model{};
+    llm_model.id = const_cast<char*>("rag.llm.retrieve-op");
+    llm_model.name = const_cast<char*>("RAG Retrieve Operator LLM");
+    llm_model.category = RAC_MODEL_CATEGORY_LANGUAGE;
+    llm_model.format = RAC_MODEL_FORMAT_GGUF;
+    llm_model.framework = RAC_FRAMEWORK_LLAMACPP;
+    llm_model.local_path = const_cast<char*>(llm_path_str.c_str());
+    CHECK(rac_register_model(&llm_model) == RAC_SUCCESS, "retrieve-op LLM model registers");
+
+    auto& registry = rac::solutions::OperatorRegistry::instance();
+    (void)rac::solutions::register_engine_backed_operators(registry);
+
+    const std::string query_text = "retrieval for the solutions pipeline";
+    const auto ingest = [](rac_handle_t session, const char* id, const char* text) {
+        runanywhere::v1::RAGDocument doc;
+        doc.set_id(id);
+        doc.set_text(text);
+        std::vector<uint8_t> bytes;
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const bool ok = serialize(doc, &bytes) &&
+                        rac_rag_ingest_proto(session, bytes.data(), bytes.size(), &out) ==
+                            RAC_SUCCESS;
+        rac_proto_buffer_free(&out);
+        return ok;
+    };
+    const char* alpha = "Alpha passage about retrieval for the solutions pipeline.";
+    const char* beta = "Beta passage about retrieval for the solutions pipeline.";
+
+    // Session with an LLM and a context budget (20 tokens, about 80 characters)
+    // that holds one passage but not two.
+    runanywhere::v1::RAGConfiguration full_config;
+    full_config.set_embedding_model_id("rag.embedding.retrieve-op");
+    full_config.set_llm_model_id("rag.llm.retrieve-op");
+    full_config.set_embedding_dimension(3);
+    full_config.set_top_k(2);
+    full_config.set_score_threshold(0.0f);
+    full_config.set_chunk_size(256);
+    full_config.set_chunk_overlap(0);
+    full_config.set_max_context_tokens(20);
+    std::vector<uint8_t> full_bytes;
+    CHECK(serialize(full_config, &full_bytes), "retrieve-op RAGConfiguration serializes");
+    rac_handle_t full_session = nullptr;
+    CHECK(rac_rag_session_create_proto(full_bytes.data(), full_bytes.size(), &full_session) ==
+                  RAC_SUCCESS &&
+              full_session != nullptr,
+          "retrieve-op RAG session creates");
+    CHECK(ingest(full_session, "docs/alpha", alpha) && ingest(full_session, "docs/beta", beta),
+          "retrieve-op session ingests both passages");
+
+    runanywhere::v1::RAGQueryOptions query;
+    query.set_query(query_text);
+    query.mutable_retrieval()->set_top_k(2);
+    std::vector<uint8_t> query_bytes;
+    CHECK(serialize(query, &query_bytes), "retrieve-op RAGQueryOptions serializes");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    runanywhere::v1::RAGResult query_result;
+    CHECK(rac_rag_query_proto(full_session, query_bytes.data(), query_bytes.size(), &out) ==
+                  RAC_SUCCESS &&
+              parse_buffer(out, &query_result),
+          "retrieve-op reference query succeeds");
+    rac_proto_buffer_free(&out);
+    CHECK(query_result.retrieved_chunks_size() == 2 && !query_result.context_used().empty() &&
+              query_result.context_used().find('\n') == std::string::npos,
+          "the reference query's context holds one of its two passages");
+
+    g_dummy_llm_last_max_tokens = -1;
+    g_dummy_llm_generate_calls = 0;
+    const std::string full_context = run_retrieve_operator(full_session, query_text);
+    CHECK(full_context == query_result.context_used(),
+          "retrieve emits the context a query builds, within its budget");
+    CHECK(g_dummy_llm_last_max_tokens == -1 && g_dummy_llm_generate_calls == 0,
+          "retrieve does not generate an answer");
+    rac_rag_session_destroy_proto(full_session);
+
+    // A 5-token budget (about 20 characters) is under either passage, so a
+    // query's context is empty and the operator joins every passage instead.
+    runanywhere::v1::RAGConfiguration tight_config = full_config;
+    tight_config.set_max_context_tokens(5);
+    std::vector<uint8_t> tight_bytes;
+    CHECK(serialize(tight_config, &tight_bytes), "retrieve-op tight RAGConfiguration serializes");
+    rac_handle_t tight_session = nullptr;
+    CHECK(rac_rag_session_create_proto(tight_bytes.data(), tight_bytes.size(), &tight_session) ==
+                  RAC_SUCCESS &&
+              tight_session != nullptr,
+          "retrieve-op tight-budget RAG session creates");
+    CHECK(ingest(tight_session, "docs/alpha", alpha) && ingest(tight_session, "docs/beta", beta),
+          "retrieve-op tight-budget session ingests both passages");
+    rac_proto_buffer_init(&out);
+    runanywhere::v1::RAGResult tight_result;
+    CHECK(rac_rag_query_proto(tight_session, query_bytes.data(), query_bytes.size(), &out) ==
+                  RAC_SUCCESS &&
+              parse_buffer(out, &tight_result) && tight_result.retrieved_chunks_size() == 2 &&
+              tight_result.context_used().empty(),
+          "the tight-budget reference query has no context");
+    rac_proto_buffer_free(&out);
+    const std::string tight_context = run_retrieve_operator(tight_session, query_text);
+    CHECK(tight_result.retrieved_chunks_size() == 2 &&
+              tight_context == tight_result.retrieved_chunks(0).text() + "\n" +
+                                   tight_result.retrieved_chunks(1).text(),
+          "retrieve joins every passage when the first is over the budget");
+    rac_rag_session_destroy_proto(tight_session);
+
+    // Embed-only session: nothing to generate with, so retrieval has to work
+    // on its own.
+    runanywhere::v1::RAGConfiguration embed_only_config = full_config;
+    embed_only_config.clear_llm_model_id();
+    embed_only_config.clear_max_context_tokens();
+    std::vector<uint8_t> embed_only_bytes;
+    CHECK(serialize(embed_only_config, &embed_only_bytes),
+          "retrieve-op embed-only RAGConfiguration serializes");
+    rac_handle_t embed_session = nullptr;
+    CHECK(rac_rag_session_create_proto(embed_only_bytes.data(), embed_only_bytes.size(),
+                                       &embed_session) == RAC_SUCCESS &&
+              embed_session != nullptr,
+          "retrieve-op embed-only RAG session creates");
+    CHECK(ingest(embed_session, "docs/alpha", alpha) && ingest(embed_session, "docs/beta", beta),
+          "retrieve-op embed-only session ingests both passages");
+
+    runanywhere::v1::RAGSearchRequest search;
+    search.set_query(query_text);
+    search.mutable_retrieval()->set_top_k(2);
+    std::vector<uint8_t> search_bytes;
+    CHECK(serialize(search, &search_bytes), "retrieve-op RAGSearchRequest serializes");
+    rac_proto_buffer_init(&out);
+    runanywhere::v1::RAGSearchResponse search_result;
+    CHECK(rac_rag_search_proto(embed_session, search_bytes.data(), search_bytes.size(), &out) ==
+                  RAC_SUCCESS &&
+              parse_buffer(out, &search_result) && search_result.chunks_size() == 2,
+          "retrieve-op reference search returns both passages");
+    rac_proto_buffer_free(&out);
+
+    const std::string embed_context = run_retrieve_operator(embed_session, query_text);
+    CHECK(search_result.chunks_size() == 2 &&
+              embed_context ==
+                  search_result.chunks(0).text() + "\n\n" + search_result.chunks(1).text(),
+          "retrieve works on an embed-only session and joins passages with a blank line");
+    rac_rag_session_destroy_proto(embed_session);
+
+    registry.unregister_factory("retrieve");
+    rac::solutions::register_builtin_operators(registry);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+#endif  // RAC_TEST_HAVE_SOLUTIONS
+
 // Providers such as QHexRT cannot report their output dimension until the
 // first inference. An unset RAGConfiguration.embedding_dimension must bind the
 // vector index to that real output, regardless of whether it is the common
@@ -3273,6 +3522,9 @@ int main() {
         test_rag_nul_byte_sanitization();
         test_rag_dedup_preserves_document_scopes();
         test_rag_search_retrieval_only();
+#if defined(RAC_TEST_HAVE_SOLUTIONS)
+        test_retrieve_operator_searches_without_generating();
+#endif
         test_rag_auto_embedding_dimension(384, 384, "384-reported");
         test_rag_auto_embedding_dimension(768, 0, "768-runtime");
         test_rag_reported_embedding_dimension_mismatch_fails();

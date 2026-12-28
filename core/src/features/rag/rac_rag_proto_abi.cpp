@@ -12,6 +12,8 @@
  */
 
 #include "rag_backend.h"
+#include "rag_pipeline_graph.h"
+#include "rag_search_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -246,6 +248,9 @@ struct Session {
     // the effective retrieval top_k so the query row is never null when a caller
     // omits a per-query override.
     size_t retrieval_top_k = 5;
+    // Context budget from the session config, used to join search hits the
+    // way a query joins them for its prompt (search_context).
+    size_t max_context_tokens = 2048;
     // Whether LLM-pointwise reranking is enabled for this session (config).
     // Stamped onto query telemetry (rag_telemetry.reranker_used).
     bool rerank = false;
@@ -766,7 +771,7 @@ void fill_search_result_proto(const SearchResult& result,
 rac_result_t execute_rag_search(const std::shared_ptr<Session>& s,
                                 const runanywhere::v1::RAGSearchRequest& request_proto,
                                 runanywhere::v1::RAGSearchResponse* out_proto,
-                                std::string* out_error) {
+                                std::string* out_error, std::string* out_context = nullptr) {
     // RAGSearchRequest is now {query=1, retrieval=2 (RAGRetrievalOptions)}.
     const std::string question = sanitize_nul_bytes(request_proto.query());
     const auto& retrieval = request_proto.retrieval();
@@ -836,6 +841,9 @@ rac_result_t execute_rag_search(const std::shared_ptr<Session>& s,
     for (const auto& source : sources) {
         fill_search_result_proto(source, proto.add_chunks());
     }
+    if (out_context) {
+        *out_context = runanywhere::rag::build_context(sources, s->max_context_tokens);
+    }
 
     const int64_t effective_top_k =
         overrides.retrieval_top_k > 0 ? static_cast<int64_t>(overrides.retrieval_top_k)
@@ -861,6 +869,32 @@ rac_result_t feature_unavailable(rac_proto_buffer_t* out) {
 #endif
 
 }  // namespace
+
+#if defined(RAC_HAVE_PROTOBUF)
+namespace runanywhere::rag {
+
+rac_result_t search_context(rac_handle_t session, const runanywhere::v1::RAGSearchRequest& request,
+                            runanywhere::v1::RAGSearchResponse* out_response,
+                            std::string* out_context, std::string* out_error) {
+    if (!out_response)
+        return RAC_ERROR_NULL_POINTER;
+    const auto s = acquire_session(session);
+    if (!s || !s->backend) {
+        publish_failure(RAC_ERROR_COMPONENT_NOT_READY, "rag.search", "RAG session is not loaded");
+        if (out_error)
+            *out_error = "RAG session is not loaded";
+        return RAC_ERROR_COMPONENT_NOT_READY;
+    }
+    if (request.query().empty()) {
+        if (out_error)
+            *out_error = "RAGSearchRequest.query is required";
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    return execute_rag_search(s, request, out_response, out_error, out_context);
+}
+
+}  // namespace runanywhere::rag
+#endif  // RAC_HAVE_PROTOBUF
 
 extern "C" {
 
@@ -979,6 +1013,7 @@ rac_result_t rac_rag_session_create_proto(const uint8_t* config_proto_bytes,
         session->llm_model_id = llm_model_id;
         RAGBackendConfig backend_config = build_backend_config(proto);
         session->retrieval_top_k = backend_config.top_k;
+        session->max_context_tokens = backend_config.max_context_tokens;
         session->rerank = backend_config.rerank;
         // Resolve the dimension without assuming 384. Some providers know it
         // at create time; providers such as QHexRT only know after inference,
