@@ -443,10 +443,12 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
                          const std::vector<std::pair<std::string, float>>& bm25_results,
                          size_t top_k, int32_t rrf_k) const {
     // rrf_k <= 0 means "unset": fall back to the classic RRF constant of 60.
-    const float kRRFConstant = rrf_k > 0 ? static_cast<float>(rrf_k) : 60.0f;
+    // Accumulate in double, like fuse_rankings: with a large rrf_k adjacent float
+    // denominators round to the same value and would tie unrelated candidates.
+    const double kRRFConstant = rrf_k > 0 ? static_cast<double>(rrf_k) : 60.0;
     // Best achievable fused score: rank 1 in both lists, so the normaliser must follow the same
     // constant as the rank terms rather than the hardcoded 60.
-    const float kMaxRRFScore = 2.0f / (kRRFConstant + 1.0f);
+    const double kMaxRRFScore = 2.0 / (kRRFConstant + 1.0);
 
     if (bm25_results.empty())
         return dense_results;
@@ -454,19 +456,19 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
     size_t missing_rank = top_k + 1;
 
     // Build RRF scores: chunk_id -> accumulated rrf score
-    std::unordered_map<std::string, float> rrf_scores;
+    std::unordered_map<std::string, double> rrf_scores;
 
     for (size_t i = 0; i < dense_results.size(); ++i) {
-        float rank_score = 1.0f / (kRRFConstant + static_cast<float>(i + 1));
+        double rank_score = 1.0 / (kRRFConstant + static_cast<double>(i + 1));
         rrf_scores[dense_results[i].id] += rank_score;
     }
 
     for (size_t i = 0; i < bm25_results.size(); ++i) {
-        float rank_score = 1.0f / (kRRFConstant + static_cast<float>(i + 1));
+        double rank_score = 1.0 / (kRRFConstant + static_cast<double>(i + 1));
         rrf_scores[bm25_results[i].first] += rank_score;
     }
 
-    float missing_score = 1.0f / (kRRFConstant + static_cast<float>(missing_rank));
+    double missing_score = 1.0 / (kRRFConstant + static_cast<double>(missing_rank));
 
     std::unordered_set<std::string> dense_ids;
     for (const auto& r : dense_results)
@@ -490,13 +492,15 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
         dense_map[r.id] = &r;
     }
 
-    std::vector<std::pair<std::string, float>> sorted_ids;
+    std::vector<std::pair<std::string, double>> sorted_ids;
     sorted_ids.reserve(rrf_scores.size());
     for (const auto& [id, score] : rrf_scores) {
         sorted_ids.emplace_back(id, score);
     }
-    std::sort(sorted_ids.begin(), sorted_ids.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
+    // Ties break on id so the order never depends on unordered_map iteration.
+    std::sort(sorted_ids.begin(), sorted_ids.end(), [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
 
     if (sorted_ids.size() > top_k) {
         sorted_ids.resize(top_k);
@@ -506,18 +510,17 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
     fused.reserve(sorted_ids.size());
 
     for (const auto& [id, rrf_score] : sorted_ids) {
-        float normalized = rrf_score / kMaxRRFScore;
-        normalized = std::min(1.0f, std::max(0.0f, normalized));
+        const double normalized = std::min(1.0, std::max(0.0, rrf_score / kMaxRRFScore));
 
         auto dense_it = dense_map.find(id);
         if (dense_it != dense_map.end()) {
             SearchResult result = *(dense_it->second);
-            result.score = normalized;
+            result.score = static_cast<float>(normalized);
             fused.push_back(std::move(result));
         } else {
             SearchResult result;
             result.id = id;
-            result.score = normalized;
+            result.score = static_cast<float>(normalized);
 
             if (vector_store_) {
                 auto chunk = vector_store_->get_chunk(id);
