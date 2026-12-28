@@ -1914,6 +1914,78 @@ TEST(yaml_pipeline_accepts_colons_in_quoted_mapping_values) {
     CHECK(spec.edges(0).from() == "src: one.out");
 }
 
+TEST(voice_agent_yaml_rejects_invalid_settings) {
+    const struct {
+        const char* field;
+        const char* value;
+    } cases[] = {
+        {"sample_rate_hz", "16k"},
+        {"chunk_ms", "-1"},
+        {"chunk_ms", "fast"},
+        {"barge_in_threshold_ms", "50.5"},
+        {"max_context_tokens", "2147483648"},
+        {"temperature", "warm"},
+        {"temperature", "0.5x"},
+        {"temperature", "nan"},
+        {"temperature", "1e99"},
+        {"temperature", "1e-99"},
+        {"temperature", "0.5\n  temperature: 0"},
+        {"temperature", "-0.1"},
+        {"temperature", "2.1"},
+        {"enable_barge_in", "sure"},
+        {"emit_partials", "flase"},
+        {"emit_thoughts", "[]"},
+        {"audio_source", "mike"},
+    };
+    for (const auto& [field, value] : cases) {
+        const auto yaml =
+            std::string("voice_agent:\n  llm_model_id: demo\n  ") + field + ": " + value + "\n";
+        const auto path = std::string("voice_agent.") + field;
+        SolutionConfig config;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_solution_from_yaml(yaml.c_str(), &config) ==
+              RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(path));
+        CHECK(!config.has_voice_agent());
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(path));
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(voice_agent_yaml_preserves_valid_and_omitted_settings) {
+    SolutionConfig config;
+    CHECK(rac::solutions::load_solution_from_yaml(
+              "voice_agent:\n  sample_rate_hz: +16000\n  chunk_ms: 20\n  audio_source: mic\n"
+              "  barge_in_threshold_ms: 0\n  max_context_tokens: 2048\n  temperature: 0.0\n"
+              "  enable_barge_in: OFF\n  emit_partials: Yes\n  emit_thoughts: 1\n",
+              &config) == RAC_SUCCESS);
+    const auto& voice = config.voice_agent();
+    CHECK(voice.sample_rate_hz() == 16000);
+    CHECK(voice.chunk_ms() == 20);
+    CHECK(voice.audio_source() == runanywhere::v1::AUDIO_SOURCE_MICROPHONE);
+    CHECK(voice.barge_in_threshold_ms() == 0);
+    CHECK(voice.max_context_tokens() == 2048);
+    CHECK(voice.generation().has_temperature() && voice.generation().temperature() == 0.0f);
+    CHECK(voice.has_enable_barge_in() && !voice.enable_barge_in());
+    CHECK(voice.emit_partials());
+    CHECK(voice.generation().reasoning().include_in_output());
+
+    SolutionConfig decimal;
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n  temperature: 7.5e-1\n",
+                                                  &decimal) == RAC_SUCCESS);
+    CHECK(decimal.voice_agent().generation().temperature() == 0.75f);
+
+    SolutionConfig omitted;
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n  llm_model_id: demo\n",
+                                                  &omitted) == RAC_SUCCESS);
+    CHECK(!omitted.voice_agent().has_generation());
+    CHECK(!omitted.voice_agent().has_enable_barge_in());
+    CHECK(omitted.voice_agent().audio_source() == runanywhere::v1::AUDIO_SOURCE_UNSPECIFIED);
+}
+
 TEST(yaml_quoted_scalars_decode_escapes) {
     runanywhere::v1::SolutionConfig single;
     CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n"
@@ -2182,6 +2254,8 @@ int main() {
     run_test_retrieve_without_session_handle_fails_honestly();
     run_test_retrieve_pgvector_is_rejected();
     run_test_retrieve_rejects_malformed_params();
+    run_test_voice_agent_yaml_rejects_invalid_settings();
+    run_test_voice_agent_yaml_preserves_valid_and_omitted_settings();
     run_test_yaml_quoted_scalars_decode_escapes();
     run_test_null_handle_paths();
 
