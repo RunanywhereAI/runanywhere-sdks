@@ -318,6 +318,9 @@ rac_result_t rac_diffusion_stream_start_proto(rac_handle_t handle,
                         erase_session_locked(session_id, handle);
                         return;
                     }
+                    // Claim the terminal error before cancellation can, keeping the handle busy
+                    // until the callback returns.
+                    g_sessions().erase(it);
                 }
                 rac::diffusion::dispatch_diffusion_stream_event(
                     handle, runanywhere::v1::DIFFUSION_STREAM_EVENT_KIND_ERROR, nullptr, nullptr,
