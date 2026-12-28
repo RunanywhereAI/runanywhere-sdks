@@ -2341,12 +2341,14 @@ int test_retrieve_operator_searches_without_generating() {
     const char* beta = "Beta passage about retrieval for the solutions pipeline.";
 
     // Session with an LLM and a context budget (20 tokens, about 80 characters)
-    // that holds one passage but not two.
+    // that holds one passage but not two. The session top_k is 1, so the
+    // tight-budget and embed-only runs below, which copy this config, get both
+    // passages back only if the operator passes its k=2 through.
     runanywhere::v1::RAGConfiguration full_config;
     full_config.set_embedding_model_id("rag.embedding.retrieve-op");
     full_config.set_llm_model_id("rag.llm.retrieve-op");
     full_config.set_embedding_dimension(3);
-    full_config.set_top_k(2);
+    full_config.set_top_k(1);
     full_config.set_score_threshold(0.0f);
     full_config.set_chunk_size(256);
     full_config.set_chunk_overlap(0);
@@ -2408,11 +2410,15 @@ int test_retrieve_operator_searches_without_generating() {
               tight_result.context_used().empty(),
           "the tight-budget reference query has no context");
     rac_proto_buffer_free(&out);
+    g_dummy_llm_last_max_tokens = -1;
+    g_dummy_llm_generate_calls = 0;
     const std::string tight_context = run_retrieve_operator(tight_session, query_text);
     CHECK(tight_result.retrieved_chunks_size() == 2 &&
               tight_context == tight_result.retrieved_chunks(0).text() + "\n" +
                                    tight_result.retrieved_chunks(1).text(),
           "retrieve joins every passage when the first is over the budget");
+    CHECK(g_dummy_llm_last_max_tokens == -1 && g_dummy_llm_generate_calls == 0,
+          "tight-budget retrieve does not generate an answer");
     rac_rag_session_destroy_proto(tight_session);
 
     // Embed-only session: nothing to generate with, so retrieval has to work
