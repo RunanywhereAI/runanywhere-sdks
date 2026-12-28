@@ -24,7 +24,7 @@ set "SHERPA_ONNX_VERSION_WINDOWS="
 set "SHERPA_ONNX_WINDOWS_X64_SHA256="
 call :load_versions
 :: Fail closed rather than falling back. The old hardcoded default (1.12.23)
-:: had already drifted from core/VERSIONS (now 1.13.5), so an unreadable
+:: had already drifted from core/VERSIONS (1.13.x), so an unreadable
 :: VERSIONS file would silently request a nonexistent release asset and the
 :: sherpa backend would then build as a non-routable stub.
 if not defined SHERPA_ONNX_VERSION_WINDOWS (
