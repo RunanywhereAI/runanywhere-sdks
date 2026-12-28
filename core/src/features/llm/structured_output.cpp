@@ -309,15 +309,14 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                     errors->push_back(path + " does not match const");
                     return;
                 }
-            } else if (path == "$" && key != "type" && key != "enum" && key != "title" &&
-                       key != "description" && key != "default" && key != "examples" &&
-                       key != "$schema" && key != "$id" && key != "$comment" &&
-                       key != "properties" && key != "required" && key != "additionalProperties" &&
-                       key != "items") {
+            } else if (key != "type" && key != "enum" && key != "title" && key != "description" &&
+                       key != "default" && key != "examples" && key != "$schema" && key != "$id" &&
+                       key != "$comment" && key != "properties" && key != "required" &&
+                       key != "additionalProperties" && key != "items") {
                 if (unsupported) {
                     *unsupported = true;
                 }
-                errors->push_back("Unsupported scalar schema keyword: " + key);
+                errors->push_back("Unsupported scalar schema keyword: " + key + " at " + path);
                 return;
             }
         }

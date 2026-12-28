@@ -719,6 +719,11 @@ void test_scalar_json_responses() {
     check_constraint("42", R"({"const":42})", true);
     check_constraint("43", R"({"const":42})", false);
     check_constraint("true", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", false);
+    check_constraint(R"({"a":1})", R"({"properties":{"a":{"minimum":10}}})", false);
+    check_constraint("[1]", R"({"items":{"$ref":"#/$defs/N"},"$defs":{"N":{"minimum":10}}})",
+                     false);
+    check_constraint("[1]", R"({"items":{"anyOf":[{"minimum":10},{"const":1}]}})", true);
+    check_constraint("[1]", R"({"items":{"oneOf":[{"minimum":10},{"const":1}]}})", false);
     check_constraint("1", R"({"type":"integer","minimum":2})", false);
     check_constraint("42", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", true);
     check_constraint(R"("abc")", R"({"oneOf":[{"type":"number"},{"type":"string"}]})", true);
