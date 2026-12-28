@@ -2432,7 +2432,9 @@ py::object secure_get(const std::string& key) {
     rac_result_t rc = g_adapter.secure_get(key.c_str(), &out, g_adapter.user_data);
     if (rc != RAC_SUCCESS || !out) {
         if (out) rac_free(out);
-        return py::none();  // clean miss
+        // Only an absent key is a clean miss; any other error is a failed read.
+        if (rc != RAC_SUCCESS && rc != RAC_ERROR_FILE_NOT_FOUND) raise_rac_error(rc, "secure_get");
+        return py::none();
     }
     std::string val(out);
     rac_free(out);
@@ -2723,6 +2725,6 @@ PYBIND11_MODULE(_core, m) {
     m.def("secure_set", &secure_set, py::arg("key"), py::arg("value"),
           "Store a key/value pair in the platform secure store (DPAPI on Windows; plaintext 0600 on POSIX).");
     m.def("secure_get", &secure_get, py::arg("key"),
-          "Read a secure value; returns str or None on a miss.");
+          "Read a secure value; returns None for a missing key and raises if it cannot be read.");
     m.def("secure_delete", &secure_delete, py::arg("key"), "Delete a secure key.");
 }
