@@ -833,6 +833,8 @@ rac_result_t rac_diffusion_options_from_proto(
     // image/mask_image (renamed from input_image/mask_image) are `optional
     // bytes`; mode is inferred from presence, not read off a deleted
     // DiffusionMode field.
+    if (in.has_mask_image() && !in.has_image())
+        return fail(RAC_ERROR_DECODING_ERROR);
     out->mode = diffusion_mode_from_presence(in.has_image(), in.has_mask_image());
     if (in.has_image() && !in.image().empty()) {
         // Shared across SDKs: reject non-PNG/JPEG payloads before engine dispatch
