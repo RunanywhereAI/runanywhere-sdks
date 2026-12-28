@@ -66,11 +66,11 @@ public class VoiceSession internal constructor(
     private var micDriver: VoiceAgentMicDriver? = null
 
     /**
-     * Watcher failures and playout phases reported locally. Kept off the core's stream on
+     * Playout phase reported by the mic driver. Kept off the core's stream on
      * purpose: the core emits `PLAYING_TTS` before synthesis and hands the audio
      * back for the platform to play, so it cannot say when sound starts or stops.
      */
-    private val localEvents =
+    private val playbackPhase =
         MutableSharedFlow<VoiceEvent>(replay = 0, extraBufferCapacity = 8)
 
     /**
@@ -84,14 +84,14 @@ public class VoiceSession internal constructor(
     public val events: Flow<VoiceEvent> =
         merge(
             VoiceAgentStreamAdapter(handle).stream().mapNotNull { it.toVoiceEvent() },
-            localEvents,
+            playbackPhase,
         )
 
     /**
      * Open the microphone and begin taking turns.
      *
-     * If the barge-in watcher fails asynchronously, the session stops capture,
-     * logs the failure and reports it to active [events] collectors.
+     * If the barge-in watcher fails, the session stops capture and logs the failure.
+     * Collectors sharing a refused registration receive the exception through [events].
      *
      * @throws SDKException when audio capture cannot start.
      */
@@ -99,7 +99,7 @@ public class VoiceSession internal constructor(
         if (micJob?.isActive == true) return
         val driver =
             VoiceAgentMicDriver(handle) { phase ->
-                localEvents.tryEmit(VoiceEvent.AgentStateChanged(phase))
+                playbackPhase.tryEmit(VoiceEvent.AgentStateChanged(phase))
             }
         micDriver = driver
         val capture = scope.launch(Dispatchers.IO) { driver.run() }
@@ -118,7 +118,6 @@ public class VoiceSession internal constructor(
                     .catch { error ->
                         capture.cancelAndJoin()
                         voiceLogger.error("Barge-in watcher failed", throwable = error)
-                        localEvents.emit(VoiceEvent.Error(error.message ?: "Barge-in watcher failed", recoverable = false))
                     }.collect { proto ->
                         if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
                             return@collect
