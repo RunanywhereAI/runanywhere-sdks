@@ -159,7 +159,7 @@ static std::vector<const json*> root_schemas(const json& document) {
         }
         try {
             const auto& target = document.at(json::json_pointer(ref.get<std::string>().substr(1)));
-            if (!target.is_object() ||
+            if ((!target.is_object() && !target.is_boolean()) ||
                 std::find(chain.begin(), chain.end(), &target) != chain.end()) {
                 return {&document};
             }
@@ -387,6 +387,9 @@ static const char* expected_json_root_name(const char* json_schema) {
     }
 
     const auto& schema = *root_schemas(document).back();
+    if (schema.is_boolean()) {
+        return "value";
+    }
     const auto type_it = schema.find("type");
     if (type_it != schema.end() && type_it->is_string()) {
         const std::string type = type_it->get<std::string>();
@@ -984,6 +987,12 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
 
     if (schema.is_object()) {
         for (const auto* root : roots) {
+            if (root->is_boolean()) {
+                if (!root->get<bool>()) {
+                    errors.emplace_back("$ is rejected by the false schema");
+                }
+                break;
+            }
             validate_json_against_schema(parsed, *root, "$", &errors, nullptr,
                                          root != roots.back());
         }

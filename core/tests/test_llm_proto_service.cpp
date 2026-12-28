@@ -629,6 +629,13 @@ void test_scalar_json_responses() {
               "validate root constraints and extracted JSON");
         rac_proto_buffer_free(&out);
     };
+    const auto* allow = R"({"$ref":"#/$defs/any","$defs":{"any":true}})";
+    const auto* deny = R"({"$ref":"#/$defs/none","$defs":{"none":false}})";
+    check_constraint("42", allow, true, "42");
+    check_constraint("{}", allow, true, "{}");
+    check_constraint("{}", deny, false, "{}");
+    check_constraint("42", deny, false, "42");
+    check_constraint("42", R"({"$ref":"#/$defs/any","$defs":{"any":true},"type":"string"})", false);
     const auto* city = R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})";
     check_constraint(R"("Paris")", city, true, R"("Paris")");
     check_constraint("42", city, false);
@@ -777,7 +784,8 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     check_prompt(instructions, instructions);
     for (const auto* schema :
-         {R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",
+         {R"({"$ref":"#/$defs/any","$defs":{"any":true}})",
+          R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",
           R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
         structured->set_schema(schema);
         std::vector<uint8_t> bytes;
