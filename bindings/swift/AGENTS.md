@@ -33,8 +33,9 @@ also fails on warning-level rules (e.g. the TODO-must-reference-an-issue custom 
 
 Two `Package.swift` files: the repo-root one is for external SPM consumers (downloads
 XCFrameworks from GitHub releases); `bindings/swift/Package.swift` is for SDK development
-(references the git-ignored `Binaries/`). Swift tools version 6.2; platforms iOS 17.5+ /
-macOS 14.5+ (Xcode 26+ is a hard floor because the MLX target needs the 6.2 toolchain).
+(references the git-ignored `Binaries/`). Building needs Swift 6.3 (Xcode 26.4+),
+because mlx-audio-swift does; our own manifests stay on tools version 6.2. Platforms iOS 17.5+ /
+macOS 14.5+.
 
 Products: `RunAnywhere` (core only — model lifecycle, events; no backend does anything
 without one of the below), `RunAnywhereLlamaCPP` (LLM+VLM via llama.cpp),
@@ -202,8 +203,9 @@ Periphery scans `RunAnywhere`, `ONNXRuntime`, `LlamaCPPRuntime` (not the MLX/Neu
 |---------|---------|
 | swift-crypto, swift-protobuf | Crypto ops; proto-generated type support |
 | Files (JohnSundell) | Filesystem abstractions |
-| mlx-swift, mlx-swift-lm (RunanywhereAI forks) | MLX core + LLM/VLM/embeddings — pin exactly, mirrored in `Generated/Versions.swift` |
-| mlx-audio-swift (RunanywhereAI fork) | MLX STT/TTS/VAD/diarization |
+| mlx-swift (RunanywhereAI fork) | MLX core plus our 1-bit kernels for Bonsai — pin exactly |
+| mlx-swift-lm (RunanywhereAI fork) | LLM/VLM/embeddings plus Maple and the decision models — pin exactly |
+| mlx-audio-swift (RunanywhereAI fork) | MLX STT/TTS/VAD/diarization, upstream with our mlx-swift pin — pin exactly |
 | swift-transformers (huggingface) | Tokenizers for MLX |
 
 ## Capability notes

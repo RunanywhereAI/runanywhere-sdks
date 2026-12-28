@@ -2374,7 +2374,7 @@ The file at `bindings/swift/Package.swift` is the **local development manifest**
 - `RunAnywhereONNX` — `ONNXRuntime` only
 
 **External dependencies** (`Package.swift:48-57`):
-- `swift-crypto` ≥ 3.0.0
+- `swift-crypto` ≥ 4.5.2
 - `Files` (JohnSundell) ≥ 4.3.0
 - `swift-protobuf` ≥ 1.44.0
 

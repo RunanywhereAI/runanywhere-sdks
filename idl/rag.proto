@@ -72,6 +72,11 @@ message RAGConfiguration {
 
     // Reciprocal-rank-fusion smoothing constant.
     optional int32 rrf_k = 15;
+
+    // Cross-encoder reranker model id. Not supported yet: session create
+    // rejects a non-empty value with RAC_ERROR_NOT_IMPLEMENTED. Leave it empty
+    // and use rerank_results for LLM-pointwise reranking.
+    optional string reranker_model_id = 16;
 }
 
 message RAGDocument {

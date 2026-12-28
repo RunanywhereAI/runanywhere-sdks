@@ -157,6 +157,17 @@ typedef RacFileListDirectoryCallbackNative = Int32 Function(
   Pointer<Void> userData,
 );
 
+/// Directory listing classifier:
+/// rac_result_t rac_classify_null_directory_listing(const char* path)
+///
+/// Re-probes `path` with an error-preserving stat and returns
+/// `RAC_ERROR_FILE_NOT_FOUND` only for confirmed absence/non-directory;
+/// denied or inconclusive probes return `RAC_ERROR_FILE_READ_FAILED`.
+typedef RacClassifyNullDirectoryListingNative = Int32 Function(
+  Pointer<Utf8> path,
+);
+typedef RacClassifyNullDirectoryListingDart = int Function(Pointer<Utf8> path);
+
 /// Is non-empty directory callback: rac_bool_t (*is_non_empty_directory)(const char* path, void* user_data)
 typedef RacIsNonEmptyDirectoryCallbackNative = Int32 Function(
   Pointer<Utf8> path,
