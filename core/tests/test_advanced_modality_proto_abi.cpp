@@ -2478,14 +2478,31 @@ int test_rag_dedup_reservation_lifecycle() {
         return 1;
     }
 
+    std::atomic<bool> second_started{false};
     std::atomic<bool> second_done{false};
     std::atomic<rac_result_t> second_rc{RAC_ERROR_INTERNAL};
     runanywhere::v1::RAGStatistics second_stats;
     std::thread second_ingest([&] {
+        second_started.store(true, std::memory_order_release);
         second_rc.store(ingest_doc("retry-2", retry_text, &second_stats),
                         std::memory_order_release);
         second_done.store(true, std::memory_order_release);
     });
+    for (int i = 0; i < 1000 && !second_started.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(second_started.load(std::memory_order_acquire),
+          "dedup reservation second ingest thread starts");
+    if (!second_started.load(std::memory_order_acquire)) {
+        g_dummy_embeddings_release.store(true, std::memory_order_release);
+        g_dummy_embeddings_block_batch.store(false, std::memory_order_release);
+        g_dummy_embeddings_fail_count.store(0, std::memory_order_release);
+        first_ingest.join();
+        second_ingest.join();
+        rac_rag_session_destroy_proto(session);
+        (void)rac_plugin_unregister("onnx");
+        return 1;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK(!second_done.load(std::memory_order_acquire),
           "dedup reservation matching ingest waits while first is pending");
