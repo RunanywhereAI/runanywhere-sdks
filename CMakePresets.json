@@ -273,7 +273,7 @@
         {
             "name": "ios-device",
             "displayName": "iOS arm64 device (cross-compile)",
-            "generator": "Xcode",
+            "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
             "cacheVariables": {
                 "CMAKE_SYSTEM_NAME": "iOS",

@@ -52,8 +52,7 @@ project(runanywhere
 #             OBJC enabled, the Makefiles/Ninja generators have no Objective-C
 #             language and fall back to compiling .m as Objective-C++ (clang++
 #             -std=c++17), which rejects those conversions and breaks the Metal
-#             build. (The Xcode generator used for the iOS presets maps .m->OBJC
-#             natively, which is why device builds were unaffected.)
+#             build.
 # `enable_language` inside a subdirectory doesn't populate the CMAKE_OBJC*_*
 # toolchain variables the generator needs — it must run before subdirectories.
 if(APPLE)
