@@ -16,8 +16,10 @@
  *     adapter uses rac_alloc / rac_strdup so the caller can release with the
  *     matching `_free` helper (or rac_free + rac_free per element).
  *   - A NULL pointer for a required input or destination fails the call. On
- *     failure, partial allocations are released, and other fields are
- *     unspecified unless the adapter says otherwise.
+ *     failure, partial allocations are released and owned pointers in a
+ *     non-NULL destination are left NULL, so calling the matching free helper
+ *     is still safe; other fields are unspecified unless the adapter says
+ *     otherwise.
  */
 
 // Pull in <cstddef> (and friends) BEFORE the protobuf-bearing header so newer
