@@ -2255,8 +2255,20 @@ int test_rag_dedup_preserves_document_scopes() {
     (void)rac_plugin_unregister("onnx");
     CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS, "register onnx plugin for dedup scope test");
 
-    register_test_model("rag.embedding.dedup", RAC_MODEL_CATEGORY_EMBEDDING, RAC_MODEL_FORMAT_ONNX,
-                        RAC_FRAMEWORK_ONNX);
+    auto root = temp_root("rag-dedup-scope");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    write_file(embedding_path, "ONNXembed");
+    std::string embedding_path_str = embedding_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.dedup");
+    embedding_model.name = const_cast<char*>("RAG Dedup Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "RAG dedup embedding model registers");
 
     runanywhere::v1::RAGConfiguration config;
     config.set_embedding_model_id("rag.embedding.dedup");
@@ -2292,6 +2304,9 @@ int test_rag_dedup_preserves_document_scopes() {
         rac_proto_buffer_free(&out);
     };
 
+    const bool prev_capture_rag_text = g_dummy_capture_rag_text.load(std::memory_order_acquire);
+    g_dummy_capture_rag_text.store(true, std::memory_order_release);
+
     g_dummy_embeddings_last_texts.clear();
     runanywhere::v1::RAGStatistics stats_first;
     ingest_doc("scope-a/doc-1", shared_text, "first", &stats_first);
@@ -2306,6 +2321,8 @@ int test_rag_dedup_preserves_document_scopes() {
     CHECK(stats_second.indexed_chunks() == stats_first.indexed_chunks(),
           "dedup scope second ingest adds no duplicate chunks");
     CHECK(g_dummy_embeddings_last_texts.empty(), "dedup scope second ingest does not re-embed");
+
+    g_dummy_capture_rag_text.store(prev_capture_rag_text, std::memory_order_release);
 
     auto search_scoped = [&](const std::string& prefix,
                              runanywhere::v1::RAGSearchResponse* out_resp) {
@@ -2342,6 +2359,7 @@ int test_rag_dedup_preserves_document_scopes() {
     CHECK(resp_c.chunks_size() == 0, "dedup scope search excludes unrelated scope prefix");
 
     rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
     return 0;
 }
 
