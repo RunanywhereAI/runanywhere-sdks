@@ -51,7 +51,10 @@ export interface ThinkingPattern {
 /** A schema the output must satisfy. */
 export interface StructuredOutput {
   schema: JsonSchema;
-  /** Constrain decoding so the output cannot violate the schema. Default true. */
+  /**
+   * Constrain decoding to the schema. Default true. Enforced by the llama.cpp
+   * engine only; other engines generate unconstrained.
+   */
   strict?: boolean;
 }
 
