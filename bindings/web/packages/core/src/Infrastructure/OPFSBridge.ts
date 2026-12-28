@@ -90,9 +90,11 @@ interface EmscriptenFS {
   unlink(path: string): void;
   rmdir?(path: string): void;
   stat(path: string): { size: number; mode: number };
+  lstat?(path: string): { size: number; mode: number };
   analyzePath?(path: string): { exists: boolean };
   readdir?(path: string): string[];
   isDir?(mode: number): boolean;
+  isLink?(mode: number): boolean;
   open?(path: string, flags: string): { fd: number };
   close?(stream: { fd: number }): void;
   read?(stream: { fd: number }, buffer: Uint8Array, offset: number, length: number, position: number): number;
@@ -105,8 +107,10 @@ interface IterableFileSystemDirectoryHandle {
   values?(): AsyncIterableIterator<FileSystemHandle>;
 }
 
-/** Emscripten POSIX-style file-mode bit for "is directory" (S_IFDIR). */
+/** Emscripten POSIX-style file-mode mask and type bits. */
+const S_IFMT = 0o170000;
 const S_IFDIR = 0o040000;
+const S_IFLNK = 0o120000;
 /** Bound transfer memory without changing the public OPFS bridge API. */
 const OPFS_TRANSFER_CHUNK_BYTES = 4 * 1024 * 1024;
 
@@ -132,7 +136,23 @@ function listMemfsDirectory(fs: EmscriptenFS, path: string): string[] {
 
 function removeMemfsPath(fs: EmscriptenFS, path: string): void {
   if (fs.analyzePath && !fs.analyzePath(path)?.exists) return;
-  if (isMemfsDirectory(fs, path)) {
+  let mode: number;
+  try {
+    mode = typeof fs.lstat === 'function' ? fs.lstat(path).mode : fs.stat(path).mode;
+  } catch {
+    return;
+  }
+  const isSymlink = typeof fs.isLink === 'function'
+    ? fs.isLink(mode)
+    : (mode & S_IFMT) === S_IFLNK;
+  if (isSymlink) {
+    fs.unlink(path);
+    return;
+  }
+  const isDirectory = typeof fs.isDir === 'function'
+    ? fs.isDir(mode)
+    : (mode & S_IFMT) === S_IFDIR;
+  if (isDirectory) {
     const base = path.replace(/\/+$/, '');
     for (const entry of listMemfsDirectory(fs, path)) {
       removeMemfsPath(fs, `${base}/${entry}`);
