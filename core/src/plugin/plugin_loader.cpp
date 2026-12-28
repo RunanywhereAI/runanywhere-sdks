@@ -230,7 +230,7 @@ struct FailedLoadCleanup {
         const rac_bool_t last_load = pending.finish_failed();
         if (last_load == RAC_TRUE) {
             run_failed_load_on_unload(vtable);
-            rac_plugin_registry_complete_failed_load(pending.context.handle);
+            rac_plugin_registry_release_load_barrier(pending.context.handle);
         }
         return last_load;
     }

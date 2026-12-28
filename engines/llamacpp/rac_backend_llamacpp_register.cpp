@@ -8,6 +8,7 @@
 
 #include "rac_llm_llamacpp.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -446,6 +447,7 @@ namespace {  // reopen for the next batch of static helpers
 struct LlamaCPPRegistryState {
     std::mutex mutex;
     bool registered = false;
+    bool holds_cpu_provider = false;
     char provider_name[32] = "LlamaCPPService";
 };
 
@@ -461,6 +463,12 @@ LlamaCPPRegistryState& get_state() {
 // g_llamacpp_engine_vtable's metadata.formats table (in
 // rac_plugin_entry_llamacpp.cpp) is advisory metadata, not used for selection.
 
+/* The plugin entry is compiled into this library and into the plugin carrier.
+ * Both, and the registered backend itself, share the one "llamacpp" CPU
+ * provider, so count who holds it. */
+std::mutex g_cpu_provider_mutex;
+std::size_t g_cpu_provider_holders = 0;
+
 }  // namespace
 
 // =============================================================================
@@ -470,11 +478,19 @@ LlamaCPPRegistryState& get_state() {
 extern "C" {
 
 RAC_LLAMACPP_API rac_result_t rac_llamacpp_cpu_runtime_register(void) {
-    return rac_cpu_runtime_register_provider(&k_llamacpp_cpu_provider);
+    std::lock_guard<std::mutex> lock(g_cpu_provider_mutex);
+    const rac_result_t rc = rac_cpu_runtime_register_provider(&k_llamacpp_cpu_provider);
+    if (rc == RAC_SUCCESS) {
+        ++g_cpu_provider_holders;
+    }
+    return rc;
 }
 
 RAC_LLAMACPP_API void rac_llamacpp_cpu_runtime_unregister(void) {
-    rac_cpu_runtime_unregister_provider(k_llamacpp_cpu_provider.name);
+    std::lock_guard<std::mutex> lock(g_cpu_provider_mutex);
+    if (g_cpu_provider_holders > 0 && --g_cpu_provider_holders == 0) {
+        rac_cpu_runtime_unregister_provider(k_llamacpp_cpu_provider.name);
+    }
 }
 
 rac_result_t rac_backend_llamacpp_register(void) {
@@ -502,6 +518,9 @@ rac_result_t rac_backend_llamacpp_register(void) {
         if (!rac_plugin_registration_succeeded(plugin_rc)) {
             RAC_LOG_WARNING(LOG_CAT, "rac_plugin_register failed: %d", plugin_rc);
         } else {
+            // The backend holds the provider too, so a concurrent unload of the
+            // previous registration cannot take it from the one just made.
+            state.holds_cpu_provider = rac_llamacpp_cpu_runtime_register() == RAC_SUCCESS;
             RAC_LOG_INFO(LOG_CAT, "rac_plugin_register succeeded for 'llamacpp'");
         }
     }
@@ -517,6 +536,11 @@ rac_result_t rac_backend_llamacpp_unregister(void) {
 
     if (!state.registered) {
         return RAC_ERROR_MODULE_NOT_FOUND;
+    }
+
+    if (state.holds_cpu_provider) {
+        rac_llamacpp_cpu_runtime_unregister();
+        state.holds_cpu_provider = false;
     }
 
     // Plugin unregistration is the registry's responsibility

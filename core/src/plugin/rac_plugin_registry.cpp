@@ -82,11 +82,10 @@ struct State {
     std::unordered_map<const rac_engine_vtable_t*, size_t> model_leases;
     /** In-flight loader calls keyed by OS handle, so aliases of the same
      *  mapped library share ownership of its pending manifest. A zero count is
-     *  a failed-load cleanup barrier owned by `cleanup_owner`: the last failed
-     *  load owns rollback and newer loads of the mapping wait until it
-     *  completes, so cleanup can never release a provider acquired by the
-     *  newer load. A same-thread reentrant load is refused instead of waiting
-     *  on its own cleanup. */
+     *  a teardown barrier owned by `cleanup_owner`, held while on_unload runs
+     *  for an unload or a failed load: newer loads of the mapping wait until it
+     *  is released, so teardown can never release a provider they acquired. A
+     *  same-thread reentrant load is refused instead of waiting on itself. */
     std::unordered_map<void*, PendingLoad> pending_loads;
 };
 
@@ -199,6 +198,15 @@ void* take_dl_handle_locked(State& s, const std::string& name) {
     s.dl_handles.erase(it);
     return handle;
 }
+
+/** Releases the teardown barrier on `handle`, if one was reserved, on scope exit. */
+struct LoadBarrierRelease {
+    void* handle = nullptr;
+    LoadBarrierRelease() = default;
+    ~LoadBarrierRelease() { rac_plugin_registry_release_load_barrier(handle); }
+    LoadBarrierRelease(const LoadBarrierRelease&) = delete;
+    LoadBarrierRelease& operator=(const LoadBarrierRelease&) = delete;
+};
 
 }  // namespace
 
@@ -337,7 +345,7 @@ rac_bool_t rac_plugin_registry_finish_failed_load(rac_plugin_load_context_t* con
     return finish_load_impl(context, vtable, true);
 }
 
-void rac_plugin_registry_complete_failed_load(void* handle) noexcept {
+void rac_plugin_registry_release_load_barrier(void* handle) noexcept {
     if (handle == nullptr) {
         return;
     }
@@ -830,6 +838,7 @@ rac_result_t rac_plugin_registry_unregister(const char* name, void** out_dl_hand
         const rac_engine_vtable_t* v = nullptr;
         void* stale_dl_handle = nullptr;
         std::string key(name);
+        LoadBarrierRelease barrier;  // declared before the lock: releasing takes it
 
         {
             std::lock_guard<std::mutex> lock(s.mu);
@@ -841,6 +850,19 @@ rac_result_t rac_plugin_registry_unregister(const char* name, void** out_dl_hand
             v = it->second;
             if (s.model_leases.contains(v)) {
                 return RAC_ERROR_PLUGIN_BUSY;
+            }
+            if (const auto dl = s.dl_handles.find(key); dl != s.dl_handles.end()) {
+                /* An in-flight load may already have run entry(), which relies on
+                 * what on_unload tears down. Otherwise hold new loads of this
+                 * library until on_unload returns. Reserved before any removal,
+                 * so an allocation failure leaves the plugin registered. */
+                if (s.pending_loads.contains(dl->second)) {
+                    return RAC_ERROR_PLUGIN_BUSY;
+                }
+                s.pending_loads.emplace(
+                    dl->second,
+                    PendingLoad{.count = 0, .cleanup_owner = std::this_thread::get_id()});
+                barrier.handle = dl->second;
             }
             stale_dl_handle = take_dl_handle_locked(s, key);
             if (stale_dl_handle != nullptr) {

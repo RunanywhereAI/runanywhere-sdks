@@ -56,10 +56,10 @@ RAC_LLAMACPP_API void rac_llamacpp_cpu_runtime_unregister(void);
 namespace {
 
 std::mutex g_llamacpp_runtime_mutex;
-/* Provider registration is keyed by this module's single CPU provider, so
- * repeated entry() calls are idempotent: the provider is registered on the
- * inactive -> active transition and unregistered when the plugin is finally
- * unloaded. Refused/failed repeat loads must not stack retains. */
+/* This image holds the CPU provider at most once, so repeated entry() calls are
+ * idempotent: it registers on the inactive -> active transition and releases
+ * when the plugin is finally unloaded. Refused/failed repeat loads must not
+ * stack retains. */
 bool g_llamacpp_runtime_active = false;
 
 void retain_llamacpp_cpu_runtime() {

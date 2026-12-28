@@ -144,6 +144,8 @@ typedef struct rac_engine_vtable {
     /**
      * Called by the registry on unload. Engines with background threads
      * should join them here. MAY be NULL.
+     * It may also run after a load that never registered, and is skipped when the
+     * same vtable is reloaded, so the plugin entry point must be idempotent.
      */
     void (*on_unload)(void);
 
