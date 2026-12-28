@@ -37,8 +37,9 @@ class BM25Index {
 
     std::vector<std::string> tokenize(const std::string& text) const;
     // Must be called with mutex_ held. Records chunk metadata before updating
-    // inverted_index_ so remove_chunk can undo a partial insert that throws.
+    // inverted_index_ and rolls back on throw so a partial insert never leaks.
     void add_chunk_locked(const std::string& chunk_id, const std::string& text);
+    void remove_chunk_locked(const std::string& chunk_id);
 
     // term -> [chunk_ids that contain term]
     std::unordered_map<std::string, std::vector<std::string>> inverted_index_;

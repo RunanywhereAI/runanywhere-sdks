@@ -89,18 +89,23 @@ void BM25Index::add_chunk_locked(const std::string& chunk_id, const std::string&
         ++tf[token];
     }
 
-    // Record the chunk before populating inverted_index_ so remove_chunk can
-    // undo a partial insert that throws at any later step.
+    // Record the chunk before populating inverted_index_ so remove_chunk_locked
+    // can undo a partial insert that throws at any later step.
     auto [tf_it, inserted] = chunk_term_freqs_.emplace(chunk_id, std::move(tf));
     if (!inserted)
         return;
 
-    chunk_lengths_[chunk_id] = tokens.size();
-    total_length_ += tokens.size();
-    ++total_chunks_;
+    try {
+        chunk_lengths_[chunk_id] = tokens.size();
+        total_length_ += tokens.size();
+        ++total_chunks_;
 
-    for (const auto& [term, _] : tf_it->second) {
-        inverted_index_[term].push_back(chunk_id);
+        for (const auto& [term, _] : tf_it->second) {
+            inverted_index_[term].push_back(chunk_id);
+        }
+    } catch (...) {
+        remove_chunk_locked(chunk_id);
+        throw;
     }
 }
 
@@ -123,9 +128,7 @@ void BM25Index::add_chunks_batch(const std::vector<std::pair<std::string, std::s
     LOGI("BM25 batch added, total chunks: %zu", total_chunks_);
 }
 
-void BM25Index::remove_chunk(const std::string& chunk_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
+void BM25Index::remove_chunk_locked(const std::string& chunk_id) {
     auto tf_it = chunk_term_freqs_.find(chunk_id);
     if (tf_it == chunk_term_freqs_.end())
         return;
@@ -154,6 +157,11 @@ void BM25Index::remove_chunk(const std::string& chunk_id) {
     avg_chunk_length_ = (total_chunks_ > 0) ? static_cast<double>(total_length_) /
                                                   static_cast<double>(total_chunks_)
                                             : 0.0;
+}
+
+void BM25Index::remove_chunk(const std::string& chunk_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    remove_chunk_locked(chunk_id);
 }
 
 void BM25Index::clear() {
