@@ -629,6 +629,20 @@ void test_scalar_json_responses() {
               "validate root constraints and extracted JSON");
         rac_proto_buffer_free(&out);
     };
+    const auto* mixed =
+        R"({"anyOf":[{"$ref":"#/$defs/S"},{"type":"number"}],"$defs":{"S":{"type":"string"}}})";
+    check_constraint(R"("hello")", mixed, true);
+    check_constraint("false", mixed, false);
+    check_constraint(
+        R"("hello")",
+        R"({"oneOf":[{"$ref":"#/$defs/S"},{"$ref":"#/$defs/N"}],"$defs":{"S":{"type":"string"},"N":{"type":"number"}}})",
+        true);
+    check_constraint(R"("[1,2]")", R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
+                     true, "[1,2]");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[{"$ref":"#/anyOf/0"}]})", true, "{}");
+    check_constraint("[1,2]", R"({"type":["array"],"maxItems":1})", false);
+    check_constraint("[1]", R"({"type":["array"],"maxItems":1})", true);
+    check_constraint("[]", R"({"type":"array","minItems":1})", false);
     const auto* allow = R"({"$ref":"#/$defs/any","$defs":{"any":true}})";
     const auto* deny = R"({"$ref":"#/$defs/none","$defs":{"none":false}})";
     check_constraint("42", allow, true, "42");
@@ -695,6 +709,7 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_schema(R"({"type":"object","properties":{"ok":{"type":"boolean"}}})");
 
     runanywhere::v1::StructuredOutputParseRequest prepare;
+    prepare.set_text(message->content());
     *prepare.mutable_options() = *structured;
     std::vector<uint8_t> encoded;
     CHECK(serialize(prepare, &encoded), "serialize schema");
@@ -759,6 +774,9 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
               "chat stream forwards exact system prompt");
     };
 
+    message->set_content(result.prepared_prompt());
+    check_prompt("Caller instructions", "Caller instructions");
+    message->set_content(prepare.text());
     const auto caller = "Caller instructions\n\n" + instructions;
     check_prompt(caller, caller);
     options->set_system_prompt(caller);
@@ -783,6 +801,17 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_include_schema_in_prompt(true);
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     check_prompt(instructions, instructions);
+    prepare.mutable_options()->set_schema(
+        R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})");
+    prepare.mutable_options()->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
+    CHECK(serialize(prepare, &encoded), "serialize array reference");
+    rac_proto_buffer_init(&prepared);
+    CHECK(rac_structured_output_prepare_prompt_proto(encoded.data(), encoded.size(), &prepared) ==
+                  RAC_SUCCESS &&
+              parse_buffer(prepared, &result) &&
+              result.system_prompt().find("character [") != std::string::npos,
+          "array sibling determines prompt");
+    rac_proto_buffer_free(&prepared);
     for (const auto* schema :
          {R"({"$ref":"#/$defs/any","$defs":{"any":true}})",
           R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",

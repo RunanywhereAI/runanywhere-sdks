@@ -1502,11 +1502,30 @@ SDKEvent make_cancellation_event(CancellationEventKind kind, const char* reason,
 }
 
 // Generate and stream build fresh prompts. Context reuse keeps its existing prefix.
-rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::string& prompt) {
+rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::string_view turn,
+                                        std::string& prompt) {
     const auto& structured = request.options().structured_output();
     if (!structured.has_schema() || structured.schema().empty() ||
         (structured.has_include_schema_in_prompt() && !structured.include_schema_in_prompt())) {
         return RAC_SUCCESS;
+    }
+
+    // The public prepare API can also return a fully formatted user turn.
+    // Match its exact wrapper, not an incidental mention of the schema.
+    if (turn.find(structured.schema()) != std::string_view::npos) {
+        const rac_structured_output_config_t config{structured.schema().c_str(), RAC_TRUE};
+        char* prepared = nullptr;
+        const auto status = rac_structured_output_prepare_prompt("\x01", &config, &prepared);
+        if (status != RAC_SUCCESS)
+            return status;
+        const std::string_view pattern(prepared);
+        const auto slot = pattern.find('\x01');
+        const bool matches = slot != std::string_view::npos && turn.size() >= pattern.size() - 1 &&
+                             turn.starts_with(pattern.substr(0, slot)) &&
+                             turn.ends_with(pattern.substr(slot + 1));
+        free(prepared);
+        if (matches)
+            return RAC_SUCCESS;
     }
 
     char* instructions = nullptr;
@@ -2349,7 +2368,7 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
     std::string system_prompt = request.options().system_prompt();
-    rc = append_schema_instructions(request, system_prompt);
+    rc = append_schema_instructions(request, prompt, system_prompt);
     if (rc != RAC_SUCCESS) {
         rac::llm::release_lifecycle_llm(&ref);
         return rac_proto_buffer_set_error(out_result, rc, "failed to render schema prompt");
@@ -2578,7 +2597,7 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     const auto& original =
         use_tool_prompt ? tools.system_prompt() : request.options().system_prompt();
     std::string system_prompt = original;
-    rc = append_schema_instructions(request, system_prompt);
+    rc = append_schema_instructions(request, prompt, system_prompt);
     if (rc != RAC_SUCCESS) {
         rac::llm::release_lifecycle_llm(&ref);
         return rc;
