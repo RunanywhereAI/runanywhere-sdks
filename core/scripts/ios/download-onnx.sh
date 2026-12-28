@@ -50,10 +50,8 @@ verify_sha256 "${TEMP_ZIP}" "${ONNX_NUGET_IOS_SHA256}" "ONNX Runtime NuGet XCFra
 
 echo "Download complete. Size: $(du -h "${TEMP_ZIP}" | cut -f1)"
 
-# Extract the xcframework
+# Extract and validate before replacing an existing copy.
 echo "Extracting xcframework..."
-rm -rf "${ONNX_DIR}"
-mkdir -p "${ONNX_DIR}"
 
 # Unzip to temp directory first
 unzip -q "${TEMP_ZIP}" -d "${TEMP_DIR}/extracted"
@@ -66,11 +64,24 @@ if [ -z "${XCFRAMEWORK}" ]; then
     exit 1
 fi
 
-cp -R "${XCFRAMEWORK}" "${ONNX_DIR}/"
+if [ ! -f "${XCFRAMEWORK}/ios-arm64/onnxruntime.framework/onnxruntime" ] || \
+   [ ! -f "${XCFRAMEWORK}/ios-arm64/onnxruntime.framework/Headers/onnxruntime_c_api.h" ] || \
+   [ ! -f "${XCFRAMEWORK}/ios-arm64_x86_64-simulator/onnxruntime.framework/onnxruntime" ]; then
+    echo "Error: verified ONNX Runtime XCFramework is missing a required iOS slice or header" >&2
+    exit 1
+fi
+
+STAGED_DIR="${TEMP_DIR}/staged"
+mkdir -p "${STAGED_DIR}"
+cp -R "${XCFRAMEWORK}" "${STAGED_DIR}/"
 
 # FetchONNXRuntime.cmake reads headers from ${ONNX_DIR}/Headers; this package only
 # has them inside the framework.
-cp -R "${XCFRAMEWORK}/ios-arm64/onnxruntime.framework/Headers" "${ONNX_DIR}/"
+cp -R "${XCFRAMEWORK}/ios-arm64/onnxruntime.framework/Headers" "${STAGED_DIR}/"
+
+mkdir -p "$(dirname "${ONNX_DIR}")"
+rm -rf "${ONNX_DIR}"
+mv "${STAGED_DIR}" "${ONNX_DIR}"
 
 echo ""
 echo "✅ ONNX Runtime xcframework downloaded to ${ONNX_DIR}/onnxruntime.xcframework"
