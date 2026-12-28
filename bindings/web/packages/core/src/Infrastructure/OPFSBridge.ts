@@ -88,6 +88,7 @@ interface EmscriptenFS {
   writeFile(path: string, data: Uint8Array): void;
   mkdir(path: string, mode?: number): void;
   unlink(path: string): void;
+  rmdir?(path: string): void;
   stat(path: string): { size: number; mode: number };
   analyzePath?(path: string): { exists: boolean };
   readdir?(path: string): string[];
@@ -127,6 +128,19 @@ function listMemfsDirectory(fs: EmscriptenFS, path: string): string[] {
   } catch {
     return [];
   }
+}
+
+function removeMemfsPath(fs: EmscriptenFS, path: string): void {
+  if (fs.analyzePath && !fs.analyzePath(path)?.exists) return;
+  if (isMemfsDirectory(fs, path)) {
+    const base = path.replace(/\/+$/, '');
+    for (const entry of listMemfsDirectory(fs, path)) {
+      removeMemfsPath(fs, `${base}/${entry}`);
+    }
+    fs.rmdir?.(path);
+    return;
+  }
+  fs.unlink(path);
 }
 
 /**
@@ -1354,11 +1368,10 @@ export class OPFSBridge {
       const fs = getFS(module);
       if (!fs) continue;
       try {
-        if (fs.analyzePath && !fs.analyzePath(path)?.exists) continue;
-        fs.unlink(path);
+        removeMemfsPath(fs, path);
       } catch (err) {
         logger.debug(
-          `removeFromMEMFS: MEMFS unlink failed for '${path}': ${
+          `removeFromMEMFS: MEMFS remove failed for '${path}': ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
