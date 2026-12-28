@@ -814,6 +814,84 @@ int test_max_tool_calls_allows_final_synthesis() {
     return 0;
 }
 
+int test_forced_choice_grammar_drops_at_budget() {
+    for (const auto mode : {runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+                            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC}) {
+        if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+            return 1;
+        set_responses({
+            R"([get_weather(location="Tokyo")])",
+            R"([get_weather(location="Osaka")])",
+            "The weather is sunny in both cities.",
+        });
+
+        EventSink sink;
+        auto request = make_request("Weather in Tokyo and Osaka?", /*max_tool_calls=*/2);
+        request.mutable_options()->set_keep_tools_available(true);
+        request.mutable_options()->set_tool_choice(mode);
+        if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+            request.mutable_options()->set_forced_tool_name("get_weather");
+        }
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        rac_result_t rc = rac_tool_calling_session_create_proto(
+            bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+        CHECK(rc == RAC_SUCCESS, "forced budget session_create RAC_SUCCESS");
+
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        const auto* first_ev = sink.find_first(EvCase::kToolCall);
+        CHECK(first_ev != nullptr, "forced budget session pauses on first call");
+        std::string first_id = first_ev ? first_ev->tool_call().id() : std::string();
+
+        runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+        step.set_session_handle(handle);
+        step.set_tool_call_id(first_id);
+        step.set_result_json(R"({"temp":25})");
+        std::vector<uint8_t> step_bytes;
+        serialize(step, &step_bytes);
+        rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+        CHECK(rc == RAC_SUCCESS, "forced budget first step resumes");
+
+        const auto* second_ev = sink.find_last(EvCase::kToolCall);
+        CHECK(second_ev != nullptr, "forced budget session pauses on second call");
+        std::string second_id = second_ev ? second_ev->tool_call().id() : std::string();
+
+        step.Clear();
+        step.set_session_handle(handle);
+        step.set_tool_call_id(second_id);
+        step.set_result_json(R"({"temp":20})");
+        serialize(step, &step_bytes);
+        rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+        CHECK(rc == RAC_SUCCESS, "forced budget second step resumes");
+
+        CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+              "forced budget session finishes with a final result");
+        const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+        if (final_ev) {
+            CHECK(final_ev->final_result().is_complete(),
+                  "forced budget final result is complete");
+            CHECK(final_ev->final_result().tool_calls_size() == 2,
+                  "forced budget session records two calls");
+            CHECK(final_ev->final_result().text() == "The weather is sunny in both cities.",
+                  "forced budget session preserves the final answer");
+        }
+        const auto grammars = generated_grammars();
+        CHECK(grammars.size() == 3, "forced budget session runs three generations");
+        if (grammars.size() == 3) {
+            CHECK(grammars[0] == "toolcall:get_weather",
+                  "forced budget session constrains the initial turn");
+            CHECK(grammars[1] == "toolcall:get_weather",
+                  "forced budget session keeps the grammar while budget remains");
+            CHECK(grammars[2].empty(),
+                  "forced budget session drops the grammar at the budget");
+        }
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+    cleanup_environment();
+    return 0;
+}
+
 int test_forced_tool_name_only_promotes_session_to_specific() {
     if (!load_mock_llm())
         return 1;
@@ -1976,6 +2054,7 @@ int main() {
         test_auto_execute_unset_defaults_to_true_and_pauses_for_tool_execution();
         test_auto_execute_false_in_session_completes_without_pausing();
         test_max_tool_calls_allows_final_synthesis();
+        fail_count += test_forced_choice_grammar_drops_at_budget();
         test_forced_tool_name_only_promotes_session_to_specific();
         test_none_vetoes_forced_name_in_session();
         test_none_blocks_session_call_when_validation_disabled();

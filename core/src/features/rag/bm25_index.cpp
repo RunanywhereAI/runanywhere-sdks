@@ -268,8 +268,7 @@ std::vector<std::pair<std::string, float>> BM25Index::search(const std::string& 
         }
     }
 
-    // Sort descending by score. Ties break on id so the order never depends on unordered_map
-    // iteration.
+    // Sort descending by score, breaking ties by chunk id so top_k is deterministic.
     std::ranges::sort(scored, [](const auto& a, const auto& b) {
         return a.second != b.second ? a.second > b.second : a.first < b.first;
     });

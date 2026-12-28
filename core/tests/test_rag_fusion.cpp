@@ -90,17 +90,19 @@ int main() {
               "bm25_b changes the document-length normalization score");
     }
 
-    // --- equal BM25 scores: order and the top_k cut follow the chunk id ---
+    // --- equal BM25 scores break ties on chunk id before the top_k cut ---
     {
         BM25Index index;
-        for (const char* id : {"d", "b", "e", "a", "c"}) {
-            index.add_chunk(id, "apple banana");
+        index.add_chunk("chunk-c", "apple");
+        index.add_chunk("chunk-a", "apple");
+        index.add_chunk("chunk-d", "apple");
+        index.add_chunk("chunk-b", "apple");
+        const auto top = index.search("apple", 2);
+        CHECK(top.size() == 2, "tied BM25 scores return top_k chunks");
+        if (top.size() == 2) {
+            CHECK(top[0].first == "chunk-a" && top[1].first == "chunk-b",
+                  "tied BM25 scores keep the lowest chunk ids before top_k");
         }
-        std::vector<std::string> ids;
-        for (const auto& hit : index.search("apple", 3)) {
-            ids.push_back(hit.first);
-        }
-        CHECK(ids == std::vector<std::string>({"a", "b", "c"}), "equal BM25 scores order by id");
     }
 
     // --- custom rrf_k alters score decay and ranking weights ---

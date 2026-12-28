@@ -1387,6 +1387,62 @@ int test_max_tool_calls_blocks_extra_side_effect() {
     return 0;
 }
 
+int test_forced_choice_grammar_drops_at_budget() {
+    for (const auto mode : {runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+                            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC}) {
+        if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+            return 1;
+        set_responses({
+            R"([get_weather(location="Tokyo")])",
+            R"([get_weather(location="Osaka")])",
+            "The weather is sunny in both cities.",
+        });
+
+        auto request = make_request("Weather in Tokyo and Osaka?", /*max_tool_calls=*/2);
+        request.mutable_options()->set_keep_tools_available(true);
+        request.mutable_options()->set_tool_choice(mode);
+        if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+            request.mutable_options()->set_forced_tool_name("get_weather");
+        }
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+
+        ExecutorState exec;
+        exec.result_jsons = {R"({"temp":25})", R"({"temp":20})"};
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+        CHECK(rc == RAC_SUCCESS, "forced budget run_loop returns RAC_SUCCESS");
+
+        runanywhere::v1::ToolCallingResult result;
+        if (out.data && out.size > 0) {
+            (void)result.ParseFromArray(out.data, static_cast<int>(out.size));
+        }
+        CHECK(result.is_complete(), "forced budget run_loop completes with an answer");
+        CHECK(result.tool_calls_size() == 2, "forced budget run_loop records two calls");
+        CHECK(result.text() == "The weather is sunny in both cities.",
+              "forced budget run_loop preserves the final answer");
+        CHECK(exec.invocation_count == 2, "forced budget run_loop executes two calls");
+
+        const auto captures = generation_captures();
+        CHECK(captures.size() == 3, "forced budget run_loop runs three generations");
+        if (captures.size() == 3) {
+            CHECK(captures[0].grammar == "toolcall:get_weather",
+                  "forced budget run_loop constrains the initial turn");
+            CHECK(captures[1].grammar == "toolcall:get_weather",
+                  "forced budget run_loop keeps the grammar while budget remains");
+            CHECK(captures[2].grammar.empty(),
+                  "forced budget run_loop drops the grammar at the budget");
+            CHECK(captures[2].prompt.find("You may use another tool") == std::string::npos,
+                  "forced budget final prompt does not invite another call");
+        }
+        rac_proto_buffer_free(&out);
+    }
+    cleanup_environment();
+    return 0;
+}
+
 int test_auto_execute_false_returns_call_without_side_effect() {
     if (!load_mock_llm())
         return 1;
@@ -2589,6 +2645,7 @@ int main() {
         test_thinking_content_stripped_from_answer();
         test_max_tool_calls_capped();
         test_max_tool_calls_blocks_extra_side_effect();
+        fail_count += test_forced_choice_grammar_drops_at_budget();
         test_auto_execute_false_returns_call_without_side_effect();
         test_auto_execute_unset_defaults_to_true_and_executes();
         test_validation_failure_short_circuits();
