@@ -1,6 +1,7 @@
 package com.runanywhere.gradle
 
 import com.sun.net.httpserver.HttpServer
+import org.gradle.api.GradleException
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -75,6 +76,27 @@ class NativeArchiveDownloaderTest {
             NativeArchiveDownloader.downloadWithTimeouts("http://127.0.0.1:$port/flaky.zip", dest)
             assertTrue(attempts >= 2)
             assertEquals(body, dest.readText())
+        } finally {
+            dest.delete()
+        }
+    }
+
+    @Test
+    fun `one deadline covers all attempts and backoffs`() {
+        var attempts = 0
+        val port = startServer { exchange ->
+            attempts += 1
+            exchange.sendResponseHeaders(503, -1)
+            exchange.responseBody.close()
+        }
+        val dest = File.createTempFile("jni-", ".zip")
+        try {
+            val failure =
+                assertThrows(GradleException::class.java) {
+                    NativeArchiveDownloader.downloadWithTimeouts("http://127.0.0.1:$port/down.zip", dest, deadlineMillis = 2_500)
+                }
+            assertTrue(failure.message.orEmpty().contains("exceeded"), failure.message)
+            assertTrue(attempts < 3, "no attempt may start once the shared time is used up")
         } finally {
             dest.delete()
         }

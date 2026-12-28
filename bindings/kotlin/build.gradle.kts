@@ -15,7 +15,9 @@ plugins {
 }
 
 // Ant's <get> has no connect/read timeout; see NativeArchiveDownloader in buildSrc.
-extra["downloadWithTimeouts"] = NativeArchiveDownloader::downloadWithTimeouts
+// A lambda, not a function reference: a reference would carry the optional deadline
+// parameter and fail the `(String, File) -> Unit` cast in the download tasks.
+extra["downloadWithTimeouts"] = { url: String, dest: File -> NativeArchiveDownloader.downloadWithTimeouts(url, dest) }
 
 allprojects {
     dependencyLocking {

@@ -259,6 +259,8 @@ tasks.register("downloadJniLibs") {
                 validateAbiInventory(abi)
                 tempZip.delete()
             } catch (e: Exception) {
+                // Drop earlier ABIs too, or the next run fails the inventory check instead of retrying.
+                outputDir.deleteRecursively()
                 throw GradleException("Failed to download or validate $packageName", e)
             }
         }
