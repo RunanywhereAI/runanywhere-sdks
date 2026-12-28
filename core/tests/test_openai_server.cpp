@@ -469,6 +469,7 @@ void test_null_nested_optional_fields() {
         {"/messages/1", "name"},
         {"/messages/3", "name"},
         {"/messages/5", "tool_calls"},
+        {"/messages/5", "tool_call_id"},
         {"/tools/0/function", "description"},
         {"/tools/0/function", "parameters"}};
     for (bool structured : {true, false}) {
@@ -504,6 +505,10 @@ void test_null_nested_optional_fields() {
     empty["messages"].push_back(
         {{"role", "assistant"}, {"content", nullptr}, {"tool_calls", nullptr}});
     check(fixture.post(empty)->status == 400, "assistant without content or tool calls rejected");
+
+    auto nullToolId = toolRequest();
+    nullToolId["messages"][3]["tool_call_id"] = nullptr;
+    check(fixture.post(nullToolId)->status == 400, "tool result requires a non-null tool_call_id");
 
     auto& schema = request["tools"][0]["function"]["parameters"];
     schema["properties"]["path"] = {{"enum", Json::array({"a.txt", nullptr})},
