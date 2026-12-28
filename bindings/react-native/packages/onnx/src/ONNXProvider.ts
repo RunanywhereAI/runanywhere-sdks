@@ -7,7 +7,7 @@
  * Reference: bindings/swift/Sources/ONNXRuntime/ONNX.swift
  */
 
-import { requireNativeONNXModule, isNativeONNXModuleAvailable } from './native/NativeRunAnywhereONNX';
+import { getNativeONNXModule, isNativeONNXModuleAvailable } from './native/NativeRunAnywhereONNX';
 import { SDKLogger } from '@runanywhere/core/internal';
 
 // Use SDKLogger with ONNX.Provider category
@@ -45,7 +45,7 @@ export class ONNXProvider {
     logger.info('Registering ONNX backend with C++ registry...');
 
     try {
-      const native = requireNativeONNXModule();
+      const native = getNativeONNXModule();
       // Call the native registration method from the ONNX module
       const success = await native.registerBackend();
       if (success) {
@@ -74,7 +74,7 @@ export class ONNXProvider {
     }
 
     try {
-      const native = requireNativeONNXModule();
+      const native = getNativeONNXModule();
       const success = await native.unregisterBackend();
       if (success) {
         this.registered = false;
@@ -82,7 +82,7 @@ export class ONNXProvider {
       }
       return success;
     } catch (error) {
-      // Refused (e.g. PLUGIN_BUSY): still registered, so a retry must reach native.
+      // Native refused the teardown: still registered, so a retry must reach native.
       return false;
     }
   }
@@ -97,7 +97,7 @@ export class ONNXProvider {
     }
 
     try {
-      const native = requireNativeONNXModule();
+      const native = getNativeONNXModule();
       const registered = await native.isBackendRegistered();
       this.registered = registered;
       return registered;
