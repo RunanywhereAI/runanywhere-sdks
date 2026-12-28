@@ -133,10 +133,23 @@ RAC_API rac_result_t rac_connect_cluster_stop_proto(const uint8_t* request_bytes
                                                     rac_proto_buffer_t* out_cluster_state);
 
 /**
+ * Protocol ceiling on one serialized runanywhere.v1.ClusterActivation (256 MiB). A larger
+ * message is rejected before it is parsed, so its tensor_data is never allocated:
+ * rac_connect_cluster_validate_activation_proto returns RAC_SUCCESS with a typed
+ * `accepted = false` validation. Code that parses a ClusterActivation without that validator
+ * is bounded only by the protobuf-level limit.
+ */
+#define RAC_CONNECT_MAX_CLUSTER_ACTIVATION_BYTES (256u * 1024u * 1024u)
+
+/**
  * Validate an intermediate activation tensor payload between pipeline stages.
- * Accepts ClusterActivation and verifies cluster binding, tensor dimensions,
+ * Accepts ClusterActivation and verifies cluster binding, non-zero tensor dimensions,
  * and that from_layer is the start of a non-first stage (layer 0 is the first stage's input, not
- * an inter-stage handoff). (Validation only; transport occurs out-of-band).
+ * an inter-stage handoff). `dtype` must name FP16, BF16 or FP32 (UNSPECIFIED or an
+ * unknown value is rejected), and `tensor_data` must hold exactly
+ * `seq_len * hidden_size * element_size(dtype)` bytes: a packed, little-endian, row-major
+ * `[seq_len][hidden_size]` array (hidden_size contiguous). (Validation only; transport
+ * occurs out-of-band).
  */
 RAC_API rac_result_t
 rac_connect_cluster_validate_activation_proto(const uint8_t* request_bytes,

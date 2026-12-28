@@ -194,7 +194,9 @@ typedef struct rac_vlm_options {
 
     /**
      * Top-k sampling: keep only the k highest-probability tokens at each step.
-     * 0 = engine default (no top-k filter). 40 is llama.cpp's typical default.
+     * 0 = no top-k filter. A negative value keeps the engine default (no
+     * filter on llama.cpp and MLX, the runtime default on QHexRT). 40 is
+     * llama.cpp's typical default.
      */
     int32_t top_k;
 

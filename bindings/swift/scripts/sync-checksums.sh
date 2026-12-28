@@ -323,7 +323,7 @@ while IFS='|' read -r binary_name zip_prefix; do
 done < <(declare_mapping)
 
 # The Flutter MLX CocoaPods contract distributes the canonical Swift
-# runtime, the platform-selected dynamic Metal framework, and Hub/Crypto
+# runtime, the platform-selected dynamic Metal framework, and Audio/Crypto/Hub
 # resources as independent archives. They are intentionally absent from the
 # root manifest: normal Swift SDK consumers compile the canonical source
 # RunAnywhereMLX product instead of these CocoaPods-oriented binaries.

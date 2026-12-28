@@ -55,7 +55,7 @@ Backend packages depend on `runanywhere ^0.20.37`. Source checkouts prefer
 package-owned XCFramework/JNI staging, while public pub archives omit those
 large binaries and resolve versioned, checksum-verified release archives through
 CocoaPods/SwiftPM on iOS and Gradle on Android. MLX is CocoaPods-only because
-its precompiled Hub/Crypto accessors require app-root resource bundles.
+its precompiled Audio/Crypto/Hub accessors require app-root resource bundles.
 
 ### 2.2 Layer Stack
 
@@ -469,7 +469,7 @@ lives in the bundled native backend (C++ engines or the Swift MLX runtime).
 | `runanywhere_onnx` | 0.20.37 |
 | `runanywhere_qhexrt` | 0.20.37 |
 | `RACommons` native | 0.1.6 |
-| llama.cpp engine | runanywhere-b10453.4 |
+| llama.cpp engine | runanywhere-v1.2.0.1 |
 | ONNX Runtime | 1.28.0 |
 | Android NDK | 28.2.13676358 |
 | iOS deployment target | 17.5 |

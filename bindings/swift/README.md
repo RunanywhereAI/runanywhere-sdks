@@ -15,8 +15,8 @@ Run large language models, speech recognition, text-to-speech, and voice agents 
 |-------------|---------|
 | iOS | 17.5+ |
 | macOS | 14.5+ |
-| Swift | 6.2 |
-| Xcode | 26+ |
+| Swift | 6.3 |
+| Xcode | 26.4+ |
 
 ---
 
