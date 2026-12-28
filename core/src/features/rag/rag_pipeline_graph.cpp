@@ -47,17 +47,63 @@ std::vector<float> embed_query(rac_handle_t embeddings_handle, const std::string
     return v;
 }
 
-// True when a chunk's document_id (ingest metadata) starts with `prefix`.
+bool starts_with(const std::string& value, const std::string& prefix) {
+    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+// True when any document_id linked to a chunk starts with `prefix`.
 bool chunk_matches_scope(const VectorStoreUSearch* vstore, const std::string& id,
                          const std::string& prefix) {
     const auto chunk = vstore->get_chunk(id);
     if (!chunk)
         return false;
     const auto it = chunk->metadata.find("document_id");
-    if (it == chunk->metadata.end() || !it->is_string())
-        return false;
-    const std::string doc = it->get<std::string>();
-    return doc.size() >= prefix.size() && doc.compare(0, prefix.size(), prefix) == 0;
+    if (it != chunk->metadata.end() && it->is_string() &&
+        starts_with(it->get<std::string>(), prefix)) {
+        return true;
+    }
+    const auto ids_it = chunk->metadata.find("document_ids");
+    if (ids_it != chunk->metadata.end() && ids_it->is_array()) {
+        for (const auto& entry : *ids_it) {
+            if (entry.is_string() && starts_with(entry.get<std::string>(), prefix)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// When a scoped query matches a chunk via a linked document alias rather than
+// its primary document_id, overlay the matching alias metadata onto the
+// returned SearchResult so callers see the scoped document's ID and metadata.
+void apply_matching_scope_alias(nlohmann::json& metadata, const std::string& prefix) {
+    if (!metadata.is_object())
+        return;
+    const auto primary = metadata.find("document_id");
+    if (primary != metadata.end() && primary->is_string() &&
+        starts_with(primary->get<std::string>(), prefix)) {
+        return;
+    }
+    const auto aliases = metadata.find("document_aliases");
+    if (aliases == metadata.end() || !aliases->is_array())
+        return;
+    for (const auto& alias : *aliases) {
+        if (!alias.is_object())
+            continue;
+        const auto doc_id = alias.find("document_id");
+        if (doc_id != alias.end() && doc_id->is_string() &&
+            starts_with(doc_id->get<std::string>(), prefix)) {
+            nlohmann::json alias_metadata = alias;
+            for (const char* key : {"source_text", "document_ids", "document_aliases"}) {
+                auto chunk_field = metadata.find(key);
+                if (chunk_field != metadata.end()) {
+                    alias_metadata[key] = *chunk_field;
+                }
+            }
+            metadata = std::move(alias_metadata);
+            return;
+        }
+    }
 }
 
 // Multi-query expansion: ask the answer LLM to rewrite the query into `count`
@@ -292,6 +338,11 @@ rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_
         (void)embedded_any;
 
         results = fuse_rankings(rankings, vstore, top_k, inputs.rrf_k);
+        if (scoped) {
+            for (auto& result : results) {
+                apply_matching_scope_alias(result.metadata, inputs.scope_prefix);
+            }
+        }
         LOGI("RAG retrieve: %zu queries, %zu rankings, %zu fused%s", queries.size(),
              rankings.size(), results.size(), scoped ? " (scoped)" : "");
 

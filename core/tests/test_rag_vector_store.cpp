@@ -106,6 +106,32 @@ int main() {
               "the store grows after clear");
     }
 
+    {
+        VectorStoreUSearch store(config(4));
+        DocumentChunk c = chunk(0);
+        c.metadata = {{"document_id", "doc-a"}, {"label", "first"}};
+        CHECK(store.add_chunk(c), "chunk with initial document metadata is added");
+        CHECK(store.link_document("chunk_0", {{"document_id", "doc-b"}, {"label", "second"}}),
+              "linking second document metadata succeeds");
+        CHECK(store.link_document("chunk_0", {{"document_id", "doc-b"}, {"label", "second"}}),
+              "linking duplicate document metadata is idempotent");
+        CHECK(!store.link_document("missing_chunk", {{"document_id", "doc-c"}}),
+              "linking to missing chunk returns false");
+        const auto stored = store.get_chunk("chunk_0");
+        CHECK(stored.has_value(), "linked chunk is retrievable");
+        if (stored.has_value()) {
+            CHECK(stored->metadata["document_id"] == "doc-a", "primary document_id stays intact");
+            CHECK(stored->metadata["document_ids"].size() == 2 &&
+                      stored->metadata["document_ids"][0] == "doc-a" &&
+                      stored->metadata["document_ids"][1] == "doc-b",
+                  "document_ids stores unique linked ids in order");
+            CHECK(stored->metadata["document_aliases"].size() == 1 &&
+                      stored->metadata["document_aliases"][0]["document_id"] == "doc-b" &&
+                      stored->metadata["document_aliases"][0]["label"] == "second",
+                  "document_aliases stores linked metadata without duplicates");
+        }
+    }
+
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
