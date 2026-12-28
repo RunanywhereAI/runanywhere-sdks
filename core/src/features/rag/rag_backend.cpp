@@ -271,7 +271,7 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
             if (existing == ingested_content_.end()) {
                 // Reserve the hash now, under the lock, so a concurrent ingest
                 // of the same content waits for this outcome instead of
-                // double-embedding. Released on failure or invalidated by clear().
+                // double-embedding. Released on failure, exception, or clear().
                 reservation_id = next_ingest_reservation_id_++;
                 IngestedContent entry;
                 entry.reservation_id = reservation_id;
@@ -293,15 +293,34 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
                 [&metadata](const nlohmann::json& doc_meta) { return doc_meta == metadata; });
             if (!meta_recorded) {
                 entry.documents.push_back(metadata);
-            }
-            if (vector_store_ && !entry.chunk_ids.empty()) {
-                for (const auto& chunk_id : entry.chunk_ids) {
-                    vector_store_->link_document(chunk_id, metadata);
+                if (vector_store_ && !entry.chunk_ids.empty()) {
+                    for (const auto& chunk_id : entry.chunk_ids) {
+                        vector_store_->link_document(chunk_id, metadata);
+                    }
                 }
             }
             return true;
         }
     }
+
+    // Release the reservation if any post-reservation step fails or throws.
+    // Declared outside all subsequent lock scopes so the lock always unwinds
+    // before the guard reacquires mutex_.
+    struct ReservationGuard {
+        RAGBackend* backend;
+        const std::string& hash;
+        uint64_t id;
+        bool active = true;
+
+        void dismiss() { active = false; }
+
+        ~ReservationGuard() {
+            if (active) {
+                std::lock_guard<std::mutex> lock(backend->mutex_);
+                backend->release_ingest_reservation_locked(hash, id);
+            }
+        }
+    } reservation_guard{this, content_hash, reservation_id};
 
     auto chunks = chunker_->chunk_document(text);
     LOGI("Split document into %zu chunks", chunks.size());
@@ -312,9 +331,11 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         if (existing != ingested_content_.end() &&
             existing->second.reservation_id == reservation_id) {
             existing->second.in_flight = false;
+            reservation_guard.dismiss();
             ingest_cv_.notify_all();
             return true;
         }
+        reservation_guard.dismiss();
         set_error(out_error,
                   "The document index was cleared while this document was being indexed.");
         return false;
@@ -341,8 +362,6 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         set_error(out_error, "The embedding model returned " + std::to_string(embeddings.size()) +
                                  " vectors for " + std::to_string(chunks.size()) +
                                  " passages, so this document could not be indexed.");
-        std::lock_guard<std::mutex> lock(mutex_);
-        release_ingest_reservation_locked(content_hash, reservation_id);
         return false;
     }
 
@@ -350,6 +369,7 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
 
     auto existing = ingested_content_.find(content_hash);
     if (existing == ingested_content_.end() || existing->second.reservation_id != reservation_id) {
+        reservation_guard.dismiss();
         LOGI("Document ingest aborted because its reservation was invalidated by clear()");
         set_error(out_error,
                   "The document index was cleared while this document was being indexed.");
@@ -362,7 +382,6 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
     // any chunk reaches the index.
     const size_t actual_dimension = embeddings.empty() ? 0 : embeddings.front().size();
     if (!ensure_embedding_dimension_locked(actual_dimension, out_error)) {
-        release_ingest_reservation_locked(content_hash, reservation_id);
         return false;
     }
     const size_t embedding_dimension = config_.embedding_dimension;
@@ -379,7 +398,9 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
     }
     std::string source_preview = text.substr(0, preview_len);
     std::vector<DocumentChunk> doc_chunks;
+    std::vector<std::string> chunk_ids;
     doc_chunks.reserve(chunks.size());
+    chunk_ids.reserve(chunks.size());
 
     for (size_t i = 0; i < chunks.size(); ++i) {
         // Atomic ingest: if any chunk failed to embed (empty vector from
@@ -401,7 +422,6 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
                                            ", so this document could not be indexed."
                                      : "The embedding model changed vector size mid-document, so "
                                        "this document could not be indexed.");
-            release_ingest_reservation_locked(content_hash, reservation_id);
             return false;
         }
 
@@ -411,22 +431,20 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         chunk.embedding = std::move(embeddings[i]);
         chunk.metadata = metadata;
         chunk.metadata["source_text"] = source_preview;
+        chunk_ids.push_back(chunk.id);
         doc_chunks.push_back(std::move(chunk));
     }
 
     if (!doc_chunks.empty() && !vector_store_->add_chunks_batch(doc_chunks)) {
         LOGE("Failed to add chunks batch to vector store");
         set_error(out_error, "The document index rejected this document's passages.");
-        release_ingest_reservation_locked(content_hash, reservation_id);
         return false;
     }
 
     auto& entry = existing->second;
-    entry.chunk_ids.reserve(doc_chunks.size());
-    for (const auto& chunk : doc_chunks) {
-        entry.chunk_ids.push_back(chunk.id);
-    }
+    entry.chunk_ids = std::move(chunk_ids);
     entry.in_flight = false;
+    reservation_guard.dismiss();
     ingest_cv_.notify_all();
 
     if (bm25_index_ && !doc_chunks.empty()) {
