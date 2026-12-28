@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using Json = nlohmann::json;
@@ -460,6 +461,59 @@ void test_structured_history_and_fallback() {
     check(fallback.backend.structuredCalls == 0, "legacy fallback avoids structured op");
 }
 
+void test_null_nested_optional_fields() {
+    auto request = toolRequest();
+    request["messages"].push_back({{"role", "assistant"}, {"content", "Done"}});
+    request["messages"].push_back({{"role", "user"}, {"content", "Thanks"}});
+    const std::vector<std::pair<const char*, const char*>> fields = {
+        {"/messages/1", "name"},
+        {"/messages/3", "name"},
+        {"/messages/5", "tool_calls"},
+        {"/tools/0/function", "description"},
+        {"/tools/0/function", "parameters"}};
+    for (bool structured : {true, false}) {
+        Fixture fixture(structured);
+        for (const auto& [parent, key] : fields) {
+            const Json::json_pointer object(parent);
+            auto omitted = request;
+            omitted[object].erase(key);
+            check(fixture.post(omitted)->status == 200, "omitted nested field accepted");
+            const auto expected = fixture.backend.request.SerializeAsString();
+            const auto expectedPrompt = fixture.backend.prompt;
+            auto withNull = omitted;
+            withNull[object][key] = nullptr;
+            check(fixture.post(withNull)->status == 200, "null nested field accepted");
+            check(fixture.backend.request.SerializeAsString() == expected &&
+                      fixture.backend.prompt == expectedPrompt,
+                  "null nested field reaches engine as omitted");
+        }
+    }
+
+    Fixture fixture;
+    auto stream = base(true);
+    stream["stream_options"] = {{"include_usage", nullptr}};
+    const auto response = fixture.post(stream);
+    check(response->status == 200, "null include_usage accepted");
+    const auto chunks = events(response->body);
+    check(!chunks.empty() && !chunks.back().contains("error") &&
+              chunks.back()["choices"][0]["finish_reason"] == "stop",
+          "null include_usage stream completes");
+    check(!chunks.back().contains("usage"), "null include_usage sends no usage");
+
+    auto empty = base();
+    empty["messages"].push_back(
+        {{"role", "assistant"}, {"content", nullptr}, {"tool_calls", nullptr}});
+    check(fixture.post(empty)->status == 400, "assistant without content or tool calls rejected");
+
+    auto& schema = request["tools"][0]["function"]["parameters"];
+    schema["properties"]["path"] = {{"enum", Json::array({"a.txt", nullptr})},
+                                    {"default", nullptr}};
+    check(fixture.post(request)->status == 200, "nullable tool parameter accepted");
+    check(Json::parse(fixture.backend.request.options().tool_calling().tools(0).parameters()) ==
+              schema,
+          "nulls inside tool schema preserved");
+}
+
 void test_serialization_and_timeout() {
     Fixture fixture;
     fixture.backend.delayMs = 100;
@@ -495,6 +549,7 @@ int main() {
         test_validation_and_choices();
         test_invalid_utf8_output();
         test_structured_history_and_fallback();
+        test_null_nested_optional_fields();
         test_serialization_and_timeout();
         test_server_context_query_requires_running_model();
         std::printf("OpenAI server: %d assertions passed\n", assertions);
