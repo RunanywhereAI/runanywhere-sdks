@@ -28,6 +28,7 @@
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/lora/rac_lora_service.h"
 #include "rac/features/rag/rac_rag.h"
+#include "rac/features/vlm/rac_vlm_component.h"
 #include "rac/features/vlm/rac_vlm_proto_adapters.h"
 #include "rac/features/vlm/rac_vlm_service.h"
 #include "rac/foundation/rac_proto_buffer.h"
@@ -102,6 +103,9 @@ std::atomic<int> g_dummy_llm_post_cancel_result{RAC_ERROR_CANCELLED};
 std::atomic<int> g_dummy_llm_consumer_stop_result{RAC_ERROR_CANCELLED};
 std::atomic<bool> g_dummy_llm_callback_after_consumer_stop{false};
 std::atomic<bool> g_dummy_embeddings_block{false};
+// What RAG said the texts of its last embed and embed_batch calls are for.
+std::atomic<int32_t> g_dummy_embed_input_type{-1};
+std::atomic<int32_t> g_dummy_embed_batch_input_type{-1};
 std::atomic<bool> g_dummy_embeddings_started{false};
 std::atomic<bool> g_dummy_embeddings_release{false};
 float g_dummy_llm_last_temperature = -1.0f;
@@ -124,6 +128,10 @@ float g_dummy_llm_generate_last_frequency_penalty = -1.0f;
 float g_dummy_llm_generate_last_presence_penalty = -1.0f;
 float g_dummy_llm_generate_last_min_p = -1.0f;
 int64_t g_dummy_llm_generate_last_seed = -1;
+std::atomic<bool> g_dummy_capture_rag_text{false};
+std::string g_dummy_llm_generate_last_prompt;
+std::string g_dummy_llm_stream_last_prompt;
+std::vector<std::string> g_dummy_embeddings_last_texts;
 std::string g_dummy_llm_stream_response;
 
 bool serialize(const google::protobuf::MessageLite& message, std::vector<uint8_t>* out) {
@@ -307,6 +315,15 @@ rac_result_t dummy_vlm_initialize(void*, const char*, const char*) {
     return RAC_SUCCESS;
 }
 
+rac_result_t dummy_vlm_get_info(void*, rac_vlm_info_t* out_info) {
+    if (!out_info)
+        return RAC_ERROR_NULL_POINTER;
+    std::memset(out_info, 0, sizeof(*out_info));
+    out_info->is_ready = RAC_TRUE;
+    out_info->supports_streaming = RAC_TRUE;
+    return RAC_SUCCESS;
+}
+
 rac_result_t dummy_vlm_process(void* impl, const rac_vlm_image_t* image, const char* prompt,
                                const rac_vlm_options_t* options, rac_vlm_result_t* out_result) {
     if (!impl || !image || !prompt || !options || !out_result)
@@ -369,6 +386,34 @@ rac_result_t silent_vlm_stream(void*, const rac_vlm_image_t*, const char*, const
     return RAC_SUCCESS;
 }
 
+// Splits a valid character across callbacks, mixes in a byte that can never be
+// part of one, and ends on a dangling lead byte.
+rac_result_t split_utf8_vlm_stream(void*, const rac_vlm_image_t*, const char*,
+                                   const rac_vlm_options_t*, rac_vlm_stream_callback_fn callback,
+                                   void* user_data) {
+    if (!callback)
+        return RAC_ERROR_NULL_POINTER;
+    for (const char* token : {"\xE4\xBD", "\xA0 a\xFF", "b\xF0\x9F"}) {
+        if (callback(token, user_data) != RAC_TRUE)
+            return RAC_ERROR_CANCELLED;
+    }
+    return RAC_SUCCESS;
+}
+
+// Ends on lead bytes that cannot start a valid character. They have to come
+// out as U+FFFD instead of being held and dropped when the stream ends.
+rac_result_t invalid_lead_vlm_stream(void*, const rac_vlm_image_t*, const char*,
+                                     const rac_vlm_options_t*, rac_vlm_stream_callback_fn callback,
+                                     void* user_data) {
+    if (!callback)
+        return RAC_ERROR_NULL_POINTER;
+    for (const char* token : {"ok\xC0", "\xF5"}) {
+        if (callback(token, user_data) != RAC_TRUE)
+            return RAC_ERROR_CANCELLED;
+    }
+    return RAC_SUCCESS;
+}
+
 rac_result_t dummy_vlm_cancel(void* impl) {
     static_cast<DummyVlm*>(impl)->cancel_count += 1;
     return RAC_SUCCESS;
@@ -417,9 +462,11 @@ rac_result_t dummy_embeddings_initialize(void*, const char*) {
     return RAC_SUCCESS;
 }
 
-rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embeddings_options_t*,
+rac_result_t dummy_embeddings_embed(void* impl, const char* text,
+                                    const rac_embeddings_options_t* options,
                                     rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
+    g_dummy_embed_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += 1;
     if (g_dummy_embeddings_block.load(std::memory_order_acquire)) {
         g_dummy_embeddings_started.store(true, std::memory_order_release);
@@ -427,15 +474,26 @@ rac_result_t dummy_embeddings_embed(void* impl, const char* text, const rac_embe
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    if (text && g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        g_dummy_embeddings_last_texts.emplace_back(text);
+    }
     const char* texts[] = {text};
     return fill_embeddings(texts, 1, embeddings->output_dimension, out_result);
 }
 
 rac_result_t dummy_embeddings_embed_batch(void* impl, const char* const* texts, size_t count,
-                                          const rac_embeddings_options_t*,
+                                          const rac_embeddings_options_t* options,
                                           rac_embeddings_result_t* out_result) {
     auto* embeddings = static_cast<DummyEmbeddings*>(impl);
+    g_dummy_embed_batch_input_type = options != nullptr ? options->input_type : -1;
     embeddings->embed_count += static_cast<int>(count);
+    if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        for (size_t i = 0; i < count; ++i) {
+            if (texts && texts[i]) {
+                g_dummy_embeddings_last_texts.emplace_back(texts[i]);
+            }
+        }
+    }
     return fill_embeddings(texts, count, embeddings->output_dimension, out_result);
 }
 
@@ -504,9 +562,12 @@ rac_result_t dummy_llm_initialize(void*, const char*) {
     return RAC_SUCCESS;
 }
 
-rac_result_t dummy_llm_generate(void*, const char*, const rac_llm_options_t* options,
+rac_result_t dummy_llm_generate(void*, const char* prompt, const rac_llm_options_t* options,
                                 rac_llm_result_t* out_result) {
     ++g_dummy_llm_generate_calls;
+    if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        g_dummy_llm_generate_last_prompt = prompt ? prompt : "";
+    }
     if (options) {
         g_dummy_llm_generate_last_num_stop_sequences = options->num_stop_sequences;
         g_dummy_llm_generate_last_repetition_penalty = options->repetition_penalty;
@@ -521,10 +582,13 @@ rac_result_t dummy_llm_generate(void*, const char*, const rac_llm_options_t* opt
     return out_result->text ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
 }
 
-rac_result_t dummy_llm_stream(void* impl, const char*, const rac_llm_options_t* options,
+rac_result_t dummy_llm_stream(void* impl, const char* prompt, const rac_llm_options_t* options,
                               rac_llm_stream_callback_fn callback, void* user_data) {
     if (!callback)
         return RAC_ERROR_NULL_POINTER;
+    if (g_dummy_capture_rag_text.load(std::memory_order_acquire)) {
+        g_dummy_llm_stream_last_prompt = prompt ? prompt : "";
+    }
     auto* llm = static_cast<DummyLlm*>(impl);
     llm->cancel_requested.store(false, std::memory_order_release);
     if (options) {
@@ -992,6 +1056,174 @@ int test_vlm_stream_without_tokens_falls_back() {
     return 0;
 }
 
+// VLM token events land in proto string fields, so an invalid byte has to be
+// replaced and a split character rejoined before delivery. The final result
+// carries the same repaired text; the dangling tail at the end is dropped.
+int test_vlm_stream_chunks_are_valid_utf8() {
+    rac_sdk_event_clear_queue();
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process_stream = split_utf8_vlm_stream;
+    rac_engine_vtable_t vtable{};
+    auto registry = load_mock_vlm("mock-vlm-utf8", &ops, &vtable);
+
+    const auto request_bytes = vlm_stream_request_bytes("vlm-utf8");
+    StreamCapture capture;
+    CHECK(rac_vlm_stream_proto(request_bytes.data(), request_bytes.size(), vlm_stream_capture,
+                               &capture) == RAC_SUCCESS,
+          "UTF-8 stream succeeds");
+
+    std::vector<std::string> tokens;
+    int completed = 0;
+    for (const auto& event_bytes : capture.events) {
+        runanywhere::v1::VLMStreamEvent event;
+        CHECK(event.ParseFromArray(event_bytes.data(), static_cast<int>(event_bytes.size())),
+              "UTF-8 stream event parses");
+        if (!event.token().empty()) {
+            tokens.push_back(event.token());
+        }
+        if (event.kind() == runanywhere::v1::VLM_STREAM_EVENT_KIND_COMPLETED) {
+            ++completed;
+            CHECK(event.result().text() == "\xE4\xBD\xA0 a\xEF\xBF\xBD" "b",
+                  "UTF-8 stream result holds the repaired text");
+            CHECK(event.result().usage().output_tokens() == 3,
+                  "UTF-8 stream counts the held chunk");
+        }
+    }
+    CHECK(completed == 1, "UTF-8 stream sends exactly one completed event");
+    CHECK((tokens == std::vector<std::string>{"\xE4\xBD\xA0 a\xEF\xBF\xBD", "b"}),
+          "split character is rejoined, invalid byte replaced, dangling tail dropped");
+
+    unload_mock_vlm("mock-vlm-utf8", registry);
+
+    rac_vlm_service_ops_t lead_ops = make_vlm_ops();
+    lead_ops.process_stream = invalid_lead_vlm_stream;
+    rac_engine_vtable_t lead_vtable{};
+    auto lead_registry = load_mock_vlm("mock-vlm-utf8-lead", &lead_ops, &lead_vtable);
+    const auto lead_request = vlm_stream_request_bytes("vlm-utf8-lead");
+    StreamCapture lead_capture;
+    CHECK(rac_vlm_stream_proto(lead_request.data(), lead_request.size(), vlm_stream_capture,
+                               &lead_capture) == RAC_SUCCESS,
+          "invalid lead stream succeeds");
+
+    std::vector<std::string> lead_tokens;
+    int lead_completed = 0;
+    for (const auto& event_bytes : lead_capture.events) {
+        runanywhere::v1::VLMStreamEvent event;
+        CHECK(event.ParseFromArray(event_bytes.data(), static_cast<int>(event_bytes.size())),
+              "invalid lead stream event parses");
+        if (!event.token().empty()) {
+            lead_tokens.push_back(event.token());
+        }
+        if (event.kind() == runanywhere::v1::VLM_STREAM_EVENT_KIND_COMPLETED) {
+            ++lead_completed;
+            CHECK(event.result().text() == "ok\xEF\xBF\xBD\xEF\xBF\xBD",
+                  "invalid lead bytes become U+FFFD in the result");
+            CHECK(event.result().usage().output_tokens() == 2,
+                  "invalid lead stream counts both chunks");
+        }
+    }
+    CHECK(lead_completed == 1, "invalid lead stream sends exactly one completed event");
+    CHECK((lead_tokens == std::vector<std::string>{"ok\xEF\xBF\xBD", "\xEF\xBF\xBD"}),
+          "trailing invalid lead bytes are replaced, not dropped");
+
+    unload_mock_vlm("mock-vlm-utf8-lead", lead_registry);
+    return 0;
+}
+
+struct LegacyStreamCapture {
+    std::vector<std::string> token_chunks;
+    std::string result_text;
+    bool completed{false};
+};
+
+rac_bool_t legacy_vlm_token_capture(const char* token, void* user_data) {
+    static_cast<LegacyStreamCapture*>(user_data)->token_chunks.emplace_back(token);
+    return RAC_TRUE;
+}
+
+void legacy_vlm_complete_capture(const rac_vlm_result_t* result, void* user_data) {
+    auto* capture = static_cast<LegacyStreamCapture*>(user_data);
+    capture->result_text = result && result->text ? result->text : "";
+    capture->completed = true;
+}
+
+void legacy_vlm_error_capture(rac_result_t, const char*, void*) {}
+
+// The handle-based component stream has its own token and complete callbacks;
+// it has to repair invalid bytes the same way before the caller or the result
+// sees them.
+int test_vlm_component_stream_chunks_are_valid_utf8() {
+    auto root = temp_root("vlm-utf8-component");
+    auto model_path = root / "model.gguf";
+    write_file(model_path, "GGUFmodel");
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process_stream = split_utf8_vlm_stream;
+    ops.get_info = dummy_vlm_get_info;
+    rac_engine_vtable_t vtable = make_vtable("llamacpp", nullptr, nullptr, &ops);
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&vtable) == RAC_SUCCESS, "component stream plugin registers");
+
+    rac_model_info_t model{};
+    model.id = const_cast<char*>("advanced.vlm.utf8");
+    model.name = const_cast<char*>("Advanced VLM UTF-8");
+    model.category = RAC_MODEL_CATEGORY_MULTIMODAL;
+    model.format = RAC_MODEL_FORMAT_GGUF;
+    model.framework = RAC_FRAMEWORK_LLAMACPP;
+    std::string root_string = root.string();
+    model.local_path = const_cast<char*>(root_string.c_str());
+    CHECK(rac_register_model(&model) == RAC_SUCCESS, "component stream model registers globally");
+
+    rac_handle_t component = nullptr;
+    CHECK(rac_vlm_component_create(&component) == RAC_SUCCESS && component != nullptr,
+          "component creates");
+    const std::string model_path_string = model_path.string();
+    CHECK(rac_vlm_component_load_model(component, model_path_string.c_str(), nullptr,
+                                       "advanced.vlm.utf8", "Advanced VLM UTF-8") == RAC_SUCCESS,
+          "component model loads");
+
+    rac_vlm_image_t image{};
+    image.format = RAC_VLM_IMAGE_FORMAT_FILE_PATH;
+    image.file_path = "/tmp/test-image.png";
+    LegacyStreamCapture capture;
+    CHECK(rac_vlm_component_process_stream(component, &image, "describe", nullptr,
+                                           legacy_vlm_token_capture, legacy_vlm_complete_capture,
+                                           legacy_vlm_error_capture, &capture) == RAC_SUCCESS,
+          "component stream succeeds");
+    CHECK(capture.completed, "component stream completes");
+    CHECK((capture.token_chunks == std::vector<std::string>{"\xE4\xBD\xA0 a\xEF\xBF\xBD", "b"}),
+          "component stream rejoins the split character and replaces the invalid byte");
+    CHECK(capture.result_text == "\xE4\xBD\xA0 a\xEF\xBF\xBD" "b",
+          "component stream result holds the repaired text");
+
+    // Same component, backend ending on invalid lead bytes: they have to be
+    // replaced rather than dropped at the end of the stream.
+    CHECK(rac_vlm_component_unload(component) == RAC_SUCCESS, "component unloads");
+    ops.process_stream = invalid_lead_vlm_stream;
+    rac_engine_vtable_t lead_vtable = make_vtable("llamacpp", nullptr, nullptr, &ops);
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&lead_vtable) == RAC_SUCCESS, "invalid lead plugin registers");
+    CHECK(rac_vlm_component_load_model(component, model_path_string.c_str(), nullptr,
+                                       "advanced.vlm.utf8", "Advanced VLM UTF-8") == RAC_SUCCESS,
+          "component model reloads with invalid lead stream");
+    LegacyStreamCapture lead_capture;
+    CHECK(rac_vlm_component_process_stream(component, &image, "describe", nullptr,
+                                           legacy_vlm_token_capture, legacy_vlm_complete_capture,
+                                           legacy_vlm_error_capture, &lead_capture) == RAC_SUCCESS,
+          "component invalid lead stream succeeds");
+    CHECK(lead_capture.completed, "component invalid lead stream completes");
+    CHECK((lead_capture.token_chunks ==
+           std::vector<std::string>{"ok\xEF\xBF\xBD", "\xEF\xBF\xBD"}),
+          "component stream replaces trailing invalid lead bytes");
+    CHECK(lead_capture.result_text == "ok\xEF\xBF\xBD\xEF\xBF\xBD",
+          "component stream result keeps both replaced lead bytes");
+
+    rac_vlm_component_destroy(component);
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+
 int test_vlm_companion_resolution() {
     auto root = temp_root("vlm");
     auto model_path = root / "model.gguf";
@@ -1075,7 +1307,7 @@ int test_embeddings_options_mapping() {
     options.set_batch_size(32);
 
     rac_embeddings_options_t raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions maps to the C ABI");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2,
           "normalize_mode maps exactly");
@@ -1090,7 +1322,7 @@ int test_embeddings_options_mapping() {
     runanywhere::v1::EmbeddingsOptions no_normalize;
     no_normalize.set_normalize(false);
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(no_normalize, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(no_normalize, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions with normalize=false maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_NONE,
           "an explicit normalize=false reaches the C ABI as NONE");
@@ -1098,22 +1330,26 @@ int test_embeddings_options_mapping() {
     runanywhere::v1::EmbeddingsOptions yes_normalize;
     yes_normalize.set_normalize(true);
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(yes_normalize, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(yes_normalize, &raw) == RAC_SUCCESS,
           "EmbeddingsOptions with normalize=true maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2,
           "an explicit normalize=true stays L2");
 
     runanywhere::v1::EmbeddingsOptions defaults;
     raw = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
-    CHECK(rac::foundation::rac_embeddings_options_from_proto(defaults, &raw),
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(defaults, &raw) == RAC_SUCCESS,
           "default EmbeddingsOptions maps");
     CHECK(raw.normalize == RAC_EMBEDDINGS_NORMALIZE_L2 && raw.pooling == -1 && raw.n_threads == 0 &&
               raw.truncate == -1 && raw.batch_size == 0,
           "unset exact overrides retain backend defaults");
 
     options.set_n_threads(-1);
-    CHECK(!rac::foundation::rac_embeddings_options_from_proto(options, &raw),
-          "negative embedding thread override is rejected");
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, &raw) ==
+              RAC_ERROR_DECODING_ERROR,
+          "negative embedding thread override is rejected as a decoding error");
+    CHECK(rac::foundation::rac_embeddings_options_from_proto(options, nullptr) ==
+              RAC_ERROR_NULL_POINTER,
+          "null embeddings options destination is rejected");
     return 0;
 }
 
@@ -1288,6 +1524,8 @@ int test_rag_ingest_query_mocked_path() {
     runanywhere::v1::RAGStatistics stats;
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &stats), "RAG ingest returns statistics");
     CHECK(stats.indexed_chunks() >= 1, "RAG ingest indexes chunks");
+    CHECK(g_dummy_embed_batch_input_type == RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT,
+          "RAG embeds chunks as documents");
     rac_proto_buffer_free(&out);
     // Bespoke RAG ingestion publishes the canonical SDKEvent
     // capability lifecycle (matches what an L5 solution composing
@@ -1312,6 +1550,8 @@ int test_rag_ingest_query_mocked_path() {
     runanywhere::v1::RAGResult result;
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result), "RAG query returns RAGResult");
     CHECK(result.answer() == "mock answer", "RAG query uses mocked LLM path");
+    CHECK(g_dummy_embed_input_type == RAC_EMBEDDINGS_INPUT_TYPE_QUERY,
+          "RAG embeds the question as a query");
     CHECK(g_dummy_llm_last_max_tokens == 32, "RAG query preserves bounded token budget");
     CHECK(g_dummy_llm_last_temperature == 0.0f, "RAG query preserves greedy temperature");
     CHECK(g_dummy_llm_last_disable_thinking == RAC_TRUE, "RAG query forwards thinking suppression");
@@ -1422,18 +1662,23 @@ int test_rag_ingest_query_mocked_path() {
           "RAG query keeps the default seed when it is unset");
     CHECK(g_dummy_llm_last_stop_sequences.empty(), "RAG query invents no stop sequences");
 
-    // 0 is a legal explicit value for both of these, so a value-based sentinel
-    // (`> 0`) that rewrote it to the RAG default would satisfy the unset case
-    // above while discarding the caller's request.
+    // 0 is a legal explicit top_p, so a value-based sentinel (`> 0`) that
+    // rewrote it to the RAG default would satisfy the unset case above while
+    // discarding the caller's request. max_output_tokens and repeat_penalty
+    // have no usable zero, so 0 keeps the default there (idl/llm_options.proto).
     runanywhere::v1::RAGQueryOptions explicit_zero_knobs;
     explicit_zero_knobs.set_query("Where does RAG live?");
     explicit_zero_knobs.mutable_generation()->set_max_output_tokens(0);
     explicit_zero_knobs.mutable_generation()->set_top_p(0.0f);
+    explicit_zero_knobs.mutable_generation()->set_repeat_penalty(0.0f);
     reset_answer_captures();
     CHECK(run_query(session, explicit_zero_knobs) == RAC_SUCCESS,
           "RAG query with explicit zero knobs succeeds");
-    CHECK(g_dummy_llm_last_max_tokens == 0, "RAG query honours an explicit max_output_tokens of 0");
+    CHECK(g_dummy_llm_last_max_tokens == 512,
+          "RAG query keeps the 512-token default for max_output_tokens 0");
     CHECK(g_dummy_llm_last_top_p == 0.0f, "RAG query honours an explicit top_p of 0");
+    CHECK(g_dummy_llm_last_repetition_penalty == RAC_LLM_OPTIONS_DEFAULT.repetition_penalty,
+          "RAG query keeps the default repeat_penalty for 0");
 
     // Knobs that had no route into the RAG answer call now reach it.
     runanywhere::v1::RAGQueryOptions forwarded_knobs;
@@ -2004,6 +2249,189 @@ int test_rag_missing_embedding_model_id_fails() {
 // Retrieval-only rag.search must return chunks without invoking the session LLM,
 // support embed-only sessions, honor top_k / threshold / scope, and surface
 // structured errors for empty indexes and multi-query without an LLM.
+int test_rag_nul_byte_sanitization() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_llm_service_ops_t llm_ops = make_llm_ops(/*supports_lora=*/true);
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    rac_engine_vtable_t llamacpp = make_vtable("llamacpp", &llm_ops, nullptr, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS, "RAG NUL test embeddings plugin registers");
+    CHECK(rac_plugin_register(&llamacpp) == RAC_SUCCESS, "RAG NUL test LLM plugin registers");
+
+    auto root = temp_root("rag-nul");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    auto llm_path = root / "mock-llm.gguf";
+    write_file(embedding_path, "ONNXembed");
+    write_file(llm_path, "GGUFllm");
+    std::string embedding_path_str = embedding_path.string();
+    std::string llm_path_str = llm_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.nul");
+    embedding_model.name = const_cast<char*>("RAG NUL Test Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "RAG NUL test embedding model registers");
+
+    rac_model_info_t llm_model{};
+    llm_model.id = const_cast<char*>("rag.llm.nul");
+    llm_model.name = const_cast<char*>("RAG NUL Test LLM");
+    llm_model.category = RAC_MODEL_CATEGORY_LANGUAGE;
+    llm_model.format = RAC_MODEL_FORMAT_GGUF;
+    llm_model.framework = RAC_FRAMEWORK_LLAMACPP;
+    llm_model.local_path = const_cast<char*>(llm_path_str.c_str());
+    CHECK(rac_register_model(&llm_model) == RAC_SUCCESS, "RAG NUL test LLM model registers");
+
+    runanywhere::v1::RAGConfiguration config;
+    config.set_embedding_model_id("rag.embedding.nul");
+    config.set_llm_model_id("rag.llm.nul");
+    config.set_embedding_dimension(3);
+    config.set_top_k(2);
+    config.set_score_threshold(0.0f);
+    config.set_chunk_size(256);
+    config.set_chunk_overlap(0);
+    config.set_rerank_results(true);
+    std::vector<uint8_t> config_bytes;
+    CHECK(serialize(config, &config_bytes), "RAG NUL test config serializes");
+
+    rac_handle_t session = nullptr;
+    CHECK(rac_rag_session_create_proto(config_bytes.data(), config_bytes.size(), &session) ==
+                  RAC_SUCCESS &&
+              session != nullptr,
+          "RAG NUL test session creates");
+
+    const std::string doc_with_nul = std::string("BeforeNulMarker") + '\0' + "AfterNulDocMarker";
+    const std::string expected_doc = "BeforeNulMarker AfterNulDocMarker";
+
+    g_dummy_embeddings_last_texts.clear();
+    g_dummy_capture_rag_text.store(true, std::memory_order_release);
+    rac_proto_buffer_t out;
+    auto ingest_doc = [&](const char* id, const std::string& text) {
+        runanywhere::v1::RAGDocument doc;
+        doc.set_id(id);
+        doc.set_text(text);
+        std::vector<uint8_t> doc_bytes;
+        if (!serialize(doc, &doc_bytes))
+            return RAC_ERROR_INVALID_ARGUMENT;
+        rac_proto_buffer_init(&out);
+        const rac_result_t status =
+            rac_rag_ingest_proto(session, doc_bytes.data(), doc_bytes.size(), &out);
+        rac_proto_buffer_free(&out);
+        return status;
+    };
+
+    CHECK(ingest_doc("nul-doc-1", doc_with_nul) == RAC_SUCCESS,
+          "RAG ingest succeeds with embedded NUL byte");
+    CHECK(ingest_doc("nul-doc-2", "Secondary passage for reranking.") == RAC_SUCCESS,
+          "RAG ingest succeeds for second rerank passage");
+    rac_sdk_event_clear_queue();
+
+    bool embedded_doc_has_sanitized_text = false;
+    for (const auto& text : g_dummy_embeddings_last_texts) {
+        if (text.find(expected_doc) != std::string::npos) {
+            embedded_doc_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(embedded_doc_has_sanitized_text,
+          "embedded document preserves text after NUL with space replacement");
+
+    const std::string query_with_nul = std::string("QueryBeforeNul") + '\0' + "QueryAfterNul";
+    const std::string expected_query = "QueryBeforeNul QueryAfterNul";
+
+    g_dummy_embeddings_last_texts.clear();
+    g_dummy_llm_generate_last_prompt.clear();
+    g_dummy_llm_stream_last_prompt.clear();
+    g_dummy_llm_generate_calls = 0;
+
+    runanywhere::v1::RAGQueryOptions query;
+    query.set_query(query_with_nul);
+    std::vector<uint8_t> query_bytes;
+    CHECK(serialize(query, &query_bytes), "RAG NUL query serializes");
+    rac_proto_buffer_init(&out);
+    rac_result_t rc = rac_rag_query_proto(session, query_bytes.data(), query_bytes.size(), &out);
+    runanywhere::v1::RAGResult result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result),
+          "RAG query succeeds with embedded NUL byte");
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+
+    bool embedded_query_has_sanitized_text = false;
+    for (const auto& text : g_dummy_embeddings_last_texts) {
+        if (text.find(expected_query) != std::string::npos) {
+            embedded_query_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(embedded_query_has_sanitized_text,
+          "embedded query preserves text after NUL with space replacement");
+    CHECK(g_dummy_llm_generate_calls >= 1, "reranker scorer runs for NUL test query");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_doc) != std::string::npos,
+          "rerank prompt preserves document text after NUL");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_query) != std::string::npos,
+          "rerank prompt preserves query text after NUL");
+    CHECK(g_dummy_llm_stream_last_prompt.find(expected_doc) != std::string::npos,
+          "answer prompt preserves document text after NUL");
+    CHECK(g_dummy_llm_stream_last_prompt.find(expected_query) != std::string::npos,
+          "answer prompt preserves query text after NUL");
+
+    bool chunk_has_sanitized_text = false;
+    for (int i = 0; i < result.retrieved_chunks_size(); ++i) {
+        const std::string& text = result.retrieved_chunks(i).text();
+        if (text.find(expected_doc) != std::string::npos && text.find('\0') == std::string::npos) {
+            chunk_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(chunk_has_sanitized_text,
+          "retrieved chunk preserves document text after NUL without NUL byte");
+
+    const std::string search_with_nul = std::string("SearchBeforeNul") + '\0' + "SearchAfterNul";
+    const std::string expected_search = "SearchBeforeNul SearchAfterNul";
+    g_dummy_embeddings_last_texts.clear();
+    g_dummy_llm_generate_last_prompt.clear();
+    g_dummy_llm_generate_calls = 0;
+
+    runanywhere::v1::RAGSearchRequest search_req;
+    search_req.set_query(search_with_nul);
+    std::vector<uint8_t> search_bytes;
+    CHECK(serialize(search_req, &search_bytes), "RAG NUL search request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_rag_search_proto(session, search_bytes.data(), search_bytes.size(), &out);
+    runanywhere::v1::RAGSearchResponse search_res;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &search_res),
+          "RAG search succeeds with embedded NUL byte");
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+
+    bool embedded_search_has_sanitized_text = false;
+    for (const auto& text : g_dummy_embeddings_last_texts) {
+        if (text.find(expected_search) != std::string::npos) {
+            embedded_search_has_sanitized_text = true;
+            break;
+        }
+    }
+    CHECK(embedded_search_has_sanitized_text,
+          "embedded search query preserves text after NUL with space replacement");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_doc) != std::string::npos,
+          "search rerank prompt preserves document text after NUL");
+    CHECK(g_dummy_llm_generate_last_prompt.find(expected_search) != std::string::npos,
+          "search rerank prompt preserves query text after NUL");
+
+    g_dummy_capture_rag_text.store(false, std::memory_order_release);
+    rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+
 int test_rag_search_retrieval_only() {
     g_dummy_embedding_output_dimension = 3;
     g_dummy_embedding_reported_dimension = 0;
@@ -2557,12 +2985,15 @@ int main() {
         test_vlm_process_stream_events();
         test_vlm_stream_decode_rate_excludes_prefill();
         test_vlm_stream_without_tokens_falls_back();
+        test_vlm_stream_chunks_are_valid_utf8();
+        test_vlm_component_stream_chunks_are_valid_utf8();
         test_vlm_companion_resolution();
         test_embeddings_mocked_result();
         test_embeddings_options_mapping();
         test_embeddings_vector_mapping();
         test_diffusion_progress_cancel_and_unsupported();
         test_rag_ingest_query_mocked_path();
+        test_rag_nul_byte_sanitization();
         test_rag_search_retrieval_only();
         test_rag_auto_embedding_dimension(384, 384, "384-reported");
         test_rag_auto_embedding_dimension(768, 0, "768-runtime");

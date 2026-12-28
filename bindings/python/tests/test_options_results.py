@@ -126,7 +126,7 @@ def test_vad_option_defaults() -> None:
 def test_embed_option_defaults() -> None:
     options = EmbedOptions()
     assert options.normalize is True
-    assert options.pooling == PoolingMode.MEAN
+    assert options.pooling is None
 
 
 def test_image_option_defaults() -> None:

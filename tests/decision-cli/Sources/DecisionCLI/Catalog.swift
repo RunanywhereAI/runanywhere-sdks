@@ -31,6 +31,18 @@ struct CatalogEntry {
 enum Catalog {
     static let entries: [CatalogEntry] = [
         // ---- decision models (llama.cpp) ----
+        // LFM Open License: no commercial use at US$10M or more in annual revenue.
+        CatalogEntry(
+            id: "d1-3b-gguf",
+            aliases: ["d1-3b"],
+            framework: "llamacpp",
+            category: "decision",
+            url: "https://huggingface.co/LiquidAI/d1-3B-GGUF/resolve/bb1e436ea78eb96a3f1acb6da865f70c2fbeb563/d1-3B-Q4_K_M.gguf",
+            repo: "LiquidAI/d1-3B-GGUF",
+            revision: "bb1e436ea78eb96a3f1acb6da865f70c2fbeb563",
+            file: "d1-3B-Q4_K_M.gguf",
+            sizeBytes: 1_674_456_672
+        ),
         CatalogEntry(
             id: "clef-flash-gguf",
             aliases: ["clef-gguf", "clef"],
@@ -39,6 +51,18 @@ enum Catalog {
             url: "https://huggingface.co/ggml-org/Clef-Flash-GGUF/resolve/main/Clef-Flash-Q4_K_M.gguf",
             repo: "ggml-org/Clef-Flash-GGUF", revision: nil, file: "Clef-Flash-Q4_K_M.gguf",
             sizeBytes: 6_486_448_192
+        ),
+        // The weights alone take 33 GB of memory, so desktop only.
+        CatalogEntry(
+            id: "clef-2-gguf",
+            aliases: ["clef-2", "clef2"],
+            framework: "llamacpp",
+            category: "decision",
+            url: "https://huggingface.co/ggml-org/Clef-2-GGUF/resolve/0f829642292033e265c970c513f618e83ae95078/Clef-2-Q4_K_M.gguf",
+            repo: "ggml-org/Clef-2-GGUF",
+            revision: "0f829642292033e265c970c513f618e83ae95078",
+            file: "Clef-2-Q4_K_M.gguf",
+            sizeBytes: 33_014_210_912
         ),
         // ---- decision models (MLX) ----
         CatalogEntry(

@@ -80,6 +80,7 @@ struct OkHttpTransportGlobals {
     jfieldID f_headers = nullptr;
     jfieldID f_body_bytes = nullptr;
     jfieldID f_error_message = nullptr;
+    jfieldID f_cancelled = nullptr;
     jclass stream_response_cls = nullptr;  // global ref to OkHttpTransport$StreamResponse
     jfieldID f_sr_status_code = nullptr;
     jfieldID f_sr_headers = nullptr;
@@ -116,6 +117,7 @@ struct OkHttpHandlesSnapshot {
     jfieldID f_headers = nullptr;
     jfieldID f_body_bytes = nullptr;
     jfieldID f_error_message = nullptr;
+    jfieldID f_cancelled = nullptr;
     jfieldID f_sr_status_code = nullptr;
     jfieldID f_sr_headers = nullptr;
     jfieldID f_sr_error_message = nullptr;
@@ -139,6 +141,7 @@ OkHttpHandlesSnapshot snapshot_globals_locked() {
     s.f_headers = g.f_headers;
     s.f_body_bytes = g.f_body_bytes;
     s.f_error_message = g.f_error_message;
+    s.f_cancelled = g.f_cancelled;
     s.f_sr_status_code = g.f_sr_status_code;
     s.f_sr_headers = g.f_sr_headers;
     s.f_sr_error_message = g.f_sr_error_message;
@@ -558,6 +561,20 @@ rac_result_t okhttp_request_send(void* /*user_data*/, const rac_http_request_t* 
     auto j_headers_out = reinterpret_cast<jobjectArray>(env->GetObjectField(j_resp, g.f_headers));
     auto j_body_bytes = reinterpret_cast<jbyteArray>(env->GetObjectField(j_resp, g.f_body_bytes));
     auto j_error_msg = reinterpret_cast<jstring>(env->GetObjectField(j_resp, g.f_error_message));
+    jboolean j_cancelled = env->GetBooleanField(j_resp, g.f_cancelled);
+
+    // Host/SDK cancellation short-circuits everything else; timeouts and
+    // ordinary transport failures stay on the error-message mapping below.
+    if (j_cancelled == JNI_TRUE) {
+        env->DeleteLocalRef(j_resp);
+        if (j_headers_out)
+            env->DeleteLocalRef(j_headers_out);
+        if (j_body_bytes)
+            env->DeleteLocalRef(j_body_bytes);
+        if (j_error_msg)
+            env->DeleteLocalRef(j_error_msg);
+        return RAC_ERROR_CANCELLED;
+    }
 
     // Transport-level failure: Kotlin sets statusCode=0 + non-null errorMessage.
     if (status_code == 0 && j_error_msg != nullptr) {
@@ -952,6 +969,7 @@ void okhttp_destroy(void* /*user_data*/) {
     g.f_headers = nullptr;
     g.f_body_bytes = nullptr;
     g.f_error_message = nullptr;
+    g.f_cancelled = nullptr;
     g.f_sr_status_code = nullptr;
     g.f_sr_headers = nullptr;
     g.f_sr_error_message = nullptr;
@@ -1087,9 +1105,10 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racHttpTransportRegiste
     g.f_headers = env->GetFieldID(g.response_cls, "headers", "[Ljava/lang/String;");
     g.f_body_bytes = env->GetFieldID(g.response_cls, "bodyBytes", "[B");
     g.f_error_message = env->GetFieldID(g.response_cls, "errorMessage", "Ljava/lang/String;");
+    g.f_cancelled = env->GetFieldID(g.response_cls, "cancelled", "Z");
 
     if (g.f_status_code == nullptr || g.f_headers == nullptr || g.f_body_bytes == nullptr ||
-        g.f_error_message == nullptr) {
+        g.f_error_message == nullptr || g.f_cancelled == nullptr) {
         LOGe("racHttpTransportRegisterOkHttp: HttpResponse fields not found");
         if (env->ExceptionCheck() == JNI_TRUE)
             env->ExceptionClear();

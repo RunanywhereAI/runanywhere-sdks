@@ -85,7 +85,7 @@ for framework_name in "${xcframework_names[@]}"; do
         "${fw}" "${zip_path}"
 done
 
-# Hub/Crypto Bundle.module payloads and attribution notices are not a SwiftPM
+# Audio/Crypto/Hub Bundle.module payloads and attribution notices are not a SwiftPM
 # binary target. Keep them in their own archive so each binary-target ZIP
 # contains exactly one XCFramework and passes SwiftPM artifact validation.
 mlx_resources="${SRC_DIR}/RunAnywhereMLXRuntimeResources"
