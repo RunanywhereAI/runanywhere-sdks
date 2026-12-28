@@ -89,7 +89,7 @@ class StructuredOutput:
 class StructuredOutputMode(IntEnum):
     """Enforcement level for structured output; Python supports only CONSTRAINED."""
 
-    #: Engine-constrained decoding.
+    #: Engine-constrained decoding (GBNF grammar sampling, enforced by the llama.cpp engine only; other backends generate unconstrained).
     CONSTRAINED = 0
     #: Generate freely, then validate against the schema.
     VALIDATION_ONLY = 1
