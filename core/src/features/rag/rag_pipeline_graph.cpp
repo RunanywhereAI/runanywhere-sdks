@@ -93,12 +93,14 @@ void apply_matching_scope_alias(nlohmann::json& metadata, const std::string& pre
         const auto doc_id = alias.find("document_id");
         if (doc_id != alias.end() && doc_id->is_string() &&
             starts_with(doc_id->get<std::string>(), prefix)) {
-            for (auto it = alias.begin(); it != alias.end(); ++it) {
-                if (it.key() != "source_text" && it.key() != "document_ids" &&
-                    it.key() != "document_aliases") {
-                    metadata[it.key()] = it.value();
+            nlohmann::json alias_metadata = alias;
+            for (const char* key : {"source_text", "document_ids", "document_aliases"}) {
+                auto chunk_field = metadata.find(key);
+                if (chunk_field != metadata.end()) {
+                    alias_metadata[key] = *chunk_field;
                 }
             }
+            metadata = std::move(alias_metadata);
             return;
         }
     }
