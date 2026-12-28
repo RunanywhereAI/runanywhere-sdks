@@ -3018,8 +3018,8 @@ int test_rag_search_retrieval_only() {
 
     // Per-query top_k / score_threshold are bounded like the session config. top_k == 0 keeps
     // meaning "use the session default", which every SDK sends when the caller leaves it unset.
-    const auto search_with =
-        [&](const runanywhere::v1::RAGRetrievalOptions& retrieval) -> rac_result_t {
+    const auto search_with = [&](const runanywhere::v1::RAGRetrievalOptions& retrieval,
+                                 int* out_chunks = nullptr) -> rac_result_t {
         runanywhere::v1::RAGSearchRequest request;
         request.set_query("Where does RAG live?");
         *request.mutable_retrieval() = retrieval;
@@ -3030,25 +3030,57 @@ int test_rag_search_retrieval_only() {
         rac_proto_buffer_init(&response_buffer);
         const rac_result_t result = rac_rag_search_proto(full_session, request_bytes.data(),
                                                          request_bytes.size(), &response_buffer);
+        runanywhere::v1::RAGSearchResponse response;
+        if (out_chunks != nullptr && parse_buffer(response_buffer, &response))
+            *out_chunks = response.chunks_size();
         rac_proto_buffer_free(&response_buffer);
         return result;
     };
+    // rag.query checks the same bounds on its own path, before the answer model runs.
+    const auto query_with = [&](const runanywhere::v1::RAGRetrievalOptions& retrieval) {
+        runanywhere::v1::RAGQueryOptions options;
+        options.set_query("Where does RAG live?");
+        *options.mutable_retrieval() = retrieval;
+        std::vector<uint8_t> options_bytes;
+        if (!serialize(options, &options_bytes))
+            return RAC_ERROR_PROCESSING_FAILED;
+        g_dummy_llm_last_max_tokens = -1;
+        rac_proto_buffer_t result_buffer;
+        rac_proto_buffer_init(&result_buffer);
+        const rac_result_t result = rac_rag_query_proto(full_session, options_bytes.data(),
+                                                        options_bytes.size(), &result_buffer);
+        rac_proto_buffer_free(&result_buffer);
+        return result;
+    };
+    const auto query_is_refused = [&](const runanywhere::v1::RAGRetrievalOptions& retrieval) {
+        return query_with(retrieval) == RAC_ERROR_INVALID_ARGUMENT &&
+               g_dummy_llm_last_max_tokens == -1;
+    };
+    CHECK(query_with(runanywhere::v1::RAGRetrievalOptions()) == RAC_SUCCESS &&
+              g_dummy_llm_last_max_tokens != -1,
+          "rag.query without retrieval overrides reaches the answer model");
     runanywhere::v1::RAGRetrievalOptions negative_top_k;
     negative_top_k.set_top_k(-1);
     CHECK(search_with(negative_top_k) == RAC_ERROR_INVALID_ARGUMENT,
           "rag.search rejects a negative per-query top_k");
+    CHECK(query_is_refused(negative_top_k), "rag.query rejects a negative per-query top_k");
     runanywhere::v1::RAGRetrievalOptions oversized_threshold;
     oversized_threshold.set_score_threshold(1.5f);
     CHECK(search_with(oversized_threshold) == RAC_ERROR_INVALID_ARGUMENT,
           "rag.search rejects a per-query score_threshold above 1");
+    CHECK(query_is_refused(oversized_threshold),
+          "rag.query rejects a per-query score_threshold above 1");
     runanywhere::v1::RAGRetrievalOptions nan_threshold;
     nan_threshold.set_score_threshold(std::numeric_limits<float>::quiet_NaN());
     CHECK(search_with(nan_threshold) == RAC_ERROR_INVALID_ARGUMENT,
           "rag.search rejects a NaN per-query score_threshold");
+    CHECK(query_is_refused(nan_threshold), "rag.query rejects a NaN per-query score_threshold");
     runanywhere::v1::RAGRetrievalOptions default_top_k;
     default_top_k.set_top_k(0);
-    CHECK(search_with(default_top_k) == RAC_SUCCESS,
+    int default_top_k_chunks = -1;
+    CHECK(search_with(default_top_k, &default_top_k_chunks) == RAC_SUCCESS,
           "rag.search accepts top_k 0 as the session-default sentinel");
+    CHECK(default_top_k_chunks > 0, "top_k 0 returns chunks instead of an empty result");
 
     rac_rag_session_destroy_proto(full_session);
     (void)rac_plugin_unregister("onnx");

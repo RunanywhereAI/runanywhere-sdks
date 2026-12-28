@@ -1255,7 +1255,22 @@ TEST(rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator) {
                                                   "  embed_model_id: \"bge-small\"\n"
                                                   "  llm_model_id: \"qwen3-4b\"\n",
                                                   &defaults_cfg) == RAC_SUCCESS);
-    CHECK(!defaults_cfg.rag().has_bm25_k1() && !defaults_cfg.rag().has_rrf_k());
+    CHECK(!defaults_cfg.rag().has_bm25_k1() && !defaults_cfg.rag().has_bm25_b() &&
+          !defaults_cfg.rag().has_rrf_k());
+    SolutionRunner defaults_runner(defaults_cfg);
+    CHECK(defaults_runner.start() == RAC_SUCCESS);
+    bool saw_default_retrieve = false;
+    for (const auto& op : defaults_runner.spec().operators()) {
+        if (op.name() != "retrieve")
+            continue;
+        saw_default_retrieve = true;
+        CHECK(op.params().count("bm25_k1") == 0);
+        CHECK(op.params().count("bm25_b") == 0);
+        CHECK(op.params().count("rrf_k") == 0);
+    }
+    CHECK(saw_default_retrieve);
+    defaults_runner.close_input();
+    defaults_runner.wait();
 
     // Garbage used to become 0 through to_float(); it is a load error now.
     SolutionConfig garbage_cfg;
@@ -1291,6 +1306,33 @@ TEST(c_abi_proto_bytes_lifecycle) {
     CHECK(rac_solution_start(h) == RAC_SUCCESS);
     CHECK(rac_solution_feed(h, "why is the sky blue?") == RAC_SUCCESS);
     CHECK(rac_solution_close_input(h) == RAC_SUCCESS);
+    rac_solution_destroy(h);
+}
+
+// ---------------------------------------------------------------------------
+// 11a. A failing call reports its own error detail, never one an earlier call left behind.
+// ---------------------------------------------------------------------------
+TEST(c_abi_failure_does_not_report_an_older_error_detail) {
+    ScopedSolutionStandins standins;
+
+    rac_solution_handle_t h = nullptr;
+    CHECK(rac_solution_create_from_yaml("rag:\n"
+                                        "  embed_model_id: \"bge-small\"\n"
+                                        "  llm_model_id: \"qwen3-4b\"\n",
+                                        &h) == RAC_SUCCESS);
+    CHECK(rac_solution_start(h) == RAC_SUCCESS);
+
+    rac_solution_handle_t refused = nullptr;
+    CHECK(rac_solution_create_from_yaml("rag:\n"
+                                        "  embed_model_id: \"bge-small\"\n"
+                                        "  bm25_b: \"abc\"\n",
+                                        &refused) == RAC_ERROR_INVALID_FORMAT);
+    CHECK(rac_error_get_details() != nullptr);
+
+    // Starting twice fails without a detail of its own.
+    CHECK(rac_solution_start(h) == RAC_ERROR_ALREADY_INITIALIZED);
+    CHECK(rac_error_get_details() == nullptr);
+
     rac_solution_destroy(h);
 }
 
@@ -2205,6 +2247,7 @@ int main() {
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
+    run_test_c_abi_failure_does_not_report_an_older_error_detail();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
     run_test_yaml_accepts_leading_utf8_bom();
     run_test_c_abi_yaml_solution_lifecycle();
