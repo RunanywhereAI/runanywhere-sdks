@@ -99,6 +99,9 @@ rac_result_t decide(const rac_decision_service_ops_t* ops, void* impl,
 void check_answers(const rac_decision_result_t& result, const char* grouping) {
     std::string what = std::string(grouping) + ": three answers";
     check(result.answer_count == 3, what.c_str());
+    if (result.answer_count != 3) {
+        return;
+    }
     for (size_t i = 0; i < result.answer_count; ++i) {
         double sum = 0.0;
         for (size_t j = 0; j < result.answers[i].probability_count; ++j) {
@@ -150,6 +153,7 @@ void test_real_model(const char* model) {
                  &explicit_per_question) == RAC_SUCCESS,
           "per-question grouping decides");
     check(explicit_per_question.input_tokens == per_question.input_tokens &&
+              explicit_per_question.answer_count == 3 && per_question.answer_count == 3 &&
               explicit_per_question.answers[2].probabilities[0] ==
                   per_question.answers[2].probabilities[0],
           "the default grouping is one sequence per question");
