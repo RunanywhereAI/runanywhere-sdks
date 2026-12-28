@@ -5,12 +5,17 @@
 #
 # Paths match the output directories from idl/codegen/generate_*.sh.
 #
-# NONE of these trees is tracked any longer (see .gitignore and
-# idl/codegen/generated_trees.txt), which makes every entry here inert. They are
+# The IDL-generated output is no longer tracked (see .gitignore and
+# idl/codegen/generated_trees.txt), so most entries here are inert. They are
 # kept deliberately: a stray `git add -f` — the one way generated code can come
 # back — then lands collapsed and marked instead of as a reviewable-looking
-# 336k-line diff. The generic `**/*.pb.*` rules at the bottom also cover
-# generated files in consumer projects that are not ours to gitignore.
+# 336k-line diff. What is still tracked and does match these rules: the
+# hand-written `keep` files that .gitignore re-includes (seven under
+# bindings/proto-ts/src, excluded again below, and
+# bindings/swift/Sources/RunAnywhere/Generated/Versions.swift) and Nitrogen's
+# committed output under bindings/react-native/packages/*/nitrogen/generated/.
+# The generic `**/*.pb.*` rules at the bottom also cover generated files in
+# consumer projects that are not ours to gitignore.
 
 # Swift
 bindings/swift/Sources/RunAnywhere/Generated/**  linguist-generated=true -diff
@@ -28,6 +33,15 @@ bindings/flutter/packages/runanywhere/lib/generated/**  linguist-generated=true 
 bindings/react-native/packages/core/src/generated/**  linguist-generated=true -diff
 bindings/web/packages/core/src/generated/**  linguist-generated=true -diff
 bindings/proto-ts/src/**  linguist-generated=true -diff
+# The only tracked files in this tree are hand-written (`keep` rows in
+# idl/codegen/generated_trees.txt), so they must keep their diffs visible.
+bindings/proto-ts/src/index.ts  diff -linguist-generated
+bindings/proto-ts/src/lifecycle_service.ts  diff -linguist-generated
+bindings/proto-ts/src/convenience/_errors.ts  diff -linguist-generated
+bindings/proto-ts/src/convenience/errors_category.ts  diff -linguist-generated
+bindings/proto-ts/src/events/public_events.ts  diff -linguist-generated
+bindings/proto-ts/src/streams/_streamFactory.ts  diff -linguist-generated
+bindings/proto-ts/src/streams/push.ts  diff -linguist-generated
 bindings/proto-ts/dist/**  linguist-generated=true -diff
 
 # C/C++
