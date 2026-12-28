@@ -44,7 +44,7 @@ struct SearchResult {
  */
 struct VectorStoreConfig {
     size_t dimension = 0;          // Required embedding dimension
-    size_t max_elements = 100000;  // Max capacity
+    size_t max_elements = 100000;  // Initial capacity; the index grows past it
     size_t connectivity = 16;      // HNSW connectivity (M)
     size_t expansion_add = 40;     // Construction search depth
     size_t expansion_search = 30;  // Query search depth
@@ -87,6 +87,12 @@ class VectorStoreUSearch {
      * @brief Look up a chunk by ID (text + metadata, no embedding)
      */
     std::optional<DocumentChunk> get_chunk(const std::string& chunk_id) const;
+
+    /**
+     * @brief Link an additional document's ID/metadata to an existing chunk
+     *        when deduplicated content shares the same embedding.
+     */
+    bool link_document(const std::string& chunk_id, const nlohmann::json& metadata);
 
     /**
      * @brief Remove a chunk by ID

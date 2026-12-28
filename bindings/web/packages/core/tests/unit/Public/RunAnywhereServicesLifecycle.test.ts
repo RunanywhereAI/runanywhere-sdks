@@ -25,6 +25,7 @@ vi.mock('../../../src/runtime/EmscriptenModule', async (importOriginal) => {
     ...actual,
     tryRunanywhereModule: () => runtimeState.module,
     getAllRegisteredModules: () => [],
+    getCapabilityOwnerModules: () => [],
     clearRunanywhereModule: () => {
       runtimeState.module = null;
       clearActual();

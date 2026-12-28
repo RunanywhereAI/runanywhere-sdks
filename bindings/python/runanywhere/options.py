@@ -79,12 +79,17 @@ class StructuredOutput:
 
     schema: JsonSchema
     strict: bool = True
+    mode: "StructuredOutputMode" = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.mode is None:
+            self.mode = StructuredOutputMode.CONSTRAINED
 
 
 class StructuredOutputMode(IntEnum):
-    """Enforcement level ``llm.generate_structured`` applies to its schema."""
+    """Enforcement level for structured output; Python supports only CONSTRAINED."""
 
-    #: Engine-constrained decoding; fails preflight until wired in.
+    #: Engine-constrained decoding (GBNF grammar sampling, enforced by the llama.cpp engine only; other backends generate unconstrained).
     CONSTRAINED = 0
     #: Generate freely, then validate against the schema.
     VALIDATION_ONLY = 1
@@ -206,7 +211,7 @@ class EmbedOptions:
     """Embedding controls."""
 
     normalize: bool = True
-    pooling: PoolingMode = PoolingMode.MEAN
+    pooling: Optional[PoolingMode] = None
     model: Optional[str] = None
 
 
@@ -312,11 +317,11 @@ class RagRetrievalOptions:
 
     top_k: Optional[int] = None
     similarity_threshold: Optional[float] = None
-    #: BM25 term-frequency saturation; finite and ``>= 0``. ``None`` uses the session default.
+    #: BM25 term-frequency saturation; finite and ``> 0`` (0 is rejected). ``None`` uses the session default.
     bm25_k1: Optional[float] = None
     #: BM25 document-length normalization in ``0..1``. ``None`` uses the session default.
     bm25_b: Optional[float] = None
-    #: Reciprocal-rank-fusion constant, ``>= 0``. ``None`` uses the session default.
+    #: Reciprocal-rank-fusion constant, ``> 0`` (0 is rejected). ``None`` uses the session default.
     rrf_k: Optional[int] = None
     vector_store: Optional[RagVectorStore] = None
 
