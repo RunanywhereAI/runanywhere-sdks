@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <unordered_map>
@@ -1113,7 +1114,6 @@ rac_result_t rac_storage_analyzer_delete_proto(rac_storage_analyzer_handle_t han
         return finish_delete_result(result_proto, RAC_ERROR_INVALID_ARGUMENT, out_buffer);
     }
 
-    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     std::vector<std::string> requested_ids = ordered_model_ids_from_request(request);
     std::unordered_set<std::string> seen_requested_ids(requested_ids.begin(), requested_ids.end());
     if (requested_ids.empty() && request.has_plan()) {
@@ -1165,6 +1165,13 @@ rac_result_t rac_storage_analyzer_delete_proto(rac_storage_analyzer_handle_t han
             first_error = code;
         }
     };
+
+    // Dry runs touch neither files nor registry, so only real deletes take the
+    // write lease for the delete/registry-update window.
+    std::optional<rac::infra::model_registry::ArtifactWriteLease> artifact_write;
+    if (!request.dry_run()) {
+        artifact_write.emplace();
+    }
 
     for (const auto& id : requested_ids) {
         const runanywhere::v1::StorageDeleteCandidate* plan_candidate = nullptr;
@@ -1376,6 +1383,9 @@ rac_result_t rac_storage_analyzer_delete_proto(rac_storage_analyzer_handle_t han
         }
         rac_model_info_free(model);
     }
+
+    // Release before result publication; the lease only covers actual deletes.
+    artifact_write.reset();
 
     if (request.dry_run()) {
         add_warning_once(&result_proto, &warnings,

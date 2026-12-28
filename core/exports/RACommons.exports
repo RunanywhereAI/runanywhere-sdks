@@ -719,6 +719,7 @@ _rac_voice_agent_is_ready
 # Public/Extensions/Solutions/RunAnywhere+Solutions.swift.
 _rac_solution_attach_rag_session
 _rac_solution_cancel
+_rac_solution_classify_yaml
 _rac_solution_close_input
 _rac_solution_create_from_proto
 _rac_solution_create_from_yaml

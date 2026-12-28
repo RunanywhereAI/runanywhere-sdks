@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../src/infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "../src/plugin/plugin_registry_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/plugin/rac_engine_manifest.h"
@@ -21,6 +22,57 @@
 
 #ifndef RAC_TEST_PLUGIN_PATH
 #error "RAC_TEST_PLUGIN_PATH must be set by tests/CMakeLists.txt"
+#endif
+
+#ifndef RAC_TEST_PLUGIN_ALIAS_PATH
+#error "RAC_TEST_PLUGIN_ALIAS_PATH must be set by tests/CMakeLists.txt"
+#endif
+
+#if !defined(RAC_PLUGIN_MODE_STATIC) || !RAC_PLUGIN_MODE_STATIC
+static rac_bundle_policy_t coreml_policy() {
+    rac_bundle_policy_t policy{};
+    policy.struct_size = sizeof(policy);
+    policy.framework = RAC_FRAMEWORK_COREML;
+    return policy;
+}
+
+/* Registers `policy` the way a plugin entry does, for a plugin that is then refused. */
+static bool refused_load(void* library, const rac_bundle_policy_t* policy) {
+    rac_plugin_load_context_t context{library, nullptr};
+    const bool registered = rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
+                            rac_bundle_policy_register(policy) == RAC_SUCCESS;
+    (void)rac_plugin_registry_finish_load(&context, nullptr);
+    return registered;
+}
+
+/* A bundle policy lives in the plugin library that registers it, so a refused
+ * plugin must not leave its policy behind or lose the one that applied before. */
+static bool refused_plugin_leaves_policies_alone() {
+    using rac::infra::bundle_policy::find;
+    const rac_bundle_policy_t plugin_policy = coreml_policy();
+    const rac_bundle_policy_t host_policy = coreml_policy();
+    int library = 0;
+
+    const bool dropped = refused_load(&library, &plugin_policy) &&
+                         find(RAC_FRAMEWORK_COREML) == nullptr;
+    const bool restored = rac_bundle_policy_register(&host_policy) == RAC_SUCCESS &&
+                          refused_load(&library, &plugin_policy) &&
+                          find(RAC_FRAMEWORK_COREML) == &host_policy;
+    (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
+
+    /* A load that ends while another load of the same library is open drops its own. */
+    rac_plugin_load_context_t other{&library, nullptr};
+    const bool isolated = rac_plugin_registry_begin_load(&other) == RAC_SUCCESS &&
+                          rac_bundle_policy_register(&host_policy) == RAC_SUCCESS &&
+                          refused_load(&library, &plugin_policy);
+    rac::infra::bundle_policy::accept_load(&other);
+    /* A plugin that is loading cannot unregister a policy that already applies. */
+    (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
+    const bool own_policy = find(RAC_FRAMEWORK_COREML) == &host_policy;
+    (void)rac_plugin_registry_finish_load(&other, nullptr);
+    (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
+    return dropped && restored && isolated && own_policy;
+}
 #endif
 
 int main() {
@@ -57,6 +109,10 @@ int main() {
 
     // An attached manifest must survive a reload while the active vtable is leased.
     const auto* active = rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT);
+    if (!refused_plugin_leaves_policies_alone()) {
+        std::fprintf(stderr, "a refused plugin changed the bundle policies\n");
+        return 1;
+    }
     const rac_primitive_t primitive = RAC_PRIMITIVE_GENERATE_TEXT;
     rac_engine_manifest_t manifest{};
     manifest.name = active->metadata.name;
@@ -114,10 +170,39 @@ int main() {
     rac_registry_free_unavailable_plugins(unavailable, unavailable_count);
     rac_plugin_registry_release(active);
 
-    /* (3) Single unregister suffices to remove the entry. */
+#if !defined(_WIN32)
+    /* An accepted load publishes its policy, and a failed reload keeps that one. */
+    const rac_bundle_policy_t accepted = coreml_policy();
+    const rac_bundle_policy_t rejected = coreml_policy();
+    void* library = dlopen(RAC_TEST_PLUGIN_PATH, RTLD_NOLOAD | RTLD_LAZY);
+    void* previous = nullptr;
+    rac_plugin_load_context_t context{library, nullptr};
+    const bool kept =
+        rac_plugin_registry_begin_load(&context) == RAC_SUCCESS &&
+        rac_bundle_policy_register(&accepted) == RAC_SUCCESS &&
+        rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) == nullptr &&
+        rac_plugin_registry_register_dynamic(active, library, &previous) == RAC_SUCCESS &&
+        previous == library &&
+        rac_plugin_registry_finish_load(&context, active) == RAC_FALSE &&
+        refused_load(library, &rejected) &&
+        rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) == &accepted;
+    if (library != nullptr) {
+        dlclose(library);
+    }
+    if (!kept) {
+        std::fprintf(stderr, "a failed reload dropped the serving plugin's bundle policy\n");
+        return 1;
+    }
+#endif
+
+    /* (3) Single unregister suffices to remove the entry and its bundle policy. */
     rc = rac_registry_unload_plugin("test_plugin");
     if (rc != RAC_SUCCESS) {
         std::fprintf(stderr, "unload failed: %d\n", static_cast<int>(rc));
+        return 1;
+    }
+    if (rac::infra::bundle_policy::find(RAC_FRAMEWORK_COREML) != nullptr) {
+        std::fprintf(stderr, "unload left the plugin's bundle policy behind\n");
         return 1;
     }
     if (rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != nullptr) {
@@ -151,7 +236,116 @@ int main() {
         return 1;
     }
 
-    std::fprintf(stdout, "  ok: double-load deduped, single unload sufficient\n");
+    const size_t count_before_alias = rac_plugin_count();
+
+    /* (5) Missing library: named loader returns an error and leaves the output
+     * name NULL even when the caller supplied a non-NULL sentinel. */
+    char sentinel = 0;
+    char* named = &sentinel;
+    rc = rac_registry_load_plugin_named("runanywhere_test_missing_named_backend.invalid", &named);
+    if (rc != RAC_ERROR_PLUGIN_LOAD_FAILED || named != nullptr) {
+        std::fprintf(stderr, "missing named load returned %d, name=%p\n", static_cast<int>(rc),
+                     static_cast<void*>(named));
+        return 1;
+    }
+
+    /* (6) First and repeat named loads return the alias fixture's exact
+     * metadata.name registry key, not its file stem / entry symbol. */
+    const char* const alias_key = "test_plugin_alias_registry_key";
+    rc = rac_registry_load_plugin_named(RAC_TEST_PLUGIN_ALIAS_PATH, &named);
+    if (rc != RAC_SUCCESS || named == nullptr || std::strcmp(named, alias_key) != 0 ||
+        std::strcmp(named, "test_plugin_alias") == 0 ||
+        rac_plugin_count() != count_before_alias + 1) {
+        std::fprintf(stderr, "first named load failed or returned wrong key: %d '%s'\n",
+                     static_cast<int>(rc), named != nullptr ? named : "(null)");
+        rac_free(named);
+        return 1;
+    }
+    const rac_engine_vtable_t* alias_active = rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT);
+    if (alias_active == nullptr || alias_active->metadata.name == nullptr ||
+        std::strcmp(alias_active->metadata.name, alias_key) != 0) {
+        std::fprintf(stderr, "alias fixture not found under metadata registry key\n");
+        rac_free(named);
+        return 1;
+    }
+    rac_free(named);
+    named = nullptr;
+
+    const rac_primitive_t alias_primitive = RAC_PRIMITIVE_GENERATE_TEXT;
+    rac_engine_manifest_t alias_manifest{};
+    alias_manifest.name = alias_active->metadata.name;
+    alias_manifest.display_name = alias_active->metadata.display_name;
+    alias_manifest.version = alias_active->metadata.engine_version;
+    alias_manifest.package_owner = "tests";
+    alias_manifest.package_name = "test_plugin_alias";
+    alias_manifest.availability = RAC_ENGINE_AVAILABILITY_PUBLIC;
+    alias_manifest.priority = alias_active->metadata.priority;
+    alias_manifest.primitives = &alias_primitive;
+    alias_manifest.primitives_count = 1;
+    const rac_result_t attach_rc = rac_engine_manifest_attach_vtable(&alias_manifest, alias_active);
+    if (attach_rc != RAC_SUCCESS) {
+        std::fprintf(stderr, "could not attach alias fixture manifest: %d\n",
+                     static_cast<int>(attach_rc));
+        return 1;
+    }
+    if (rac_registry_load_plugin_named(RAC_TEST_PLUGIN_ALIAS_PATH, &named) != RAC_SUCCESS ||
+        named == nullptr || std::strcmp(named, alias_key) != 0 ||
+        rac_plugin_count() != count_before_alias + 1 ||
+        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != alias_active ||
+        rac_engine_manifest_find(alias_key) != &alias_manifest) {
+        std::fprintf(stderr, "repeat named load did not keep registry key and manifest\n");
+        rac_free(named);
+        return 1;
+    }
+    rac_free(named);
+    named = nullptr;
+
+    /* (7) Under an active model lease, the named loader still reports the
+     * active key while the raw loader exposes BUSY. */
+    const rac_engine_manifest_t* alias_leased_manifest = nullptr;
+    if (rac_plugin_registry_acquire(alias_active, &alias_leased_manifest) != RAC_SUCCESS ||
+        alias_leased_manifest != &alias_manifest) {
+        std::fprintf(stderr, "could not acquire alias fixture lease/manifest\n");
+        return 1;
+    }
+    if (rac_registry_load_plugin_named(RAC_TEST_PLUGIN_ALIAS_PATH, &named) != RAC_SUCCESS ||
+        named == nullptr || std::strcmp(named, alias_key) != 0 ||
+        rac_registry_load_plugin(RAC_TEST_PLUGIN_ALIAS_PATH) != RAC_ERROR_PLUGIN_BUSY ||
+        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != alias_active ||
+        rac_engine_manifest_find(alias_key) != &alias_manifest) {
+        std::fprintf(stderr, "leased named load did not match active key or raw BUSY\n");
+        rac_free(named);
+        return 1;
+    }
+    rac_plugin_registry_release(alias_active);
+
+    /* (8) The key returned by the named loader unloads the alias fixture and
+     * clears plugin lookup and manifest state. */
+    rc = rac_registry_unload_plugin(named);
+    if (rc != RAC_SUCCESS) {
+        std::fprintf(stderr, "unload via named key failed: %d\n", static_cast<int>(rc));
+        rac_free(named);
+        return 1;
+    }
+    rac_free(named);
+    named = nullptr;
+    if (rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != nullptr ||
+        rac_plugin_count() != count_before_alias ||
+        rac_engine_manifest_find(alias_key) != nullptr ||
+        rac_registry_unload_plugin(alias_key) != RAC_ERROR_NOT_FOUND) {
+        std::fprintf(stderr, "alias fixture cleanup left registry or manifest state\n");
+        return 1;
+    }
+#if !defined(_WIN32)
+    void* alias_probe = dlopen(RAC_TEST_PLUGIN_ALIAS_PATH, RTLD_NOLOAD | RTLD_LAZY);
+    if (alias_probe != nullptr) {
+        std::fprintf(stderr, "leak detected: alias fixture still mapped after unload\n");
+        dlclose(alias_probe);
+        return 1;
+    }
+#endif
+
+    std::fprintf(stdout, "  ok: double-load deduped, named keys and alias cleanup clean\n");
     return 0;
 #endif
 }

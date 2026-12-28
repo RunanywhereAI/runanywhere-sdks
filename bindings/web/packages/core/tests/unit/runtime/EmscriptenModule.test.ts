@@ -7,6 +7,8 @@ import { ModelLifecycleAdapter } from '../../../src/Adapters/ModelLifecycleAdapt
 import { SolutionAdapter } from '../../../src/Adapters/SolutionAdapter';
 import {
   clearRunanywhereModule,
+  getAllRegisteredModules,
+  getCapabilityOwnerModules,
   getModuleForCapability,
   getWasmModuleRecordForCapability,
   registerWasmModule,
@@ -35,7 +37,7 @@ function fakeModule(counters?: SolutionCallCounters): EmscriptenRunanywhereModul
     removeFunction: () => undefined,
     _malloc(size: number): number {
       const ptr = nextPtr;
-      nextPtr += Math.max(size, 4);
+      nextPtr += Math.ceil(Math.max(size, 4) / 4) * 4;
       return ptr;
     },
     _free: () => undefined,
@@ -78,6 +80,10 @@ function fakeModule(counters?: SolutionCallCounters): EmscriptenRunanywhereModul
       heapU32[outHandlePtr >>> 2] = 123;
       return 0;
     },
+    _rac_solution_classify_yaml: (_yamlPtr, outKindPtr) => {
+      heapU32[outKindPtr >>> 2] = 1;
+      return 0;
+    },
     _rac_solution_create_from_yaml: (_yamlPtr, outHandlePtr) => {
       if (counters) counters.creates += 1;
       heapU32[outHandlePtr >>> 2] = 456;
@@ -105,13 +111,37 @@ describe('Emscripten module capability wiring', () => {
 
   it('allows SolutionAdapter to use the registered commons module', () => {
     registerWasmModule(['commons'], fakeModule());
-    const handle = SolutionAdapter.run({ yaml: 'name: test' });
+    const handle = SolutionAdapter.run({ yaml: 'operators: []\nmetadata:\n  rag: ignored' });
     expect(handle.isAlive).toBe(true);
     handle.destroy();
     expect(handle.isAlive).toBe(false);
   });
 
-  it('pins every RAG solution input form to the registered RAG module', () => {
+  it('frees the classifier buffer and skips creation on a native parse error', () => {
+    const commons = fakeModule();
+    const free = vi.spyOn(commons, '_free');
+    const create = vi.spyOn(commons, '_rac_solution_create_from_yaml');
+    commons._rac_solution_classify_yaml = () => -1;
+    registerWasmModule(['commons'], commons);
+    expect(() => SolutionAdapter.run({ yaml: 'operators: invalid' })).toThrow(/classify_yaml/);
+    expect(free).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1])('stops when YAML allocation %i fails', (successfulAllocations) => {
+    const commons = fakeModule();
+    registerWasmModule(['commons'], commons);
+    const allocate = commons._malloc;
+    const free = vi.spyOn(commons, '_free');
+    const create = vi.spyOn(commons, '_rac_solution_create_from_yaml');
+    let remaining = successfulAllocations;
+    commons._malloc = (size) => remaining-- > 0 ? allocate(size) : 0;
+    expect(() => SolutionAdapter.run({ yaml: 'operators: []' })).toThrow(/allocate solution YAML/);
+    expect(free).toHaveBeenCalledTimes(successfulAllocations);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('pins RAG and voice handles to their own hosts after classification in commons', () => {
     const commonsCalls: SolutionCallCounters = { creates: 0, starts: 0, destroys: 0 };
     const ragCalls: SolutionCallCounters = { creates: 0, starts: 0, destroys: 0 };
     const commonsModule = fakeModule(commonsCalls);
@@ -126,12 +156,22 @@ describe('Emscripten module capability wiring', () => {
     ModelRegistryAdapter.clearDefaultModule();
     registerWasmModule(['llm'], llamaModule, ['llamacpp']);
     registerWasmModule(
-      ['rag', 'embedding', 'stt', 'tts', 'vad', 'voice-agent'],
+      ['rag', 'embedding', 'stt', 'tts', 'vad'],
       ragModule,
       ['onnx'],
     );
 
-    const ragHandle = SolutionAdapter.run({ yaml: 'rag:\n  embed_model_id: minilm' });
+    const ragYaml = "'rag':\n  embed_model_id: minilm\noperators: []";
+    const voiceYaml = 'rag:metadata: x\nvoice_agent:\n  llm_model_id: qwen';
+    const voiceModule = fakeModule();
+    registerWasmModule(['voice-agent'], voiceModule);
+    commonsModule._rac_solution_classify_yaml = (yamlPtr, outKindPtr) => {
+      const yaml = commonsModule.UTF8ToString(yamlPtr);
+      expect([ragYaml, voiceYaml]).toContain(yaml);
+      commonsModule.HEAPU32![outKindPtr >>> 2] = yaml === ragYaml ? 2 : 3;
+      return 0;
+    };
+    const ragHandle = SolutionAdapter.run({ yaml: ragYaml });
     ragHandle.start();
     ragHandle.destroy();
 
@@ -149,17 +189,24 @@ describe('Emscripten module capability wiring', () => {
     expect(ragCalls).toEqual({ creates: 3, starts: 3, destroys: 3 });
     expect(commonsCalls).toEqual({ creates: 0, starts: 0, destroys: 0 });
 
-    const voiceHandle = SolutionAdapter.run({ yaml: 'voice_agent:\n  llm_model_id: qwen' });
+    const createVoice = vi.spyOn(voiceModule, '_rac_solution_create_from_yaml');
+    const voiceHandle = SolutionAdapter.run({ yaml: voiceYaml });
+    expect(createVoice).toHaveBeenCalledOnce();
     voiceHandle.start();
     voiceHandle.destroy();
 
     expect(commonsCalls).toEqual({ creates: 0, starts: 0, destroys: 0 });
-    expect(ragCalls).toEqual({ creates: 4, starts: 4, destroys: 4 });
+    expect(ragCalls).toEqual({ creates: 3, starts: 3, destroys: 3 });
   });
 
   it('fails every RAG input form honestly when no module has RAG exports', () => {
-    registerWasmModule(['commons'], fakeModule());
-    expect(() => SolutionAdapter.run({ yaml: 'rag:\n  embed_model_id: minilm' }))
+    const commons = fakeModule();
+    commons._rac_solution_classify_yaml = (_yamlPtr, outKindPtr) => {
+      commons.HEAPU32![outKindPtr >>> 2] = 2;
+      return 0;
+    };
+    registerWasmModule(['commons'], commons);
+    expect(() => SolutionAdapter.run({ yaml: "'rag':\n  embed_model_id: minilm" }))
       .toThrow(/Backend not available for: Solutions\.rag/);
     const ragConfig = SolutionConfig.fromPartial({ rag: { embedModelId: 'minilm' } });
     expect(() => SolutionAdapter.run({ config: ragConfig }))
@@ -271,5 +318,24 @@ describe('Emscripten module capability wiring', () => {
     expect(getModuleForCapability('llm')).toBe(llamaWebGpu);
     expect(getModuleForCapability('embedding')).toBe(onnx);
     expect(getWasmModuleRecordForCapability('embedding')?.generation).toBeGreaterThan(0);
+  });
+
+  it('lists a module demoted by later registrations, but not as a capability owner', () => {
+    const demoted = fakeModule();
+    const onnx = fakeModule();
+    const llama = fakeModule();
+    registerWasmModule(['llm', 'embedding'], demoted);
+    registerWasmModule(['stt', 'embedding'], onnx);
+    registerWasmModule(['llm'], llama);
+
+    expect(getModuleForCapability('llm')).toBe(llama);
+    expect(getModuleForCapability('embedding')).toBe(onnx);
+    expect(getAllRegisteredModules()).toEqual([demoted, onnx, llama]);
+    const owners = getCapabilityOwnerModules();
+    expect(owners).toHaveLength(2);
+    expect(owners).toEqual(expect.arrayContaining([llama, onnx]));
+
+    unregisterWasmModule(demoted);
+    expect(getAllRegisteredModules()).toEqual([onnx, llama]);
   });
 });
