@@ -121,15 +121,12 @@ let homebrewPrefix = ProcessInfo.processInfo.environment["RUNANYWHERE_HOMEBREW_P
     ?? ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"]
     ?? "/opt/homebrew"
 
-// The MLX stack is canonical-first: RunAnywhere forks track the current Apple
-// and Blaizzy repositories and carry only the Bonsai/Prism kernels, native
-// Maple graph, and dependency-identity alignment needed by this SDK. Exact
-// fork-local tags ensure every direct and transitive SwiftPM edge resolves the
-// same MLX core instead of silently substituting the public package identity.
+// All three MLX packages are RunAnywhere forks, because SwiftPM allows one URL per
+// package. mlx-swift adds faster 1-bit kernels for the Bonsai models, mlx-swift-lm
+// adds Maple and the decision models, and mlx-audio-swift only changes its
+// mlx-swift pin. Exact pins keep every build on the same MLX core.
 let mlxAudioPackageDependencies: [Package.Dependency] = [
-    // 0.1.9 carries mlx-swift-lm 3.31.11. The tag is what the distribution
-    // repo can consume (it refuses revision pins).
-    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", branch: "siddhesh/mlx-swift-lm-3.31.14"),
+    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.2.101"),
 ]
 let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
@@ -137,8 +134,8 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
 ]
 
-let runAnywhereMLXSwiftVersion: Version = "0.31.8"
-let runAnywhereMLXSwiftLMVersion: Version = "3.31.14"
+let mlxSwiftVersion: Version = "0.33.101"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.105"
 
 // Local development only: build against an mlx-swift-lm checkout instead of the
 // pinned tag, so a runtime change can be tested end to end before it is released.
@@ -210,26 +207,22 @@ let package = Package(
         // a Package.swift edit. Version floors are mirrored in
         // bindings/swift/Sources/RunAnywhere/Generated/Versions.swift
         // (RAVersions) — keep both in sync via scripts/release/sync-versions.sh.
-        // Floor bumped 3.0.0 → 3.15.1 (latest stable 3.x at bump time).
-        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "3.15.1")),
+        // Newest 4.x. 5.x cannot resolve: swift-transformers (through 1.4.0)
+        // requires swift-crypto "3.0.0"..<"5.0.0".
+        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "4.5.2")),
         .package(url: "https://github.com/JohnSundell/Files.git", .upToNextMinor(from: "4.3.0")),
-        // Floor bumped 5.6.0 → 5.8.0 (latest stable at bump time).
-        .package(url: "https://github.com/devicekit/DeviceKit.git", .upToNextMinor(from: "5.8.0")),
         // swift-protobuf for idl/*.proto generated types consumed by
         // bindings/swift/Sources/RunAnywhere/Generated/*.pb.swift.
-        // Floor bumped 1.27.0 → 1.38.0 (latest stable). The earlier
-        // .upToNextMajor exception (needed because generated code uses
-        // SwiftProtobuf._NameMap(bytecode:) from 1.28.0+) is now resolved by
-        // floor >= 1.38.0, so we re-tighten to .upToNextMinor in line with
-        // the policy applied to the other deps.
-        .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.38.0")),
+        // Floor 1.44.0 (latest stable at bump time). Generated code needs 1.28.0+
+        // for SwiftProtobuf._NameMap(bytecode:), which this floor covers, so it
+        // follows the same .upToNextMinor policy as the other deps.
+        .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.44.0")),
         .package(
             url: "https://github.com/RunanywhereAI/mlx-swift.git",
-            exact: runAnywhereMLXSwiftVersion
+            exact: mlxSwiftVersion
         ),
         mlxSwiftLMDependency,
-        // mlx-audio-swift requires Swift 6.2+ and enables MLX STT/TTS/VAD/diarization.
-        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.3.0")),
+        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.4.0")),
         //
         // grpc-swift intentionally NOT wired. The *.grpc.swift files under
         // Sources/RunAnywhere/Generated/ are excluded from the RunAnywhere
@@ -327,7 +320,6 @@ let package = Package(
             dependencies: [
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "Files", package: "Files"),
-                .product(name: "DeviceKit", package: "DeviceKit"),
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
                 "CRACommons",
                 "RACommonsBinary",
@@ -580,22 +572,22 @@ func binaryTargets() -> [Target] {
             .binaryTarget(
                 name: "RACommonsBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RACommons-ios-v\(sdkVersion).zip",
-                checksum: "f379a6c378380b5dcc343d1cc6a2c23d90e879a469f4f0b2db5989a6826fbd84"
+                checksum: "e538f6909feb1c03c8188a3b4be4399818e9498b0c064dec803ebf14eeca40f0"
             ),
             .binaryTarget(
                 name: "RABackendLlamaCPPBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RABackendLLAMACPP-ios-v\(sdkVersion).zip",
-                checksum: "cfc1e2ea5f0efdcf027cff1821d4292dbc25df337ffe353b9c2b93ce544b1177"
+                checksum: "f2bd8fc13a2e2dd077d0185ae75e61fc3a76e81ec321b72f39170d9c60693026"
             ),
             .binaryTarget(
                 name: "RABackendONNXBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RABackendONNX-ios-v\(sdkVersion).zip",
-                checksum: "cc21a1747c5481e37e5088fc1d766d83b75f98d55ce769b60be472d3a840ed30"
+                checksum: "7aa05c5ee68f39fef65a776a8b47ec173b029534934c167b1b76ee5a6a28f88f"
             ),
             .binaryTarget(
                 name: "RABackendSherpaBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RABackendSherpa-ios-v\(sdkVersion).zip",
-                checksum: "6d075ae36515ed667e0056493a7201a5b5c5531e8f1f1698d66976c5cffd0ffd"
+                checksum: "a3a51aca86d3ef5cff15cb8f4cf0d561611be77e483de74f762fb41d724e0ea5"
             ),
             // Apple CoreML Stable-Diffusion engine. `ONNXRuntime` declares an
             // unconditional dependency on this, so the remote list must carry it.
@@ -605,12 +597,12 @@ func binaryTargets() -> [Target] {
             .binaryTarget(
                 name: "RABackendNeuRTBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RABackendNeuRT-ios-v\(sdkVersion).zip",
-                checksum: "9b3ae711b3272e3ea80d42f4f0518d4bc8a5cb4c9bf62e04e7baea32542bd05a"
+                checksum: "f2a850c9b29b0b5cb1d75fb0f737fd2ae76a2cbab2eda6e916a8f71417d97262"
             ),
             .binaryTarget(
                 name: "RABackendMLXBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RABackendMLX-ios-v\(sdkVersion).zip",
-                checksum: "fce58cf954aa97d71960e18ef4f1d8ac8276dfdcce800e584f95f5f65926aa0f"
+                checksum: "22fdca00edc3f0fbd5970189ffd329d30719a63b071e4db0e00dd29bf9cf1124"
             ),
         ]
     }

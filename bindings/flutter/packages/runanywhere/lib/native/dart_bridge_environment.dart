@@ -39,7 +39,7 @@ class DartBridgeEnvironment {
             'rac_env_requires_auth',
           );
 
-      return requiresAuthFn(_environmentToInt(environment)) != 0;
+      return requiresAuthFn(toRacEnvironment(environment)) != 0;
     } catch (e) {
       // Fallback: dev doesn't require auth
       return environment != SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
@@ -55,7 +55,7 @@ class DartBridgeEnvironment {
             'rac_env_requires_backend_url',
           );
 
-      return requiresUrlFn(_environmentToInt(environment)) != 0;
+      return requiresUrlFn(toRacEnvironment(environment)) != 0;
     } catch (e) {
       // Fallback: dev doesn't require URL
       return environment != SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
@@ -71,7 +71,7 @@ class DartBridgeEnvironment {
             'rac_env_is_production',
           );
 
-      return isProdFn(_environmentToInt(environment)) != 0;
+      return isProdFn(toRacEnvironment(environment)) != 0;
     } catch (e) {
       return environment == SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION;
     }
@@ -86,7 +86,7 @@ class DartBridgeEnvironment {
             'rac_env_is_testing',
           );
 
-      return isTestFn(_environmentToInt(environment)) != 0;
+      return isTestFn(toRacEnvironment(environment)) != 0;
     } catch (e) {
       return environment != SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION;
     }
@@ -101,7 +101,7 @@ class DartBridgeEnvironment {
             'rac_env_default_log_level',
           );
 
-      return getLogLevelFn(_environmentToInt(environment));
+      return getLogLevelFn(toRacEnvironment(environment));
     } catch (e) {
       // Fallback defaults
       switch (environment) {
@@ -124,7 +124,7 @@ class DartBridgeEnvironment {
             'rac_env_should_send_telemetry',
           );
 
-      return shouldSendFn(_environmentToInt(environment)) != 0;
+      return shouldSendFn(toRacEnvironment(environment)) != 0;
     } catch (e) {
       // Only production sends telemetry
       return environment == SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION;
@@ -140,7 +140,7 @@ class DartBridgeEnvironment {
             'rac_env_should_sync_with_backend',
           );
 
-      return shouldSyncFn(_environmentToInt(environment)) != 0;
+      return shouldSyncFn(toRacEnvironment(environment)) != 0;
     } catch (e) {
       return environment != SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
     }
@@ -156,7 +156,7 @@ class DartBridgeEnvironment {
             Pointer<Utf8> Function(int)
           >('rac_env_description');
 
-      final result = getDescFn(_environmentToInt(environment));
+      final result = getDescFn(toRacEnvironment(environment));
       if (result == nullptr) return 'Unknown Environment';
       return result.toDartString();
     } catch (e) {
@@ -189,7 +189,7 @@ class DartBridgeEnvironment {
       try {
         final result = validateFn(
           apiKeyPtr.cast<Utf8>(),
-          _environmentToInt(environment),
+          toRacEnvironment(environment),
         );
         return ValidationResult.fromCode(result);
       } finally {
@@ -224,7 +224,7 @@ class DartBridgeEnvironment {
       try {
         final result = validateFn(
           urlPtr.cast<Utf8>(),
-          _environmentToInt(environment),
+          toRacEnvironment(environment),
         );
         return ValidationResult.fromCode(result);
       } finally {
@@ -268,7 +268,7 @@ class DartBridgeEnvironment {
       final baseURLPtr = baseURL?.toNativeUtf8() ?? nullptr;
 
       try {
-        config.ref.environment = _environmentToInt(environment);
+        config.ref.environment = toRacEnvironment(environment);
         config.ref.apiKey = apiKeyPtr.cast<Utf8>();
         config.ref.baseURL = baseURLPtr.cast<Utf8>();
 
@@ -313,7 +313,8 @@ class DartBridgeEnvironment {
   // Internal Helpers
   // ============================================================================
 
-  int _environmentToInt(SDKEnvironment env) {
+  /// C `rac_environment_t` value for [env]. Unknown values map to development.
+  int toRacEnvironment(SDKEnvironment env) {
     switch (env) {
       case SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT:
         return 0;

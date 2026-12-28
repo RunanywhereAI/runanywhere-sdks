@@ -59,13 +59,47 @@ RAC_API uint32_t rac_plugin_api_version(void);
  *   - RAC_ERROR_CAPABILITY_UNSUPPORTED   - plugin's `capability_check()` declined
  *   - RAC_ERROR_PLUGIN_DUPLICATE         - same `metadata.name` already registered with higher
  * priority
+ *   - RAC_ERROR_PLUGIN_BUSY              - existing plugin is serving a leased model
  *   - RAC_ERROR_FEATURE_NOT_AVAILABLE    - host built with RAC_STATIC_PLUGINS=ON
  *
  * On any failure, the underlying handle is `dlclose`'d before return.
  *
+ * This is the raw entry point: `RAC_ERROR_PLUGIN_DUPLICATE` and
+ * `RAC_ERROR_PLUGIN_BUSY` are returned unchanged. Use
+ * `rac_registry_load_plugin_named()` when the caller needs the SDK-facing
+ * "already registered counts as success" policy and the exact registry key.
+ *
  * Thread-safe.
  */
 RAC_API rac_result_t rac_registry_load_plugin(const char* path);
+
+/**
+ * @brief Load a plugin and return the exact registry key.
+ *
+ * Shares the loader implementation with `rac_registry_load_plugin`, then
+ * normalizes the SDK-facing result: `RAC_ERROR_PLUGIN_DUPLICATE`,
+ * `RAC_ERROR_PLUGIN_BUSY`, and `RAC_ERROR_MODULE_ALREADY_REGISTERED` mean a
+ * plugin with the same key is still registered and serving, so they are
+ * reported as `RAC_SUCCESS`. Genuine load failures are returned unchanged.
+ *
+ * On success, `*out_name` receives a caller-owned copy of the plugin's exact
+ * `metadata.name` (the registry key that `rac_registry_unload_plugin` accepts).
+ * Free it with `rac_free()`. `*out_name` is set to NULL before loading and is
+ * left NULL on failure.
+ *
+ * The returned key remains unloadable, but `rac_registry_unload_plugin` may
+ * still return `RAC_ERROR_PLUGIN_BUSY` while a model lease holds the plugin.
+ *
+ * On hosts built with `RAC_STATIC_PLUGINS=ON`, returns
+ * `RAC_ERROR_FEATURE_NOT_AVAILABLE` and leaves `*out_name` NULL.
+ *
+ * @param path     Absolute or relative path to the shared library. Must NOT be NULL.
+ * @param out_name Optional output pointer for the registry key. May be NULL when
+ *                 the caller only needs the normalized result.
+ *
+ * Thread-safe.
+ */
+RAC_API rac_result_t rac_registry_load_plugin_named(const char* path, char** out_name);
 
 /**
  * @brief Load a batch of plugin paths, isolating each one's failure.
@@ -79,8 +113,9 @@ RAC_API rac_result_t rac_registry_load_plugin(const char* path);
  *
  * Every path is attempted. A path that fails is logged and recorded in the
  * unavailability ledger (see `rac_registry_list_unavailable_plugins`); the
- * loop continues to the next one. `RAC_ERROR_PLUGIN_DUPLICATE` counts as
- * loaded — the plugin is in the registry, which is what the caller asked for.
+ * loop continues to the next one. `RAC_ERROR_PLUGIN_DUPLICATE` and
+ * `RAC_ERROR_PLUGIN_BUSY` count as loaded: an existing plugin remains registered
+ * and serving; the rejected replacement has not been installed.
  *
  * @param paths      Array of `count` library paths. NULL/empty entries are skipped.
  * @param count      Number of entries in `paths`.

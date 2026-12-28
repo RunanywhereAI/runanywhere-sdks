@@ -10,12 +10,25 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <numeric>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "rac/core/rac_logger.h"
 #include "rac/features/decision/rac_decision_service.h"
 
 namespace {
+
+constexpr const char* kLogCategory = "Decision.LlamaCpp";
+
+// A rendered prompt the context cannot take in one decode. Kept apart from
+// other scoring failures so the caller gets RAC_ERROR_TEXT_TOO_LONG.
+class prompt_too_long : public std::runtime_error {
+   public:
+    using std::runtime_error::runtime_error;
+};
 
 std::string meta_str(const llama_model* model, const std::string& key) {
     char buf[256];
@@ -94,6 +107,33 @@ float score_confidence(const std::vector<float>& probs) {
         return 1.0f;
     }
     return std::max(0.0f, static_cast<float>(1.0 - dist / dist_uniform));
+}
+
+// Normalized entropy: the confidence the d3 reference reports.
+float entropy_confidence(const std::vector<float>& probs) {
+    if (probs.size() < 2) {
+        return 1.0f;
+    }
+    double entropy = 0.0;
+    for (const float p : probs) {
+        if (p > 0.0f) {
+            entropy -= p * std::log(static_cast<double>(p));
+        }
+    }
+    const double confidence = 1.0 - entropy / std::log(static_cast<double>(probs.size()));
+    return static_cast<float>(std::clamp(confidence, 0.0, 1.0));
+}
+
+float confidence_of(rac_llamacpp_d1_kind kind, rac_decision_question_type_t type,
+                    const std::vector<float>& probs) {
+    const bool is_d3 = kind == rac_llamacpp_d1_kind::d3;
+    if (type == RAC_DECISION_QUESTION_NOUL && (is_d3 || kind == rac_llamacpp_d1_kind::kev)) {
+        return 1.0f;  // their references give no confidence for a yes/no question
+    }
+    if (is_d3) {
+        return entropy_confidence(probs);
+    }
+    return type == RAC_DECISION_QUESTION_SCORE ? score_confidence(probs) : choice_confidence(probs);
 }
 
 std::vector<llama_token> one_token_forms(const llama_vocab* vocab, const std::vector<std::string>& forms) {
@@ -178,7 +218,18 @@ std::string render_template(const llama_model* model, const common_json& input) 
     return jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string().str();
 }
 
+// Each scorer decodes the whole prompt in one llama_decode call, so the prompt
+// must fit n_batch. Omni and GLiNER are non-causal and read every position in
+// one pass, so it must also fit n_ubatch (512 for those models, below n_ctx).
+// llama.cpp aborts the process on either overflow instead of returning an
+// error, so the length is checked before decoding.
 void decode_all(llama_context* ctx, const std::vector<llama_token>& tokens) {
+    const size_t limit = std::min({llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx)});
+    if (tokens.size() > limit) {
+        throw prompt_too_long("decision prompt (" + std::to_string(tokens.size()) +
+                              " tokens) exceeds the decode limit (" + std::to_string(limit) +
+                              " tokens)");
+    }
     llama_batch batch =
         llama_batch_get_one(const_cast<llama_token*>(tokens.data()), static_cast<int32_t>(tokens.size()));
     if (llama_decode(ctx, batch) != 0) {
@@ -384,6 +435,205 @@ std::vector<float> score_gliner(llama_model* model, llama_context* ctx, const ll
     return softmax(scores, temperature);
 }
 
+// The d3 and Kev references stop here. d3 has trained weights for this many label
+// codes; its vocabulary holds more, but those rows are zero.
+constexpr size_t kMaxOptions = 255;
+
+// Option order of the d3 and Kev references: as given, "false" before "true".
+std::vector<size_t> false_first_order(const rac_decision_question_t& question) {
+    if (question.option_count > kMaxOptions) {
+        throw std::runtime_error("a question can have at most " + std::to_string(kMaxOptions) +
+                                 " options for this model");
+    }
+    std::vector<size_t> order(question.option_count);
+    std::iota(order.begin(), order.end(), size_t{0});
+    if (question.type == RAC_DECISION_QUESTION_NOUL) {
+        std::stable_partition(order.begin(), order.end(), [&](size_t index) {
+            return noul_polarity(question.options[index].key) == 0;
+        });
+    }
+    return order;
+}
+
+// The d3 and Kev templates test a yes/no option for exactly "true".
+std::string template_key(const rac_decision_question_t& question, size_t index) {
+    const char* key = question.options[index].key;
+    if (question.type == RAC_DECISION_QUESTION_NOUL) {
+        return noul_polarity(key) == 1 ? "true" : "false";
+    }
+    return key != nullptr ? key : "";
+}
+
+// The id stands in for missing instructions, as in the other families. These two
+// templates never see the id, so without it such questions would look the same.
+std::string template_instructions(const rac_decision_question_t& question) {
+    if (question.instructions != nullptr && question.instructions[0] != '\0') {
+        return question.instructions;
+    }
+    return question.id != nullptr ? question.id : "";
+}
+
+// The d3 and Kev templates write a score level by its description only, so a level
+// without one is described by its key.
+const char* template_description(const rac_decision_question_t& question, size_t index) {
+    const rac_decision_option_t& option = question.options[index];
+    if (question.type != RAC_DECISION_QUESTION_SCORE) {
+        return option.description;
+    }
+    const std::string_view text = option.description != nullptr ? option.description : "";
+    return text.find_first_not_of(" \t\r\n") == std::string_view::npos ? option.key
+                                                                       : option.description;
+}
+
+std::vector<float> in_request_order(const std::vector<float>& probs,
+                                    const std::vector<size_t>& order) {
+    std::vector<float> out(probs.size());
+    for (size_t slot = 0; slot < order.size(); ++slot) {
+        out[order[slot]] = probs[slot];
+    }
+    return out;
+}
+
+struct LabelCode {
+    std::string text;
+    llama_token token;
+};
+
+// A..Z then AA..ZZ, only the codes this vocabulary holds as one token.
+std::vector<LabelCode> label_codes(const llama_vocab* vocab, size_t count) {
+    std::vector<LabelCode> codes;
+    const auto add = [&](const std::string& text) {
+        const std::vector<llama_token> toks = common_tokenize(vocab, text, false, false);
+        if (toks.size() == 1 && codes.size() < count) {
+            codes.push_back({text, toks[0]});
+        }
+    };
+    for (char a = 'A'; a <= 'Z'; ++a) {
+        add(std::string(1, a));
+    }
+    for (char a = 'A'; a <= 'Z' && codes.size() < count; ++a) {
+        for (char b = 'A'; b <= 'Z'; ++b) {
+            add({a, b});
+        }
+    }
+    if (codes.size() < count) {
+        throw std::runtime_error("the question has more options than the model has label codes");
+    }
+    return codes;
+}
+
+std::vector<float> score_d3(llama_model* model, llama_context* ctx, const llama_vocab* vocab,
+                            const char* state, const rac_decision_question_t& question,
+                            float temperature, int32_t* token_count) {
+    const std::vector<size_t> order = false_first_order(question);
+    const std::vector<LabelCode> codes = label_codes(vocab, order.size());
+    common_json options = common_json::array();
+    for (size_t slot = 0; slot < order.size(); ++slot) {
+        const char* description = template_description(question, order[slot]);
+        common_json row = common_json::object();
+        row["key"] = template_key(question, order[slot]);
+        row["description"] = description != nullptr ? common_json(description) : common_json(nullptr);
+        row["label"] = codes[slot].text;
+        options.push_back(row);
+    }
+    common_json input = common_json::object();
+    input["type"] = type_name(question.type);
+    input["instructions"] = template_instructions(question);
+    input["state"] = state != nullptr ? state : "";
+    input["options"] = std::move(options);
+    input["images"] = common_json::array();
+
+    const std::vector<llama_token> tokens =
+        common_tokenize(vocab, render_template(model, input), false, true);
+    *token_count += static_cast<int32_t>(tokens.size());
+    llama_memory_clear(llama_get_memory(ctx), true);
+    decode_all(ctx, tokens);
+    const float* logits = llama_get_logits_ith(ctx, -1);
+    if (logits == nullptr) {
+        throw std::runtime_error("no logits");
+    }
+    std::vector<float> scores;
+    for (const LabelCode& code : codes) {
+        scores.push_back(logits[code.token]);
+    }
+    return in_request_order(softmax(scores, temperature), order);
+}
+
+// Writes "<|name|>" with U+00A6 for "|", so request text never becomes a marker.
+std::string escape_special_tokens(const std::string& text) {
+    const auto is_name = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
+    std::string out;
+    size_t done = 0;
+    for (size_t open = text.find("<|"); open != std::string::npos; open = text.find("<|", open + 1)) {
+        size_t end = open + 2;
+        while (end < text.size() && is_name(static_cast<unsigned char>(text[end]))) {
+            ++end;
+        }
+        if (end == open + 2 || text.compare(end, 2, "|>") != 0) {
+            continue;
+        }
+        out.append(text, done, open - done);
+        out += "<\xC2\xA6" + text.substr(open + 2, end - open - 2) + "\xC2\xA6>";
+        done = end + 2;
+    }
+    return out.append(text, done, std::string::npos);
+}
+
+std::vector<float> score_kev(llama_model* model, llama_context* ctx, const llama_vocab* vocab,
+                             const char* state, const rac_decision_question_t& question,
+                             float temperature, int32_t* token_count) {
+    const std::vector<llama_token> option_end = common_tokenize(vocab, "<|box_end|>", false, true);
+    if (option_end.size() != 1) {
+        throw std::runtime_error("decision model has no <|box_end|> token");
+    }
+    const std::vector<size_t> order = false_first_order(question);
+    common_json options = common_json::array();
+    for (const size_t index : order) {
+        const char* description = template_description(question, index);
+        common_json row = common_json::object();
+        row["key"] = escape_special_tokens(template_key(question, index));
+        row["description"] = description != nullptr
+                                 ? common_json(escape_special_tokens(description))
+                                 : common_json(nullptr);
+        options.push_back(row);
+    }
+    common_json input = common_json::object();
+    input["type"] = type_name(question.type);
+    input["instructions"] =
+        escape_special_tokens(template_instructions(question));
+    input["state"] = escape_special_tokens(state != nullptr ? state : "");
+    input["options"] = std::move(options);
+
+    const std::vector<llama_token> tokens =
+        common_tokenize(vocab, render_template(model, input), false, true);
+    *token_count += static_cast<int32_t>(tokens.size());
+    std::vector<int32_t> markers;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == option_end[0]) {
+            markers.push_back(static_cast<int32_t>(i));
+        }
+    }
+    if (markers.size() != question.option_count) {
+        throw std::runtime_error("option markers do not match the question");
+    }
+    llama_memory_clear(llama_get_memory(ctx), true);
+    decode_all(ctx, tokens);
+
+    // Each output holds the question vector, then the option vector.
+    const int32_t width = llama_model_n_embd_out(model) / 2;
+    const float* asked = llama_get_embeddings_ith(ctx, static_cast<int32_t>(tokens.size()) - 1);
+    std::vector<float> scores;
+    for (const int32_t marker : markers) {
+        const float* option = llama_get_embeddings_ith(ctx, marker);
+        if (asked == nullptr || option == nullptr || width <= 0) {
+            throw std::runtime_error("no embedding for the question or an option");
+        }
+        const float dot = std::inner_product(asked, asked + width, option + width, 0.0f);
+        scores.push_back(dot / std::sqrt(static_cast<float>(width)));
+    }
+    return in_request_order(softmax(scores, temperature), order);
+}
+
 }  // namespace
 
 rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
@@ -398,7 +648,17 @@ rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
     if (type == "gliner") {
         return rac_llamacpp_d1_kind::gliner;
     }
+    if (type == "vllm-d3") {
+        return rac_llamacpp_d1_kind::d3;
+    }
+    if (type == "kev") {
+        return rac_llamacpp_d1_kind::kev;
+    }
     return rac_llamacpp_d1_kind::none;
+}
+
+bool rac_llamacpp_d1_reads_logits(rac_llamacpp_d1_kind kind) {
+    return kind == rac_llamacpp_d1_kind::lfm2 || kind == rac_llamacpp_d1_kind::d3;
 }
 
 rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_llamacpp_d1_kind kind,
@@ -456,8 +716,15 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
                 probs = score_omni(model, ctx, vocab, state, question, temperature, &n_tokens);
             } else if (kind == rac_llamacpp_d1_kind::gliner) {
                 probs = score_gliner(model, ctx, vocab, state, question, temperature, &n_tokens);
+            } else if (kind == rac_llamacpp_d1_kind::d3) {
+                probs = score_d3(model, ctx, vocab, state, question, temperature, &n_tokens);
+            } else if (kind == rac_llamacpp_d1_kind::kev) {
+                probs = score_kev(model, ctx, vocab, state, question, temperature, &n_tokens);
             } else {
                 probs = score_lfm2(model, ctx, vocab, state, question, temperature, &n_tokens);
+            }
+            if (!std::all_of(probs.begin(), probs.end(), [](float p) { return std::isfinite(p); })) {
+                throw std::runtime_error("the model returned a score that is not a number");
             }
             std::memcpy(answer.probabilities, probs.data(), probs.size() * sizeof(float));
             switch (question.type) {
@@ -469,7 +736,7 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
                         rac_decision_result_free(output);
                         return RAC_ERROR_OUT_OF_MEMORY;
                     }
-                    answer.confidence = choice_confidence(probs);
+                    answer.confidence = confidence_of(kind, question.type, probs);
                     break;
                 }
                 case RAC_DECISION_QUESTION_NOUL: {
@@ -484,7 +751,7 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
                         throw std::runtime_error("yes/no options must be true/false or yes/no");
                     }
                     answer.noul = probs[true_index];
-                    answer.confidence = choice_confidence(probs);
+                    answer.confidence = confidence_of(kind, question.type, probs);
                     break;
                 }
                 case RAC_DECISION_QUESTION_SCORE: {
@@ -493,13 +760,17 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
                         expected += static_cast<double>(j) * probs[j];
                     }
                     answer.score = static_cast<float>(expected);
-                    answer.confidence = score_confidence(probs);
+                    answer.confidence = confidence_of(kind, question.type, probs);
                     break;
                 }
                 default:
                     break;
             }
         }
+    } catch (const prompt_too_long& error) {
+        RAC_LOG_ERROR(kLogCategory, "%s", error.what());
+        rac_decision_result_free(output);
+        return RAC_ERROR_TEXT_TOO_LONG;
     } catch (const std::exception&) {
         rac_decision_result_free(output);
         return RAC_ERROR_INFERENCE_FAILED;

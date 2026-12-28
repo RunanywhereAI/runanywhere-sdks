@@ -7,9 +7,8 @@
  * The inner generation loops (engines/llamacpp/llamacpp_backend.cpp) only honour
  * a built-in static stop list, so caller-supplied stops (passed via
  * rac_llm_options_t / rac_vlm_options_t) are enforced at the C-API boundary in
- * rac_llm_llamacpp.cpp and rac_vlm_llamacpp.cpp. These two window-scanning
- * helpers were byte-for-byte identical in both translation units; they are
- * lifted here so the LLM and VLM stop-enforcement paths share one definition.
+ * rac_llm_llamacpp.cpp and rac_vlm_llamacpp.cpp. These window-scanning
+ * helpers are shared here so the LLM and VLM stop-enforcement paths share one definition.
  *
  * Collecting the stops out of the (differently-typed) option structs stays in
  * each TU — only these option-struct-agnostic string helpers are shared.
@@ -50,6 +49,23 @@ inline std::size_t max_stop_length(const std::vector<std::string>& stops) {
         }
     }
     return m;
+}
+
+/**
+ * Append a chunk of any size to the reply and cut the reply before the first stop
+ * sequence. Scans only the chunk and the bytes before it that a stop could start in.
+ * Returns true when a stop sequence was found.
+ */
+inline bool append_until_stop(std::string* reply, const std::string& chunk,
+                              const std::vector<std::string>& stops, std::size_t max_stop_len) {
+    const std::size_t scan_start = reply->size() > max_stop_len ? reply->size() - max_stop_len : 0;
+    reply->append(chunk);
+    const std::size_t found = find_first_stop_sequence(reply->substr(scan_start), stops);
+    if (found == std::string::npos) {
+        return false;
+    }
+    reply->resize(scan_start + found);
+    return true;
 }
 
 }  // namespace llamacpp_internal
