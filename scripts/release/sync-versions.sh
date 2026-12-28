@@ -670,7 +670,8 @@ for readme in \
             fi
             # qhexrt is published on its own, older version line, so its pins
             # (each on a line of its own) are left where they are, as the gate
-            # leaves them out of its check.
+            # leaves them out of its check. A core pin shown with qhexrt is held
+            # the same way, by a comment naming qhexrt on its line.
             bump_all_on_line "$readme" \
                 "(${readme_pin})${readme_value}" \
                 "\1${NEW_VERSION}" \

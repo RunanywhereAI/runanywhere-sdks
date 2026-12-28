@@ -272,12 +272,17 @@ def _readme_without_temp_marker(tmp_path, repin):
     text = "".join(line for line in lines if "TEMP: install pins stay on" not in line)
     if repin:
         # With the marker line gone, every remaining copy of the held version
-        # is an install pin, in the root README and in each per-SDK README.
+        # is an install pin, in the root README and in each per-SDK README. Lines
+        # naming qhexrt stay put, as sync-versions.sh leaves them: they include the
+        # core pin that qhexrt's older release needs.
         text = text.replace(_readme_pin_version(), _core_version())
         for relative in per_sdk:
             path = sandbox / relative
             path.write_text(
-                path.read_text(encoding="utf-8").replace(_readme_pin_version(), _core_version()),
+                "".join(
+                    line if "qhexrt" in line else line.replace(_readme_pin_version(), _core_version())
+                    for line in path.read_text(encoding="utf-8").splitlines(keepends=True)
+                ),
                 encoding="utf-8",
             )
     readme.write_text(text, encoding="utf-8")

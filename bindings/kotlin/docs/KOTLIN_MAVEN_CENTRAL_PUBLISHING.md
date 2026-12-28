@@ -309,7 +309,7 @@ Then transfer the staging repository with the same manual upload command as the
 core artifacts. Consumers depend on:
 
 ```kotlin
-implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.27")
+implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.27")  // qhexrt 0.20.19 needs core 0.20.19 to 0.20.31
 implementation("io.github.sanchitmonga22:runanywhere-qhexrt-android:0.20.19")
 ```
 
@@ -333,8 +333,16 @@ dependencies {
 
     // Optional: STT/TTS/VAD (add only if you need speech features)
     implementation("io.github.sanchitmonga22:runanywhere-onnx:0.20.27")
+}
+```
 
-    // Optional: Snapdragon Hexagon NPU (arm64-v8a only)
+For the optional Snapdragon Hexagon NPU backend (arm64-v8a only), use the core
+version below, even if the one above is newer. QHexRT is published on its own
+version line and only works with a limited range of core versions:
+
+```kotlin
+dependencies {
+    implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.27")  // qhexrt 0.20.19 needs core 0.20.19 to 0.20.31
     implementation("io.github.sanchitmonga22:runanywhere-qhexrt-android:0.20.19")
 }
 ```

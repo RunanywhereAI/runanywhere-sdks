@@ -70,6 +70,7 @@ dependencies:
 
 ```yaml
 dependencies:
+  runanywhere: 0.20.27  # qhexrt 0.20.19 needs core 0.20.19 to 0.20.31
   runanywhere_qhexrt: 0.20.19
 ```
 
