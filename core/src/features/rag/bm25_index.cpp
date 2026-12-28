@@ -74,9 +74,7 @@ std::vector<std::string> BM25Index::tokenize(const std::string& text) const {
 // Add / Remove
 // =============================================================================
 
-void BM25Index::add_chunk(const std::string& chunk_id, const std::string& text) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
+void BM25Index::add_chunk_locked(const std::string& chunk_id, const std::string& text) {
     if (chunk_term_freqs_.count(chunk_id) != 0U) {
         LOGE("Duplicate chunk ID: %s", chunk_id.c_str());
         return;
@@ -86,63 +84,58 @@ void BM25Index::add_chunk(const std::string& chunk_id, const std::string& text) 
     if (tokens.empty())
         return;
 
-    // Compute term frequencies
     std::unordered_map<std::string, size_t> tf;
     for (const auto& token : tokens) {
         ++tf[token];
     }
 
-    // Update inverted index
-    for (const auto& [term, _] : tf) {
-        inverted_index_[term].push_back(chunk_id);
+    // Record the chunk before populating inverted_index_ so remove_chunk_locked
+    // can undo a partial insert that throws at any later step.
+    auto [tf_it, inserted] = chunk_term_freqs_.emplace(chunk_id, std::move(tf));
+    if (!inserted)
+        return;
+
+    try {
+        chunk_lengths_[chunk_id] = tokens.size();
+        total_length_ += tokens.size();
+        ++total_chunks_;
+
+        for (const auto& [term, _] : tf_it->second) {
+            inverted_index_[term].push_back(chunk_id);
+        }
+    } catch (...) {
+        remove_chunk_locked(chunk_id);
+        throw;
     }
+}
 
-    chunk_term_freqs_[chunk_id] = std::move(tf);
-    chunk_lengths_[chunk_id] = tokens.size();
-
-    ++total_chunks_;
-    total_length_ += tokens.size();
-    avg_chunk_length_ = static_cast<double>(total_length_) / static_cast<double>(total_chunks_);
+void BM25Index::add_chunk(const std::string& chunk_id, const std::string& text) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    add_chunk_locked(chunk_id, text);
+    if (total_chunks_ > 0) {
+        avg_chunk_length_ = static_cast<double>(total_length_) / static_cast<double>(total_chunks_);
+    }
 }
 
 void BM25Index::add_chunks_batch(const std::vector<std::pair<std::string, std::string>>& chunks) {
     std::lock_guard<std::mutex> lock(mutex_);
-
+    // Recompute avg_chunk_length_ while mutex_ is held even if a later chunk throws.
+    struct AvgLengthGuard {
+        BM25Index* index;
+        ~AvgLengthGuard() {
+            index->avg_chunk_length_ =
+                (index->total_chunks_ > 0) ? static_cast<double>(index->total_length_) /
+                                                 static_cast<double>(index->total_chunks_)
+                                           : 0.0;
+        }
+    } avg_guard{this};
     for (const auto& [chunk_id, text] : chunks) {
-        if (chunk_term_freqs_.count(chunk_id) != 0U) {
-            LOGE("Duplicate chunk ID in batch: %s", chunk_id.c_str());
-            continue;
-        }
-
-        auto tokens = tokenize(text);
-        if (tokens.empty())
-            continue;
-
-        std::unordered_map<std::string, size_t> tf;
-        for (const auto& token : tokens) {
-            ++tf[token];
-        }
-
-        for (const auto& [term, _] : tf) {
-            inverted_index_[term].push_back(chunk_id);
-        }
-
-        chunk_term_freqs_[chunk_id] = std::move(tf);
-        chunk_lengths_[chunk_id] = tokens.size();
-        total_length_ += tokens.size();
-        ++total_chunks_;
+        add_chunk_locked(chunk_id, text);
     }
-
-    if (total_chunks_ > 0) {
-        avg_chunk_length_ = static_cast<double>(total_length_) / static_cast<double>(total_chunks_);
-    }
-
     LOGI("BM25 batch added, total chunks: %zu", total_chunks_);
 }
 
-void BM25Index::remove_chunk(const std::string& chunk_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
+void BM25Index::remove_chunk_locked(const std::string& chunk_id) {
     auto tf_it = chunk_term_freqs_.find(chunk_id);
     if (tf_it == chunk_term_freqs_.end())
         return;
@@ -171,6 +164,11 @@ void BM25Index::remove_chunk(const std::string& chunk_id) {
     avg_chunk_length_ = (total_chunks_ > 0) ? static_cast<double>(total_length_) /
                                                   static_cast<double>(total_chunks_)
                                             : 0.0;
+}
+
+void BM25Index::remove_chunk(const std::string& chunk_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    remove_chunk_locked(chunk_id);
 }
 
 void BM25Index::clear() {
