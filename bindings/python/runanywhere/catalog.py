@@ -239,7 +239,26 @@ CATALOG: dict[str, CatalogEntry] = {
         True,
         revision="8d43d974efc48399cb58957ad49c8b26bf5a109c",
     ),
-    # Bonsai 2 (PrismML, Apache-2.0): Qwen3.5 with ternary weights
+    "qwen3.5-9b": _llm(
+        "unsloth/Qwen3.5-9B-GGUF",
+        "Qwen3.5-9B-Q4_K_M.gguf",
+        "Qwen3.5 9B (needs 7 GB of free memory)",
+        "9B",
+        5417,
+        True,
+        revision="3885219b6810b007914f3a7950a8d1b469d598a5",
+    ),
+    # Ornith 1.5 (ornith-ai, MIT): tuned for coding and tool use, same architecture as Qwen3.5
+    "ornith-1.5-9b": _llm(
+        "ornith-ai/Ornith-1.5-9B-GGUF",
+        "Ornith-1.5-9B-Q4_K_M.gguf",
+        "Ornith 1.5 9B (needs 7 GB of free memory)",
+        "9B",
+        5512,
+        True,
+        revision="abdd624b12ebf020b767fff532ff44fe552b28c3",
+    ),
+    # Bonsai 2 (PrismML, Apache-2.0): Qwen3.5 with ternary weights; the 27B is built on Qwen3.8
     "bonsai-2-2b": _llm(
         "prism-ml/Ternary-Bonsai-2-2B-gguf",
         "Ternary-Bonsai-2-2B-Q2_0.gguf",
@@ -255,6 +274,24 @@ CATALOG: dict[str, CatalogEntry] = {
         "4B",
         1156,
         revision="50ebba61be85e5be07e8083db468ace0fc1bac43",
+    ),
+    "bonsai-2-9b": _llm(
+        "prism-ml/Ternary-Bonsai-2-9B-gguf",
+        "Ternary-Bonsai-2-9B-Q2_0.gguf",
+        "Bonsai 2 9B (needs 4 GB of free memory)",
+        "9B",
+        2438,
+        True,
+        revision="82265ccc78ddaac4700286a35e9badcc32376dd9",
+    ),
+    "bonsai-2-27b": _llm(
+        "prism-ml/Ternary-Bonsai-2-27B-gguf",
+        "Ternary-Bonsai-2-27B-Q2_0.gguf",
+        "Bonsai 2 27B (needs 9 GB of free memory)",
+        "27B",
+        7273,
+        True,
+        revision="839bd57023c1558945afea70a74fa83c054f35f9",
     ),
     # NVIDIA. Nemotron 3 Nano uses the NVIDIA Nemotron Open Model License: commercial use is
     # allowed; keep the license and notice when redistributing. Bolt is built on Gemma 4.
@@ -573,6 +610,26 @@ CATALOG: dict[str, CatalogEntry] = {
         "2B",
         1162,
         revision="a6032a5089ac27e96be3a80c7b42d1ad0bd89887",
+    ),
+    "bonsai-2-9b-vl": _vlm(
+        "prism-ml/Ternary-Bonsai-2-9B-gguf",
+        "Ternary-Bonsai-2-9B-Q2_0.gguf",
+        "Ternary-Bonsai-2-9B-mmproj-BF16.gguf",
+        "Bonsai 2 9B with images (needs 5 GB of free memory)",
+        "9B",
+        3317,
+        True,
+        revision="82265ccc78ddaac4700286a35e9badcc32376dd9",
+    ),
+    "bonsai-2-27b-vl": _vlm(
+        "prism-ml/Ternary-Bonsai-2-27B-gguf",
+        "Ternary-Bonsai-2-27B-Q2_0.gguf",
+        "Ternary-Bonsai-2-27B-mmproj-BF16.gguf",
+        "Bonsai 2 27B with images (needs 10 GB of free memory)",
+        "27B",
+        8161,
+        True,
+        revision="839bd57023c1558945afea70a74fa83c054f35f9",
     ),
     "qwen3-vl-8b": _vlm(
         "Qwen/Qwen3-VL-8B-Instruct-GGUF",
