@@ -2246,6 +2246,128 @@ int test_rag_missing_embedding_model_id_fails() {
     return 0;
 }
 
+int test_rag_dedup_preserves_document_scopes() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS, "register onnx plugin for dedup scope test");
+
+    auto root = temp_root("rag-dedup-scope");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    write_file(embedding_path, "ONNXembed");
+    std::string embedding_path_str = embedding_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.dedup");
+    embedding_model.name = const_cast<char*>("RAG Dedup Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "RAG dedup embedding model registers");
+
+    runanywhere::v1::RAGConfiguration config;
+    config.set_embedding_model_id("rag.embedding.dedup");
+    config.set_embedding_dimension(3);
+    config.set_top_k(4);
+    config.set_score_threshold(0.0f);
+    config.set_chunk_size(256);
+    config.set_chunk_overlap(0);
+    std::vector<uint8_t> config_bytes;
+    CHECK(serialize(config, &config_bytes), "dedup scope RAGConfiguration serializes");
+
+    rac_handle_t session = nullptr;
+    CHECK(rac_rag_session_create_proto(config_bytes.data(), config_bytes.size(), &session) ==
+                  RAC_SUCCESS &&
+              session != nullptr,
+          "dedup scope RAG session creates");
+
+    const std::string shared_text = "Shared passage about content-addressed deduplication.";
+
+    auto ingest_doc = [&](const std::string& id, const std::string& text,
+                          const std::string& label, runanywhere::v1::RAGStatistics* out_stats) {
+        runanywhere::v1::RAGDocument doc;
+        doc.set_id(id);
+        doc.set_text(text);
+        (*doc.mutable_metadata())["label"] = label;
+        std::vector<uint8_t> doc_bytes;
+        CHECK(serialize(doc, &doc_bytes), "dedup scope doc serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_rag_ingest_proto(session, doc_bytes.data(), doc_bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS && parse_buffer(out, out_stats), "dedup scope ingest succeeds");
+        rac_proto_buffer_free(&out);
+    };
+
+    const bool prev_capture_rag_text = g_dummy_capture_rag_text.load(std::memory_order_acquire);
+    g_dummy_capture_rag_text.store(true, std::memory_order_release);
+
+    g_dummy_embeddings_last_texts.clear();
+    runanywhere::v1::RAGStatistics stats_first;
+    ingest_doc("scope-a/doc-1", shared_text, "first", &stats_first);
+    CHECK(stats_first.indexed_chunks() > 0, "dedup scope first ingest indexes chunks");
+    CHECK(!g_dummy_embeddings_last_texts.empty(), "dedup scope first ingest embeds text");
+
+    // Same normalized content under a distinct caller-owned document ID must
+    // reuse existing embeddings while becoming retrievable under its own scope.
+    g_dummy_embeddings_last_texts.clear();
+    runanywhere::v1::RAGStatistics stats_second;
+    ingest_doc("scope-b/doc-2", "  " + shared_text + "  ", "second", &stats_second);
+    CHECK(stats_second.indexed_chunks() == stats_first.indexed_chunks(),
+          "dedup scope second ingest adds no duplicate chunks");
+    CHECK(g_dummy_embeddings_last_texts.empty(), "dedup scope second ingest does not re-embed");
+
+    g_dummy_capture_rag_text.store(prev_capture_rag_text, std::memory_order_release);
+
+    auto search_scoped = [&](const std::string& prefix,
+                             runanywhere::v1::RAGSearchResponse* out_resp) {
+        runanywhere::v1::RAGSearchRequest req;
+        req.set_query("content-addressed deduplication");
+        req.mutable_retrieval()->set_top_k(4);
+        req.mutable_retrieval()->set_score_threshold(0.0f);
+        req.mutable_retrieval()->set_scope_prefix(prefix);
+        std::vector<uint8_t> req_bytes;
+        CHECK(serialize(req, &req_bytes), "dedup scope search request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_rag_search_proto(session, req_bytes.data(), req_bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS && parse_buffer(out, out_resp),
+              "dedup scope search returns response");
+        rac_proto_buffer_free(&out);
+    };
+
+    runanywhere::v1::RAGSearchResponse resp_a;
+    search_scoped("scope-a/", &resp_a);
+    CHECK(resp_a.chunks_size() == 1 &&
+              resp_a.chunks(0).text().find("content-addressed") != std::string::npos,
+          "dedup scope search finds shared chunk under first document scope");
+
+    runanywhere::v1::RAGSearchResponse resp_b;
+    search_scoped("scope-b/", &resp_b);
+    CHECK(resp_b.chunks_size() == 1 &&
+              resp_b.chunks(0).text().find("content-addressed") != std::string::npos,
+          "dedup scope search finds shared chunk under second document scope");
+    CHECK(resp_b.chunks_size() == 1 && resp_b.chunks(0).source_document() == "scope-b/doc-2",
+          "dedup scope search reports second document_id for alias scope");
+    CHECK(resp_b.chunks_size() == 1 && resp_b.chunks(0).metadata().count("label") > 0 &&
+              resp_b.chunks(0).metadata().at("label") == "second",
+          "dedup scope search overlays second document metadata for alias scope");
+
+    runanywhere::v1::RAGSearchResponse resp_c;
+    search_scoped("scope-c/", &resp_c);
+    CHECK(resp_c.chunks_size() == 0, "dedup scope search excludes unrelated scope prefix");
+
+    rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
+    return 0;
+}
+
 // Retrieval-only rag.search must return chunks without invoking the session LLM,
 // support embed-only sessions, honor top_k / threshold / scope, and surface
 // structured errors for empty indexes and multi-query without an LLM.
@@ -2994,6 +3116,7 @@ int main() {
         test_diffusion_progress_cancel_and_unsupported();
         test_rag_ingest_query_mocked_path();
         test_rag_nul_byte_sanitization();
+        test_rag_dedup_preserves_document_scopes();
         test_rag_search_retrieval_only();
         test_rag_auto_embedding_dimension(384, 384, "384-reported");
         test_rag_auto_embedding_dimension(768, 0, "768-runtime");

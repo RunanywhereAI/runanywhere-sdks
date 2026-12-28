@@ -158,6 +158,59 @@ class VectorStoreUSearch::Impl {
         return chunk_it->second;
     }
 
+    bool link_document(const std::string& chunk_id, const nlohmann::json& metadata) {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        auto it = id_to_key_.find(chunk_id);
+        if (it == id_to_key_.end()) {
+            return false;
+        }
+        auto chunk_it = chunks_.find(it->second);
+        if (chunk_it == chunks_.end()) {
+            return false;
+        }
+
+        auto& chunk_meta = chunk_it->second.metadata;
+        if (!chunk_meta.is_object()) {
+            return false;
+        }
+
+        auto& doc_ids = chunk_meta["document_ids"];
+        if (!doc_ids.is_array()) {
+            doc_ids = nlohmann::json::array();
+            auto existing_id = chunk_meta.find("document_id");
+            if (existing_id != chunk_meta.end() && existing_id->is_string() &&
+                !existing_id->get<std::string>().empty()) {
+                doc_ids.push_back(*existing_id);
+            }
+        }
+        auto new_id = metadata.find("document_id");
+        if (new_id != metadata.end() && new_id->is_string() &&
+            !new_id->get<std::string>().empty()) {
+            const std::string id_str = new_id->get<std::string>();
+            const bool already_present =
+                std::any_of(doc_ids.begin(), doc_ids.end(), [&id_str](const nlohmann::json& v) {
+                    return v.is_string() && v == id_str;
+                });
+            if (!already_present) {
+                doc_ids.push_back(id_str);
+            }
+        }
+
+        auto& aliases = chunk_meta["document_aliases"];
+        if (!aliases.is_array()) {
+            aliases = nlohmann::json::array();
+        }
+        const bool alias_present =
+            std::any_of(aliases.begin(), aliases.end(),
+                        [&metadata](const nlohmann::json& v) { return v == metadata; });
+        if (!alias_present) {
+            aliases.push_back(metadata);
+        }
+
+        return true;
+    }
+
     bool remove_chunk(const std::string& chunk_id) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = id_to_key_.find(chunk_id);
@@ -315,6 +368,11 @@ std::vector<SearchResult> VectorStoreUSearch::search(const std::vector<float>& q
 
 std::optional<DocumentChunk> VectorStoreUSearch::get_chunk(const std::string& chunk_id) const {
     return impl_->get_chunk(chunk_id);
+}
+
+bool VectorStoreUSearch::link_document(const std::string& chunk_id,
+                                       const nlohmann::json& metadata) {
+    return impl_->link_document(chunk_id, metadata);
 }
 
 bool VectorStoreUSearch::remove_chunk(const std::string& chunk_id) {
