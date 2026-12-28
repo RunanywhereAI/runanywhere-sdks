@@ -189,8 +189,9 @@ tasks.register("downloadJniLibs") {
     outputs.dir(outputDir)
 
     doLast {
-        val existingLibs = outputDir.walkTopDown().filter { it.extension == "so" }.count()
-        if (existingLibs > 0) return@doLast
+        // Reuse only a complete set: a partial one means an earlier download failed.
+        val complete = targetAbis.all { abi -> llamacppLibs.all { file("$outputDir/$abi/$it").isFile } }
+        if (complete) return@doLast
 
         outputDir.deleteRecursively()
         tempDir.deleteRecursively()
@@ -230,7 +231,7 @@ tasks.register("downloadJniLibs") {
 
                 tempZip.delete()
             } catch (e: Exception) {
-                logger.warn("Failed to download $packageName: ${e.message}")
+                throw GradleException("Failed to download $packageName", e)
             }
         }
 
