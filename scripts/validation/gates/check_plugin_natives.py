@@ -86,6 +86,14 @@ CI actually builds ships it thin (a separate rac_commons alongside it), but a
 FAT Electron build links rac_commons statically straight into the addon with
 no separate commons file to catch — this script's contract is general-purpose,
 not scoped to only the presets currently wired into CI.
+
+ALSO CHECKED: macOS CARRIERS FIND THEIR SIBLINGS
+------------------------------------------------
+A carrier loads librac_backend_<id> and librac_commons from its own directory,
+which on macOS takes an "@loader_path" rpath. Without it the carrier resolves
+only through the absolute build-tree rpaths CMake adds, so it loads on the
+machine that built it and nowhere else. @runanywhere/electron-neurt 0.20.31
+shipped that way and its backend never loaded on a user's Mac.
 """
 
 from __future__ import annotations
@@ -214,6 +222,22 @@ def check_tracking_bytes(payload: bytes, display: str) -> str | None:
             f"STAGING_BASE_URL set in the environment at cmake-configure time."
         )
     return None
+
+
+SIBLING_RPATH = b"@loader_path"
+
+
+def check_sibling_rpath(path: Path, display: str) -> str | None:
+    """None unless `path` is a macOS carrier that cannot find its sibling dylibs."""
+    if path.suffix != ".dylib" or not PLUGIN_NAME_RE.match(path.name):
+        return None
+    if SIBLING_RPATH in path.read_bytes():
+        return None
+    return (
+        f"{display}: has no @loader_path rpath, so it loads only on the machine "
+        f"that built it. Call rac_apply_shared_sidecar_rpath() on its CMake target."
+    )
+
 
 # QHexRT has no carrier: the engine IS the plugin, renamed via OUTPUT_NAME on
 # shared builds, so it matches the pattern above. Its Android/JNI form keeps the
@@ -387,6 +411,7 @@ def main() -> int:
     version_mismatches: list[str] = []
     unsafe_members: list[str] = []
     telemetry_failures: list[str] = []
+    rpath_failures: list[str] = []
     checked = 0
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -497,6 +522,11 @@ def main() -> int:
                 else:
                     print(f"  ok    telemetry  {display}  real staging URL baked in (no placeholder)")
                 continue
+            rpath_fail = check_sibling_rpath(target, display)
+            if rpath_fail:
+                checked += 1
+                print(f"  FAIL  rpath      {display}  no @loader_path")
+                rpath_failures.append(rpath_fail)
             finding = check_plugin(target, display)
             if finding is None:
                 continue
@@ -510,7 +540,8 @@ def main() -> int:
                       f"routability contract: {', '.join(REQUIRED_OPS[finding.backend])}")
 
     failed = bool(
-        findings or empty_backends or version_mismatches or unsafe_members or telemetry_failures
+        findings or empty_backends or version_mismatches or unsafe_members
+        or telemetry_failures or rpath_failures
     )
     if not failed and checked == 0:
         print("  no backend plugin natives found (nothing to verify)")
@@ -528,6 +559,8 @@ def main() -> int:
         for line in unsafe_members:
             print(f"  - {line}")
         for line in telemetry_failures:
+            print(f"  - {line}")
+        for line in rpath_failures:
             print(f"  - {line}")
         print(
             "\nA plugin missing its ops tables was compiled with its engine\n"

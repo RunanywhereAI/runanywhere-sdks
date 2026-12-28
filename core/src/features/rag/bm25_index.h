@@ -26,14 +26,20 @@ class BM25Index {
     void clear();
     size_t size() const;
 
-    /// Returns (chunk_id, bm25_score) sorted descending by score
-    std::vector<std::pair<std::string, float>> search(const std::string& query, size_t top_k) const;
+    /// Returns (chunk_id, bm25_score) sorted descending by score.
+    /// k1 and b parameterize term frequency saturation and document length normalization.
+    std::vector<std::pair<std::string, float>> search(const std::string& query, size_t top_k,
+                                                      float k1 = 1.2f, float b = 0.75f) const;
 
    private:
-    static constexpr float k1_ = 1.2f;
-    static constexpr float b_ = 0.75f;
+    static constexpr float kDefaultK1_ = 1.2f;
+    static constexpr float kDefaultB_ = 0.75f;
 
     std::vector<std::string> tokenize(const std::string& text) const;
+    // Must be called with mutex_ held. Records chunk metadata before updating
+    // inverted_index_ and rolls back on throw so a partial insert never leaks.
+    void add_chunk_locked(const std::string& chunk_id, const std::string& text);
+    void remove_chunk_locked(const std::string& chunk_id);
 
     // term -> [chunk_ids that contain term]
     std::unordered_map<std::string, std::vector<std::string>> inverted_index_;

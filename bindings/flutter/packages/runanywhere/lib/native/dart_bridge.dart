@@ -12,6 +12,7 @@ import 'package:runanywhere/native/dart_bridge_cua.dart';
 import 'package:runanywhere/native/dart_bridge_device.dart';
 import 'package:runanywhere/native/dart_bridge_download.dart';
 import 'package:runanywhere/native/dart_bridge_embeddings.dart';
+import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/dart_bridge_events.dart';
 import 'package:runanywhere/native/dart_bridge_file_manager.dart';
 import 'package:runanywhere/native/dart_bridge_http.dart';
@@ -561,27 +562,18 @@ class DartBridge {
 
   /// Configure C++ logging based on environment.
   ///
-  /// Uses canonical `RacLogLevel` values from `basic_types.dart` matching
-  /// `rac_log_level_t` in commons (`include/rac/core/rac_types.h`):
-  /// `trace=0, debug=1, info=2, warning=3, error=4, fatal=5`.
+  /// `rac_configure_logging` takes a `rac_environment_t`, not a log level.
+  /// Commons picks the level: DEBUG with stderr on in development, WARNING with
+  /// stderr off in production.
   static void _configureLogging(SDKEnvironment environment) {
-    int logLevel;
-    switch (environment) {
-      case SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION:
-        logLevel = RacLogLevel.warning;
-        break;
-      case SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT:
-      default:
-        logLevel = RacLogLevel.debug;
-        break;
-    }
-
     try {
       final configureLogging = lib
           .lookupFunction<Void Function(Int32), void Function(int)>(
             'rac_configure_logging',
           );
-      configureLogging(logLevel);
+      configureLogging(
+        DartBridgeEnvironment.instance.toRacEnvironment(environment),
+      );
     } catch (_) {
       _logger.warning('Failed to configure C++ logging');
     }

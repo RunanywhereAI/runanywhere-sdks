@@ -138,7 +138,7 @@ export interface TelemetryNamespace {
 export interface SecureStore {
   /** Store `value` under `key`. */
   set(key: string, value: string): Promise<void>;
-  /** Read `key`, or null when absent. */
+  /** Read `key`, or null when absent. Rejects when `key` exists but cannot be read. */
   get(key: string): Promise<string | null>;
   /** Delete `key`; a missing key is a no-op. */
   delete(key: string): Promise<void>;
