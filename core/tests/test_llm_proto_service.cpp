@@ -640,6 +640,10 @@ void test_scalar_json_responses() {
     check_constraint(R"("[1,2]")", R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
                      true, "[1,2]");
     check_constraint(R"("Result: {}")", R"({"anyOf":[{"$ref":"#/anyOf/0"}]})", true, "{}");
+    check_constraint("[1,2]", R"({"type":"array","minItems":2.0,"maxItems":2.0})", true);
+    check_constraint("[1,2,3]", R"({"type":"array","maxItems":2.0})", false);
+    check_constraint("[]", R"({"type":"array","maxItems":2.5})", false);
+    check_constraint("[]", R"({"type":"array","minItems":-1})", false);
     check_constraint("[1,2]", R"({"type":["array"],"maxItems":1})", false);
     check_constraint("[1]", R"({"type":["array"],"maxItems":1})", true);
     check_constraint("[]", R"({"type":"array","minItems":1})", false);
@@ -775,6 +779,8 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     };
 
     message->set_content(result.prepared_prompt());
+    check_prompt("Caller instructions", "Caller instructions");
+    message->set_content(result.prepared_prompt() + " \t\r\n");
     check_prompt("Caller instructions", "Caller instructions");
     message->set_content(prepare.text());
     const auto caller = "Caller instructions\n\n" + instructions;

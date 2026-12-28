@@ -1510,6 +1510,10 @@ rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::
         return RAC_SUCCESS;
     }
 
+    const auto trim_end = [](std::string_view text) {
+        const auto last = text.find_last_not_of(" \t\r\n");
+        return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
+    };
     // The public prepare API can also return a fully formatted user turn.
     // Match its exact wrapper, not an incidental mention of the schema.
     if (turn.find(structured.schema()) != std::string_view::npos) {
@@ -1518,7 +1522,8 @@ rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::
         const auto status = rac_structured_output_prepare_prompt("\x01", &config, &prepared);
         if (status != RAC_SUCCESS)
             return status;
-        const std::string_view pattern(prepared);
+        const auto pattern = trim_end(prepared);
+        turn = trim_end(turn);
         const auto slot = pattern.find('\x01');
         const bool matches = slot != std::string_view::npos && turn.size() >= pattern.size() - 1 &&
                              turn.starts_with(pattern.substr(0, slot)) &&
@@ -1535,10 +1540,6 @@ rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::
         return rc;
     }
     // Earlier mentions are caller content. Only a trailing block completes the prompt.
-    const auto trim_end = [](std::string_view text) {
-        const auto last = text.find_last_not_of(" \t\r\n");
-        return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
-    };
     const auto caller = trim_end(prompt);
     const auto guidance = trim_end(instructions);
     if (caller.size() < guidance.size() ||

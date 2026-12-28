@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -364,9 +365,10 @@ static void validate_json_against_schema(const json& document, const json& value
             const auto limit = schema.find(key);
             if (limit == schema.end())
                 continue;
-            if (!limit->is_number_unsigned() ||
-                (std::string_view(key) == "minItems" ? value.size() < limit->get<uint64_t>()
-                                                     : value.size() > limit->get<uint64_t>())) {
+            const double bound = limit->is_number() ? limit->get<double>() : -1.0;
+            if (!std::isfinite(bound) || bound < 0 || std::trunc(bound) != bound ||
+                (std::string_view(key) == "minItems" ? value.size() < bound
+                                                     : value.size() > bound)) {
                 errors->push_back(path + " violates " + key);
             }
         }
