@@ -26,7 +26,11 @@
 #endif
 #endif
 
-#if !defined(RAG_FUSION_HAS_ASAN)
+#if !defined(RAG_FUSION_HAS_ASAN) && !defined(_WIN32) && !defined(RAC_SHARED_BUILD)
+#define RAG_FUSION_TEST_ALLOC_INTERPOSE 1
+#endif
+
+#if defined(RAG_FUSION_TEST_ALLOC_INTERPOSE)
 namespace {
 // Countdown for injected std::bad_alloc failures (-1 = disabled).
 int g_fail_alloc_after = -1;
@@ -201,13 +205,22 @@ int main() {
               "BM25 batch rollback restores size and scores of earlier chunks");
     }
 
-#if !defined(RAG_FUSION_HAS_ASAN)
+#if defined(RAG_FUSION_TEST_ALLOC_INTERPOSE)
     // --- BM25 partial-chunk allocation failure leaves no dangling inverted_index_ ids ---
     {
+        const std::vector<std::string> batch_terms = {
+            "alpha", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+        };
         BM25Index index;
-        index.add_chunk("base", "alpha beta gamma");
+        index.add_chunk("base",
+                        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
         const size_t base_size = index.size();
-        const auto base_scores = index.search("alpha", 10);
+        std::vector<std::vector<std::pair<std::string, float>>> base_scores;
+        base_scores.reserve(batch_terms.size());
+        for (const auto& term : batch_terms) {
+            base_scores.push_back(index.search(term, 10));
+        }
+
         const std::vector<std::pair<std::string, std::string>> batch = {
             {"bad-1", "alpha delta epsilon zeta eta theta"},
             {"bad-2", "alpha iota kappa lambda mu"},
@@ -231,8 +244,13 @@ int main() {
                 index.remove_chunk(id);
             }
 
-            if (index.size() != base_size || index.search("alpha", 10) != base_scores) {
+            if (index.size() != base_size) {
                 clean_after_every_failure = false;
+            }
+            for (size_t i = 0; i < batch_terms.size(); ++i) {
+                if (index.search(batch_terms[i], 10) != base_scores[i]) {
+                    clean_after_every_failure = false;
+                }
             }
 
             if (!threw) {
@@ -243,7 +261,7 @@ int main() {
         CHECK(saw_throw, "BM25 allocation injection throws during batch insert");
         CHECK(completed, "BM25 batch insert eventually succeeds past all allocation points");
         CHECK(clean_after_every_failure,
-              "BM25 remove_chunk restores size and exact scores after every partial failure");
+              "BM25 remove_chunk restores size and exact scores across all terms after every partial failure");
     }
 #endif
 
