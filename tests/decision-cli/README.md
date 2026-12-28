@@ -35,7 +35,7 @@ To distribute: zip the release binary plus its `*.bundle` directories (see
 
 ## Prerequisites
 
-- macOS 14.5+ on Apple Silicon, Xcode 26+ / Swift 6.2+ toolchain
+- macOS 14.5+ on Apple Silicon, Xcode 26.4+ / Swift 6.3+ toolchain
   (`swift-tools-version: 6.2`).
 - Staged local XCFrameworks (git-ignored). One-time, from the repo root:
 
