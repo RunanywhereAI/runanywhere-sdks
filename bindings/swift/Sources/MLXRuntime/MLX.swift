@@ -79,7 +79,7 @@ public enum MLX {
     @MainActor private static var isRegistered = false
 
     public static let version = "1.0.0"
-    public static let mlxSwiftLMVersion = "3.31.5"
+    public static let mlxSwiftLMVersion = "3.33.105"
 
     @MainActor public static var isBackendRegistered: Bool {
         isRegistered
@@ -800,6 +800,8 @@ private final class MLXSession: @unchecked Sendable {
         /// Routed by `joint_config.json`.
         var jointDeciderModel: Qwen35JointDecider?
         var d1Model: D1Model?
+        /// d1-2B, which runs on LFM3-VL and reads text only.
+        var lfm3D1Model: LFM3D1?
         var d1OmniModel: D1Omni?
         var d1OmniTokenizer: (any MLXLMCommon.Tokenizer)?
         var glinerModel: GLiNERClassifier?
@@ -848,6 +850,7 @@ private final class MLXSession: @unchecked Sendable {
                 from: directory,
                 using: tokenizerLoader
             )
+            await leaveThinkingToCommons(container)
             modelLock.withLock {
                 $0.generationContainer = container
                 $0.llmChatCache = nil
@@ -857,6 +860,7 @@ private final class MLXSession: @unchecked Sendable {
                 from: directory,
                 using: tokenizerLoader
             )
+            await leaveThinkingToCommons(container)
             modelLock.withLock { $0.generationContainer = container }
         case .embeddings:
             let container = try await EmbedderModelFactory.shared.loadContainer(
@@ -904,6 +908,7 @@ private final class MLXSession: @unchecked Sendable {
             models.deciderModel = nil
             models.jointDeciderModel = nil
             models.d1Model = nil
+            models.lfm3D1Model = nil
             models.d1OmniModel = nil
             models.d1OmniTokenizer = nil
             models.glinerModel = nil
@@ -925,6 +930,9 @@ private final class MLXSession: @unchecked Sendable {
         case .d1:
             let model = try await D1Model.load(from: directory, using: tokenizerLoader)
             modelLock.withLockUnchecked { $0.d1Model = model }
+        case .lfm3D1:
+            let model = try await LFM3D1.load(from: directory, using: tokenizerLoader)
+            modelLock.withLockUnchecked { $0.lfm3D1Model = model }
         case .omni:
             let model = try await VLMModelFactory.shared.loadD1Omni(from: directory)
             let tokenizer = try await tokenizerLoader.load(from: directory)
@@ -1025,6 +1033,8 @@ private final class MLXSession: @unchecked Sendable {
                 break
             }
             switch event {
+            case .reasoning, .steering:
+                break
             case .chunk(let text):
                 assistantText += text
                 if !emitLLMText(text, callback: callback, userData: userData) {
@@ -1134,6 +1144,7 @@ private final class MLXSession: @unchecked Sendable {
             models.deciderModel = nil
             models.jointDeciderModel = nil
             models.d1Model = nil
+            models.lfm3D1Model = nil
             models.d1OmniModel = nil
             models.d1OmniTokenizer = nil
             models.glinerModel = nil
@@ -1339,6 +1350,8 @@ private final class MLXSession: @unchecked Sendable {
                 throw CancellationError()
             }
             switch event {
+            case .reasoning, .steering, .toolCall:
+                break
             case .chunk(let token):
                 switch repetitionGuard.consume(token) {
                 case .emit(let tokens):
@@ -1370,8 +1383,6 @@ private final class MLXSession: @unchecked Sendable {
                 metrics.completionTokens = info.generationTokenCount
                 metrics.tokensPerSecond = Float(info.tokensPerSecond)
                 metrics.totalTimeMs = Int64((info.promptTime + info.generateTime) * 1000)
-            case .toolCall:
-                break
             case .rejectedToolCall(let rejection):
                 // The commons token callback cannot represent structured tool
                 // rejection events. Preserve MLX-LM's fail-closed contract
@@ -1389,6 +1400,13 @@ private final class MLXSession: @unchecked Sendable {
             metrics.totalTimeMs = Int64(Date().timeIntervalSince(started) * 1000)
         }
         return metrics
+    }
+
+    /// Commons splits thinking from the answer, for every engine. MLX-LM now does
+    /// that too when a model declares its thinking tags, which would drop the
+    /// thinking text before commons sees it.
+    private func leaveThinkingToCommons(_ container: ModelContainer) async {
+        await container.update { $0.configuration.reasoningConfig = nil }
     }
 
     /// Emit whatever the repetition guard was still holding when generation ended.
@@ -1512,6 +1530,8 @@ private final class MLXSession: @unchecked Sendable {
                 generationTask.cancel()
             }
             switch event {
+            case .reasoning, .steering, .toolCall:
+                break
             case .chunk(let text):
                 if !externallyCancelled && !consumerStopped && !onToken(text) {
                     consumerStopped = true
@@ -1522,8 +1542,6 @@ private final class MLXSession: @unchecked Sendable {
                 metrics.completionTokens = info.generationTokenCount
                 metrics.tokensPerSecond = Float(info.tokensPerSecond)
                 metrics.totalTimeMs = Int64((info.promptTime + info.generateTime) * 1000)
-            case .toolCall:
-                break
             case .rejectedToolCall(let rejection):
                 throw RejectedToolCallError(rejection)
             }
@@ -1547,10 +1565,14 @@ private final class MLXSession: @unchecked Sendable {
         controls: MLXDecisionControls
     ) async throws -> (MLXDecisionPass, Int) {
         if isCancelled { throw CancellationError() }
+        // Only Clef's wording is versioned; the other checkpoints have their own prompts.
+        let isClef = modelLock.withLock { $0.decisionModel != nil }
+        let promptFormatVersion = isClef ? rac_decision_default_prompt_format_version() : 0
+        try controls.requirePromptFormat(promptFormatVersion)
         let request = ClefDecisionRequest(state: state, questions: questions)
         let temperature = controls.temperature
         // The joint decider honours every control. The other checkpoints carry
-        // their own calibration and fixed layouts: only Clef applies a
+        // their own calibration and fixed layouts: only Clef and d1-2B apply a
         // temperature override, and none takes the extended controls.
         if let decider = modelLock.withLockUnchecked({ $0.jointDeciderModel }) {
             let pass = try MLXTextDecisions.scoreJoint(decider, request: request, controls: controls)
@@ -1563,6 +1585,11 @@ private final class MLXSession: @unchecked Sendable {
         }
         if let model = modelLock.withLockUnchecked({ $0.d1Model }) {
             let pass = try MLXTextDecisions.scoreD1(model, request: request)
+            return (pass, pass.inputTokens)
+        }
+        if let model = modelLock.withLockUnchecked({ $0.lfm3D1Model }) {
+            let pass = try MLXTextDecisions.scoreLFM3D1(
+                model, request: request, temperature: temperature)
             return (pass, pass.inputTokens)
         }
         if let loaded = modelLock.withLockUnchecked({ state -> (D1Omni, any MLXLMCommon.Tokenizer)? in
@@ -1588,7 +1615,8 @@ private final class MLXSession: @unchecked Sendable {
         guard let decisionModel = modelLock.withLock({ $0.decisionModel }) else {
             throw MLXRuntimeError.notLoaded(modelID)
         }
-        let pass = MLXDecisionPass(try decisionModel.decide(request, temperature: temperature))
+        var pass = MLXDecisionPass(try decisionModel.decide(request, temperature: temperature))
+        pass.promptFormatVersion = promptFormatVersion
         return (pass, pass.inputTokens)
     }
 
@@ -1937,7 +1965,7 @@ private enum MLXRuntimeError: LocalizedError {
             return "Unsupported MLX STT model. Supported local loaders: \(loaders). " +
                 "Hints: \(hints.joined(separator: ", "))"
         case .mlxAudioUnavailable:
-            return "MLX audio requires mlx-audio-swift, which currently needs Swift tools 6.2. This build was compiled without that optional bridge."
+            return "MLX audio requires mlx-audio-swift, which currently needs Swift tools 6.3. This build was compiled without that optional bridge."
         case .allocationFailed:
             return "MLX runtime failed to allocate output memory."
         }
@@ -2876,6 +2904,7 @@ private func fillDecisionResult(
     outResult.pointee.answers = answersRaw
     outResult.pointee.answer_count = requestKeys.count
     outResult.pointee.input_tokens = Int32(inputTokens)
+    outResult.pointee.prompt_format_version = result.promptFormatVersion
 
     var failed = false
     for (index, answer) in result.answers.enumerated() {
@@ -2910,6 +2939,7 @@ private func fillDecisionResult(
         }
         var cAnswer = answersRaw[index]
         cAnswer.probabilities = probabilities
+        cAnswer.confidence = answer.confidence ?? 0
         cAnswer.probability_count = keys.count
         answersRaw[index] = cAnswer
     }

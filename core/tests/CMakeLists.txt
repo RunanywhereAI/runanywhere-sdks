@@ -63,6 +63,24 @@ function(rac_test_define_have_solutions target)
     endif()
 endfunction()
 
+# Enable test-side rac_alloc/rac_free/rac_strdup interposition for OOM tests.
+# Requires protobuf (the injection tests live under RAC_HAVE_PROTOBUF) and
+# either a static rac_commons archive (the test's definitions supersede
+# rac_memory.cpp's archive member) or a shared Linux build (ELF default
+# visibility lets the executable preempt calls inside librac_commons.so).
+# Uses CMAKE_SYSTEM_NAME STREQUAL "Linux" rather than UNIX AND NOT APPLE so
+# Android stays excluded. Shared macOS (two-level namespace) and Windows (DLL
+# binding) keep calling rac_commons's own copies and stay disabled.
+function(rac_test_enable_memory_interposition target)
+    get_target_property(_rac_commons_type rac_commons TYPE)
+    if(_RAC_COMMONS_TESTS_HAVE_PROTOBUF AND
+       (_rac_commons_type STREQUAL "STATIC_LIBRARY" OR
+        CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        target_compile_definitions(${target} PRIVATE
+            RAC_TEST_INTERPOSE_RAC_MEMORY=1)
+    endif()
+endfunction()
+
 # --- Connect role policy + transport-independent handshake -----------------
 # Covers the shared contract used by Swift, Kotlin, Flutter, and React Native:
 # role admission, protocol negotiation, model adoption, and reconnect
@@ -883,6 +901,19 @@ if(TARGET rac_backend_rag)
     target_compile_features(test_rag_fusion PRIVATE cxx_std_17)
     rac_test_define_have_protobuf(test_rag_fusion)
     add_test(NAME rag_fusion_tests COMMAND test_rag_fusion)
+
+    # Growth, removal and clear() of the USearch vector store.
+    add_executable(test_rag_vector_store test_rag_vector_store.cpp)
+    target_include_directories(test_rag_vector_store PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/core/src
+    )
+    target_link_libraries(test_rag_vector_store PRIVATE rac_commons)
+    rac_link_archive_deps(test_rag_vector_store)
+    target_compile_features(test_rag_vector_store PRIVATE cxx_std_17)
+    rac_test_define_have_protobuf(test_rag_vector_store)
+    add_test(NAME rag_vector_store_tests COMMAND test_rag_vector_store)
 endif()
 
 # End-to-end RAG test with real models (ONNX embeddings + GGUF LLM). SKIPs
@@ -1006,14 +1037,7 @@ target_link_libraries(test_nonllm_lifecycle_proto_abi PRIVATE rac_commons Thread
 rac_link_archive_deps(test_nonllm_lifecycle_proto_abi)
 target_compile_features(test_nonllm_lifecycle_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_nonllm_lifecycle_proto_abi)
-# A static rac_commons lets the test supply its own rac_alloc/rac_free/rac_strdup
-# (rac_memory.cpp's archive member is then never pulled in) to inject allocation
-# failures; a shared library would keep binding its own copies.
-get_target_property(_rac_commons_type rac_commons TYPE)
-if(_rac_commons_type STREQUAL "STATIC_LIBRARY")
-    target_compile_definitions(test_nonllm_lifecycle_proto_abi PRIVATE
-        RAC_TEST_INTERPOSE_RAC_MEMORY=1)
-endif()
+rac_test_enable_memory_interposition(test_nonllm_lifecycle_proto_abi)
 add_test(NAME nonllm_lifecycle_proto_abi_tests COMMAND test_nonllm_lifecycle_proto_abi)
 
 # --- Standalone speaker-diarization proto/lifecycle/stream ABI tests --------
@@ -1060,6 +1084,7 @@ target_link_libraries(test_lora_proto_abi PRIVATE rac_commons)
 rac_link_archive_deps(test_lora_proto_abi)
 target_compile_features(test_lora_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_lora_proto_abi)
+rac_test_enable_memory_interposition(test_lora_proto_abi)
 add_test(NAME lora_proto_abi_tests COMMAND test_lora_proto_abi)
 
 # --- Speech/VAD/voice-agent proto-byte ABI tests -----------------------------
@@ -1218,10 +1243,22 @@ if(NOT RAC_STATIC_PLUGINS)
     target_compile_definitions(rac_test_plugin_bad_abi PRIVATE RAC_TEST_PLUGIN_FORCE_BAD_ABI=1)
     target_compile_features(rac_test_plugin_bad_abi PRIVATE cxx_std_17)
 
+    # Alias fixture: entry symbol matches the library stem, but metadata.name
+    # (the registry key) intentionally differs from the filename/entry symbol.
+    add_library(rac_test_plugin_alias SHARED fixtures/rac_test_plugin.cpp)
+    set_target_properties(rac_test_plugin_alias PROPERTIES
+        OUTPUT_NAME runanywhere_test_plugin_alias
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden)
+    target_include_directories(rac_test_plugin_alias PRIVATE ${_RAC_TEST_PLUGIN_INCLUDE_DIR})
+    target_compile_definitions(rac_test_plugin_alias PRIVATE RAC_TEST_PLUGIN_ALIAS=1)
+    target_compile_features(rac_test_plugin_alias PRIVATE cxx_std_17)
+
     # Path the test can dlopen at runtime — uses generator expression so it
     # works in single- and multi-config generators.
     set(_GAP03_FIXTURE_GOOD "$<TARGET_FILE:rac_test_plugin>")
     set(_GAP03_FIXTURE_BAD  "$<TARGET_FILE:rac_test_plugin_bad_abi>")
+    set(_GAP03_FIXTURE_ALIAS "$<TARGET_FILE:rac_test_plugin_alias>")
 
     add_executable(test_plugin_loader test_plugin_loader.cpp)
     target_include_directories(test_plugin_loader PRIVATE
@@ -1260,15 +1297,17 @@ if(NOT RAC_STATIC_PLUGINS)
         ../src/plugin/rac_plugin_registry.cpp
         ../src/plugin/plugin_loader.cpp
         ../src/plugin/plugin_availability.cpp
+        ../src/infrastructure/model_management/bundle_policy_registry.cpp
         ../src/core/rac_memory.cpp
         fixtures/rac_test_logger.cpp
     )
-    target_include_directories(test_plugin_loader_double_load PRIVATE ../include)
+    target_include_directories(test_plugin_loader_double_load PRIVATE ../include ../src)
     target_link_libraries(test_plugin_loader_double_load PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_features(test_plugin_loader_double_load PRIVATE cxx_std_20)
     target_compile_definitions(test_plugin_loader_double_load PRIVATE
-        "RAC_TEST_PLUGIN_PATH=\"${_GAP03_FIXTURE_GOOD}\"")
-    add_dependencies(test_plugin_loader_double_load rac_test_plugin)
+        "RAC_TEST_PLUGIN_PATH=\"${_GAP03_FIXTURE_GOOD}\""
+        "RAC_TEST_PLUGIN_ALIAS_PATH=\"${_GAP03_FIXTURE_ALIAS}\"")
+    add_dependencies(test_plugin_loader_double_load rac_test_plugin rac_test_plugin_alias)
     add_test(NAME plugin_loader_double_load_tests COMMAND test_plugin_loader_double_load)
 endif()
 

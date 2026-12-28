@@ -274,7 +274,9 @@ final class BackgroundDownloadCoordinator: NSObject, @unchecked Sendable {
                 // a complete download; it can never be promoted, so drop it
                 // rather than leave it occupying the model's own size again.
                 if FileManager.default.fileExists(atPath: staging.path) {
-                    try? FileManager.default.removeItem(at: staging)
+                    try? CppBridge.ArtifactWrite.withWrite {
+                        try FileManager.default.removeItem(at: staging)
+                    }
                 }
                 continue
             }
@@ -567,7 +569,9 @@ final class BackgroundDownloadCoordinator: NSObject, @unchecked Sendable {
             let paths = (transfer?.plan ?? store.loadPlan(modelID: modelID))?
                 .files.map(\.destinationPath) ?? []
             for path in paths {
-                try? FileManager.default.removeItem(atPath: path + Self.stagingSuffix)
+                try? CppBridge.ArtifactWrite.withWrite {
+                    try FileManager.default.removeItem(atPath: path + Self.stagingSuffix)
+                }
             }
             store.clearPlan(modelID: modelID)
             discardResumeBlobs(modelID: modelID, destinationPaths: paths)
@@ -799,14 +803,16 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
         // that measures the destination path.
         let staging = URL(fileURLWithPath: payload.destinationPath + Self.stagingSuffix)
         do {
-            try FileManager.default.createDirectory(
-                at: staging.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if FileManager.default.fileExists(atPath: staging.path) {
-                try FileManager.default.removeItem(at: staging)
+            try CppBridge.ArtifactWrite.withWrite {
+                try FileManager.default.createDirectory(
+                    at: staging.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if FileManager.default.fileExists(atPath: staging.path) {
+                    try FileManager.default.removeItem(at: staging)
+                }
+                try FileManager.default.moveItem(at: location, to: staging)
             }
-            try FileManager.default.moveItem(at: location, to: staging)
         } catch {
             failTransfer(
                 modelID: payload.modelID,
@@ -836,22 +842,29 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
     private func installStagedFile(payload: BackgroundDownloadFile, staging: URL) async -> Bool {
         await reportVerifying(modelID: payload.modelID, destinationPath: payload.destinationPath)
 
-        guard verifiedChecksum(at: staging, expected: payload.sha256) else {
-            try? FileManager.default.removeItem(at: staging)
-            failTransfer(
-                modelID: payload.modelID,
-                message: "Checksum verification failed for \(payload.destinationPath)",
-                recoverable: false
-            )
-            return false
-        }
-
-        let destination = URL(fileURLWithPath: payload.destinationPath)
         do {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
+            return try CppBridge.ArtifactWrite.withWrite {
+                guard verifiedChecksum(at: staging, expected: payload.sha256) else {
+                    try? FileManager.default.removeItem(at: staging)
+                    failTransfer(
+                        modelID: payload.modelID,
+                        message: "Checksum verification failed for \(payload.destinationPath)",
+                        recoverable: false
+                    )
+                    return false
+                }
+
+                let destination = URL(fileURLWithPath: payload.destinationPath)
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: staging, to: destination)
+
+                // Only the file installation needs a lease; network transfer
+                // into CFNetwork's private temporary files is not model I/O.
+                discardResumeBlobs(modelID: payload.modelID, destinationPaths: [payload.destinationPath])
+                return true
             }
-            try FileManager.default.moveItem(at: staging, to: destination)
         } catch {
             failTransfer(
                 modelID: payload.modelID,
@@ -859,11 +872,6 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
             )
             return false
         }
-
-        // This file is done, so its resume blob is now a liability: a later
-        // attempt that found it would try to continue a finished file.
-        discardResumeBlobs(modelID: payload.modelID, destinationPaths: [payload.destinationPath])
-        return true
     }
 
     /// Tell the caller this file has left the network and is being checked.
