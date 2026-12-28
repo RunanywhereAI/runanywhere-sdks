@@ -337,12 +337,34 @@ int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle) {
 }
 
 #ifdef RAC_HAVE_PROTOBUF
-// A false result includes inconclusive reads: only confirmed orphans may be cleared.
-static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
-                                      const ModelInfo& model) {
-    if (model.local_path().empty() || model_is_built_in(model) ||
-        model.local_path().rfind("builtin:", 0) == 0) {
+// Metadata-only exclusions: these models can never be pruned, so they must not
+// count as deferred while an artifact write is active.
+static bool is_prune_candidate(const ModelInfo& model) {
+    return !model.local_path().empty() && !model_is_built_in(model) &&
+           model.local_path().rfind("builtin:", 0) != 0;
+}
+
+// Same exclusions from the live registry row, before snapshot allocation.
+static bool is_prune_candidate(const rac_model_info_t* model) {
+    if (!model || !model->local_path || model->local_path[0] == '\0') {
         return false;
+    }
+    return model->artifact_info.kind != RAC_ARTIFACT_KIND_BUILT_IN &&
+           std::strncmp(model->local_path, "builtin:", 8) != 0;
+}
+
+// Only confirmed orphans may be cleared; an inconclusive read may become
+// deferred when a concurrent change overlaps it.
+enum class OrphanProbe {
+    kOrphan,
+    kNotOrphan,
+    kInconclusive,
+};
+
+static OrphanProbe model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
+                                             const ModelInfo& model) {
+    if (!is_prune_candidate(model)) {
+        return OrphanProbe::kNotOrphan;
     }
     // Archive and multi-file downloads record a model folder as local_path.
     const bool is_directory_artifact = model.has_archive() || model.has_multi_file();
@@ -359,7 +381,7 @@ static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
                 if (!(has_expected_files || model.has_multi_file()) ||
                     !std::filesystem::exists(model.local_path(), ec) ||
                     model_folder_is_complete(model, model.local_path())) {
-                    return false;
+                    return OrphanProbe::kNotOrphan;
                 }
                 // The folder is incomplete, but a failed completeness scan can
                 // also mean a nested directory was unreadable. Only prune when
@@ -369,7 +391,7 @@ static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
                                     "Skipping orphan prune for '%s': folder tree is not fully "
                                     "enumerable",
                                     model.id().c_str());
-                    return false;
+                    return OrphanProbe::kInconclusive;
                 }
             } else if (!folder_tree_is_fully_enumerable(adapter, model.local_path())) {
                 // No finished artifact at the root, but the folder could still
@@ -378,7 +400,7 @@ static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
                                 "Skipping orphan prune for '%s': folder tree is not fully "
                                 "enumerable",
                                 model.id().c_str());
-                return false;
+                return OrphanProbe::kInconclusive;
             }
         } else {
             // Some adapters report a non-directory file as FILE_NOT_FOUND;
@@ -390,12 +412,12 @@ static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
                 (is_regular_file || probe_rc == RAC_ERROR_FILE_NOT_FOUND ||
                  probe_rc == RAC_ERROR_DIRECTORY_NOT_FOUND) &&
                 adapter->file_exists(model.local_path().c_str(), adapter->user_data) == RAC_TRUE) {
-                return false;
+                return OrphanProbe::kNotOrphan;
             }
             if (probe_rc != RAC_ERROR_FILE_NOT_FOUND && probe_rc != RAC_ERROR_DIRECTORY_NOT_FOUND) {
                 RAC_LOG_WARNING("ModelRegistry", "Skipping orphan prune for '%s': probe rc=%d",
                                 model.id().c_str(), probe_rc);
-                return false;
+                return OrphanProbe::kInconclusive;
             }
         }
     } else {
@@ -406,21 +428,22 @@ static bool model_path_is_orphan_impl(const rac_platform_adapter_t* adapter,
             RAC_LOG_WARNING("ModelRegistry",
                             "Skipping orphan prune for '%s': directory listing unavailable",
                             model.id().c_str());
-            return false;
+            return OrphanProbe::kInconclusive;
         }
         if (adapter->file_exists(model.local_path().c_str(), adapter->user_data) == RAC_TRUE) {
-            return false;
+            return OrphanProbe::kNotOrphan;
         }
     }
-    return true;
+    return OrphanProbe::kOrphan;
 }
 
 // Allocation failure anywhere in the probe sequence is inconclusive.
-static bool model_path_is_orphan(const rac_platform_adapter_t* adapter, const ModelInfo& model) {
+static OrphanProbe model_path_is_orphan(const rac_platform_adapter_t* adapter,
+                                        const ModelInfo& model) {
     try {
         return model_path_is_orphan_impl(adapter, model);
     } catch (const std::bad_alloc&) {
-        return false;
+        return OrphanProbe::kInconclusive;
     }
 }
 
@@ -455,15 +478,41 @@ static PruneOutcome prune_model_if_unchanged(rac_model_registry_handle_t handle,
             if (it == handle->models.end()) {
                 return PruneOutcome::kNotOrphan;
             }
-            if (!writes.quiet() || handle->revision == std::numeric_limits<uint64_t>::max()) {
+            if (!is_prune_candidate(it->second)) {
+                return PruneOutcome::kNotOrphan;
+            }
+            const bool writes_quiet =
+                writes.quiet() && handle->revision != std::numeric_limits<uint64_t>::max();
+            try {
+                snapshot = model_snapshot_locked(handle, model_id, it->second);
+            } catch (const std::bad_alloc&) {
+                // Preserve the deferral warning when an allocation failure hits
+                // during an active write; non-candidates were excluded above.
+                return writes_quiet ? PruneOutcome::kFailed : PruneOutcome::kDeferred;
+            }
+            if (!is_prune_candidate(snapshot)) {
+                return PruneOutcome::kNotOrphan;
+            }
+            if (!writes_quiet) {
                 return PruneOutcome::kDeferred;
             }
-            snapshot = model_snapshot_locked(handle, model_id, it->second);
             registry_revision = handle->revision;
             filesystem_revision = writes.revision;
         }
 
-        if (!model_path_is_orphan(adapter, snapshot)) {
+        const OrphanProbe probe = model_path_is_orphan(adapter, snapshot);
+        if (probe == OrphanProbe::kNotOrphan) {
+            return PruneOutcome::kNotOrphan;
+        }
+        if (probe == OrphanProbe::kInconclusive) {
+            // Only a probe that overlapped a concurrent change is deferred;
+            // otherwise there is nothing to prune.
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            std::lock_guard<std::mutex> activity_lock(writes.mutex);
+            if (!writes.quiet() || handle->revision != registry_revision ||
+                writes.revision != filesystem_revision) {
+                return PruneOutcome::kDeferred;
+            }
             return PruneOutcome::kNotOrphan;
         }
         const std::string missing_path = snapshot.local_path();
