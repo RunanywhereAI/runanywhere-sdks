@@ -1224,6 +1224,83 @@ int test_vlm_component_stream_chunks_are_valid_utf8() {
     return 0;
 }
 
+// Options the last capture_vlm_process call received.
+rac_vlm_options_t g_last_vlm_process_options{};
+bool g_vlm_process_got_options = false;
+
+rac_result_t capture_vlm_process(void* impl, const rac_vlm_image_t* image, const char* prompt,
+                                 const rac_vlm_options_t* options, rac_vlm_result_t* out_result) {
+    g_vlm_process_got_options = options != nullptr;
+    if (options != nullptr) {
+        g_last_vlm_process_options = *options;
+    }
+    return dummy_vlm_process(impl, image, prompt, options, out_result);
+}
+
+int test_vlm_component_null_options_use_defaults() {
+    auto root = temp_root("vlm-null-options");
+    auto model_path = root / "model.gguf";
+    write_file(model_path, "GGUFmodel");
+
+    rac_vlm_service_ops_t ops = make_vlm_ops();
+    ops.process = capture_vlm_process;
+    rac_engine_vtable_t vtable = make_vtable("llamacpp", nullptr, nullptr, &ops);
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&vtable) == RAC_SUCCESS, "null-options plugin registers");
+
+    rac_model_info_t model{};
+    model.id = const_cast<char*>("advanced.vlm.null-options");
+    model.name = const_cast<char*>("Advanced VLM NULL options");
+    model.category = RAC_MODEL_CATEGORY_MULTIMODAL;
+    model.format = RAC_MODEL_FORMAT_GGUF;
+    model.framework = RAC_FRAMEWORK_LLAMACPP;
+    std::string root_string = root.string();
+    model.local_path = const_cast<char*>(root_string.c_str());
+    CHECK(rac_register_model(&model) == RAC_SUCCESS, "null-options model registers globally");
+
+    rac_handle_t component = nullptr;
+    CHECK(rac_vlm_component_create(&component) == RAC_SUCCESS && component != nullptr,
+          "null-options component creates");
+    const std::string model_path_string = model_path.string();
+    CHECK(rac_vlm_component_load_model(component, model_path_string.c_str(), nullptr,
+                                       "advanced.vlm.null-options",
+                                       "Advanced VLM NULL options") == RAC_SUCCESS,
+          "null-options component model loads");
+
+    rac_vlm_image_t image{};
+    image.format = RAC_VLM_IMAGE_FORMAT_FILE_PATH;
+    image.file_path = "/tmp/test-image.png";
+    rac_vlm_result_t result{};
+    g_vlm_process_got_options = false;
+    CHECK(rac_vlm_component_process(component, &image, "describe", nullptr, &result) ==
+              RAC_SUCCESS,
+          "process with NULL options succeeds");
+    CHECK(g_vlm_process_got_options, "process with NULL options passes the component defaults");
+
+    const rac_vlm_options_t& got = g_last_vlm_process_options;
+    const rac_vlm_options_t& want = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(got.top_k == want.top_k, "NULL options use the default top_k");
+    CHECK(got.seed == want.seed, "NULL options use the default seed");
+    CHECK(got.repetition_penalty == want.repetition_penalty,
+          "NULL options use the default repetition_penalty");
+    CHECK(got.min_p == want.min_p, "NULL options use the default min_p");
+    CHECK(got.model_family == want.model_family, "NULL options use the default model_family");
+    CHECK(got.custom_chat_template == nullptr && got.image_marker_override == nullptr,
+          "NULL options carry no chat template or image marker");
+    CHECK(got.emit_image_embeddings == RAC_FALSE, "NULL options do not emit image embeddings");
+    CHECK(got.max_tokens == 2048 && got.temperature == 0.7f && got.top_p == 0.9f,
+          "NULL options keep the component's own sampling defaults");
+    CHECK(got.stop_sequences == nullptr && got.num_stop_sequences == 0 &&
+              got.streaming_enabled == RAC_TRUE && got.system_prompt == nullptr &&
+              got.max_image_size == 0 && got.n_threads == 0 && got.use_gpu == RAC_TRUE,
+          "NULL options keep the fields the component already set");
+
+    rac_vlm_result_free(&result);
+    rac_vlm_component_destroy(component);
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+
 int test_vlm_companion_resolution() {
     auto root = temp_root("vlm");
     auto model_path = root / "model.gguf";
@@ -3109,6 +3186,7 @@ int main() {
         test_vlm_stream_without_tokens_falls_back();
         test_vlm_stream_chunks_are_valid_utf8();
         test_vlm_component_stream_chunks_are_valid_utf8();
+        test_vlm_component_null_options_use_defaults();
         test_vlm_companion_resolution();
         test_embeddings_mocked_result();
         test_embeddings_options_mapping();
