@@ -56,54 +56,44 @@ public enum Cloud {
     /// binaries. The registration result is logged rather than thrown so a host
     /// without the engine still boots.
     public static func register() {
-        let alreadyRegistered = registrationState.withLock { state -> Bool in
-            if state { return true }
-            state = true
-            return false
+        // The lock also covers the native call, so the flag always matches the native state.
+        let attempt = registrationState.withLock { registered -> rac_result_t? in
+            if registered { return nil }
+            let result = rac_backend_cloud_register()
+            registered = result == RAC_SUCCESS || result == RAC_ERROR_MODULE_ALREADY_REGISTERED
+            return result
         }
-        guard !alreadyRegistered else {
+        guard let result = attempt else {
             logger.debug("Cloud already registered, returning")
             return
         }
-
-        logger.info("Registering cloud backend with commons registry...")
-        let result = rac_backend_cloud_register()
-
-        if result != RAC_SUCCESS && result != RAC_ERROR_MODULE_ALREADY_REGISTERED {
-            // Roll back the flag so a later retry (e.g. after the engine is
-            // linked in) can re-attempt registration.
-            registrationState.withLock { $0 = false }
+        guard result == RAC_SUCCESS || result == RAC_ERROR_MODULE_ALREADY_REGISTERED else {
             let message = String(cString: rac_error_message(result))
             logger.error("Cloud registration failed: \(message)")
             return
         }
-
         logger.info("cloud backend registered (cloud STT, default provider \(defaultProvider))")
     }
 
     /// Unregister the cloud backend from the commons registry.
     public static func unregister() {
-        let wasRegistered = registrationState.withLock { state -> Bool in
-            let old = state
-            if state { state = false }
-            return old
+        let attempt = registrationState.withLock { registered -> rac_result_t? in
+            guard registered else { return nil }
+            let result = rac_backend_cloud_unregister()
+            // Only a confirmed unregister clears the flag, so a later retry can finish the teardown.
+            registered = !(result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND)
+            return result
         }
-        guard wasRegistered else { return }
-        let result = rac_backend_cloud_unregister()
+        guard let result = attempt else { return }
         if result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND {
             logger.info("cloud backend unregistered")
+        } else if result == RAC_ERROR_PLUGIN_BUSY {
+            logger.warning(
+                "cloud backend still leased by a loaded model; unload it and retry unregistration"
+            )
         } else {
-            // Keep the registration claim so a later retry can finish the
-            // teardown; only a confirmed unregister clears it.
-            registrationState.withLock { $0 = true }
-            if result == RAC_ERROR_PLUGIN_BUSY {
-                logger.warning(
-                    "cloud backend still leased by a loaded model; unload it and retry unregistration"
-                )
-            } else {
-                let message = String(cString: rac_error_message(result))
-                logger.error("cloud backend unregistration failed: \(message)")
-            }
+            let message = String(cString: rac_error_message(result))
+            logger.error("cloud backend unregistration failed: \(message)")
         }
     }
 
