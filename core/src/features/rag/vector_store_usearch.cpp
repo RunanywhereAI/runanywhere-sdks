@@ -172,7 +172,7 @@ class VectorStoreUSearch::Impl {
 
         auto& chunk_meta = chunk_it->second.metadata;
         if (!chunk_meta.is_object()) {
-            chunk_meta = nlohmann::json::object();
+            return false;
         }
 
         auto& doc_ids = chunk_meta["document_ids"];

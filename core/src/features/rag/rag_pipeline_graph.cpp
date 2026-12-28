@@ -73,6 +73,37 @@ bool chunk_matches_scope(const VectorStoreUSearch* vstore, const std::string& id
     return false;
 }
 
+// When a scoped query matches a chunk via a linked document alias rather than
+// its primary document_id, overlay the matching alias metadata onto the
+// returned SearchResult so callers see the scoped document's ID and metadata.
+void apply_matching_scope_alias(nlohmann::json& metadata, const std::string& prefix) {
+    if (!metadata.is_object())
+        return;
+    const auto primary = metadata.find("document_id");
+    if (primary != metadata.end() && primary->is_string() &&
+        starts_with(primary->get<std::string>(), prefix)) {
+        return;
+    }
+    const auto aliases = metadata.find("document_aliases");
+    if (aliases == metadata.end() || !aliases->is_array())
+        return;
+    for (const auto& alias : *aliases) {
+        if (!alias.is_object())
+            continue;
+        const auto doc_id = alias.find("document_id");
+        if (doc_id != alias.end() && doc_id->is_string() &&
+            starts_with(doc_id->get<std::string>(), prefix)) {
+            for (auto it = alias.begin(); it != alias.end(); ++it) {
+                if (it.key() != "source_text" && it.key() != "document_ids" &&
+                    it.key() != "document_aliases") {
+                    metadata[it.key()] = it.value();
+                }
+            }
+            return;
+        }
+    }
+}
+
 // Multi-query expansion: ask the answer LLM to rewrite the query into `count`
 // alternative phrasings (port of ToolNeuron RagQueryRewriter). Returns [] on any
 // failure so the caller falls back to the single original query.
@@ -305,6 +336,11 @@ rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_
         (void)embedded_any;
 
         results = fuse_rankings(rankings, vstore, top_k, inputs.rrf_k);
+        if (scoped) {
+            for (auto& result : results) {
+                apply_matching_scope_alias(result.metadata, inputs.scope_prefix);
+            }
+        }
         LOGI("RAG retrieve: %zu queries, %zu rankings, %zu fused%s", queries.size(),
              rankings.size(), results.size(), scoped ? " (scoped)" : "");
 
