@@ -77,7 +77,12 @@ public extension RunAnywhere {
             guard !prep.hasError else {
                 throw SDKException(proto: prep.error)
             }
-            if prep.hasSystemPrompt { internalOptions.systemPrompt = prep.systemPrompt }
+            if !prep.systemPrompt.isEmpty {
+                let callerPrompt = internalOptions.systemPrompt
+                internalOptions.systemPrompt = callerPrompt.isEmpty
+                    ? prep.systemPrompt
+                    : "\(callerPrompt)\n\n\(prep.systemPrompt)"
+            }
         }
         let request = internalOptions.toRALLMGenerateRequest(prompt: prompt)
         return try await generateProto(request)

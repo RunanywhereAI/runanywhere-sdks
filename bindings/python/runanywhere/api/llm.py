@@ -12,7 +12,7 @@ from .._runtime import runtime
 from ..errors import SDKException
 from ..events import GenerationEvent, GenerationEventKind
 from ..inputs import JsonSchema, ModelCategory, ToolDefinition
-from ..options import LlmOptions, StructuredOutput, ToolChoice, ToolChoiceMode
+from ..options import LlmOptions, StructuredOutput, StructuredOutputMode, ToolChoice, ToolChoiceMode
 from ..results import FinishReason, GenerationResult, StructuredResult, ToolCall
 from ..structured import ToolSpec, parse_structured, tool_call_prompt, tool_call_schema
 from ._common import Prompt, prepare
@@ -172,14 +172,24 @@ class Llm:
 
     # -- structured ----------------------------------------------------------
     def generate_structured(
-        self, prompt: Prompt, schema: JsonSchema, options: Optional[LlmOptions] = None
+        self,
+        prompt: Prompt,
+        schema: JsonSchema,
+        options: Optional[LlmOptions] = None,
+        *,
+        mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
     ) -> StructuredResult:
         """Constrain decoding to ``schema`` and return the parsed value.
 
+        Only ``StructuredOutputMode.CONSTRAINED`` is supported by the Python bridge.
+
         Raises:
-            SDKException: no model is available, or generation fails.
+            SDKException: ``NOT_IMPLEMENTED`` for another mode, or a generation error.
         """
+        _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
+        if opts.structured_output is not None:
+            _require_constrained_mode(opts.structured_output.mode)
         opts.structured_output = StructuredOutput(schema=schema)
         opts.tools = []
         opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
@@ -187,10 +197,18 @@ class Llm:
         return _structured(result)
 
     async def agenerate_structured(
-        self, prompt: Prompt, schema: JsonSchema, options: Optional[LlmOptions] = None
+        self,
+        prompt: Prompt,
+        schema: JsonSchema,
+        options: Optional[LlmOptions] = None,
+        *,
+        mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
     ) -> StructuredResult:
         """Async form of :meth:`generate_structured`."""
+        _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
+        if opts.structured_output is not None:
+            _require_constrained_mode(opts.structured_output.mode)
         opts.structured_output = StructuredOutput(schema=schema)
         opts.tools = []
         opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
@@ -307,6 +325,13 @@ class Llm:
             )
 
 
+def _require_constrained_mode(mode: StructuredOutputMode) -> None:
+    if mode != StructuredOutputMode.CONSTRAINED:
+        raise SDKException.not_implemented(
+            f"Python structured output mode {mode!r} (only CONSTRAINED is supported)"
+        )
+
+
 def _structured(result: GenerationResult) -> StructuredResult:
     """Parse a grammar-constrained generation into a :class:`StructuredResult`."""
     try:
@@ -318,6 +343,7 @@ def _structured(result: GenerationResult) -> StructuredResult:
         value=value,
         raw=result.text,
         valid=valid,
+        mode=StructuredOutputMode.CONSTRAINED,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         time_to_first_token_ms=result.time_to_first_token_ms,

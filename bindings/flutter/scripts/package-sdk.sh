@@ -9,7 +9,7 @@
 #
 # Public packages intentionally exclude gitignored staged binaries and retain
 # pinned Gradle, CocoaPods, and SwiftPM download/checksum paths instead. MLX is
-# CocoaPods-only because its precompiled Hub/Crypto accessors require app-root
+# CocoaPods-only because its precompiled Audio/Crypto/Hub accessors require app-root
 # resource bundles. No tarball is produced.
 #
 # USAGE:
@@ -19,7 +19,7 @@
 # OPTIONS:
 #   --mode local|ci      Build mode (default: auto-detect from $CI)
 #   --natives-from PATH  Directory with iOS xcframeworks + Android .so files.
-#                        Expected: PATH/*.xcframework, MLX Hub/Crypto/notices
+#                        Expected: PATH/*.xcframework, MLX Audio/Crypto/Hub/notices
 #                        in PATH/RunAnywhereMLXRuntimeResources, and/or
 #                        canonical Android ownership roots
 #                        PATH/<abi>/{jni,llamacpp,onnx}/*.so.
@@ -177,6 +177,8 @@ if [ -n "$NATIVES_FROM" ]; then
         for required in \
             "swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy" \
             "swift-transformers_Hub.bundle/gpt2_tokenizer_config.json" \
+            "MLXAudio_MLXAudioTTS.bundle/maya2_normalization_data.json" \
+            "MLXAudio_MLXAudioTTS.bundle/outetts_default_speaker.json" \
             "swift-transformers_Hub.bundle/t5_tokenizer_config.json"; do
             if [ ! -s "$src/$required" ]; then
                 echo "ERROR: missing or empty MLX runtime resource: $required" >&2
@@ -195,8 +197,8 @@ if [ -n "$NATIVES_FROM" ]; then
             fi
         done
         resource_count="$(find "$src" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' | wc -l | tr -d ' ')"
-        if [ "$resource_count" != "2" ]; then
-            echo "ERROR: MLX resources must contain exactly the Hub and Crypto bundles" >&2
+        if [ "$resource_count" != "3" ]; then
+            echo "ERROR: MLX resources must contain exactly the Audio, Crypto and Hub bundles" >&2
             exit 1
         fi
     }
@@ -238,6 +240,7 @@ if [ -n "$NATIVES_FROM" ]; then
         rm -rf "$resources" "$notices"
         mkdir -p "$resources"
         cp -R "$src/swift-crypto_Crypto.bundle" "$resources/"
+        cp -R "$src/MLXAudio_MLXAudioTTS.bundle" "$resources/"
         cp -R "$src/swift-transformers_Hub.bundle" "$resources/"
         cp -R "$src/ThirdPartyNotices" "$notices"
     }
@@ -398,6 +401,7 @@ validate_mlx_local_payload() {
         "$frameworks/RunAnywhereMLXRuntime.xcframework" \
         "$frameworks/RunAnywhereMLXMetal.xcframework" \
         "$resources/swift-crypto_Crypto.bundle" \
+        "$resources/MLXAudio_MLXAudioTTS.bundle" \
         "$resources/swift-transformers_Hub.bundle" \
         "$notices"; do
         if [ -e "$path" ]; then
@@ -406,10 +410,10 @@ validate_mlx_local_payload() {
     done
 
     # A clean source package downloads via CocoaPods. Any local fallback that
-    # does exist must be the complete, validated six-entry payload.
+    # does exist must be the complete, validated seven-entry payload.
     [ "$payload_count" = "0" ] && return
-    if [ "$payload_count" != "6" ]; then
-        echo "ERROR: local Flutter MLX payload is partial ($payload_count of 6 required entries)" >&2
+    if [ "$payload_count" != "7" ]; then
+        echo "ERROR: local Flutter MLX payload is partial ($payload_count of 7 required entries)" >&2
         exit 1
     fi
 
@@ -435,6 +439,8 @@ validate_mlx_local_payload() {
     for required in \
         "swift-crypto_Crypto.bundle/PrivacyInfo.xcprivacy" \
         "swift-transformers_Hub.bundle/gpt2_tokenizer_config.json" \
+        "MLXAudio_MLXAudioTTS.bundle/maya2_normalization_data.json" \
+        "MLXAudio_MLXAudioTTS.bundle/outetts_default_speaker.json" \
         "swift-transformers_Hub.bundle/t5_tokenizer_config.json"; do
         if [ ! -s "$resources/$required" ]; then
             echo "ERROR: missing or empty Flutter MLX resource: $required" >&2
@@ -442,8 +448,8 @@ validate_mlx_local_payload() {
         fi
     done
     resource_count="$(find "$resources" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' | wc -l | tr -d ' ')"
-    if [ "$resource_count" != "2" ]; then
-        echo "ERROR: Flutter MLX must stage exactly the Hub and Crypto resource bundles" >&2
+    if [ "$resource_count" != "3" ]; then
+        echo "ERROR: Flutter MLX must stage exactly the Audio, Crypto and Hub resource bundles" >&2
         exit 1
     fi
     if [ ! -d "$notices" ] || [ -z "$(find "$notices" -type f -print -quit)" ]; then
@@ -561,7 +567,7 @@ validate_public_remote_binary_contract() {
                 grep -Fq "'$expected_target' =>" "$podspec" || { echo "ERROR: runanywhere_mlx podspec is missing the $expected_target checksum" >&2; exit 1; }
             done
             grep -Fq 'download_archive RunAnywhereMLXResources' "$podspec" || { echo "ERROR: runanywhere_mlx podspec is missing the independent resources download" >&2; exit 1; }
-            for marker in swift-crypto_Crypto.bundle swift-transformers_Hub.bundle; do
+            for marker in MLXAudio_MLXAudioTTS.bundle swift-crypto_Crypto.bundle swift-transformers_Hub.bundle; do
                 grep -Fq "$marker" "$podspec" || { echo "ERROR: runanywhere_mlx podspec is missing $marker" >&2; exit 1; }
             done
             # shellcheck disable=SC2016 # Match the literal CocoaPods interpolation expression.

@@ -792,6 +792,46 @@ int test_default_invalid_utf8_reaches_executor() {
     return 0;
 }
 
+/** @brief Malformed UTF-8 in a bare-Pythonic argument is repaired before parsing. */
+int test_pythonic_invalid_utf8_reaches_executor() {
+    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+        return 1;
+    set_responses({
+        "[get_weather(location=\"\xC3\x28\")]",
+        "The weather lookup completed.",
+    });
+    auto request = make_request("Look up the weather.");
+    request.mutable_options()->set_validate_calls(true);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "Pythonic UTF-8 request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS,
+          "malformed Pythonic model output returns a successful run-loop result");
+    runanywhere::v1::ToolCallingResult result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
+          "repaired Pythonic UTF-8 result decodes");
+    CHECK(result.is_complete(), "repaired Pythonic call completes");
+    CHECK(result.error_code() == RAC_SUCCESS, "repaired Pythonic call has no validation error");
+    CHECK(result.tool_calls_size() == 1, "one repaired Pythonic call recorded");
+    CHECK(result.tool_results_size() == 1, "one repaired Pythonic call result recorded");
+    CHECK(exec.invocation_count == 1,
+          "validation permits repaired Pythonic argument to execute once");
+    if (!exec.received_calls.empty()) {
+        CHECK(exec.received_calls[0].name() == "get_weather",
+              "executor receives correct Pythonic tool");
+        CHECK(exec.received_calls[0].arguments_json().find("\xEF\xBF\xBD(") != std::string::npos,
+              "executor receives repaired Pythonic value containing U+FFFD");
+    }
+    CHECK(generate_calls() == 2, "repaired Pythonic call proceeds to final synthesis");
+    CHECK(result.text() == "The weather lookup completed.", "Pythonic synthesis is returned");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
 int test_forced_tool_name_only_is_narrowed_and_independently_budgeted() {
     if (!load_mock_llm())
         return 1;
@@ -875,6 +915,66 @@ int test_forced_tool_name_only_is_narrowed_and_independently_budgeted() {
         CHECK(exec.received_calls[0].name() == "calculate", "executor receives calculate call");
         CHECK(exec.received_calls[0].arguments_json().find("45 * 12") != std::string::npos,
               "executor receives complete expression argument");
+    }
+
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
+// #1415: a forced parallel decision can emit two calls back to back. The
+// closing-tag stop and the 192-token cap are single-call safeguards and must
+// not truncate the batch.
+int test_parallel_specific_runs_consecutive_calls() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)"
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Osaka"}}</tool_call>)",
+        "Tokyo and Osaka are both sunny.",
+    });
+
+    auto request = make_request("Weather in Tokyo and Osaka?");
+    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+    request.mutable_options()->set_forced_tool_name("get_weather");
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    ExecutorState exec;
+    {
+        std::lock_guard<std::mutex> lg(exec.mu);
+        exec.result_jsons = {R"({"temp":25})", R"({"temp":27})"};
+    }
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS, "parallel SPECIFIC run_loop returns RAC_SUCCESS");
+
+    runanywhere::v1::ToolCallingResult result;
+    if (out.data && out.size > 0) {
+        (void)result.ParseFromArray(out.data, static_cast<int>(out.size));
+    }
+    CHECK(result.is_complete(), "parallel SPECIFIC run_loop completes");
+    CHECK(result.tool_calls_size() == 2, "both forced calls are recorded");
+    CHECK(result.tool_results_size() == 2, "both forced call results are recorded");
+    CHECK(exec.invocation_count == 2, "executor invoked once per forced call");
+    if (exec.received_calls.size() == 2) {
+        CHECK(exec.received_calls[0].arguments_json().find("Tokyo") != std::string::npos,
+              "first forced call reaches executor");
+        CHECK(exec.received_calls[1].arguments_json().find("Osaka") != std::string::npos,
+              "second forced call reaches executor");
+    }
+    CHECK(result.text() == "Tokyo and Osaka are both sunny.", "synthesis text is preserved");
+    CHECK(generate_calls() == 2, "decision plus one synthesis generation");
+
+    const auto captures = generation_captures();
+    CHECK(captures.size() == 2, "both generations captured");
+    if (captures.size() == 2) {
+        CHECK(captures[0].max_tokens == 512, "parallel decision skips the 192-token cap");
+        CHECK(captures[0].stop_sequences.empty(), "parallel decision has no closing-tag stop");
+        CHECK(captures[1].max_tokens == 512, "synthesis keeps the default token budget");
+        CHECK(captures[1].stop_sequences.empty(), "synthesis has no decision stop");
     }
 
     rac_proto_buffer_free(&out);
@@ -2457,6 +2557,7 @@ int main() {
         test_no_tool_call_completes_immediately();
         test_one_tool_call_then_final_text();
         test_default_invalid_utf8_reaches_executor();
+        test_pythonic_invalid_utf8_reaches_executor();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();
         test_envelope_string_arguments_collision_never_executes();
@@ -2464,6 +2565,7 @@ int main() {
         test_nested_tool_data_arguments_string_still_executes();
         test_grammar_backend_ignores_collision_inside_think_block();
         test_forced_tool_name_only_is_narrowed_and_independently_budgeted();
+        fail_count += test_parallel_specific_runs_consecutive_calls();
         test_none_vetoes_forced_tool_name();
         test_none_blocks_hallucinated_call_when_validation_disabled();
         test_forced_target_blocks_wrong_call_when_validation_disabled();
