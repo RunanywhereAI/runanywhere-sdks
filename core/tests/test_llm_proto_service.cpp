@@ -663,6 +663,17 @@ void test_scalar_json_responses() {
     check_constraint("[2]", alternatives, true);
     check_constraint("[1]", alternatives, false);
     check_constraint("[3]", R"({"items":{"anyOf":[{"const":1},{"const":2}]}})", false);
+    check_constraint(R"("Result: {}")", R"({"const":{}})", true, "{}");
+    check_constraint(R"("Result: [1]")", R"({"enum":[[],[1]]})", true, "[1]");
+    const auto* mixed_enum = R"({"enum":[{},"keep {}"]})";
+    check_constraint(R"("Result: {}")", mixed_enum, true, "{}");
+    check_constraint(R"("keep {}")", mixed_enum, true, R"("keep {}")");
+    check_constraint(R"("Result: []")", mixed_enum, false);
+    check_constraint("[]", R"({"const":{}})", false);
+    const auto* length = R"({"properties":{"a":{"type":"string","maxLength":2}}})";
+    check_constraint(R"({"a":"é🍎"})", length, true);
+    check_constraint(R"({"a":"abc"})", length, false);
+    check_constraint(R"(["a"])", R"({"items":{"minLength":2}})", false);
     const auto* property =
         R"({"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"integer"}}})";
     check_constraint(R"({"a":"x"})", property, false);

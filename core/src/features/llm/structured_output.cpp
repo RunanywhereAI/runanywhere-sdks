@@ -255,6 +255,11 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
         }
     }
 
+    const auto constant = schema.find("const");
+    if (constant != schema.end() && value != *constant) {
+        errors->push_back(path + " does not match const");
+        return;
+    }
     if (value.is_primitive()) {
         for (auto it = schema.begin(); it != schema.end(); ++it) {
             const auto& key = it.key();
@@ -304,15 +309,24 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                     errors->push_back(path + " does not satisfy " + key);
                     return;
                 }
-            } else if (key == "const") {
-                if (value != it.value()) {
-                    errors->push_back(path + " does not match const");
+            } else if (key == "minLength" || key == "maxLength") {
+                if (!value.is_string())
+                    continue;
+                // JSON strings are valid UTF-8. Count code points, not bytes.
+                const auto& text = value.get_ref<const std::string&>();
+                const auto length = std::count_if(
+                    text.begin(), text.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; });
+                const double bound = it->is_number() ? it->get<double>() : -1.0;
+                if (!std::isfinite(bound) || bound < 0 || std::trunc(bound) != bound ||
+                    (key == "minLength" ? length < bound : length > bound)) {
+                    errors->push_back(path + " violates " + key);
                     return;
                 }
-            } else if (key != "type" && key != "enum" && key != "title" && key != "description" &&
-                       key != "default" && key != "examples" && key != "$schema" && key != "$id" &&
-                       key != "$comment" && key != "properties" && key != "required" &&
-                       key != "additionalProperties" && key != "items") {
+            } else if (key != "const" && key != "type" && key != "enum" && key != "title" &&
+                       key != "description" && key != "default" && key != "examples" &&
+                       key != "$schema" && key != "$id" && key != "$comment" &&
+                       key != "properties" && key != "required" && key != "additionalProperties" &&
+                       key != "items") {
                 if (unsupported) {
                     *unsupported = true;
                 }
@@ -405,7 +419,7 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
 
 // Preserve a complete scalar unless every alternative requires a container.
 static bool requires_container(ReferenceBudget& budget, const json& document, const json& start,
-                               std::vector<const json*> ancestors = {}) {
+                               bool& mixed_enum, std::vector<const json*> ancestors = {}) {
     if (ancestors.size() >= ReferenceBudget::max_depth)
         budget.exhausted = true;
     if (budget.exhausted ||
@@ -413,7 +427,7 @@ static bool requires_container(ReferenceBudget& budget, const json& document, co
         return true;
     ancestors.push_back(&start);
     const auto nested = [&](const json& branch) {
-        return requires_container(budget, document, branch, ancestors);
+        return requires_container(budget, document, branch, mixed_enum, ancestors);
     };
     const auto roots = root_schemas(budget, document, start);
     for (const auto* part : roots) {
@@ -426,6 +440,20 @@ static bool requires_container(ReferenceBudget& budget, const json& document, co
             (is_container(*type) || (type->is_array() && !type->empty() &&
                                      std::all_of(type->begin(), type->end(), is_container)))) {
             return true;
+        }
+        const auto constant = schema.find("const");
+        if (constant != schema.end() && constant->is_structured())
+            return true;
+        const auto choices = schema.find("enum");
+        if (choices != schema.end() && choices->is_array()) {
+            const auto containers =
+                std::count_if(choices->begin(), choices->end(),
+                              [](const json& choice) { return choice.is_structured(); });
+            if (containers > 0) {
+                if (static_cast<size_t>(containers) == choices->size())
+                    return true;
+                mixed_enum = true;
+            }
         }
         // Unresolved references retain legacy extraction.
         if (part == roots.back() && schema.contains("$ref")) {
@@ -1031,7 +1059,8 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
         errors.emplace_back("JSON schema is invalid");
     }
     ReferenceBudget budget;
-    const bool container = requires_container(budget, schema, schema);
+    bool mixed_enum = false;
+    const bool container = requires_container(budget, schema, schema, mixed_enum);
     constexpr auto limit_error = "JSON schema reference expansion limit exceeded";
     if (budget.exhausted) {
         errors.emplace_back(limit_error);
@@ -1057,16 +1086,38 @@ rac_structured_output_parse(const char* text, const rac_structured_output_config
     }
     free(extracted);
 
+    if (schema.is_object()) {
+        validate_json_against_schema(budget, 0, schema, parsed, schema, "$", &errors);
+        // Keep a matching string intact. Only replace it with an embedded
+        // container if that candidate satisfies the entire schema.
+        if (mixed_enum && parsed.is_string() && !errors.empty() && !budget.exhausted) {
+            char* candidate = nullptr;
+            const auto rc = extract_json(text, &candidate, nullptr, false);
+            if (rc == RAC_ERROR_OUT_OF_MEMORY) {
+                rac_structured_output_parse_result_free(out_result);
+                return rc;
+            }
+            json fallback;
+            const bool found = rc == RAC_SUCCESS && parse_json_value(candidate, &fallback);
+            free(candidate);
+            if (found) {
+                std::vector<std::string> retry_errors;
+                validate_json_against_schema(budget, 0, schema, fallback, schema, "$",
+                                             &retry_errors);
+                if (retry_errors.empty() && !budget.exhausted) {
+                    parsed = std::move(fallback);
+                    errors.clear();
+                }
+            }
+        }
+        if (budget.exhausted)
+            errors.emplace_back(limit_error);
+    }
+
     out_result->parsed_json = dup_owned_string(parsed.dump());
     if (!out_result->parsed_json) {
         rac_structured_output_parse_result_free(out_result);
         return RAC_ERROR_OUT_OF_MEMORY;
-    }
-
-    if (schema.is_object()) {
-        validate_json_against_schema(budget, 0, schema, parsed, schema, "$", &errors);
-        if (budget.exhausted)
-            errors.emplace_back(limit_error);
     }
 
     out_result->is_valid = errors.empty() ? RAC_TRUE : RAC_FALSE;
