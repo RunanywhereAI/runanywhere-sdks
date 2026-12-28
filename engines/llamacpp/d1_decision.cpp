@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -737,6 +738,10 @@ class PplxJoint {
             llama_batch& b;
             ~Free() { llama_batch_free(b); }
         } guard{batch};
+        if (batch.token == nullptr || batch.pos == nullptr || batch.n_seq_id == nullptr ||
+            batch.seq_id == nullptr || batch.logits == nullptr) {
+            throw std::bad_alloc();
+        }
         batch.n_tokens = static_cast<int32_t>(sequence.tokens.size());
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
             batch.token[i] = sequence.tokens[static_cast<size_t>(i)];
