@@ -435,10 +435,22 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         doc_chunks.push_back(std::move(chunk));
     }
 
+    std::vector<std::pair<std::string, std::string>> bm25_chunks;
+    if (bm25_index_ && !doc_chunks.empty()) {
+        bm25_chunks.reserve(doc_chunks.size());
+        for (const auto& chunk : doc_chunks) {
+            bm25_chunks.emplace_back(chunk.id, chunk.text);
+        }
+    }
+
     if (!doc_chunks.empty() && !vector_store_->add_chunks_batch(doc_chunks)) {
         LOGE("Failed to add chunks batch to vector store");
         set_error(out_error, "The document index rejected this document's passages.");
         return false;
+    }
+
+    if (bm25_index_ && !bm25_chunks.empty()) {
+        bm25_index_->add_chunks_batch(bm25_chunks);
     }
 
     auto& entry = existing->second;
@@ -446,15 +458,6 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
     entry.in_flight = false;
     reservation_guard.dismiss();
     ingest_cv_.notify_all();
-
-    if (bm25_index_ && !doc_chunks.empty()) {
-        std::vector<std::pair<std::string, std::string>> bm25_chunks;
-        bm25_chunks.reserve(doc_chunks.size());
-        for (const auto& chunk : doc_chunks) {
-            bm25_chunks.emplace_back(chunk.id, chunk.text);
-        }
-        bm25_index_->add_chunks_batch(bm25_chunks);
-    }
 
     LOGI("Successfully added %zu chunks from document", doc_chunks.size());
     return true;
