@@ -1002,7 +1002,8 @@ extern "C" rac_result_t rac_structured_output_prepare_prompt_proto(
         }
         if (options.has_grammar() && !options.grammar().empty()) {
             result.set_grammar(options.grammar());
-        } else if (options.has_schema() && !options.schema().empty()) {
+        } else if (options.has_schema() && !options.schema().empty() &&
+                   options.mode() != runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY) {
             std::string gbnf;
             std::string err;
             if (!rac::llm::json_schema_to_gbnf(options.schema(), &gbnf, &err)) {
