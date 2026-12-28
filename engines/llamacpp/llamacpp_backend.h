@@ -9,11 +9,14 @@
  * (rac_llm_llamacpp.cpp).
  */
 
+#include "chat_format.h"
+
 #include <llama.h>
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -46,6 +49,7 @@ struct TextGenerationRequest {
     int64_t seed = 0;     // 0 = LLAMA_DEFAULT_SEED
     int n_threads = 0;    // 0 = backend default (model-load thread count)
     std::string grammar;  // GBNF rule text; empty = unconstrained
+    bool disable_thinking = false;
     std::vector<std::string> stop_sequences;
 };
 
@@ -212,10 +216,25 @@ class LlamaCppTextGeneration {
     bool recreate_context();
     bool apply_lora_adapters();
     void clear_prompt_cache();
+    // Recurrent and hybrid models cannot drop the generated positions from their
+    // state, so the state is saved shortly before the end of the prompt and put
+    // back after the reply. save records nothing on failure: the next request
+    // then processes its whole prompt.
+    void save_prompt_checkpoint(size_t token_count);
+    bool restore_prompt_checkpoint();
+    // For callers that continue from what the context holds. A restored
+    // checkpoint lacks the end of its prompt, so those start from empty.
+    void leave_prompt_cache();
     std::string build_prompt(const TextGenerationRequest& request);
     std::string
     apply_chat_template(const std::vector<std::pair<std::string, std::string>>& messages,
                         const std::string& system_prompt, bool add_assistant_token);
+    // Tokens for a new context, from the prompt build_prompt() just returned.
+    std::vector<llama_token> tokenize_prompt(const std::string& prompt) const;
+    // Prompt from chat_format_; empty when apply_chat_template() should make it.
+    std::string
+    start_chat_exchange(const std::vector<std::pair<std::string, std::string>>& messages,
+                        const TextGenerationRequest& request);
     // Plain "role: content" prompt used when llama.cpp cannot apply the GGUF's
     // chat template. Sets prompt_used_fallback_format_ — see the definition.
     std::string plain_text_fallback_prompt(const std::vector<llama_chat_message>& chat_messages,
@@ -247,6 +266,12 @@ class LlamaCppTextGeneration {
     // by build_prompt (clear) / plain_text_fallback_prompt (set) and read by
     // run_decode_loop, all under mutex_ within one generate call.
     bool prompt_used_fallback_format_ = false;
+
+    // Set at load for models whose chat template has to be rendered itself, see
+    // chat_format.h. chat_exchange_ belongs to the prompt build_prompt last made and
+    // is null when that prompt did not come from chat_format_.
+    std::unique_ptr<llamacpp_internal::ChatFormat> chat_format_;
+    std::unique_ptr<llamacpp_internal::ChatExchange> chat_exchange_;
 
     // Cached sampler parameters — skip rebuild when unchanged
     float cached_temperature_ = -1.0f;
@@ -280,6 +305,13 @@ class LlamaCppTextGeneration {
 
     std::vector<LoraAdapterEntry> lora_adapters_;
     std::vector<llama_token> cached_prompt_tokens_;
+
+    // Recurrent state after the first token_count prompt tokens; empty when none.
+    struct PromptCheckpoint {
+        std::vector<uint8_t> state;
+        size_t token_count = 0;
+    };
+    PromptCheckpoint prompt_checkpoint_;
 
     mutable std::mutex mutex_;
 };

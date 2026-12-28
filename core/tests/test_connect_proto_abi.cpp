@@ -389,6 +389,15 @@ void test_cluster_orchestration() {
           "Repeated cluster start with same ID is idempotent");
     CHECK(idempotent_state.is_active(), "Idempotent start returns active state");
 
+    // 5a. Repeat start with the same model_id but another descriptor field is rejected too
+    v1::ClusterStartRequest changed_context_request = valid_request;
+    changed_context_request.mutable_model()->set_context_window(
+        valid_request.model().context_window() + 1024);
+    v1::ClusterState changed_context_state;
+    CHECK(call_proto(rac_connect_cluster_start_proto, changed_context_request,
+                     &changed_context_state) == RAC_ERROR_INVALID_CONFIGURATION,
+          "Repeat start with a changed descriptor field (context_window) is rejected");
+
     // 5b. Repeat start with the same cluster_id but a changed model is rejected, not ignored
     v1::ClusterStartRequest changed_layout_request = valid_request;
     changed_layout_request.mutable_model()->set_model_id("different-model");
@@ -458,23 +467,7 @@ void test_cluster_orchestration() {
           "Mismatched cluster activation returns typed validation");
     CHECK(!wrong_cluster_validation.accepted(), "Mismatched cluster ID activation is rejected");
 
-    // 11. Activation validation rejection on invalid layer boundary
-    v1::ClusterActivation invalid_boundary_activation = valid_activation;
-    invalid_boundary_activation.set_from_layer(7); // not a boundary in [0, 16) or [16, 32)
-    v1::ConnectInvocationValidation invalid_boundary_validation;
-    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, invalid_boundary_activation, &invalid_boundary_validation) == RAC_SUCCESS,
-          "Invalid layer boundary activation returns typed validation");
-    CHECK(!invalid_boundary_validation.accepted(), "Invalid layer boundary is rejected");
-
-    // 11b. Activation validation rejection on undersized tensor bytes (e.g. 1 byte/element instead of min 2)
-    v1::ClusterActivation undersized_activation = valid_activation;
-    undersized_activation.set_tensor_data(std::string(4096 * 1, 'A')); // 4096 bytes < 4096 * 2 min_bytes
-    v1::ConnectInvocationValidation undersized_validation;
-    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, undersized_activation, &undersized_validation) == RAC_SUCCESS,
-          "Undersized activation tensor returns typed validation");
-    CHECK(!undersized_validation.accepted(), "Undersized activation tensor bytes are rejected");
-
-    // 11c. A message over the protocol ceiling is rejected before it is parsed, so its
+    // 10a. A message over the protocol ceiling is rejected before it is parsed, so its
     // tensor_data is never allocated. Only the length is consulted first, which lets a
     // 1-byte buffer stand in for an oversized message without allocating 256 MiB here.
     {
@@ -491,6 +484,22 @@ void test_cluster_orchestration() {
                   oversized_validation.rejection_reason().find("ceiling") != std::string::npos,
               "ClusterActivation over the protocol ceiling is rejected before parsing");
     }
+
+    // 11. Activation validation rejection on invalid layer boundary
+    v1::ClusterActivation invalid_boundary_activation = valid_activation;
+    invalid_boundary_activation.set_from_layer(7); // not a boundary in [0, 16) or [16, 32)
+    v1::ConnectInvocationValidation invalid_boundary_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, invalid_boundary_activation, &invalid_boundary_validation) == RAC_SUCCESS,
+          "Invalid layer boundary activation returns typed validation");
+    CHECK(!invalid_boundary_validation.accepted(), "Invalid layer boundary is rejected");
+
+    // 11b. Activation validation rejection on undersized tensor bytes (e.g. 1 byte/element instead of min 2)
+    v1::ClusterActivation undersized_activation = valid_activation;
+    undersized_activation.set_tensor_data(std::string(4096 * 1, 'A')); // 4096 bytes < 4096 * 2 min_bytes
+    v1::ConnectInvocationValidation undersized_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, undersized_activation, &undersized_validation) == RAC_SUCCESS,
+          "Undersized activation tensor returns typed validation");
+    CHECK(!undersized_validation.accepted(), "Undersized activation tensor bytes are rejected");
 
     // 12. Stop cluster with mismatched cluster ID is rejected
     v1::ClusterStopRequest wrong_stop_request;
