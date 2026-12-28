@@ -107,6 +107,27 @@ def _tiny_png(tmp_path, size: int = 8) -> str:
     return str(path)
 
 
+# ------------------------------------------------------------------ secure store
+def test_secure_get_raises_for_a_key_that_cannot_be_read(tmp_path) -> None:
+    """A missing key is None; a key that exists but cannot be read raises."""
+    from runanywhere._native import get_core
+
+    core = get_core()
+    core.initialize(str(tmp_path))
+    try:
+        assert core.secure_get("no-such-key") is None
+        core.secure_set("stored-key", "stored-value")
+        assert core.secure_get("stored-key") == "stored-value"
+        core.secure_set("empty-key", "")
+        assert core.secure_get("empty-key") == ""
+
+        (tmp_path / "unreadable-key").mkdir()
+        with pytest.raises(SDKException):
+            core.secure_get("unreadable-key")
+    finally:
+        core.shutdown()
+
+
 # --------------------------------------------------------------------------- llm
 @requires_model(BIG_LLM_ID)
 def test_generate_answers_and_reports_metrics(live_sdk) -> None:
