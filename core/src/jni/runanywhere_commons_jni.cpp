@@ -749,6 +749,19 @@ static jboolean invokeProtoListener(JNIEnv* env, jobject listener, const uint8_t
     return env->ExceptionCheck() ? JNI_FALSE : keepGoing;
 }
 
+// invokeProtoListener leaves a listener's exception pending so streaming calls
+// can hand it back to their Java caller. Callbacks that run on a native thread
+// have no such caller, and the next JNI call on that thread would abort, so
+// they log and clear it here instead.
+static void clearListenerException(JNIEnv* env, const char* operation) {
+    if (env == nullptr || env->ExceptionCheck() != JNI_TRUE) {
+        return;
+    }
+    LOGe("%s: listener threw; clearing the exception", operation);
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+}
+
 struct JByteArrayView {
     JNIEnv* env = nullptr;
     jbyteArray array = nullptr;
@@ -4651,6 +4664,7 @@ static void sdk_event_jni_callback(const uint8_t* proto_bytes, size_t proto_size
     auto* listener = static_cast<jobject>(user_data);
     JNIEnv* env = getJNIEnv();
     invokeProtoListener(env, listener, proto_bytes, proto_size, "sdkEventCallback");
+    clearListenerException(env, "sdkEventCallback");
 }
 
 JNIEXPORT jlong JNICALL
@@ -4782,6 +4796,7 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
     }
     t_in_download_proto_callback = true;
     invokeProtoListener(env, listener, proto_bytes, proto_size, "downloadProtoCallback");
+    clearListenerException(env, "downloadProtoCallback");
     t_in_download_proto_callback = false;
     if (env != nullptr && listener != nullptr) {
         env->DeleteLocalRef(listener);
