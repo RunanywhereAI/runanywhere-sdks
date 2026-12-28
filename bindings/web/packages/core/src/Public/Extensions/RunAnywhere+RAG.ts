@@ -1429,13 +1429,15 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
       tokenCount: end - start,
     });
     if (end === tokens.length) break;
-    // Next window starts at the earliest token whose tail up to `end` fits the overlap budget,
-    // counting the separators between the tail's tokens the same way the window does.
+    // Reserve room for the first unseen token and its separator so overlap alone
+    // can never fill the next window.
+    const nextToken = tokens[end]!;
+    const overlapBudget = Math.min(overlap, size - nextToken.gapWeight - nextToken.weight);
     let next = end;
     let tail = 0;
     while (next > start + 1) {
       const cost = tokens[next - 1]!.weight + (next < end ? tokens[next]!.gapWeight : 0);
-      if (tail + cost > overlap) break;
+      if (tail + cost > overlapBudget) break;
       tail += cost;
       next--;
     }
