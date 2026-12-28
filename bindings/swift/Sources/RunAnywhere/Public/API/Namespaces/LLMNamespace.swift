@@ -77,41 +77,24 @@ public extension RunAnywhere {
         /// Generate output that satisfies `schema`.
         ///
         /// `mode` picks how the schema is enforced:
-        /// - `.validationOnly` (default): generate freely, then validate.
+        /// - `.constrained` (default): engine-constrained decoding (GBNF grammar sampling).
+        /// - `.validationOnly`: generate freely, then validate against the schema.
         /// - `.repair`: validate, then retry once with a repair instruction if invalid.
-        /// - `.constrained`: engine-constrained decoding — fails preflight
-        ///   until a constrained-decoding engine is wired in.
         ///
         /// - Throws: `SDKException` when no model can be loaded, `mode` cannot
         ///   be honored, generation fails, or the output cannot be parsed.
         public func generateStructured(
             prompt: String,
             schema: JsonSchema,
-            mode: StructuredEnforcementMode = .validationOnly,
+            mode: StructuredEnforcementMode = .constrained,
             options: LlmOptions? = nil
         ) async throws -> StructuredResult {
-            guard mode != .constrained else {
-                throw SDKException(
-                    code: .notSupported,
-                    message: "generateStructured(mode: .constrained) needs engine-level constrained decoding, " +
-                        "which is not wired in yet; use .validationOnly or .repair",
-                    category: .validation
-                )
-            }
-
             var effective = options ?? LlmOptions()
-            effective.structuredOutput = StructuredOutput(schema: schema)
+            effective.structuredOutput = StructuredOutput(schema: schema, strict: effective.structuredOutput?.strict ?? true, mode: mode)
+            effective.toolChoice = .none
 
-            var generation = try await generate(prompt: prompt, history: [], options: effective)
-            var parsed = try RunAnywhere.parseStructuredOutput(text: generation.text, schema: schema)
-
-            let isValid = parsed.hasValidation ? parsed.validation.isValid : false
-            if mode == .repair, !isValid {
-                generation = try await generate(
-                    prompt: prompt, history: [], options: effective, invalidOutput: generation.text
-                )
-                parsed = try RunAnywhere.parseStructuredOutput(text: generation.text, schema: schema)
-            }
+            let generation = try await generate(prompt: prompt, history: [], options: effective)
+            let parsed = try RunAnywhere.parseStructuredOutput(text: generation.text, schema: schema)
 
             return StructuredResult(proto: parsed, generation: generation, mode: mode)
         }
@@ -119,10 +102,9 @@ public extension RunAnywhere {
         // MARK: - Shared implementation
 
         private func generate(
-            prompt original: String,
+            prompt: String,
             history: [RAChatMessage],
-            options: LlmOptions?,
-            invalidOutput: String? = nil
+            options: LlmOptions?
         ) async throws -> GenerationResult {
             let effective = options ?? LlmOptions()
             let model = try await RunAnywhere.ensureLoaded(
@@ -132,16 +114,14 @@ public extension RunAnywhere {
 
             let registered = await ToolRegistry.shared.getAll()
             let activeTools = effective.tools.isEmpty ? registered : effective.tools
-            let useTools = !activeTools.isEmpty && !LLM.isToolChoiceNone(effective.toolChoice)
-            var generationOptions = effective.toProto()
-            let prompt = RunAnywhere.structuredGenerationPrompt(original: original, invalidOutput: invalidOutput)
-            if useTools {
-                try RunAnywhere.prepareToolSchema(options: &generationOptions)
+            if !activeTools.isEmpty, !LLM.isToolChoiceNone(effective.toolChoice) {
                 // idl/tool_calling.proto deleted RAToolCallingResult's
                 // conversation-id-bearing predecessor outright; the result
                 // carries no correlation id at all now, so mint one locally
                 // purely for GenerationResult's requestId field.
                 let requestId = UUID().uuidString
+                var generationOptions = effective.toProto()
+                try RunAnywhere.prepareToolSchema(options: &generationOptions)
                 let loop = try await RunAnywhere.generateWithTools(
                     prompt: prompt,
                     options: generationOptions,
@@ -159,7 +139,7 @@ public extension RunAnywhere {
             }
 
             var request = RALLMGenerateRequest()
-            request.options = generationOptions
+            request.options = effective.toProto()
             request.messages = LLM.makeMessages(history: history, prompt: prompt)
             request.modelID = model
 
@@ -466,12 +446,5 @@ extension RunAnywhere {
         guard !options.systemPrompt.trimmingCharacters(in: formatting).hasSuffix(guidance) else { return }
         if !options.systemPrompt.isEmpty { options.systemPrompt += "\n\n" }
         options.systemPrompt += prepared.systemPrompt
-    }
-
-    internal static func structuredGenerationPrompt(original: String, invalidOutput: String?) -> String {
-        // Keep an empty caller turn empty so Commons rejects it before executing tools.
-        guard !original.isEmpty, let invalidOutput else { return original }
-        return original + "\n\nYour previous answer did not match the required JSON schema. " +
-            "Reply again with ONLY JSON that satisfies this schema.\n\nPrevious invalid answer: " + invalidOutput
     }
 }

@@ -55,11 +55,31 @@ typedef void* rac_solution_handle_t;
 RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, size_t len,
                                                     rac_solution_handle_t* out_handle);
 
+/** Graph selected by the YAML loader, before a host or runner is allocated. */
+typedef enum {
+    RAC_SOLUTION_KIND_UNKNOWN = 0,
+    RAC_SOLUTION_KIND_PIPELINE = 1,
+    RAC_SOLUTION_KIND_RAG = 2,
+    RAC_SOLUTION_KIND_VOICE_AGENT = 3,
+} rac_solution_kind_t;
+
 /**
- * Construct a solution from a YAML document. Accepts either a
- * SolutionConfig shape (oneof key at the top level) or a PipelineSpec
- * shape (top-level `name`/`operators`/`edges`) — the loader
- * disambiguates on the presence of `operators:`.
+ * Parse a NUL-terminated document as in rac_solution_create_from_yaml, without
+ * creating a runner. On failure, return the loader error and set out_kind to
+ * RAC_SOLUTION_KIND_UNKNOWN. Null arguments return RAC_ERROR_INVALID_ARGUMENT.
+ * Both YAML entry points return RAC_ERROR_OUT_OF_MEMORY on allocation failure
+ * or RAC_ERROR_INTERNAL for other unexpected exceptions.
+ */
+RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
+                                                rac_solution_kind_t* out_kind);
+
+/**
+ * Construct a solution from YAML. The first recognized plain root key with
+ * an adjacent colon selects a pipeline (`operators`, `edges`, `options`) or a
+ * solution (`voice_agent`, `rag`, `agent_loop`, `time_series`). Quoted `rag`
+ * and `voice_agent` count like plain keys. With no such tag, decoded keys
+ * count and solution wrappers take precedence. Within a solution, a
+ * voice_agent mapping wins over rag. Other wrappers alone are unsupported.
  *
  * @param yaml_text    NUL-terminated YAML document.
  * @param out_handle   Receives the new solution handle on success.

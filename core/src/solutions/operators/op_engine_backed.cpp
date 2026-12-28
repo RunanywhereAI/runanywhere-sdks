@@ -805,12 +805,12 @@ class RetrieveNode final : public OperatorNode {
         } else if (has_param(spec, "similarity_threshold") &&
                    (similarity_threshold_ < 0.0f || similarity_threshold_ > 1.0f)) {
             param_error_ = "retrieve param 'similarity_threshold' must be in 0.0...1.0";
-        } else if (bm25_k1_ < 0.0f) {
-            param_error_ = "retrieve param 'bm25_k1' must be >= 0";
+        } else if (has_param(spec, "bm25_k1") && bm25_k1_ <= 0.0f) {
+            param_error_ = "retrieve param 'bm25_k1' must be > 0";
         } else if (has_param(spec, "bm25_b") && (bm25_b_ < 0.0f || bm25_b_ > 1.0f)) {
             param_error_ = "retrieve param 'bm25_b' must be in 0.0...1.0";
-        } else if (rrf_k_ < 0) {
-            param_error_ = "retrieve param 'rrf_k' must be >= 0";
+        } else if (has_param(spec, "rrf_k") && rrf_k_ <= 0) {
+            param_error_ = "retrieve param 'rrf_k' must be > 0";
         }
         if (const std::string* p = find_param(spec, "system_prompt"); p) {
             system_prompt_ = *p;

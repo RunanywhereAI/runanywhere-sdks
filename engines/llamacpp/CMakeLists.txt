@@ -284,12 +284,16 @@ set(LLAMACPP_BACKEND_SOURCES
     rac_decision_llamacpp.cpp
     d1_decision.cpp
     chat_format.cpp
+    embedding_windows.cpp
 )
 
 set(LLAMACPP_BACKEND_HEADERS
     chat_format.h
+    embedding_prefix.h
+    embedding_windows.h
     llamacpp_backend.h
     llamacpp_logging.h
+    llamacpp_sampling_options.h
     llamacpp_stop_helpers.h
 )
 

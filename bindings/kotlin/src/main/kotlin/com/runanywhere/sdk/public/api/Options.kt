@@ -56,14 +56,20 @@ public sealed class ToolChoice {
 }
 
 /** Schema the generated text must conform to. */
-public data class StructuredOutput(
-    val schema: JsonSchema,
-    val strict: Boolean = true,
-)
+public data class StructuredOutput
+    @JvmOverloads
+    constructor(
+        val schema: JsonSchema,
+        val strict: Boolean = true,
+        val mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
+    ) {
+        /** Backward compatibility constructor for callers passing (schema, mode). */
+        public constructor(schema: JsonSchema, mode: StructuredOutputMode) : this(schema, strict = true, mode = mode)
+    }
 
 /** Enforcement level `llm.generateStructured` applies to its schema. */
 public enum class StructuredOutputMode {
-    /** Engine-constrained decoding; fails preflight until a constrained-decoding engine is wired in. */
+    /** Engine-constrained decoding (GBNF grammar sampling). */
     CONSTRAINED,
 
     /** Generate freely, then validate against the schema. */
@@ -89,8 +95,6 @@ public data class LlmOptions(
     val stopSequences: List<String> = emptyList(),
     val systemPrompt: String? = null,
     val reasoning: ReasoningOptions? = null,
-    // No structured-output schema field: `llm.generateStructured` owns
-    // schema configuration through its own `schema`/`mode` parameters.
     /** Empty uses the tools registered through `llm.tools`. */
     val tools: List<ToolDefinition> = emptyList(),
     val toolChoice: ToolChoice = ToolChoice.Auto,
@@ -103,6 +107,13 @@ public data class LlmOptions(
      * `llm.generate`/`llm.generateStream` with inline `tools`.
      */
     val autoExecute: Boolean = true,
+    /**
+     * Optional structured-output override for `llm.generateStructured`, which supplies the
+     * schema and uses this field's `mode` in preference to its own `mode` argument.
+     * `strict` is not forwarded: `StructuredOutputOptions` has no strict field on the wire.
+     * Declared last so existing positional arguments and `componentN()` keep their slots.
+     */
+    val structuredOutput: StructuredOutput? = null,
 ) {
     /** Sampling and tool-loop defaults, as annotated in idl/. */
     public companion object {
@@ -259,10 +270,23 @@ public data class TurnHandlingOptions(
     val interruption: Interruption = Interruption(),
 )
 
+/** Vector store backing RAG retrieval. Only the in-process store is available on-device. */
+public enum class RagVectorStore {
+    /** In-process HNSW index. */
+    USEARCH,
+}
+
 /** Per-query retrieval overrides for `RagSession.query`/`queryStream`. */
 public data class RagRetrievalOptions(
     val topK: Int? = null,
     val similarityThreshold: Float? = null,
+    /** BM25 term-frequency saturation; finite and `> 0` (0 is rejected). Null uses the session default. */
+    val bm25K1: Float? = null,
+    /** BM25 document-length normalization in `0..1`. Null uses the session default. */
+    val bm25B: Float? = null,
+    /** Reciprocal-rank-fusion constant, `> 0` (0 is rejected). Null uses the session default. */
+    val rrfK: Int? = null,
+    val vectorStore: RagVectorStore? = null,
 )
 
 /** Per-query knobs for `RagSession.query`/`queryStream`. */

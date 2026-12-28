@@ -157,8 +157,8 @@ struct LlamaCppVLMBackend {
     // Detected model type for chat template
     VLMModelType model_type = VLMModelType::Unknown;
 
-    // Set at load for models whose chat template llama_chat_apply_template does
-    // not know. chat_exchange belongs to the most recent prepare and is null
+    // Set at load for models whose chat template has to be rendered itself, see
+    // chat_format.h. chat_exchange belongs to the most recent prepare and is null
     // when its prompt came from anywhere else.
     std::unique_ptr<runanywhere::llamacpp_internal::ChatFormat> chat_format;
     std::unique_ptr<runanywhere::llamacpp_internal::ChatExchange> chat_exchange;
@@ -1252,10 +1252,7 @@ rac_result_t rac_vlm_llamacpp_load_model(rac_handle_t handle, const char* model_
     backend->mmproj_path = mmproj_path;
 
     backend->model_path = model_path;
-#ifndef __EMSCRIPTEN__
-    // Web keeps the deterministic formatter; see format_vlm_prompt_with_template.
     backend->chat_format = runanywhere::llamacpp_internal::ChatFormat::for_model(backend->model);
-#endif
     backend->model_loaded = true;
     backend->n_past = 0;
 

@@ -121,6 +121,35 @@ abstract final class ModelCatalogBootstrap {
       memoryRequirement: 2800000000,
       supportsThinking: true,
     );
+    // Qwen3.5 (Apache-2.0): thinks first, and can be told not to
+    await _registerLLM(
+      id: 'qwen3.5-0.8b-q4_0',
+      name: 'Qwen3.5 0.8B Q4_0',
+      url:
+          'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/Qwen3.5-0.8B-Q4_0.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 950000000,
+      // With thinking on it often runs to the token limit; with thinking off it answers.
+      supportsThinking: true,
+    );
+    await _registerLLM(
+      id: 'qwen3.5-2b-q4_k_m',
+      name: 'Qwen3.5 2B Q4_K_M',
+      url:
+          'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 1700000000,
+      supportsThinking: true,
+    );
+    await _registerLLM(
+      id: 'qwen3.5-4b-q4_k_m',
+      name: 'Qwen3.5 4B Q4_K_M',
+      url:
+          'https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/Qwen3.5-4B-Q4_K_M.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 3600000000,
+      supportsThinking: true,
+    );
 
     // LFM2 / LFM2.5 (Liquid AI)
     // LFM2.5-230M on the CPU. Q4_K_M, not the fractionally smaller Q4_0
@@ -174,7 +203,6 @@ abstract final class ModelCatalogBootstrap {
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 1000000000,
       // Reasons before most answers, and has no switch to turn that off.
-      supportsThinking: true,
     );
     await _registerLLM(
       id: 'lfm2.5-1.2b-jp-202606-q4_k_m',
@@ -192,7 +220,6 @@ abstract final class ModelCatalogBootstrap {
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 2000000000,
       // Reasons before most answers, and has no switch to turn that off.
-      supportsThinking: true,
     );
     await _registerLLM(
       id: 'lfm3-1.7b-q4_k_m',
@@ -201,7 +228,7 @@ abstract final class ModelCatalogBootstrap {
           'https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-Q4_K_M.gguf',
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 1400000000,
-      // Reasons before most answers, and has no switch to turn that off.
+      // Reasons before most answers unless the request turns it off.
       supportsThinking: true,
     );
     // Same one-quant-per-model rule: the Q8_0 sibling of this row was removed
@@ -300,6 +327,16 @@ abstract final class ModelCatalogBootstrap {
       memoryRequirement: 2400000000,
     );
 
+    // EmbeddingGemma 2 (Google, Apache-2.0), 768 dimensions. The engine adds its search prefixes.
+    await _registerLLM(
+      id: 'embeddinggemma-2-q4_k_xl',
+      name: 'EmbeddingGemma 2 Q4_K_XL',
+      url:
+          'https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/embeddinggemma-2-UD-Q4_K_XL.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_EMBEDDING,
+      memoryRequirement: 450000000,
+    );
     // Nemotron (NVIDIA) — portable embedding GGUFs on the llama.cpp backend.
     for (final model in portableNvidiaEmbeddingCatalog) {
       await _registerLLM(
@@ -323,6 +360,25 @@ abstract final class ModelCatalogBootstrap {
           'https://huggingface.co/prism-ml/Bonsai-27B-gguf/resolve/main/Bonsai-27B-Q1_0.gguf',
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       memoryRequirement: 3803452480,
+      supportsThinking: true,
+    );
+    // Bonsai 2 (PrismML, Apache-2.0): Qwen3.5 with ternary weights
+    await _registerLLM(
+      id: 'ternary-bonsai-2-2b-q2_0',
+      name: 'Bonsai 2 2B Q2_0',
+      url:
+          'https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/Ternary-Bonsai-2-2B-Q2_0.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 950000000,
+      supportsThinking: true,
+    );
+    await _registerLLM(
+      id: 'ternary-bonsai-2-4b-q2_0',
+      name: 'Bonsai 2 4B Q2_0',
+      url:
+          'https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf/resolve/50ebba61be85e5be07e8083db468ace0fc1bac43/Ternary-Bonsai-2-4B-Q2_0.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 1700000000,
       supportsThinking: true,
     );
     debugPrint('LLM models registered');
@@ -406,6 +462,44 @@ abstract final class ModelCatalogBootstrap {
       framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
       modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
       memoryRequirement: 4000000000,
+    );
+    await _registerMultiFile(
+      id: 'qwen3.5-0.8b-vl-q4_0',
+      name: 'Qwen3.5 0.8B with images Q4_0',
+      files: [
+        (
+          url:
+              'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/Qwen3.5-0.8B-Q4_0.gguf',
+          filename: 'Qwen3.5-0.8B-Q4_0.gguf',
+        ),
+        (
+          url:
+              'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/mmproj-Qwen3.5-0.8B-BF16.gguf',
+          filename: 'mmproj-Qwen3.5-0.8B-BF16.gguf',
+        ),
+      ],
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+      memoryRequirement: 1250000000,
+    );
+    await _registerMultiFile(
+      id: 'ternary-bonsai-2-2b-vl-q2_0',
+      name: 'Bonsai 2 2B with images Q2_0',
+      files: [
+        (
+          url:
+              'https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/Ternary-Bonsai-2-2B-Q2_0.gguf',
+          filename: 'Ternary-Bonsai-2-2B-Q2_0.gguf',
+        ),
+        (
+          url:
+              'https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/Ternary-Bonsai-2-2B-mmproj-BF16.gguf',
+          filename: 'Ternary-Bonsai-2-2B-mmproj-BF16.gguf',
+        ),
+      ],
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      modality: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+      memoryRequirement: 1700000000,
     );
     // LFM2-VL (Liquid AI)
     await _registerMultiFile(

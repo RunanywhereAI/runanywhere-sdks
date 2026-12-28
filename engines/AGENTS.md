@@ -177,14 +177,19 @@ Include via the `engines/` dir on the include path, e.g.
 
 ## Chat templates in `llamacpp`
 
-`llama_chat_apply_template` only recognises a fixed list of templates. Models with
-any other template (Muse Glimmer, Inkling 2, Gemma 4) go through
-`engines/llamacpp/chat_format.{h,cpp}`: llama.cpp's own chat code renders the
-prompt and parses the reply, and the engine returns the SDK's usual text, with
-thinking in `<think>`. Tools are not passed to llama.cpp: commons describes them in
-the prompt and reads the `<tool_call>` text the model writes. Templates the old
-function knows keep the old path. A template with its own `enable_thinking` switch keeps its
-own default unless the caller turns thinking off. To support a new template, add its file to
+`llama_chat_apply_template` only recognises a fixed list of templates, and cannot turn
+thinking off. `engines/llamacpp/chat_format.{h,cpp}` covers both gaps with llama.cpp's
+own chat code: it renders the prompt, parses the reply, and the engine returns the SDK's
+usual text, with thinking in `<think>`. It is used for
+
+- any template the old function does not know (Muse Glimmer, Inkling 2, Gemma 4), and
+- a known template with an `enable_thinking` switch (Qwen 3, Qwen 3.5, LFM3, Nemotron 3),
+  when the request turns thinking off or constrains the reply with a grammar.
+
+Everything else keeps the old path, and the model decides whether it thinks. A known template
+with no switch (LFM2.5) keeps thinking, so never describe such a model as one whose thinking
+can be turned off. Tools are not passed to llama.cpp: commons describes them in the prompt and reads the
+`<tool_call>` text the model writes. To support a new template, add its file to
 `engines/llamacpp/tests/test_llamacpp_chat_format.cpp`; it needs no weights.
 
 ---

@@ -1728,8 +1728,9 @@ build_mlx_runtime_xcframework() {
     # simulator slice; Cmlx finds it by CFBundleIdentifier in allFrameworks.
     # The static runtime has a strong undefined reference to its C anchor, so
     # dead-strip cannot discard the resource framework. Swift-generated
-    # Bundle.module accessors in swift-crypto and swift-transformers still
-    # require their platform-neutral bundles at the application resource root.
+    # Bundle.module accessors in swift-crypto, swift-transformers and
+    # mlx-audio-swift still require their platform-neutral bundles at the
+    # application resource root.
     run rm -rf "${resources}"
     run mkdir -p "${resources}"
     run rm -rf "${metal_output}"
@@ -1753,6 +1754,7 @@ build_mlx_runtime_xcframework() {
         -output "${metal_output}"
     run normalize_xcframework_info_plist "${metal_output}"
     run cp -R "${device_build_dir}/swift-crypto_Crypto.bundle" "${resources}/"
+    run cp -R "${device_build_dir}/MLXAudio_MLXAudioTTS.bundle" "${resources}/"
     run cp -R "${device_build_dir}/swift-transformers_Hub.bundle" "${resources}/"
     stage_mlx_runtime_notices \
         "${device_scratch}/checkouts" \
@@ -1973,6 +1975,7 @@ sync_react_native_frameworks() {
         "${rn_mlx}/Resources/RunAnywhereMLXMetalDevice.bundle" \
         "${rn_mlx}/Resources/RunAnywhereMLXMetalSimulator.bundle" \
         "${rn_mlx}/Resources/swift-crypto_Crypto.bundle" \
+        "${rn_mlx}/Resources/MLXAudio_MLXAudioTTS.bundle" \
         "${rn_mlx}/Resources/swift-transformers_Hub.bundle" \
         "${rn_mlx}/ThirdPartyNotices" \
         "${rn_mlx}/Frameworks"
@@ -1987,6 +1990,7 @@ sync_react_native_frameworks() {
         run cp -R "${DEST}/RunAnywhereMLXMetal.xcframework" "${rn_mlx}/Binaries/"
         run cp -R \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-crypto_Crypto.bundle" \
+            "${DEST}/RunAnywhereMLXRuntimeResources/MLXAudio_MLXAudioTTS.bundle" \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-transformers_Hub.bundle" \
             "${rn_mlx}/Resources/"
         run cp -R \
@@ -1997,7 +2001,7 @@ sync_react_native_frameworks() {
 
 # Copy locally built XCFrameworks into each Flutter plugin's package-owned
 # native directory. Core/LlamaCPP/ONNX support CocoaPods and SwiftPM; MLX is
-# CocoaPods-only so its Hub/Crypto bundles land at the application root.
+# CocoaPods-only so its Audio/Crypto/Hub bundles land at the application root.
 # Remove the superseded ios/Frameworks copies; active package contracts
 # reference ios/<package>/Frameworks only.
 #
@@ -2082,6 +2086,7 @@ sync_flutter_frameworks() {
         "${flutter_mlx_resources}/RunAnywhereMLXMetalDevice.bundle" \
         "${flutter_mlx_resources}/RunAnywhereMLXMetalSimulator.bundle" \
         "${flutter_mlx_resources}/swift-crypto_Crypto.bundle" \
+        "${flutter_mlx_resources}/MLXAudio_MLXAudioTTS.bundle" \
         "${flutter_mlx_resources}/swift-transformers_Hub.bundle" \
         "${flutter_mlx_root}/ThirdPartyNotices"
 
@@ -2094,6 +2099,7 @@ sync_flutter_frameworks() {
         run cp -R "${DEST}/RunAnywhereMLXMetal.xcframework" "${flutter_mlx}/"
         run cp -R \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-crypto_Crypto.bundle" \
+            "${DEST}/RunAnywhereMLXRuntimeResources/MLXAudio_MLXAudioTTS.bundle" \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-transformers_Hub.bundle" \
             "${flutter_mlx_resources}/"
         run cp -R \

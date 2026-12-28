@@ -10,6 +10,7 @@
  * route through `rac_plugin_find` + `vt->ops->create`.
  */
 
+#include "infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "plugin_registry_internal.h"
 
 #include <algorithm>
@@ -237,6 +238,10 @@ rac_result_t rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) 
     }
 }
 
+const rac_plugin_load_context_t* rac_plugin_registry_current_load(void) noexcept {
+    return current_load_context;
+}
+
 rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
                                            const rac_engine_vtable_t* vtable) noexcept {
     if (context == nullptr || current_load_context != context) {
@@ -246,6 +251,8 @@ rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
     try {
         auto& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
+
+        rac::infra::bundle_policy::end_load(context);
 
         const auto inflight = s.pending_loads.find(context->handle);
         if (inflight == s.pending_loads.end()) {
@@ -653,6 +660,17 @@ static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_
             if (dl_handle) {
                 *out_previous_handle = dl_entry->second;
                 dl_entry->second = dl_handle;
+                if (current_load_context != nullptr) {
+                    rac::infra::bundle_policy::accept_load(current_load_context);
+                }
+                if (*out_previous_handle != nullptr && *out_previous_handle != dl_handle) {
+                    rac::infra::bundle_policy::forget_library(*out_previous_handle);
+                }
+            } else if (evicted_vtable != nullptr && evicted_vtable != vtable) {
+                // A static engine replaces a loaded plugin, whose library stays mapped.
+                if (const auto owner = s.dl_handles.find(name); owner != s.dl_handles.end()) {
+                    rac::infra::bundle_policy::forget_library(owner->second);
+                }
             }
 
             RAC_LOG_DEBUG(LOG_CAT, "rac_plugin_register: '%s' ok", name.c_str());
@@ -749,6 +767,9 @@ rac_result_t rac_plugin_registry_unregister(const char* name, void** out_dl_hand
                 return RAC_ERROR_PLUGIN_BUSY;
             }
             stale_dl_handle = take_dl_handle_locked(s, key);
+            if (stale_dl_handle != nullptr) {
+                rac::infra::bundle_policy::forget_library(stale_dl_handle);
+            }
 
             s.by_name.erase(it);
             s.manifests_by_name.erase(key);

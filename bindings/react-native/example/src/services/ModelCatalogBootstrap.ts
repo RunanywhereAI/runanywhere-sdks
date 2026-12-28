@@ -115,6 +115,35 @@ export async function registerAll(
         memoryRequirementBytes: 2_497_281_312,
         supportsThinking: true,
       }),
+      // Qwen3.5 (Apache-2.0): thinks first, and can be told not to
+      registerModel({
+        id: 'qwen3.5-0.8b-q4_0',
+        name: 'Qwen3.5 0.8B Q4_0',
+        url: 'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/Qwen3.5-0.8B-Q4_0.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        downloadSizeBytes: 563_036_064,
+        memoryRequirementBytes: 950_000_000,
+        // With thinking on it often runs to the token limit; with thinking off it answers.
+        supportsThinking: true,
+      }),
+      registerModel({
+        id: 'qwen3.5-2b-q4_k_m',
+        name: 'Qwen3.5 2B Q4_K_M',
+        url: 'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        downloadSizeBytes: 1_280_835_840,
+        memoryRequirementBytes: 1_700_000_000,
+        supportsThinking: true,
+      }),
+      registerModel({
+        id: 'qwen3.5-4b-q4_k_m',
+        name: 'Qwen3.5 4B Q4_K_M',
+        url: 'https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/Qwen3.5-4B-Q4_K_M.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        downloadSizeBytes: 3_032_091_584,
+        memoryRequirementBytes: 3_600_000_000,
+        supportsThinking: true,
+      }),
       // LFM2 / LFM2.5 (Liquid AI)
       // LFM2.5-230M on the CPU. Q4_K_M, not the fractionally smaller Q4_0
       // (153 MB vs 149 MB): 4 MB buys K-quant mixed precision on the
@@ -168,7 +197,6 @@ export async function registerAll(
         downloadSizeBytes: 730_899_072,
         memoryRequirementBytes: 1_000_000_000,
         // Reasons before most answers, and has no switch to turn that off.
-        supportsThinking: true,
       }),
       registerModel({
         id: 'lfm2.5-1.2b-jp-202606-q4_k_m',
@@ -186,7 +214,6 @@ export async function registerAll(
         downloadSizeBytes: 1_674_455_040,
         memoryRequirementBytes: 2_000_000_000,
         // Reasons before most answers, and has no switch to turn that off.
-        supportsThinking: true,
       }),
       registerModel({
         id: 'lfm3-1.7b-q4_k_m',
@@ -195,7 +222,7 @@ export async function registerAll(
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         downloadSizeBytes: 1_099_627_808,
         memoryRequirementBytes: 1_400_000_000,
-        // Reasons before most answers, and has no switch to turn that off.
+        // Reasons before most answers unless the request turns it off.
         supportsThinking: true,
       }),
       // Same ONE-quantization-per-model rule as the 350M row above: the Q8_0
@@ -290,6 +317,35 @@ export async function registerAll(
         url: 'https://huggingface.co/prism-ml/Bonsai-27B-gguf/resolve/main/Bonsai-27B-Q1_0.gguf',
         framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
         memoryRequirementBytes: 3_803_452_480,
+        supportsThinking: true,
+      }),
+      // EmbeddingGemma 2 (Google, Apache-2.0), 768 dimensions. The engine adds its search prefixes.
+      registerModel({
+        id: 'embeddinggemma-2-q4_k_xl',
+        name: 'EmbeddingGemma 2 Q4_K_XL',
+        url: 'https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/embeddinggemma-2-UD-Q4_K_XL.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_EMBEDDING,
+        downloadSizeBytes: 175_673_856,
+        memoryRequirementBytes: 450_000_000,
+      }),
+      // Bonsai 2 (PrismML, Apache-2.0): Qwen3.5 with ternary weights
+      registerModel({
+        id: 'ternary-bonsai-2-2b-q2_0',
+        name: 'Bonsai 2 2B Q2_0',
+        url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/Ternary-Bonsai-2-2B-Q2_0.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        downloadSizeBytes: 546_689_504,
+        memoryRequirementBytes: 950_000_000,
+        supportsThinking: true,
+      }),
+      registerModel({
+        id: 'ternary-bonsai-2-4b-q2_0',
+        name: 'Bonsai 2 4B Q2_0',
+        url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf/resolve/50ebba61be85e5be07e8083db468ace0fc1bac43/Ternary-Bonsai-2-4B-Q2_0.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        downloadSizeBytes: 1_212_103_520,
+        memoryRequirementBytes: 1_700_000_000,
         supportsThinking: true,
       }),
       // Nemotron (NVIDIA) — portable llama.cpp GGUFs shared with the other
@@ -508,6 +564,48 @@ export async function registerAll(
         // Sum of file Content-Lengths: main (2497 MB) + mmproj (453 MB).
         downloadSizeBytes: 2_951_255_968,
         memoryRequirementBytes: 4_000_000_000,
+      }),
+      registerModel({
+        id: 'qwen3.5-0.8b-vl-q4_0',
+        name: 'Qwen3.5 0.8B with images Q4_0',
+        files: [
+          {
+            url: 'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/Qwen3.5-0.8B-Q4_0.gguf',
+            filename: 'Qwen3.5-0.8B-Q4_0.gguf',
+            required: true,
+          },
+          {
+            url: 'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/mmproj-Qwen3.5-0.8B-BF16.gguf',
+            filename: 'mmproj-Qwen3.5-0.8B-BF16.gguf',
+            required: true,
+          },
+        ],
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+        // Sum of file Content-Lengths: main (563 MB) + mmproj (207 MB).
+        downloadSizeBytes: 770_382_400,
+        memoryRequirementBytes: 1_250_000_000,
+      }),
+      registerModel({
+        id: 'ternary-bonsai-2-2b-vl-q2_0',
+        name: 'Bonsai 2 2B with images Q2_0',
+        files: [
+          {
+            url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/Ternary-Bonsai-2-2B-Q2_0.gguf',
+            filename: 'Ternary-Bonsai-2-2B-Q2_0.gguf',
+            required: true,
+          },
+          {
+            url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/Ternary-Bonsai-2-2B-mmproj-BF16.gguf',
+            filename: 'Ternary-Bonsai-2-2B-mmproj-BF16.gguf',
+            required: true,
+          },
+        ],
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        category: ModelCategory.MODEL_CATEGORY_MULTIMODAL,
+        // Sum of file Content-Lengths: main (547 MB) + mmproj (671 MB).
+        downloadSizeBytes: 1_218_062_336,
+        memoryRequirementBytes: 1_700_000_000,
       }),
       // LFM2-VL (Liquid AI)
       // LFM2-VL 450M - LiquidAI's compact VLM, ideal for mobile (~600MB total)

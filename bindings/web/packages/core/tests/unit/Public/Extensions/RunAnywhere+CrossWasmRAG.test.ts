@@ -10,7 +10,7 @@ import {
   LLMStreamEvent,
   LLMStreamEventKind,
 } from '@runanywhere/proto-ts/llm_service';
-import { SDKError } from '@runanywhere/proto-ts/errors';
+import { ErrorCode, SDKError } from '@runanywhere/proto-ts/errors';
 import { type RAGSearchResult, type RAGStreamEvent } from '@runanywhere/proto-ts/rag';
 import { FinishReason } from '@runanywhere/proto-ts/finish_reason';
 import { ReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
@@ -435,6 +435,81 @@ describe('CrossWasmRAGProvider', () => {
       clearModelOwnedByBackendWorker('all-minilm-l6-v2', 'onnx');
       clearModelOwnedByBackendWorker('onnx-local-llm', 'onnx');
     }
+  });
+
+  it.each([
+    ['rerankerModelId', { rerankerModelId: 'bge-reranker-v2-m3' }],
+    ['rerankResults', { rerankResults: true }],
+  ])('rejects %s instead of ignoring it (#1498)', async (field, override) => {
+    const { loadModel } = installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      ...override,
+    }))).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      message: expect.stringContaining(field),
+    });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('rejects rerankerModelId before loading models by id (#1498)', async () => {
+    const { loadModel } = installBackendSpies();
+
+    await expect(ragCreatePipeline('all-minilm-l6-v2', 'lfm2-350m-q4_k_m', {
+      rerankerModelId: 'bge-reranker-v2-m3',
+    })).rejects.toMatchObject({ code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('leaves the facade untouched when it rejects rerankResults (#1498)', async () => {
+    installBackendSpies();
+    const configuration = createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankResults: true,
+    });
+
+    // No provider yet: the rejected one must not be registered.
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(RAG.availability().source).not.toBe('cross-wasm');
+
+    // A live native session must survive.
+    const ragDestroyPipeline = vi.fn(async () => {});
+    RAG.setProvider({
+      providerKind: 'wasm-session',
+      async ragCreatePipeline() {},
+      ragDestroyPipeline,
+      async ragIngest() {},
+      async ragQuery() {
+        return { answer: '', retrievedChunks: [] } as never;
+      },
+      async ragClearDocuments() {},
+      async ragGetDocumentCount() {
+        return 1;
+      },
+    });
+    const before = RAG.pipelineState();
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(ragDestroyPipeline).not.toHaveBeenCalled();
+    expect(RAG.pipelineState()).toEqual(before);
+  });
+
+  it('accepts an empty rerankerModelId (#1498)', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankerModelId: '',
+    }))).resolves.toBeUndefined();
   });
 
   it('rethrows a mid-stream failure from ragQueryStream without leaking an unhandled rejection', async () => {
@@ -925,6 +1000,14 @@ describe('splitRAGText separator accounting (#1130)', () => {
     for (const overlapText of overlaps) {
       expect(overlapText).toBe('机器学习模\n机器学习模');
     }
+  });
+
+  it('trims overlap to leave room for the next unseen run and its separator', () => {
+    const doc = '机器学习模\n'.repeat(3) + '中文'.repeat(5);
+    const chunks = expectRawChunksWithin(doc, 20, 11);
+
+    expect(chunks.map((chunk) => chunk.endOffset)).toEqual([17, doc.length]);
+    expect(overlapsOf(doc, chunks)).toEqual(['机器学习模']);
   });
 
   it('drops a tail line once its separator pushes the overlap past the budget', () => {

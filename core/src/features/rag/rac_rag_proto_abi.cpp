@@ -85,6 +85,15 @@ bool valid_bytes(const uint8_t* bytes, size_t size) {
     return size == 0 || bytes != nullptr;
 }
 
+// Replace embedded NUL bytes with spaces before chunking or forwarding to
+// C-string backend APIs (embeddings, rerank scorer prompt, answer prompt).
+// NUL is valid UTF-8, so proto parsing preserves it, but C strings truncate
+// at the first '\0' and silently drop trailing text.
+std::string sanitize_nul_bytes(std::string text) {
+    std::replace(text.begin(), text.end(), '\0', ' ');
+    return text;
+}
+
 rac_result_t copy_proto(const google::protobuf::MessageLite& message, rac_proto_buffer_t* out) {
     return rac::proto::copy_message(message, out, "failed to serialize proto result");
 }
@@ -332,6 +341,9 @@ RAGBackendConfig build_backend_config(const runanywhere::v1::RAGConfiguration& p
 // Rejects non-finite or out-of-range BM25 / RRF tuning values at the ABI boundary:
 // b outside [0, 1] or an infinite k1 makes every BM25 score drop out of the
 // `score > 0` filter (negative or NaN), which would silently return no hits.
+// k1 and rrf_k must be strictly positive: 0 is the "unset" sentinel all the way down
+// (QueryOverrides, BM25Index, fuse_rankings), so an explicit 0 would silently become the
+// default (1.2 / 60) instead of doing what it says.
 bool validate_bm25_rrf_params(bool has_k1, float k1, bool has_b, float b, bool has_rrf_k,
                               int32_t rrf_k, const char* owner, std::string* out_message) {
     const auto fail = [&](const char* detail) {
@@ -339,12 +351,12 @@ bool validate_bm25_rrf_params(bool has_k1, float k1, bool has_b, float b, bool h
             *out_message = std::string(owner) + "." + detail;
         return false;
     };
-    if (has_k1 && (!std::isfinite(k1) || k1 < 0.0f))
-        return fail("bm25_k1 must be a finite value >= 0");
+    if (has_k1 && (!std::isfinite(k1) || k1 <= 0.0f))
+        return fail("bm25_k1 must be a finite value > 0");
     if (has_b && (!std::isfinite(b) || b < 0.0f || b > 1.0f))
         return fail("bm25_b must be a finite value in 0.0...1.0");
-    if (has_rrf_k && rrf_k < 0)
-        return fail("rrf_k must be >= 0");
+    if (has_rrf_k && rrf_k <= 0)
+        return fail("rrf_k must be > 0");
     return true;
 }
 
@@ -470,10 +482,11 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     // (LLMGenerationOptions). `question` is now `query`; the old flat
     // retrieval_top_k/similarity_threshold/enable_multi_query/
     // multi_query_count/scope_prefix fields live on `retrieval`.
-    const std::string question = query_proto.query();
+    const std::string question = sanitize_nul_bytes(query_proto.query());
     const auto& retrieval = query_proto.retrieval();
     const auto& gen = query_proto.generation();
-    const std::string system_prompt = gen.has_system_prompt() ? gen.system_prompt() : std::string();
+    const std::string system_prompt =
+        gen.has_system_prompt() ? sanitize_nul_bytes(gen.system_prompt()) : std::string();
 
     // std::clamp passes NaN straight through, so a non-finite top_p has to be
     // rejected before it reaches the clamp below rather than after.
@@ -731,7 +744,7 @@ rac_result_t execute_rag_search(const std::shared_ptr<Session>& s,
                                 runanywhere::v1::RAGSearchResponse* out_proto,
                                 std::string* out_error) {
     // RAGSearchRequest is now {query=1, retrieval=2 (RAGRetrievalOptions)}.
-    const std::string question = request_proto.query();
+    const std::string question = sanitize_nul_bytes(request_proto.query());
     const auto& retrieval = request_proto.retrieval();
 
     RAGBackend::QueryOverrides overrides;
@@ -1042,6 +1055,7 @@ rac_result_t rac_rag_ingest_proto(rac_handle_t session, const uint8_t* document_
         return rac_proto_buffer_set_error(out_stats, RAC_ERROR_INVALID_ARGUMENT,
                                           "RAGDocument.text is required for ingestion");
     }
+    const std::string document_text = sanitize_nul_bytes(document.text());
 
     nlohmann::json metadata = nlohmann::json::object();
     if (!document.id().empty()) {
@@ -1061,7 +1075,7 @@ rac_result_t rac_rag_ingest_proto(rac_handle_t session, const uint8_t* document_
     // whose embedding model produced no vector with nothing to do about it.
     std::string ingest_error;
     try {
-        added = s->backend->add_document(document.text(), metadata, &ingest_error);
+        added = s->backend->add_document(document_text, metadata, &ingest_error);
     } catch (const std::exception& e) {
         LOGE("rag.ingest exception: %s", e.what());
         publish_failure(RAC_ERROR_PROCESSING_FAILED, "rag.ingest", e.what());

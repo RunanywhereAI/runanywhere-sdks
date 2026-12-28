@@ -364,6 +364,15 @@ if(RAC_BUILD_TESTS)
         endfunction()
         rac_add_llamacpp_unit_test(llamacpp_chat_format engines/llamacpp/chat_format.cpp)
         rac_add_llamacpp_unit_test(llamacpp_decision_prompt)
+        rac_add_llamacpp_unit_test(llamacpp_embedding_prefix engines/llamacpp/embedding_windows.cpp)
+        rac_add_llamacpp_unit_test(llamacpp_sampling_options)
+        # pplx-decider-joint: the request text helpers always; real decisions
+        # when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF.
+        rac_add_llamacpp_unit_test(decision_pplx)
+        target_link_libraries(test_decision_pplx PRIVATE rac_backend_llamacpp)
+        # llamacpp_backend.h (TextGenerationRequest) includes common/ from engines/.
+        target_include_directories(test_llamacpp_sampling_options PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/engines)
     endif()
     # Reranking primitive (RAC_PRIMITIVE_RERANK, ABI v8) contract test. Backend-
     # neutral: it registers an in-test fake rerank engine, so it needs only
