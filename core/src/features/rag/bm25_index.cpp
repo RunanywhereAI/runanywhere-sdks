@@ -268,8 +268,11 @@ std::vector<std::pair<std::string, float>> BM25Index::search(const std::string& 
         }
     }
 
-    // Sort descending by score
-    std::ranges::sort(scored, [](const auto& a, const auto& b) { return a.second > b.second; });
+    // Sort descending by score. Ties break on id so the order never depends on unordered_map
+    // iteration.
+    std::ranges::sort(scored, [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
 
     // Return top_k
     if (scored.size() > top_k) {

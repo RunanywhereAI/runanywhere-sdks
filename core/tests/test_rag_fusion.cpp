@@ -90,6 +90,19 @@ int main() {
               "bm25_b changes the document-length normalization score");
     }
 
+    // --- equal BM25 scores: order and the top_k cut follow the chunk id ---
+    {
+        BM25Index index;
+        for (const char* id : {"d", "b", "e", "a", "c"}) {
+            index.add_chunk(id, "apple banana");
+        }
+        std::vector<std::string> ids;
+        for (const auto& hit : index.search("apple", 3)) {
+            ids.push_back(hit.first);
+        }
+        CHECK(ids == std::vector<std::string>({"a", "b", "c"}), "equal BM25 scores order by id");
+    }
+
     // --- custom rrf_k alters score decay and ranking weights ---
     {
         // Compare ranking score ratio between rank 1 and rank 2 under default rrf_k (60) vs small rrf_k (1).

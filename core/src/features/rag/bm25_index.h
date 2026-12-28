@@ -26,7 +26,7 @@ class BM25Index {
     void clear();
     size_t size() const;
 
-    /// Returns (chunk_id, bm25_score) sorted descending by score.
+    /// Returns (chunk_id, bm25_score) sorted descending by score, equal scores by chunk_id.
     /// k1 and b parameterize term frequency saturation and document length normalization.
     std::vector<std::pair<std::string, float>> search(const std::string& query, size_t top_k,
                                                       float k1 = 1.2f, float b = 0.75f) const;
