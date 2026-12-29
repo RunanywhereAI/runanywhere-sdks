@@ -37,8 +37,9 @@
  *   - For C-side heap-allocated outputs (`rac_embedding_vector_from_proto`'s
  *     float buffer and `rac_vlm_options_from_proto`'s chat template via
  *     `rac_alloc`, or `rac_lora_entry_from_proto`'s `compatible_model_ids` via
- *     `calloc` + `rac_strdup` per entry), the caller releases them with the
- *     matching `*_free` helper (or `rac_free` / `free` matching the struct).
+ *     `calloc` + `rac_strdup` per entry), release them with the matching
+ *     `*_free` helper (subject to the struct-allocation caveat above), or free
+ *     all nested strings/fields before releasing the enclosing allocation.
  *   - Optional proto fields with sentinel-bearing C counterparts map as:
  *       proto unset / 0  -> C sentinel value (-1, 0, "" depending on field)
  *       proto set        -> C value
