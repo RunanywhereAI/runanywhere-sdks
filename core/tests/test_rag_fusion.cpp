@@ -17,6 +17,7 @@
 
 #include "features/rag/bm25_index.h"
 #include "features/rag/rag_fusion.h"
+#include "features/rag/vector_store_usearch.h"
 
 #if defined(__SANITIZE_ADDRESS__)
 #define RAG_FUSION_HAS_ASAN 1
@@ -74,9 +75,12 @@ void operator delete[](void* ptr, std::size_t) noexcept {
 #endif
 
 using runanywhere::rag::BM25Index;
+using runanywhere::rag::DocumentChunk;
 using runanywhere::rag::fuse_rankings;
 using runanywhere::rag::parse_query_variants;
 using runanywhere::rag::SearchResult;
+using runanywhere::rag::VectorStoreConfig;
+using runanywhere::rag::VectorStoreUSearch;
 
 namespace {
 int g_checks = 0;
@@ -179,6 +183,44 @@ int main() {
     {
         auto f = fuse_rankings({}, nullptr, 10);
         CHECK(f.empty(), "empty rankings -> empty result");
+    }
+
+    // --- missing chunk in vector store is skipped before cutting to top_k ---
+    {
+        VectorStoreConfig vs_config;
+        vs_config.dimension = 4;
+        vs_config.max_elements = 8;
+        VectorStoreUSearch store(vs_config);
+
+        DocumentChunk doc1;
+        doc1.id = "doc-1";
+        doc1.text = "alpha passage";
+        doc1.embedding = {1.0f, 0.0f, 0.0f, 0.0f};
+        DocumentChunk doc2;
+        doc2.id = "doc-2";
+        doc2.text = "beta passage";
+        doc2.embedding = {0.0f, 1.0f, 0.0f, 0.0f};
+        CHECK(store.add_chunks_batch({doc1, doc2}), "vector store seeded with committed chunks");
+
+        BM25Index bm25;
+        bm25.add_chunks_batch({
+            {"ghost", "alpha beta"},
+            {"doc-1", "alpha"},
+            {"doc-2", "beta"},
+        });
+        const auto kw_hits = bm25.search("alpha beta", 3);
+        std::vector<std::string> kw_ids;
+        for (const auto& [id, _] : kw_hits) {
+            kw_ids.push_back(id);
+        }
+        CHECK(!kw_ids.empty() && kw_ids[0] == "ghost",
+              "keyword search ranks missing-from-vector-store chunk first");
+
+        const auto f = fuse_rankings({kw_ids}, &store, 2);
+        CHECK(ids_of(f) == std::vector<std::string>({"doc-1", "doc-2"}),
+              "fuse_rankings skips keyword hit missing from vector store before top_k cut");
+        CHECK(f.size() == 2 && f[0].text == "alpha passage" && f[1].text == "beta passage",
+              "fuse_rankings returns committed chunk text for remaining top_k hits");
     }
 
     // --- variant parsing: dash list ---
