@@ -76,6 +76,40 @@ describe('OPFSBridge multi-module hydration', () => {
     )).rejects.toThrow(/could not load .* into memory.*1 WASM module/);
   });
 
+  it('removes a truncated model after a chunk write fails and retries the restore', async () => {
+    const persisted = new Uint8Array(4 * 1024 * 1024 + 16);
+    persisted[0] = 7;
+    persisted[persisted.byteLength - 1] = 9;
+    installPersistentFile(persisted);
+    const target = createChunkedMemfsModule();
+
+    await expect(OPFSBridge.ensureModelPathReadyForLoad([target.module], MODEL_PATH))
+      .rejects.toThrow(/could not load .* into memory.*1 WASM module/);
+    // The first chunk was written before the second failed, and the readiness
+    // check treats any non-empty file as hydrated. It must not survive.
+    expect(target.files.has(MODEL_PATH)).toBe(false);
+
+    target.allowChunkWrites();
+    await OPFSBridge.ensureModelPathReadyForLoad([target.module], MODEL_PATH);
+
+    const restored = target.files.get(MODEL_PATH);
+    expect(restored?.byteLength).toBe(persisted.byteLength);
+    expect(restored?.[0]).toBe(7);
+    expect(restored?.[persisted.byteLength - 1]).toBe(9);
+    expect(target.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('replaces a size-mismatched MEMFS copy when restoring again', async () => {
+    const persisted = new Uint8Array([5, 4, 3, 2, 1, 0]);
+    installPersistentFile(persisted);
+    const target = createMemfsModule({ [MODEL_PATH]: new Uint8Array([5, 4, 3]) });
+
+    const restored = await OPFSBridge.restoreToMemfsAll([target.module], MODEL_PATH);
+
+    expect(restored).toBe(persisted.byteLength);
+    expect(target.files.get(MODEL_PATH)).toEqual(persisted);
+  });
+
   it('completes a partially hydrated directory from the full persisted bundle', async () => {
     const model = new Uint8Array([1, 3, 3, 7]);
     const tokens = new Uint8Array([2, 4, 6, 8]);
@@ -270,6 +304,49 @@ function installPersistentDirectory(files: Record<string, Uint8Array>): void {
     }),
   } as unknown as FileSystemDirectoryHandle;
   OPFSBridge.setPersistentRoot(root);
+}
+
+function createChunkedMemfsModule(): FakeMemfsModule & {
+  allowChunkWrites: () => void;
+} {
+  const memfs = createMemfsModule();
+  const fs = (memfs.module as unknown as {
+    FS: {
+      open: (path: string, flags: string) => { fd: number };
+      read: (stream: { fd: number }, buffer: Uint8Array, offset: number, length: number, position: number) => number;
+      close: (stream: { fd: number }) => void;
+      write: (stream: { fd: number }, buffer: Uint8Array, offset: number, length: number, position: number) => number;
+    };
+  }).FS;
+  let failChunkWrite = true;
+  const paths = new Map<number, string>();
+  fs.open = (path: string) => {
+    memfs.files.set(path, new Uint8Array(0));
+    const fd = paths.size + 1;
+    paths.set(fd, path);
+    return { fd };
+  };
+  fs.read = () => 0;
+  fs.close = () => {};
+  fs.write = (stream, buffer, offset, length, position) => {
+    // Let the first chunk land, then fail the second write so a truncated
+    // file is left behind unless the restore cleans up after itself.
+    if (failChunkWrite && position > 0) {
+      throw new Error('simulated MEMFS chunk write failure');
+    }
+    const path = paths.get(stream.fd);
+    if (!path) throw new Error('MEMFS write on an unopened stream');
+    const existing = memfs.files.get(path) ?? new Uint8Array(0);
+    const next = new Uint8Array(Math.max(existing.byteLength, position + length));
+    next.set(existing);
+    next.set(buffer.subarray(offset, offset + length), position);
+    memfs.files.set(path, next);
+    return length;
+  };
+  return {
+    ...memfs,
+    allowChunkWrites: () => { failChunkWrite = false; },
+  };
 }
 
 function createMemfsModule(
