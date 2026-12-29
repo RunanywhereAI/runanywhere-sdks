@@ -967,8 +967,12 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     options->set_system_prompt("Unchanged");
     structured->set_grammar(R"(root ::= "ok")");
+    CHECK(structured->has_grammar() && !structured->has_schema(),
+          "selecting grammar replaces schema in the constraint oneof");
     check_prompt("Unchanged", "Unchanged");
     structured->set_regex("ok");
+    CHECK(structured->has_regex() && !structured->has_grammar(),
+          "selecting regex replaces grammar in the constraint oneof");
     check_prompt("Unchanged", "Unchanged");
     cleanup_environment();
     return 0;
