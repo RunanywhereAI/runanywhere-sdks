@@ -53,6 +53,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -561,6 +562,9 @@ proto_progress_sink& progress_sink() {
 // blocked waiting for an in-flight progress callback to release the sink lock.
 std::atomic<int> g_progress_callback_setter_waiters{0};
 
+// Test-only fault injection for partial sidecar removal.
+std::atomic<bool> g_fail_partial_delete_for_test{false};
+
 // Non-zero while this thread runs a progress callback with the sink mutex
 // held. emit_progress queues instead of re-locking; the setter rejects
 // re-entrant registration changes instead of waiting on its own thread.
@@ -1037,22 +1041,54 @@ int64_t partial_size_or_zero(const std::string& final_path) {
 }
 
 int64_t delete_partial_file(const std::string& path) {
+    if (g_fail_partial_delete_for_test.load(std::memory_order_acquire)) {
+        return 0;
+    }
     int64_t bytes = file_size_or_zero(path);
     std::error_code ec;
     fs::remove(path, ec);
     return ec ? 0 : bytes;
 }
 
+bool task_is_active_for_sidecars(const std::shared_ptr<proto_download_task>& task) {
+    if (!task) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(task->mutex);
+    const auto state = task->progress.state();
+    return task->running || state == rav1::DOWNLOAD_STATE_PENDING ||
+           state == rav1::DOWNLOAD_STATE_DOWNLOADING ||
+           state == rav1::DOWNLOAD_STATE_EXTRACTING ||
+           state == rav1::DOWNLOAD_STATE_RESUMING;
+}
+
 // Delete every planned ".part" sidecar after a cancellation requested removal.
-// Callers must only invoke this once no transfer for the task is still writing.
+// A restarted task may own the same sidecar, so skip paths another active task
+// is writing. Hold the task registry lock through deletion so a new task cannot
+// claim a sidecar between the ownership check and the removal.
 int64_t delete_planned_partials(const std::shared_ptr<proto_download_task>& task,
                                 bool delete_partial) {
     if (!delete_partial || !task) {
         return 0;
     }
+    std::lock_guard<std::mutex> registry_lock(proto_state().mutex);
+    std::set<std::string> owned_by_other_tasks;
+    for (const auto& entry : proto_state().tasks) {
+        const auto& other = entry.second;
+        if (!other || other.get() == task.get() || !task_is_active_for_sidecars(other)) {
+            continue;
+        }
+        for (const auto& file : other->files) {
+            owned_by_other_tasks.insert(part_path_for(file.destination_path));
+        }
+    }
     int64_t deleted = 0;
     for (const auto& file : task->files) {
-        deleted += delete_partial_file(part_path_for(file.destination_path));
+        const std::string part_path = part_path_for(file.destination_path);
+        if (owned_by_other_tasks.count(part_path) != 0) {
+            continue;
+        }
+        deleted += delete_partial_file(part_path);
     }
     return deleted;
 }
@@ -1612,8 +1648,8 @@ plan_file_step process_plan_file(const std::shared_ptr<proto_download_task>& tas
                 delete_partial = task->delete_partial_on_cancel;
             }
             const int64_t deleted = delete_planned_partials(task, delete_partial);
-            const int64_t file_partial =
-                delete_partial ? 0 : partial_size_or_zero(file.destination_path);
+            // Measure what remains after the deletion attempt. A failed removal keeps the bytes.
+            const int64_t file_partial = partial_size_or_zero(file.destination_path);
             {
                 std::lock_guard<std::mutex> lock(task->mutex);
                 task->last_deleted_bytes = deleted;
@@ -1974,7 +2010,12 @@ bool run_parallel_direct_download_worker(const std::shared_ptr<proto_download_ta
         for (size_t i = 0;
              i < task->parallel_file_done.size() && i < task->parallel_file_bytes.size(); ++i) {
             if (!task->parallel_file_done[i]) {
-                task->parallel_file_bytes[i] = 0;
+                const int64_t accounted = std::max<int64_t>(task->parallel_file_bytes[i], 0);
+                const int64_t remaining =
+                    i < task->files.size()
+                        ? partial_size_or_zero(task->files[i].destination_path)
+                        : 0;
+                task->parallel_file_bytes[i] = std::min(accounted, std::max<int64_t>(remaining, 0));
             }
         }
         task->last_deleted_bytes += cancel_deleted;
@@ -2094,11 +2135,16 @@ void run_proto_download_worker(const std::shared_ptr<proto_download_task>& task,
         }
         const int64_t deleted = delete_planned_partials(task, delete_partial);
         int64_t cancel_bytes = completed_before_file;
+        if (delete_partial) {
+            for (const auto& file : task->files) {
+                cancel_bytes += partial_size_or_zero(file.destination_path);
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(task->mutex);
             task->last_deleted_bytes = deleted;
             if (delete_partial) {
-                task->last_partial_bytes = 0;
+                task->last_partial_bytes = cancel_bytes;
             } else {
                 cancel_bytes = std::max(completed_before_file, task->last_partial_bytes);
             }
@@ -2976,6 +3022,10 @@ int progress_callback_setter_waiters_for_test() {
     return g_progress_callback_setter_waiters.load(std::memory_order_acquire);
 }
 
+void set_partial_delete_failure_for_test(bool fail) {
+    g_fail_partial_delete_for_test.store(fail, std::memory_order_release);
+}
+
 }  // namespace rac::download
 
 // Builds a DownloadPlanResult from a DownloadPlanRequest. Factored out of
@@ -3809,29 +3859,99 @@ extern "C" rac_result_t rac_download_cancel_proto(const uint8_t* request_bytes, 
             preserved_bytes = task->last_partial_bytes;
         }
     } else {
-        int64_t total_bytes = 0;
-        {
-            std::lock_guard<std::mutex> lock(task->mutex);
-            total_bytes = task->progress.total_bytes();
-        }
-        if (request.delete_partial_bytes()) {
-            deleted = delete_planned_partials(task, true);
-            preserved_bytes = 0;
-        } else if (!task->files.empty()) {
-            // Partial bytes live in the ".part" sidecar until finalize; probe /
-            // delete it, not the final path.
-            preserved_bytes = partial_size_or_zero(task->files.front().destination_path);
-        }
-        {
-            std::lock_guard<std::mutex> lock(task->mutex);
-            task->last_deleted_bytes = deleted;
-            task->last_partial_bytes = preserved_bytes;
-        }
-        set_task_progress(task, rav1::DOWNLOAD_STATE_CANCELLED,
-                          preserved_bytes, total_bytes, 0,
-                          task->files.empty() ? "" : task->files.front().storage_key, "",
-                          "download cancelled");
-        if (!already_cancelled) {
+        if (already_cancelled) {
+            if (request.delete_partial_bytes()) {
+                int64_t total_bytes = 0;
+                int32_t file_index = 0;
+                int64_t existing_bytes = 0;
+                std::string storage_key;
+                std::string local_path;
+                bool parallel_accounting = false;
+                {
+                    std::lock_guard<std::mutex> lock(task->mutex);
+                    total_bytes = task->progress.total_bytes();
+                    file_index = task->progress.current_file_index();
+                    existing_bytes = task->progress.bytes_downloaded();
+                    storage_key = task->progress.storage_key();
+                    local_path = task->progress.local_path();
+                    parallel_accounting = !task->parallel_file_done.empty() &&
+                                          task->parallel_file_done.size() == task->files.size();
+                }
+                int64_t current_partial = 0;
+                if (!parallel_accounting && file_index >= 0 &&
+                    static_cast<size_t>(file_index) < task->files.size()) {
+                    current_partial = partial_size_or_zero(
+                        task->files[static_cast<size_t>(file_index)].destination_path);
+                }
+                deleted = delete_planned_partials(task, true);
+                int64_t retained_bytes = existing_bytes;
+                if (parallel_accounting) {
+                    std::lock_guard<std::mutex> lock(task->mutex);
+                    retained_bytes = 0;
+                    for (size_t i = 0; i < task->parallel_file_done.size() &&
+                                       i < task->parallel_file_bytes.size();
+                         ++i) {
+                        if (!task->parallel_file_done[i]) {
+                            const int64_t accounted =
+                                std::max<int64_t>(task->parallel_file_bytes[i], 0);
+                            const int64_t remaining =
+                                i < task->files.size()
+                                    ? partial_size_or_zero(task->files[i].destination_path)
+                                    : 0;
+                            task->parallel_file_bytes[i] =
+                                std::min(accounted, std::max<int64_t>(remaining, 0));
+                        }
+                        retained_bytes += std::max<int64_t>(task->parallel_file_bytes[i], 0);
+                    }
+                } else {
+                    int64_t remaining_current = 0;
+                    if (file_index >= 0 &&
+                        static_cast<size_t>(file_index) < task->files.size()) {
+                        remaining_current = partial_size_or_zero(
+                            task->files[static_cast<size_t>(file_index)].destination_path);
+                    }
+                    retained_bytes = std::max<int64_t>(
+                        0, existing_bytes - current_partial + remaining_current);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(task->mutex);
+                    task->last_deleted_bytes = deleted;
+                    task->last_partial_bytes = retained_bytes;
+                }
+                if (retained_bytes != existing_bytes) {
+                    set_task_progress(task, rav1::DOWNLOAD_STATE_CANCELLED, retained_bytes,
+                                      total_bytes, file_index, storage_key, local_path,
+                                      "download cancelled");
+                }
+            } else {
+                // No sidecars changed; leave stored progress and last_partial_bytes intact.
+                for (const auto& file : task->files) {
+                    preserved_bytes += partial_size_or_zero(file.destination_path);
+                }
+            }
+        } else {
+            int64_t total_bytes = 0;
+            {
+                std::lock_guard<std::mutex> lock(task->mutex);
+                total_bytes = task->progress.total_bytes();
+            }
+            if (request.delete_partial_bytes()) {
+                deleted = delete_planned_partials(task, true);
+                preserved_bytes = 0;
+            } else if (!task->files.empty()) {
+                // Partial bytes live in the ".part" sidecar until finalize; probe /
+                // delete it, not the final path.
+                preserved_bytes = partial_size_or_zero(task->files.front().destination_path);
+            }
+            {
+                std::lock_guard<std::mutex> lock(task->mutex);
+                task->last_deleted_bytes = deleted;
+                task->last_partial_bytes = preserved_bytes;
+            }
+            set_task_progress(task, rav1::DOWNLOAD_STATE_CANCELLED,
+                              preserved_bytes, total_bytes, 0,
+                              task->files.empty() ? "" : task->files.front().storage_key, "",
+                              "download cancelled");
             emit_progress(task);
         }
     }
