@@ -607,6 +607,7 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
                         (void)vad_ref.ops->reset(vad_ref.impl);
                     }
                     size_t successful_windows = 0;
+                    size_t failed_windows = 0;
                     for (size_t offset = 0; offset < count && !heard_speech;
                          offset += kVadSweepSamples) {
                         const size_t window = std::min(kVadSweepSamples, count - offset);
@@ -617,9 +618,11 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
                             if (window_speech == RAC_TRUE) {
                                 heard_speech = true;
                             }
+                        } else {
+                            ++failed_windows;
                         }
                     }
-                    processed = successful_windows > 0;
+                    processed = successful_windows > 0 && failed_windows == 0;
                 }
             }
             rac::lifecycle::release_lifecycle_vad(&vad_ref);
@@ -628,8 +631,11 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
                 vad_error = RAC_ERROR_INVALID_STATE;
                 return TurnVadVerdict::error;
             }
+            if (heard_speech) {
+                return TurnVadVerdict::speech;
+            }
             if (processed) {
-                return heard_speech ? TurnVadVerdict::speech : TurnVadVerdict::no_speech;
+                return TurnVadVerdict::no_speech;
             }
         }
         if (have_lifecycle_vad) {
