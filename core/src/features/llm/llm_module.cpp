@@ -1400,13 +1400,15 @@ rac_result_t publish_sdk_event(const SDKEvent& event) {
     return rac::events::publish_prebuilt(event);
 }
 
-void publish_generation_event(GenerationEventKind kind, const char* prompt, const char* token,
-                              const char* response, const char* error, const char* model_id,
-                              int32_t token_count, int64_t latency_ms, int32_t input_tokens = 0,
-                              const char* framework_name = nullptr, double tokens_per_second = 0.0,
-                              double ttft_ms = 0.0, float temperature = -1.0f,
-                              int32_t max_tokens = 0, int32_t context_length = 0,
-                              bool is_streaming = false, double prompt_eval_time_ms = 0.0) {
+enum class GenerationMode { Unary, Streaming };
+
+void publish_generation_event(GenerationMode mode, GenerationEventKind kind, const char* prompt,
+                              const char* token, const char* response, const char* error,
+                              const char* model_id, int32_t token_count, int64_t latency_ms,
+                              int32_t input_tokens = 0, const char* framework_name = nullptr,
+                              double tokens_per_second = 0.0, double ttft_ms = 0.0,
+                              float temperature = -1.0f, int32_t max_tokens = 0,
+                              int32_t context_length = 0, double prompt_eval_time_ms = 0.0) {
     SDKEvent event;
     const bool failed = kind == runanywhere::v1::GENERATION_EVENT_KIND_FAILED;
     populate_event_envelope(&event, runanywhere::v1::EVENT_CATEGORY_LLM,
@@ -1469,16 +1471,17 @@ void publish_generation_event(GenerationEventKind kind, const char* prompt, cons
     if (context_length > 0) {
         generation->set_context_length(context_length);
     }
-    generation->set_is_streaming(is_streaming);
+    generation->set_is_streaming(mode == GenerationMode::Streaming);
     (void)publish_sdk_event(event);
 }
 
 // Ends a request whose structured-output schema was rejected. STARTED is
 // already out at that point, so it needs a matching FAILED event.
 void fail_rejected_schema(rac::llm::LifecycleLlmRef* ref, const std::string& prompt,
-                          const std::string& error) {
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(), nullptr,
-                             nullptr, error.c_str(), ref->model_id, 0, 0, 0, ref->framework_name);
+                          const std::string& error, GenerationMode mode) {
+    publish_generation_event(mode, runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(),
+                             nullptr, nullptr, error.c_str(), ref->model_id, 0, 0, 0,
+                             ref->framework_name);
     rac::llm::release_lifecycle_llm(ref);
 }
 
@@ -2004,13 +2007,14 @@ void emit_stream_segment(ProtoStreamContext* ctx, const std::string& token, Toke
         // `timing.first_token_ms` records the first PRODUCED token. Reporting
         // the dispatched time as TTFT is the defect this separation fixes.
         ctx->first_token_ms = now_ms();
-        publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FIRST_TOKEN_GENERATED,
+        publish_generation_event(GenerationMode::Streaming,
+                                 runanywhere::v1::GENERATION_EVENT_KIND_FIRST_TOKEN_GENERATED,
                                  nullptr, token.c_str(), nullptr, nullptr, ctx->ref->model_id, 1,
                                  ctx->timing.first_token_ms - ctx->started_ms);
     }
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_TOKEN_GENERATED, nullptr,
-                             token.c_str(), nullptr, nullptr, ctx->ref->model_id, ctx->token_count,
-                             0);
+    publish_generation_event(
+        GenerationMode::Streaming, runanywhere::v1::GENERATION_EVENT_KIND_TOKEN_GENERATED, nullptr,
+        token.c_str(), nullptr, nullptr, ctx->ref->model_id, ctx->token_count, 0);
     dispatch_stream_event(ctx, token.c_str(), false, kind, nullptr, nullptr);
 }
 
@@ -2336,8 +2340,9 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
-                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
+    publish_generation_event(GenerationMode::Unary, runanywhere::v1::GENERATION_EVENT_KIND_STARTED,
+                             prompt.c_str(), nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0,
+                             ref.framework_name);
 
     const std::string system_prompt = system_prompt_from_request(request);
     std::vector<std::string> stop_storage;
@@ -2350,7 +2355,7 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
     if (!structured_error.empty()) {
-        fail_rejected_schema(&ref, prompt, structured_error);
+        fail_rejected_schema(&ref, prompt, structured_error, GenerationMode::Unary);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }
@@ -2369,7 +2374,8 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     const int64_t elapsed = now_ms() - started;
 
     if (rc != RAC_SUCCESS) {
-        publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(),
+        publish_generation_event(GenerationMode::Unary,
+                                 runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(),
                                  nullptr, nullptr, rac_error_message(rc), ref.model_id, 0, elapsed,
                                  0, ref.framework_name);
         rac::llm::release_lifecycle_llm(&ref);
@@ -2499,14 +2505,13 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         result.mutable_structured_output_validation()->set_repair_attempts(0);
     }
 
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED, prompt.c_str(),
-                             nullptr, response_cstr, nullptr, ref.model_id, raw.completion_tokens,
-                             raw.total_time_ms > 0 ? raw.total_time_ms : elapsed, raw.prompt_tokens,
-                             ref.framework_name, static_cast<double>(raw.tokens_per_second),
-                             static_cast<double>(raw.time_to_first_token_ms), options.temperature,
-                             options.max_tokens, lifecycle_context_length(ref),
-                             /*is_streaming=*/false,
-                             /*prompt_eval_time_ms=*/static_cast<double>(raw.prompt_eval_time_ms));
+    publish_generation_event(
+        GenerationMode::Unary, runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED, prompt.c_str(),
+        nullptr, response_cstr, nullptr, ref.model_id, raw.completion_tokens,
+        raw.total_time_ms > 0 ? raw.total_time_ms : elapsed, raw.prompt_tokens, ref.framework_name,
+        static_cast<double>(raw.tokens_per_second), static_cast<double>(raw.time_to_first_token_ms),
+        options.temperature, options.max_tokens, lifecycle_context_length(ref),
+        /*prompt_eval_time_ms=*/static_cast<double>(raw.prompt_eval_time_ms));
 
     rac_llm_result_free(&raw);
     rac::llm::release_lifecycle_llm(&ref);
@@ -2555,7 +2560,8 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
+    publish_generation_event(GenerationMode::Streaming,
+                             runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
                              nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
 
     const std::string system_prompt = system_prompt_from_request(request);
@@ -2586,7 +2592,7 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
         // still hold the details of an earlier failure.
         rac_error_clear_details();
         dispatch_terminal_once(&ctx, "error", structured_error.c_str(), RAC_ERROR_INVALID_ARGUMENT);
-        fail_rejected_schema(&ref, prompt, structured_error);
+        fail_rejected_schema(&ref, prompt, structured_error, GenerationMode::Streaming);
         return RAC_ERROR_INVALID_ARGUMENT;
     }
     bool template_prefills_open_tag = false;
@@ -2675,16 +2681,17 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
                            rc == RAC_ERROR_CANCELLED || rc == RAC_ERROR_STREAM_CANCELLED;
     if (cancelled) {
         dispatch_terminal_once(&ctx, "cancelled", nullptr);
-        publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_CANCELLED, prompt.c_str(),
+        publish_generation_event(GenerationMode::Streaming,
+                                 runanywhere::v1::GENERATION_EVENT_KIND_CANCELLED, prompt.c_str(),
                                  nullptr, ctx.response_text.c_str(), nullptr, ref.model_id,
                                  ctx.token_count, now_ms() - ctx.started_ms, 0, ref.framework_name);
         rc = RAC_SUCCESS;
     } else if (rc != RAC_SUCCESS) {
         dispatch_terminal_once(&ctx, "error", rac_error_message(rc));
-        publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(),
-                                 nullptr, ctx.response_text.c_str(), rac_error_message(rc),
-                                 ref.model_id, ctx.token_count, now_ms() - ctx.started_ms, 0,
-                                 ref.framework_name);
+        publish_generation_event(
+            GenerationMode::Streaming, runanywhere::v1::GENERATION_EVENT_KIND_FAILED,
+            prompt.c_str(), nullptr, ctx.response_text.c_str(), rac_error_message(rc), ref.model_id,
+            ctx.token_count, now_ms() - ctx.started_ms, 0, ref.framework_name);
     } else {
         // Prefer producer finish_reason from the widened stream callback,
         // then max_tokens → "length", then the side-channel fallback, else
@@ -2708,12 +2715,11 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
         // streaming completion now folds into COMPLETED, discriminated by
         // is_streaming below (matches the non-streaming completion event).
         publish_generation_event(
-            runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED, prompt.c_str(), nullptr,
-            ctx.response_text.c_str(), nullptr, ref.model_id, ctx.token_count, stream_elapsed,
-            ctx.prompt_tokens, ref.framework_name, stream_timing.decode_tokens_per_second,
-            static_cast<double>(stream_timing.ttft_ms), options.temperature, options.max_tokens,
-            lifecycle_context_length(ref),
-            /*is_streaming=*/true,
+            GenerationMode::Streaming, runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED,
+            prompt.c_str(), nullptr, ctx.response_text.c_str(), nullptr, ref.model_id,
+            ctx.token_count, stream_elapsed, ctx.prompt_tokens, ref.framework_name,
+            stream_timing.decode_tokens_per_second, static_cast<double>(stream_timing.ttft_ms),
+            options.temperature, options.max_tokens, lifecycle_context_length(ref),
             /*prompt_eval_time_ms=*/static_cast<double>(stream_timing.prefill_ms));
     }
 
@@ -2815,8 +2821,8 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, query.c_str(), nullptr,
-                             nullptr, nullptr, ref.model_id, 0, 0);
+    publish_generation_event(GenerationMode::Unary, runanywhere::v1::GENERATION_EVENT_KIND_STARTED,
+                             query.c_str(), nullptr, nullptr, nullptr, ref.model_id, 0, 0);
 
     const std::string system_prompt = system_prompt_from_request(request);
     std::vector<std::string> stop_storage;
@@ -2829,7 +2835,7 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
     if (!structured_error.empty()) {
-        fail_rejected_schema(&ref, query, structured_error);
+        fail_rejected_schema(&ref, query, structured_error, GenerationMode::Unary);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }
@@ -2845,7 +2851,8 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
     const int64_t elapsed = now_ms() - started;
 
     if (rc != RAC_SUCCESS) {
-        publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, query.c_str(),
+        publish_generation_event(GenerationMode::Unary,
+                                 runanywhere::v1::GENERATION_EVENT_KIND_FAILED, query.c_str(),
                                  nullptr, nullptr, rac_error_message(rc), ref.model_id, 0, elapsed);
         rac::llm::release_lifecycle_llm(&ref);
         return rac_proto_buffer_set_error(out_result, rc, rac_error_message(rc));
@@ -2887,10 +2894,10 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
                         &result);
     set_structured_output_if_present(response_cstr, &result);
 
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED, query.c_str(),
-                             nullptr, response_cstr, nullptr, ref.model_id, raw.completion_tokens,
-                             raw.total_time_ms > 0 ? raw.total_time_ms : elapsed,
-                             raw.prompt_tokens);
+    publish_generation_event(
+        GenerationMode::Unary, runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED, query.c_str(),
+        nullptr, response_cstr, nullptr, ref.model_id, raw.completion_tokens,
+        raw.total_time_ms > 0 ? raw.total_time_ms : elapsed, raw.prompt_tokens);
 
     rac_llm_result_free(&raw);
     rac::llm::release_lifecycle_llm(&ref);
