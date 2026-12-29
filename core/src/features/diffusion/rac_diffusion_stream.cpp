@@ -373,6 +373,9 @@ rac_result_t rac_diffusion_stream_start_proto(rac_handle_t handle,
                     erase_session_locked(session_id, handle);
                     return;
                 }
+                // Claim the terminal event before cancellation can, keeping the handle busy
+                // until the callback returns.
+                g_sessions().erase(it);
             }
 
             if (rc != RAC_SUCCESS) {
