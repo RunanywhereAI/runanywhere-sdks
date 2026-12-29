@@ -98,6 +98,9 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
 // include_schema_in_prompt has the IDL default of true.
 inline rac_result_t prepare_final_prompt(const runanywhere::v1::StructuredOutputOptions& options,
                                          const std::string& caller, std::string* final_prompt) {
+    if (options.has_grammar() || options.has_regex()) {
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
     if (options.schema().empty() ||
         (options.has_include_schema_in_prompt() && !options.include_schema_in_prompt())) {
         return RAC_SUCCESS;

@@ -1368,6 +1368,37 @@ int test_search_web_synthesis_is_current_compact_and_attributed() {
     }
 
     rac_proto_buffer_free(&out);
+    // Attribution belongs in the tool result, never after a JSON answer.
+    for (bool include : {true, false}) {
+        set_responses({
+            R"(<tool_call>{"tool":"search_web","arguments":{"query":"target API"}}</tool_call>)",
+            R"("API 35")",
+        });
+        request.mutable_structured_output()->set_schema(R"({"type":"string"})");
+        request.mutable_structured_output()->set_include_schema_in_prompt(include);
+        serialize(request, &bytes);
+        ExecutorState search;
+        search.result_jsons.emplace_back(
+            R"({"source_url":"https://example.com/api","summary":"API 35"})");
+        rac_proto_buffer_init(&out);
+        CHECK(run_loop(bytes.data(), bytes.size(), executor_callback, &search, &out) == RAC_SUCCESS,
+              "structured search succeeds");
+        runanywhere::v1::ToolCallingResult answer;
+        CHECK(answer.ParseFromArray(out.data, static_cast<int>(out.size)) &&
+                  answer.text() == R"("API 35")" && answer.tool_results_size() == 1 &&
+                  answer.tool_results(0).result_json().find("https://example.com/api") !=
+                      std::string::npos,
+              "structured search preserves the JSON string and source metadata");
+        const auto turns = generation_captures();
+        if (include) {
+            CHECK(turns.size() == 2 &&
+                      turns.back().system_prompt.find(R"({"type":"string"})") !=
+                          std::string::npos &&
+                      turns.back().system_prompt.find("Start with {") == std::string::npos,
+                  "string schemas receive guidance without object delimiters");
+        }
+        rac_proto_buffer_free(&out);
+    }
     cleanup_environment();
     return 0;
 }

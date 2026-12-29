@@ -109,6 +109,7 @@ struct ToolCallingSession {
 
     rac::llm::tool_calling::GenerationState generation;
     std::string final_system_prompt;
+    bool has_schema = false;
     rac::llm::tool_calling::GenerationTelemetryAgg telemetry;
     bool telemetry_published = false;  // guarded by mu
 
@@ -392,7 +393,9 @@ void emit_final_event(ToolCallingSession& session, bool is_complete) {
     // STOP from the call-list size.
     final_result->set_finish_reason(session.last_finish_reason);
     rac::llm::tool_calling::set_tool_result_usage(final_result, session.telemetry);
-    rac::llm::tool_calling::ensure_web_search_attribution(final_result);
+    if (!session.has_schema) {
+        rac::llm::tool_calling::ensure_web_search_attribution(final_result);
+    }
     emit_event(session, std::move(event));
 }
 
@@ -965,6 +968,7 @@ extern "C" rac_result_t rac_tool_calling_session_create_proto(
     session->user_prompt = request.prompt();
     session->generation.top_p = req_options.top_p();
     session->generation.system_prompt = req_options.system_prompt();
+    session->has_schema = !request.structured_output().schema().empty();
     const auto prompt_rc = rac::llm::tool_calling::prepare_final_prompt(
         request.structured_output(), session->generation.system_prompt,
         &session->final_system_prompt);

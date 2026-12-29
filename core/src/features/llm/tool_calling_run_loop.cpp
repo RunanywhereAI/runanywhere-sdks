@@ -922,7 +922,10 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
 
     rac::llm::tool_calling::set_display_text_and_thinking(&final_result, final_text,
                                                           ctx.generation);
-    rac::llm::tool_calling::ensure_web_search_attribution(&final_result);
+    // A source footer would invalidate JSON even when callers supply their own guidance.
+    if (request.structured_output().schema().empty()) {
+        rac::llm::tool_calling::ensure_web_search_attribution(&final_result);
+    }
     final_result.set_is_complete(is_complete);
     final_result.set_iterations_used(static_cast<int32_t>(iteration));
     final_result.set_finish_reason(last_finish_reason);

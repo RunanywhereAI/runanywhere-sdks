@@ -616,6 +616,11 @@ extern "C" rac_result_t rac_structured_output_get_system_prompt(const char* json
 
     const char* schema = json_schema ? json_schema : "{}";
     const char* root_name = expected_json_root_name(schema);
+    if (strcmp(root_name, "value") == 0) {
+        *out_prompt = dup_owned_string(
+            std::string("Output only a valid JSON value matching this schema:\n") + schema);
+        return *out_prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+    }
     const char* start_token = expected_start_token(root_name);
     const char* end_token = expected_end_token(root_name);
 

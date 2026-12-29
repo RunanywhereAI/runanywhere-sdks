@@ -1508,6 +1508,24 @@ int test_session_decision_hint_on_auto_path() {
         rac_tool_calling_session_destroy_proto(handle);
     }
 
+    for (bool grammar : {true, false}) {
+        EventSink sink;
+        auto request = make_request("Unsupported constraint");
+        if (grammar)
+            request.mutable_structured_output()->set_grammar(R"(root ::= "ok")");
+        else
+            request.mutable_structured_output()->set_regex("ok");
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_ERROR_NOT_SUPPORTED,
+              "tool sessions reject grammar and regex instead of ignoring them");
+        if (handle)
+            rac_tool_calling_session_destroy_proto(handle);
+    }
+
     // D) Tool call then synthesis: decision turn has the hint, synthesis turn does not.
     if (!load_mock_llm())
         return 1;
