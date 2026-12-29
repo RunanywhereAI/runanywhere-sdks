@@ -263,6 +263,24 @@ describe('rag session queryStream cancel', () => {
     expect((await read).done).toBe(true);
   });
 
+  it('does not hold up the next call when it was closed while it waited', async () => {
+    const running = session.query('first');
+    const waiting = stream('second');
+    const read = waiting.next();
+    await waiting.return?.();
+    jest.mocked(preflight).mockClear();
+    const next = session.query('third');
+    await settle();
+
+    mockNative.running?.end();
+    await settle();
+    expect(preflight).not.toHaveBeenCalled();
+    expect(mockNative.log).toEqual(['first', 'third']);
+
+    mockNative.running?.end();
+    await Promise.all([running, next, read]);
+  });
+
   it('does not run on the session that replaced its own', async () => {
     const stale = stream('first');
     await session.close();

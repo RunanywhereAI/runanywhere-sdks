@@ -192,6 +192,7 @@ function createSession(config: RagConfig | undefined): RagSession {
       let cancel: (() => Promise<unknown>) | null = null;
 
       const run = async (controller: StreamController<RagEvent>): Promise<void> => {
+        if (controller.closed) return;
         const native = await preflight();
         if (controller.closed) return;
         requireOpen();
