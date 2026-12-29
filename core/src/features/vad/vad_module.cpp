@@ -901,10 +901,14 @@ static void vad_speech_activity_callback(rac_speech_activity_event_t event, void
     // event is dispatched once that lock is released.
     if (component->activity_registration) {
         auto registration = component->activity_registration;
-        ActivityEvent queued{
-            event == RAC_SPEECH_ACTIVITY_STARTED ? RAC_SPEECH_STARTED : RAC_SPEECH_ENDED,
-            registration};
-        component->pending_activity.push_back(std::move(queued));
+        try {
+            ActivityEvent queued{
+                event == RAC_SPEECH_ACTIVITY_STARTED ? RAC_SPEECH_STARTED : RAC_SPEECH_ENDED,
+                registration};
+            component->pending_activity.push_back(std::move(queued));
+        } catch (const std::bad_alloc&) {
+            return;
+        }
         acquire_registration(registration);
     }
 }
@@ -1763,12 +1767,6 @@ extern "C" rac_result_t rac_vad_component_process_proto(rac_handle_t handle,
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_DECODING_ERROR,
                                           "VADProcessRequest bytes are invalid");
     }
-    ActivityDispatchGuard activity_guard(handle);
-    if (!activity_guard) {
-        return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_HANDLE,
-                                          "VAD handle is invalid");
-    }
-
     runanywhere::v1::VADProcessRequest request;
     if (!request.ParseFromArray(proto_parse_data(request_proto_bytes, request_proto_size),
                                 static_cast<int>(request_proto_size))) {
@@ -1785,6 +1783,11 @@ extern "C" rac_result_t rac_vad_component_process_proto(rac_handle_t handle,
     if (decoded.empty()) {
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           "VADProcessRequest decoded no samples");
+    }
+    ActivityDispatchGuard activity_guard(handle);
+    if (!activity_guard) {
+        return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_HANDLE,
+                                          "VAD handle is invalid");
     }
     const float* samples = decoded.data();
     const size_t num_samples = decoded.size();
@@ -1912,12 +1915,17 @@ extern "C" rac_result_t rac_vad_component_set_activity_proto_callback(
         return set_activity_callback_for_component(component, nullptr);
     }
 
-    auto context = std::make_shared<ProtoActivityContext>();
-    context->callback = callback;
-    context->user_data = user_data;
-    context->request_id = make_vad_request_id(handle);
-    return set_activity_callback_for_component(
-        component, make_activity_registration(proto_activity_trampoline, context.get(), context));
+    try {
+        auto context = std::make_shared<ProtoActivityContext>();
+        context->callback = callback;
+        context->user_data = user_data;
+        context->request_id = make_vad_request_id(handle);
+        auto registration =
+            make_activity_registration(proto_activity_trampoline, context.get(), context);
+        return set_activity_callback_for_component(component, std::move(registration));
+    } catch (const std::bad_alloc&) {
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
 #endif
 }
 

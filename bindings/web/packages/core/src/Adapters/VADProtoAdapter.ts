@@ -450,7 +450,14 @@ export class VADProtoAdapter {
 
     const previousPtr = adapterState.vadActivityCallbackPtrs.get(handle);
     if (previousPtr) {
-      this.module._rac_vad_component_set_activity_proto_callback!(handle, 0, 0);
+      const clearRc = this.module._rac_vad_component_set_activity_proto_callback!(handle, 0, 0);
+      if (clearRc !== 0) {
+        logger.warning(
+          'rac_vad_component_set_activity_proto_callback clear returned '
+            + formatRacResult(clearRc),
+        );
+        return false;
+      }
       this.module.removeFunction(previousPtr);
       adapterState.vadActivityCallbackPtrs.delete(handle);
     }
