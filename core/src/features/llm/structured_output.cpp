@@ -322,17 +322,16 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                     errors->push_back(path + " violates " + key);
                     return;
                 }
-            } else if (key != "const" && key != "type" && key != "enum" && key != "title" &&
-                       key != "description" && key != "default" && key != "examples" &&
-                       key != "$schema" && key != "$id" && key != "$comment" &&
-                       key != "properties" && key != "required" && key != "additionalProperties" &&
-                       key != "items") {
-                if (unsupported) {
-                    *unsupported = true;
+            } else if (value.is_number() && it->is_number()) {
+                const auto& bound = it.value();
+                if ((key == "minimum" && value < bound) || (key == "maximum" && value > bound) ||
+                    (key == "exclusiveMinimum" && value <= bound) ||
+                    (key == "exclusiveMaximum" && value >= bound)) {
+                    errors->push_back(path + " violates " + key);
+                    return;
                 }
-                errors->push_back("Unsupported scalar schema keyword: " + key + " at " + path);
-                return;
             }
+            // This lightweight validator ignores keywords it does not implement.
         }
     }
 
@@ -351,6 +350,15 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
         }
     }
 
+    // Alternative schemas for the same value share a budget, but an independent
+    // child value must not spend the next sibling's reference allowance.
+    const auto validate_child = [&](const json& child, const json& rule,
+                                    const std::string& child_path) {
+        ReferenceBudget child_budget;
+        validate_json_against_schema(child_budget, depth + 1, document, child, rule, child_path,
+                                     errors);
+        budget.exhausted = child_budget.exhausted;
+    };
     const bool schema_describes_object =
         value.is_object() && (schema.contains("properties") || schema.contains("required") ||
                               (schema.contains("type") && schema["type"].is_string() &&
@@ -379,8 +387,9 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
 
         for (auto it = properties.begin(); it != properties.end(); ++it) {
             if (value.contains(it.key())) {
-                validate_json_against_schema(budget, depth + 1, document, value.at(it.key()),
-                                             it.value(), path + "." + it.key(), errors);
+                validate_child(value.at(it.key()), it.value(), path + "." + it.key());
+                if (budget.exhausted)
+                    return;
             }
         }
 
@@ -411,8 +420,9 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
     if (value.is_array() && schema.contains("items")) {
         const json& item_schema = schema["items"];
         for (size_t i = 0; i < value.size(); ++i) {
-            validate_json_against_schema(budget, depth + 1, document, value[i], item_schema,
-                                         path + "[" + std::to_string(i) + "]", errors);
+            validate_child(value[i], item_schema, path + "[" + std::to_string(i) + "]");
+            if (budget.exhausted)
+                return;
         }
     }
 }

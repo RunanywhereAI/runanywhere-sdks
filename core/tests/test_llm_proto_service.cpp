@@ -734,7 +734,24 @@ void test_scalar_json_responses() {
     check_constraint("[1]", R"({"items":{"$ref":"#/$defs/N"},"$defs":{"N":{"minimum":10}}})",
                      false);
     check_constraint("[1]", R"({"items":{"anyOf":[{"minimum":10},{"const":1}]}})", true);
-    check_constraint("[1]", R"({"items":{"oneOf":[{"minimum":10},{"const":1}]}})", false);
+    check_constraint("[1]", R"({"items":{"oneOf":[{"minimum":10},{"const":1}]}})", true);
+    const auto* ages = R"({"properties":{"age":{"type":"integer","minimum":0,"maximum":10}}})";
+    check_constraint(R"({"age":5})", ages, true);
+    check_constraint(R"({"age":0})", ages, true);
+    check_constraint(R"({"age":10})", ages, true);
+    check_constraint(R"({"age":-1})", ages, false);
+    check_constraint(R"({"age":11})", ages, false);
+    check_constraint("1.5", R"({"exclusiveMinimum":1,"exclusiveMaximum":2})", true);
+    check_constraint("1", R"({"exclusiveMinimum":1})", false);
+    check_constraint("2", R"({"exclusiveMaximum":2})", false);
+    check_constraint(R"({"id":"abc"})",
+                     R"({"properties":{"id":{"pattern":"^[a-z]+$","format":"custom"}}})", true);
+    std::string batch = "[0";
+    for (int i = 0; i < 4096; ++i)
+        batch += ",0";
+    batch += "]";
+    check_constraint(batch.c_str(),
+                     R"({"items":{"$ref":"#/$defs/N"},"$defs":{"N":{"type":"integer"}}})", true);
     check_constraint("1", R"({"type":"integer","minimum":2})", false);
     check_constraint("42", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", true);
     check_constraint(R"("abc")", R"({"oneOf":[{"type":"number"},{"type":"string"}]})", true);

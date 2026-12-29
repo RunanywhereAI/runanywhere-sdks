@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <string>
 
 #include "rac/core/rac_core.h"
 
@@ -41,6 +42,13 @@ static rac_result_t platform_llm_vtable_initialize(void* impl, const char* model
     return RAC_SUCCESS;
 }
 
+// Foundation Models receives a single prompt, including on a repair attempt.
+static std::string platform_prompt(const char* prompt, const rac_llm_options_t* options) {
+    if (!options || !options->system_prompt || !*options->system_prompt)
+        return prompt;
+    return std::string(options->system_prompt) + "\n\n" + prompt;
+}
+
 // Generate (blocking)
 static rac_result_t platform_llm_vtable_generate(void* impl, const char* prompt,
                                                  const rac_llm_options_t* options,
@@ -62,7 +70,9 @@ static rac_result_t platform_llm_vtable_generate(void* impl, const char* prompt,
 
     auto handle = static_cast<rac_llm_platform_handle_t>(impl);
     char* response = nullptr;
-    rac_result_t result = rac_llm_platform_generate(handle, prompt, &platform_options, &response);
+    const auto input = platform_prompt(prompt, options);
+    rac_result_t result =
+        rac_llm_platform_generate(handle, input.c_str(), &platform_options, &response);
 
     if (result == RAC_SUCCESS && response) {
         out_result->text = response;
@@ -97,7 +107,9 @@ static rac_result_t platform_llm_vtable_generate_stream(void* impl, const char* 
     // We call generate and emit the response
     auto handle = static_cast<rac_llm_platform_handle_t>(impl);
     char* response = nullptr;
-    rac_result_t result = rac_llm_platform_generate(handle, prompt, &platform_options, &response);
+    const auto input = platform_prompt(prompt, options);
+    rac_result_t result =
+        rac_llm_platform_generate(handle, input.c_str(), &platform_options, &response);
 
     if (result == RAC_SUCCESS && response) {
         // One-shot Foundation Models path: emit the full response as a
