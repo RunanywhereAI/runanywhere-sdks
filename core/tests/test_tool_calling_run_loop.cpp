@@ -2493,6 +2493,30 @@ int test_tool_decision_hint_gated_on_auto_path() {
         rac_proto_buffer_free(&out);
     }
 
+    // A nullable scalar answer cannot satisfy an object-only prompt.
+    if (!load_mock_llm())
+        return 1;
+    {
+        const std::string schema = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
+        auto request = make_request("Return a name if known.");
+        request.mutable_structured_output()->set_schema(schema);
+        set_responses({"No tools needed.", "null"});
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        ExecutorState exec;
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out) == RAC_SUCCESS,
+              "nullable scalar generation succeeds");
+        const auto turns = generation_captures();
+        CHECK(turns.size() == 2 && turns.front().system_prompt.find(schema) == std::string::npos &&
+                  turns.back().system_prompt.find(schema) != std::string::npos &&
+                  turns.back().system_prompt.find("JSON value") != std::string::npos &&
+                  turns.back().system_prompt.find("Start with {") == std::string::npos,
+              "only the final turn receives nullable scalar guidance");
+        rac_proto_buffer_free(&out);
+    }
+
     // F) AUTO declines a call. The final JSON can itself look like a tool invocation.
     if (!load_mock_llm())
         return 1;

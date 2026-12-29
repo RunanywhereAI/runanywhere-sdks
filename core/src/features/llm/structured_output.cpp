@@ -265,11 +265,14 @@ static const char* expected_json_root_name(const char* json_schema) {
         if (type == "array") {
             return "array";
         }
-        if (type != "object") {
-            return "value";
-        }
+        return type == "object" ? "object" : "value";
     }
 
+    // Without an explicit container type, alternatives can permit scalar answers.
+    if (schema.contains("type") || schema.contains("oneOf") || schema.contains("anyOf") ||
+        schema.contains("allOf") || schema.contains("enum") || schema.contains("const")) {
+        return "value";
+    }
     if (schema.contains("items") && !schema.contains("properties")) {
         return "array";
     }
@@ -689,6 +692,12 @@ extern "C" rac_result_t rac_structured_output_prepare_prompt(
 
     const char* schema = config->json_schema ? config->json_schema : "{}";
     const char* root_name = expected_json_root_name(schema);
+    if (strcmp(root_name, "value") == 0) {
+        *out_prompt =
+            dup_owned_string(std::string(original_prompt) + "\n\n" +
+                             "Output only a valid JSON value matching this schema:\n" + schema);
+        return *out_prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+    }
     const char* start_token = expected_start_token(root_name);
     const char* end_token = expected_end_token(root_name);
 
