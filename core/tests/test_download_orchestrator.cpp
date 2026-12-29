@@ -650,6 +650,16 @@ rac_result_t fake_request_resume(void* user_data, const rac_http_request_t* req,
     }
     out_resp_meta->status = 206;
     size_t start = std::min<size_t>(static_cast<size_t>(resume_from_byte), fake->payload.size());
+    std::string url(req->url);
+    if (fake->success_gate_enabled &&
+        url.find(fake->success_gate_url) != std::string::npos) {
+        {
+            std::unique_lock<std::mutex> lock(fake->success_gate_mutex);
+            fake->success_gate_waiting = true;
+            fake->success_gate_cv.notify_all();
+            fake->success_gate_cv.wait(lock, [&] { return fake->success_gate_open; });
+        }
+    }
     return fake_send_chunk(cb, cb_user_data, fake->payload, start, 8192,
                            fake->sleep_ms_per_chunk) == RAC_TRUE
                ? RAC_SUCCESS
@@ -832,6 +842,40 @@ bool wait_for_any_progress(ProgressCapture* capture) {
     return capture->cv.wait_for(lock, std::chrono::seconds(2),
                                 [&] { return !capture->events.empty(); });
 }
+
+bool wait_for_success_gate(FakeTransport* fake) {
+    std::unique_lock<std::mutex> lock(fake->success_gate_mutex);
+    return fake->success_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&] { return fake->success_gate_waiting; });
+}
+
+void open_success_gate(FakeTransport* fake) {
+    std::lock_guard<std::mutex> lock(fake->success_gate_mutex);
+    fake->success_gate_open = true;
+    fake->success_gate_cv.notify_all();
+}
+
+struct ActiveDownloadCleanup {
+    FakeTransport* fake;
+    std::string task_id;
+    ~ActiveDownloadCleanup() {
+        open_success_gate(fake);
+        if (task_id.empty()) {
+            return;
+        }
+        rav1::DownloadCancelRequest request;
+        request.set_task_id(task_id);
+        request.set_delete_partial_bytes(false);
+        const std::string bytes = serialize_msg(request);
+        rac_proto_buffer_t buffer;
+        rac_proto_buffer_init(&buffer);
+        (void)rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                        bytes.size(), &buffer);
+        rac_proto_buffer_free(&buffer);
+        rav1::DownloadProgress terminal;
+        (void)wait_for_terminal(task_id, &terminal);
+    }
+};
 
 bool wait_for_downloaded_progress(ProgressCapture* capture) {
     std::unique_lock<std::mutex> lock(capture->mutex);
@@ -2135,6 +2179,7 @@ static TestResult test_proto_cancel_stopped_task_keeps_restarted_sidecar() {
     fake.success_gate_url = "model.gguf";
     fake.success_gate_enabled = true;
     ScopedFakeTransport scoped(&fake);
+    ActiveDownloadCleanup cleanup{&fake, ""};
 
     std::string base_dir = create_temp_dir("proto_restarted_sidecar");
     ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
@@ -2148,6 +2193,7 @@ static TestResult test_proto_cancel_stopped_task_keeps_restarted_sidecar() {
 
     rav1::DownloadStartResult first_start;
     ASSERT_TRUE(start_from_plan(plan, &first_start), "First start should succeed");
+    cleanup.task_id = first_start.task_id();
     ASSERT_TRUE(first_start.accepted(), "First start should be accepted");
     bool reached_gate = false;
     {
@@ -2194,12 +2240,21 @@ static TestResult test_proto_cancel_stopped_task_keeps_restarted_sidecar() {
     ASSERT_TRUE(first_terminal.state() == rav1::DOWNLOAD_STATE_CANCELLED,
                 "First task should be cancelled");
     ASSERT_TRUE(std::ifstream(part_path).good(), "First cancel should preserve the sidecar");
+    cleanup.task_id.clear();
+    {
+        std::lock_guard<std::mutex> lock(fake.success_gate_mutex);
+        fake.success_gate_open = false;
+        fake.success_gate_waiting = false;
+    }
 
     rav1::DownloadStartResult second_start;
     ASSERT_TRUE(start_from_plan(plan, &second_start), "Restarted start should succeed");
+    cleanup.task_id = second_start.task_id();
     ASSERT_TRUE(second_start.accepted(), "Restarted start should be accepted");
     ASSERT_TRUE(second_start.task_id() != first_start.task_id(),
                 "Restarted start should create a new task");
+    ASSERT_TRUE(wait_for_success_gate(&fake),
+                "Restarted transfer should block at the gate before repeated cancel");
 
     rav1::DownloadCancelRequest repeat_cancel;
     repeat_cancel.set_task_id(first_start.task_id());
@@ -2218,6 +2273,7 @@ static TestResult test_proto_cancel_stopped_task_keeps_restarted_sidecar() {
     rac_proto_buffer_free(&repeat_buffer);
     ASSERT_TRUE(std::ifstream(part_path).good(),
                 "Restarted task's sidecar should survive the stopped task's cancel");
+    open_success_gate(&fake);
 
     rav1::DownloadProgress second_terminal;
     ASSERT_TRUE(wait_for_terminal(second_start.task_id(), &second_terminal),
