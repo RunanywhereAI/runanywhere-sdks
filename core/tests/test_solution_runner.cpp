@@ -1334,6 +1334,14 @@ TEST(c_abi_failure_does_not_report_an_older_error_detail) {
     CHECK(rac_error_get_details() == nullptr);
 
     rac_solution_destroy(h);
+
+    // A config that could not be converted is reported by start, with the reason found earlier.
+    rac_solution_handle_t unset = nullptr;
+    CHECK(rac_solution_create_from_proto("", 0, &unset) == RAC_SUCCESS);
+    CHECK(rac_solution_start(unset) == RAC_ERROR_INVALID_CONFIGURATION);
+    const char* details = rac_error_get_details();
+    CHECK(details != nullptr && std::string(details) == "SolutionConfig oneof is unset");
+    rac_solution_destroy(unset);
 }
 
 // ---------------------------------------------------------------------------
