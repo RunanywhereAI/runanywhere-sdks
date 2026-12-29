@@ -561,7 +561,7 @@ static std::optional<float> parse_temperature(const std::string& text) {
     if (!(stream >> std::noskipws >> value) || !stream.eof() || !std::isfinite(value) ||
         value < 0 || value > 2)
         return std::nullopt;
-    // Some streams silently round an underflow to zero, which selects greedy decoding.
+    // Narrowing to float can round a nonzero temperature to zero and select greedy decoding.
     const auto temperature = static_cast<float>(value);
     if (temperature == 0 &&
         std::string_view(text).substr(0, text.find_first_of("eE")).find_first_of("123456789") !=
