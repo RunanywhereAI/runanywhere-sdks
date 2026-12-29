@@ -160,6 +160,7 @@ install_dart_plugin() {
     fi
     # Verify the active Dart is 3.0+ before activating the plugin.
     DART_VERSION=$(dart --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    # not-a-default: read from the installed Dart SDK at runtime, not pinned in core/VERSIONS.
     DART_MAJOR=$(echo "${DART_VERSION:-0.0.0}" | cut -d. -f1)
     if [ "${DART_MAJOR}" -lt 3 ]; then
         echo "warning: Dart ${DART_VERSION} < 3.0 — protoc_plugin ${PROTOC_PLUGIN_DART_EXPECTED} requires Dart 3.0+." >&2
