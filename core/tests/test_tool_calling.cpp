@@ -220,6 +220,18 @@ int test_collision_check_cannot_be_evaded() {
         "{\"tool\":\"t\",\"a\xFF\":1, \\} \"a\xFE\":2}",
         "{\"x\":\\},\"tool\":\"t\",\"arguments\":{\"a\xFF\":1,\"a\xFE\":2}}",
         "{\"tool\":\"t\",\"arguments\":{\"a\xFF\":1, \\} \"a\xFE\":2}}",
+        // A repeated "arguments" whose dropped value collides only as the parser
+        // reads it: \d is not JSON, and \u0061 is read as u0061.
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{}\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"p\\\":\\\"\\d\\\"}\"}}",
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{}\","
+        "\"arguments\":\"{\\\"\\u0061\xFF\\\":1,\\\"u0061\xFE\\\":2}\"},extra:1}",
+        // The same in valid JSON: \u0008 is written out as \b and read as b, and
+        // \u0061 is written out as a.
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"x\\u0008\xFF\\\":1,"
+        "\\\"xb\xFE\\\":2}\",\"arguments\":\"{}\"}}",
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"\\u0061\xFF\\\":1,"
+        "\\\"a\xFE\\\":2}\",\"arguments\":\"{}\"}}",
         // An encoded object that is not valid JSON is rejected, not wrapped whole
         // as {"input": ...}.
         "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\"}}",
@@ -246,6 +258,10 @@ int test_collision_check_cannot_be_evaded() {
         "\"Input\":\"ok\"}}",
         "{\"tool_calls\":[{\"function\":{\"name\":\"b\",\"arguments\":"
         "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}},{\"note\":1}]}",
+        // The parser decodes an encoded arguments string once, so what a string
+        // inside it holds does not matter, even under a repeated key.
+        "{\"tool\":\"t\",\"arguments\":\"{\\\"input\\\":\\\"{\\\\\\\"x\xFF\\\\\\\":1,"
+        "\\\\\\\"x\xFE\\\\\\\":2}\\\",\\\"input\\\":\\\"ok\\\"}\"}",
     };
     for (const char* input : allowed) {
         char* kept = nullptr;

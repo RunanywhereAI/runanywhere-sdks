@@ -31,22 +31,23 @@ inline bool is_argument_key(const std::string& key) {
     return false;
 }
 
-inline bool has_repaired_key_collision(const std::string& text, size_t* first_object_end = nullptr);
+inline bool has_repaired_key_collision(const std::string& text, size_t* first_object_end = nullptr,
+                                       bool check_encoded_arguments = true);
 inline bool encoded_object_has_repaired_key_collision(const std::string& text);
 
-// Decode a quoted key that is not valid JSON as the parser's extract_json_string
+// Decode a quoted string as the parser's extract_json_string
 // does: an unknown escape stands for the character itself.
-inline std::string decode_lenient_key(const std::string& quoted) {
-    std::string key;
+inline std::string decode_lenient_string(const std::string& quoted) {
+    std::string value;
     for (size_t i = 1; i + 1 < quoted.size(); ++i) {
         char ch = quoted[i];
         if (ch == '\\') {
             ch = quoted[++i];
             ch = ch == 'n' ? '\n' : ch == 'r' ? '\r' : ch == 't' ? '\t' : ch;
         }
-        key += ch;
+        value += ch;
     }
-    return key;
+    return value;
 }
 
 // True when the value after the ':' at @p colon is an encoded object holding a collision.
@@ -62,8 +63,18 @@ inline bool string_value_has_repaired_key_collision(const std::string& text, siz
     if (end >= text.size()) {
         return false;
     }
-    const auto value = nlohmann::json::parse(text.substr(start, end - start + 1), nullptr, false);
-    return value.is_string() && encoded_object_has_repaired_key_collision(value.get<std::string>());
+    const std::string quoted = text.substr(start, end - start + 1);
+    const std::string lenient = decode_lenient_string(quoted);
+    if (encoded_object_has_repaired_key_collision(lenient)) {
+        return true;
+    }
+    // A call that is valid JSON is written out again before the parser reads it.
+    const auto value = nlohmann::json::parse(quoted, nullptr, false);
+    if (!value.is_string()) {
+        return false;
+    }
+    const std::string rewritten = decode_lenient_string(value.dump());
+    return rewritten != lenient && encoded_object_has_repaired_key_collision(rewritten);
 }
 
 /**
@@ -73,12 +84,17 @@ inline bool string_value_has_repaired_key_collision(const std::string& text, siz
  *
  * This looks only at the objects written in @p text. Which string is decoded
  * into further objects (string-encoded arguments) is the parser's decision, so
- * the parser calls this again on each string it decodes.
+ * the parser calls this again on each string it decodes. The exception is the
+ * values of argument keys, which are decoded one level so that a repeated key
+ * can be checked.
  *
  * @param first_object_end When set, stop after the first object closes and
  *        report the offset past it (npos if it never closes).
+ * @param check_encoded_arguments False inside a decoded string: the parser
+ *        decodes one level only.
  */
-inline bool has_repaired_key_collision(const std::string& text, size_t* first_object_end) {
+inline bool has_repaired_key_collision(const std::string& text, size_t* first_object_end,
+                                       bool check_encoded_arguments) {
     struct Key {
         bool repaired = false;
         // An argument alias whose string value holds a collision.
@@ -129,7 +145,7 @@ inline bool has_repaired_key_collision(const std::string& text, size_t* first_ob
             const std::string quoted = text.substr(start, i - start + 1);
             const auto key = nlohmann::json::parse(quoted, nullptr, false);
             const std::string tagged =
-                key.is_string() ? key.get<std::string>() : decode_lenient_key(quoted);
+                key.is_string() ? key.get<std::string>() : decode_lenient_string(quoted);
             const std::string repaired = rac::llm::strip_utf8_repair_tags(tagged);
             const bool changed = repaired != tagged;
             // Last-wins drops an earlier "arguments" before the parser can see
@@ -140,8 +156,8 @@ inline bool has_repaired_key_collision(const std::string& text, size_t* first_ob
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             }
             const bool argument = is_argument_key(lowered);
-            const Key found{changed,
-                            argument && string_value_has_repaired_key_collision(text, next)};
+            const Key found{changed, argument && check_encoded_arguments &&
+                                         string_value_has_repaired_key_collision(text, next)};
             const auto [entry, inserted] =
                 objects.back().emplace(argument ? lowered : repaired, found);
             if (!inserted && (entry->second.repaired || changed || entry->second.collides_inside ||
@@ -163,7 +179,8 @@ inline bool encoded_object_has_repaired_key_collision(const std::string& text) {
     while (first < text.size() && std::isspace(static_cast<unsigned char>(text[first]))) {
         ++first;
     }
-    return first < text.size() && text[first] == '{' && has_repaired_key_collision(text);
+    return first < text.size() && text[first] == '{' &&
+           has_repaired_key_collision(text, nullptr, false);
 }
 
 /**
