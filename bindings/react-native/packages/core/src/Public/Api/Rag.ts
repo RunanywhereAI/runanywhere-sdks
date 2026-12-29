@@ -168,6 +168,7 @@ function createSession(config: RagConfig | undefined): RagSession {
 
     queryStream(question: string, options?: RagQueryOptions): AsyncIterable<RagEvent> {
       requireOpen();
+      const queryOptions = buildQueryOptions(question, options, config);
       let cancel: (() => Promise<void>) | null = null;
 
       return pushStream<RagEvent>(
@@ -176,10 +177,7 @@ function createSession(config: RagConfig | undefined): RagSession {
           cancel = async () => {
             await native.ragCancelProto().catch(() => undefined);
           };
-          const requestBytes = encode(
-            buildQueryOptions(question, options, config),
-            RAGQueryOptions
-          );
+          const requestBytes = encode(queryOptions, RAGQueryOptions);
           void native
             .ragQueryStreamProto(requestBytes, (eventBytes: ArrayBuffer) => {
               const event = decodeEvent(eventBytes, RAGStreamEvent);
