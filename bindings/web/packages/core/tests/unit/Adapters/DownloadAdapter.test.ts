@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DownloadAdapter,
   type DownloadModule,
-} from '../../../src/Adapters/DownloadAdapter';
-import { LogLevel, SDKLogger } from '../../../src/Foundation/SDKLogger';
+  type ProtoDownloadProgressHandler,
+} from '../../../src/Adapters/DownloadAdapter.js';
+import { LogLevel, SDKLogger } from '../../../src/Foundation/SDKLogger.js';
 
 const RAC_ERROR_INVALID_STATE = -104;
 
@@ -125,9 +126,12 @@ describe('DownloadAdapter progress handler lifecycle (#1691)', () => {
 
       const originalPtr = harness.activeCallbackPtr();
       expect(originalPtr).toBeGreaterThan(0);
+      const setterCallsBeforeDispatch = harness.setterCalls.length;
 
       harness.dispatch(encodeProgress('model-a', 100));
       expect(removeResult).toBe(false);
+      // Must not re-enter the native setter while dispatch holds the sink mutex.
+      expect(harness.setterCalls).toHaveLength(setterCallsBeforeDispatch);
       expect(harness.removedPtrs).toEqual([]);
       expect(harness.liveFunctions.has(originalPtr)).toBe(true);
       expect(warnSpy).toHaveBeenCalled();
@@ -166,13 +170,15 @@ describe('DownloadAdapter progress handler lifecycle (#1691)', () => {
     })).toBe(true);
 
     const originalPtr = harness.activeCallbackPtr();
+    const setterCallsBeforeDispatch = harness.setterCalls.length;
     harness.dispatch(encodeProgress('model-a', 100));
 
     expect(replaceResult).toBe(false);
+    // Must not re-enter the native setter or churn table slots during dispatch.
+    expect(harness.setterCalls).toHaveLength(setterCallsBeforeDispatch);
     expect(harness.activeCallbackPtr()).toBe(originalPtr);
     expect(harness.liveFunctions.has(originalPtr)).toBe(true);
-    // The rejected replacement entry must be freed, while originalPtr stays live.
-    expect(harness.removedPtrs).not.toContain(originalPtr);
+    expect(harness.removedPtrs).toEqual([]);
     expect(harness.liveFunctions.size).toBe(1);
 
     harness.dispatch(encodeProgress('model-a', 250));
@@ -210,8 +216,10 @@ describe('DownloadAdapter progress handler lifecycle (#1691)', () => {
       })).toBe(true);
 
       const originalPtr = harness.activeCallbackPtr();
+      const setterCallsBeforeDispatch = harness.setterCalls.length;
       harness.dispatch(encodeProgress('model-a', 100));
 
+      expect(harness.setterCalls).toHaveLength(setterCallsBeforeDispatch);
       expect(harness.removedPtrs).toEqual([]);
       expect(harness.liveFunctions.has(originalPtr)).toBe(true);
       expect(warnSpy).toHaveBeenCalled();
@@ -231,7 +239,13 @@ describe('DownloadAdapter progress handler lifecycle (#1691)', () => {
     }
   });
 
-  it('contains throwing handlers and malformed payloads so later progress updates still arrive', () => {
+  it('contains throwing handlers and malformed payloads so later progress updates still arrive', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
     const harness = makeFakeDownloadModule();
     const adapter = new DownloadAdapter(harness.module);
     const received: number[] = [];
@@ -260,33 +274,61 @@ describe('DownloadAdapter progress handler lifecycle (#1691)', () => {
       // Native dispatch state was cleanly exited, so later updates and unsubscribe still work.
       expect(() => harness.dispatch(encodeProgress('model-a', 400))).not.toThrow();
       expect(received).toEqual([100, 400]);
+
+      // Async handlers returning a rejected promise must also be contained with no unhandledRejection.
+      const asyncHandler = ((progress: { bytesDownloaded: number }) => {
+        received.push(progress.bytesDownloaded);
+        return Promise.reject(new Error(privateError));
+      }) as unknown as ProtoDownloadProgressHandler;
+      expect(adapter.setProgressHandler(asyncHandler)).toBe(true);
+      expect(() => harness.dispatch(encodeProgress('model-a', 500))).not.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(received).toEqual([100, 400, 500]);
+      expect(unhandled).toEqual([]);
+
       expect(adapter.setProgressHandler(null)).toBe(true);
 
-      expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenCalledTimes(3);
       const warningText = warnSpy.mock.calls.flat().join(' ');
       expect(warningText).toContain('DownloadProgress callback failed');
       expect(warningText).not.toContain(privateError);
     } finally {
+      process.off('unhandledRejection', onUnhandled);
       warnSpy.mockRestore();
       SDKLogger.enabled = priorEnabled;
       SDKLogger.level = priorLevel;
     }
   });
 
-  it('replaces an existing handler without an intermediate clear gap and keeps it if native rejects', () => {
+  it('preserves the live table entry when native refuses clear or replacement outside dispatch', () => {
     const harness = makeFakeDownloadModule();
-    const adapter = new DownloadAdapter(harness.module);
+    DownloadAdapter.setDefaultModule(harness.module);
+    const adapter = DownloadAdapter.tryDefault()!;
     const first: number[] = [];
     const second: number[] = [];
 
     expect(adapter.setProgressHandler((p) => first.push(p.bytesDownloaded))).toBe(true);
     const ptr1 = harness.activeCallbackPtr();
 
-    // If native rejects the replacement outside a callback, ptr1 must remain active.
+    // Native refusal on clear (setProgressHandler(null)) must keep ptr1 alive.
     harness.setRejectSetter(RAC_ERROR_INVALID_STATE);
+    expect(adapter.setProgressHandler(null)).toBe(false);
+    expect(harness.activeCallbackPtr()).toBe(ptr1);
+    expect(harness.removedPtrs).toEqual([]);
+    expect(harness.liveFunctions.has(ptr1)).toBe(true);
+
+    // Native refusal on clearDefaultModule() must also keep ptr1 alive.
+    DownloadAdapter.clearDefaultModule();
+    expect(harness.activeCallbackPtr()).toBe(ptr1);
+    expect(harness.removedPtrs).toEqual([]);
+    expect(harness.liveFunctions.has(ptr1)).toBe(true);
+
+    // Native refusal on replacement must free only the rejected candidate and keep ptr1 active.
     expect(adapter.setProgressHandler((p) => second.push(p.bytesDownloaded))).toBe(false);
     expect(harness.activeCallbackPtr()).toBe(ptr1);
     expect(harness.liveFunctions.has(ptr1)).toBe(true);
+    expect(harness.removedPtrs).not.toContain(ptr1);
+    expect(harness.liveFunctions.size).toBe(1);
     harness.dispatch(encodeProgress('model-a', 150));
     expect(first).toEqual([150]);
 

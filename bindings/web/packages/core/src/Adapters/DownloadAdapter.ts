@@ -55,6 +55,11 @@ export type ProtoDownloadProgressHandler = (progress: ProtoDownloadProgress) => 
 
 let defaultModule: DownloadModule | null = null;
 const progressCallbackPtrs = new WeakMap<DownloadModule, number>();
+const activeCallbackDepths = new WeakMap<DownloadModule, number>();
+
+function isInProgressCallback(mod: DownloadModule): boolean {
+  return (activeCallbackDepths.get(mod) ?? 0) > 0;
+}
 
 export class DownloadAdapter {
   static setDefaultModule(module: DownloadModule): void {
@@ -67,6 +72,12 @@ export class DownloadAdapter {
     if (!mod) return;
     const callbackPtr = progressCallbackPtrs.get(mod);
     if (!callbackPtr) return;
+    if (isInProgressCallback(mod)) {
+      logger.warning(
+        'clearDefaultModule: cannot clear progress handler from inside the progress callback; keeping progress callback registration',
+      );
+      return;
+    }
     if (!mod._rac_download_set_progress_proto_callback) {
       logger.warning(
         'clearDefaultModule: module missing _rac_download_set_progress_proto_callback; keeping progress callback registration',
@@ -175,6 +186,16 @@ export class DownloadAdapter {
       return false;
     }
 
+    // Refuse reentrant changes before calling into WASM: native dispatch holds
+    // the non-recursive progress_sink mutex, so re-entering the native setter
+    // either deadlocks (pthreads) or returns RAC_ERROR_INVALID_STATE (#1676).
+    if (isInProgressCallback(mod)) {
+      logger.warning(
+        'setProgressHandler: cannot change progress handler from inside the progress callback',
+      );
+      return false;
+    }
+
     const previousPtr = progressCallbackPtrs.get(mod) ?? 0;
 
     if (!handler) {
@@ -193,14 +214,27 @@ export class DownloadAdapter {
 
     const callbackPtr = mod.addFunction((bytesPtr: number, size: number) => {
       if (!bytesPtr || size <= 0) return;
+      const depth = activeCallbackDepths.get(mod) ?? 0;
+      activeCallbackDepths.set(mod, depth + 1);
       try {
         const bytes = mod.HEAPU8!.slice(bytesPtr, bytesPtr + size);
-        handler(DownloadProgress.decode(bytes));
+        const result: unknown = handler(DownloadProgress.decode(bytes));
+        if (result != null && typeof (result as { then?: unknown }).then === 'function') {
+          void Promise.resolve(result).catch(() => {
+            logger.warning('DownloadProgress callback failed');
+          });
+        }
       } catch {
         // Never unwind a decoder or consumer exception through the Emscripten
         // callback frame: Commons must always regain control and release its
         // in-flight dispatch guard. Keep diagnostics free of payload/error data.
         logger.warning('DownloadProgress callback failed');
+      } finally {
+        if (depth === 0) {
+          activeCallbackDepths.delete(mod);
+        } else {
+          activeCallbackDepths.set(mod, depth);
+        }
       }
     }, 'viii');
     if (!callbackPtr) {
