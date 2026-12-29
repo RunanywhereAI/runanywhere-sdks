@@ -156,10 +156,13 @@ int test_anyof_schema_still_compiles() {
 int test_string_rule_is_strict_json() {
     std::string grammar;
     ASSERT_TRUE(rac::llm::json_schema_to_gbnf(R"({"type":"string"})", &grammar, nullptr));
-    // Control characters are excluded and \uXXXX is accepted, as in tool_calling_grammar.cpp.
-    ASSERT_SUBSTR(grammar,
-                  "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | "
-                  "\"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* \"\\\"\"");
+    // Control characters are excluded, and \uXXXX is accepted unless it is a lone surrogate.
+    ASSERT_SUBSTR(
+        grammar,
+        "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" ( "
+        "( [0-9a-cA-CefEF] [0-9a-fA-F] | [dD] [0-7] ) [0-9a-fA-F] [0-9a-fA-F] | "
+        "[dD] [89abAB] [0-9a-fA-F] [0-9a-fA-F] \"\\\\u\" [dD] [c-fC-F] [0-9a-fA-F] "
+        "[0-9a-fA-F] ) ) )* \"\\\"\"");
     return 0;
 }
 

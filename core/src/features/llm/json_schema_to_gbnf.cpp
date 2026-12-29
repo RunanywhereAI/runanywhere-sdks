@@ -26,11 +26,13 @@ namespace {
 using nlohmann::json;
 
 const char* kPrimitiveWs = "ws ::= [ \\t\\n]*";
-// Same string as tool_calling_grammar.cpp's kJsonValueRules: no raw control characters, and
-// \uXXXX is a valid escape.
+// Strict JSON string: no raw control characters, and \uXXXX escapes where a surrogate only appears
+// as a high/low pair, since the JSON parser rejects a lone one.
 const char* kPrimitiveString =
-    "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] "
-    "[0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* \"\\\"\"";
+    "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" ( "
+    "( [0-9a-cA-CefEF] [0-9a-fA-F] | [dD] [0-7] ) [0-9a-fA-F] [0-9a-fA-F] | "
+    "[dD] [89abAB] [0-9a-fA-F] [0-9a-fA-F] \"\\\\u\" [dD] [c-fC-F] [0-9a-fA-F] [0-9a-fA-F] "
+    ") ) )* \"\\\"\"";
 const char* kPrimitiveInteger = "integer ::= \"-\"? ( \"0\" | [1-9] [0-9]* )";
 const char* kPrimitiveNumber =
     "number ::= \"-\"? ( \"0\" | [1-9] [0-9]* ) ( \".\" [0-9]+ )? ( [eE] [-+]? [0-9]+ )?";
