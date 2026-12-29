@@ -83,7 +83,9 @@ void GraphScheduler::cancel_all() {
 
 bool GraphScheduler::running() const noexcept {
     std::lock_guard<std::mutex> lock(mu_);
-    return started_ && !stopped_;
+    // Operators can cancel the graph through the root token without a
+    // scheduler handle; a cancelled root is no longer running.
+    return started_ && !stopped_ && !(root_ && root_->is_cancelled());
 }
 
 size_t GraphScheduler::node_count() const {

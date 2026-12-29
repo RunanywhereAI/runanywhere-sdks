@@ -1,6 +1,8 @@
 #ifndef RAC_FEATURES_RAC_NONLLM_LIFECYCLE_BRIDGE_H
 #define RAC_FEATURES_RAC_NONLLM_LIFECYCLE_BRIDGE_H
 
+#include <mutex>
+
 #include "features/segmentation/segmentation_service_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/diarization/rac_diarization_service.h"
@@ -36,6 +38,9 @@ struct LifecycleVadRef {
     const char* model_id = nullptr;
     const char* framework_name = nullptr;
     void* opaque = nullptr;
+    rac_result_t (*get_threshold)(void* impl, float* out_threshold) = nullptr;
+    rac_result_t (*process_with_threshold)(void* impl, const float* samples, size_t num_samples,
+                                           float threshold, rac_bool_t* out_is_speech) = nullptr;
 };
 
 struct LifecycleEmbeddingsRef {
@@ -87,6 +92,15 @@ void release_lifecycle_tts(LifecycleTtsRef* ref);
 
 rac_result_t acquire_lifecycle_vad(LifecycleVadRef* out_ref);
 void release_lifecycle_vad(LifecycleVadRef* ref);
+// Serializes VAD process/configure calls and temporary threshold overrides
+// across the lifecycle and voice-agent entry points.
+std::mutex& lifecycle_vad_mutex();
+// Mark the loaded VAD model unusable until reload after a failed threshold
+// restoration, so later requests cannot silently run with the override.
+void mark_lifecycle_vad_unusable(LifecycleVadRef* ref);
+// Locking read of the unusable flag; callers recheck it after serializing on
+// the threshold mutex so a waiting request cannot use a leaked override.
+bool lifecycle_vad_is_unusable(const LifecycleVadRef* ref);
 
 rac_result_t acquire_lifecycle_embeddings(LifecycleEmbeddingsRef* out_ref);
 void release_lifecycle_embeddings(LifecycleEmbeddingsRef* ref);

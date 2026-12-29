@@ -132,6 +132,13 @@ extern "C" {
  *                 optional per-pixel segmentation confidence. Unknown flags are
  *                 ignored by older hosts. See
  *                 docs/reference/segmentation-confidence-abi.md.
+ *       ABI 14 extension (no bump): capability bit 41
+ *                 (`RAC_ENGINE_CAP_VAD_GET_THRESHOLD_V1`, in
+ *                 `rac/features/vad/rac_vad_service.h`) reserves the
+ *                 `rac_vad_service_ops_ext_v1_t` wrapper so a VAD engine can
+ *                 report its current threshold and apply a temporary
+ *                 per-request threshold. The legacy ops table stays the
+ *                 wrapper's first member; older hosts ignore the flag.
  */
 #define RAC_PLUGIN_API_VERSION 14u
 

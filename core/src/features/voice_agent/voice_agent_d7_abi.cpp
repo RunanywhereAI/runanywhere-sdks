@@ -563,7 +563,9 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
         unavailable,
         speech,
         no_speech,
+        error,
     };
+    rac_result_t vad_error = RAC_SUCCESS;
     auto run_turn_vad = [&]() -> TurnVadVerdict {
         const size_t bytes = audio.size();
         if (bytes < sizeof(int16_t) || (bytes % sizeof(int16_t)) != 0)
@@ -581,26 +583,54 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
         constexpr size_t kVadSweepSamples = 512;
 
         rac::lifecycle::LifecycleVadRef vad_ref{};
-        const bool have_lifecycle_vad =
-            rac::lifecycle::acquire_lifecycle_vad(&vad_ref) == RAC_SUCCESS;
+        const rac_result_t acquire_rc = rac::lifecycle::acquire_lifecycle_vad(&vad_ref);
+        if (acquire_rc == RAC_ERROR_INVALID_STATE) {
+            vad_error = acquire_rc;
+            return TurnVadVerdict::error;
+        }
+        bool have_lifecycle_vad = acquire_rc == RAC_SUCCESS;
         if (have_lifecycle_vad && vad_ref.ops && vad_ref.ops->process) {
-            // Start from a clean detector: the previous turn's trailing state is
-            // not evidence about this one.
-            if (vad_ref.ops->reset) {
-                (void)vad_ref.ops->reset(vad_ref.impl);
-            }
             bool heard_speech = false;
-            for (size_t offset = 0; offset < count && !heard_speech; offset += kVadSweepSamples) {
-                const size_t window = std::min(kVadSweepSamples, count - offset);
-                rac_bool_t window_speech = RAC_FALSE;
-                if (vad_ref.ops->process(vad_ref.impl, floats.data() + offset, window,
-                                         &window_speech) == RAC_SUCCESS &&
-                    window_speech == RAC_TRUE) {
-                    heard_speech = true;
+            bool processed = false;
+            bool unusable = false;
+            {
+                // Serialize with lifecycle process/configure: a temporary
+                // threshold override changes shared backend state.
+                std::lock_guard<std::mutex> threshold_lock(
+                    rac::lifecycle::lifecycle_vad_mutex());
+                if (rac::lifecycle::lifecycle_vad_is_unusable(&vad_ref)) {
+                    unusable = true;
+                } else {
+                    // Start from a clean detector: the previous turn's trailing state is
+                    // not evidence about this one.
+                    if (vad_ref.ops->reset) {
+                        (void)vad_ref.ops->reset(vad_ref.impl);
+                    }
+                    size_t successful_windows = 0;
+                    for (size_t offset = 0; offset < count && !heard_speech;
+                         offset += kVadSweepSamples) {
+                        const size_t window = std::min(kVadSweepSamples, count - offset);
+                        rac_bool_t window_speech = RAC_FALSE;
+                        if (vad_ref.ops->process(vad_ref.impl, floats.data() + offset, window,
+                                                 &window_speech) == RAC_SUCCESS) {
+                            ++successful_windows;
+                            if (window_speech == RAC_TRUE) {
+                                heard_speech = true;
+                            }
+                        }
+                    }
+                    processed = successful_windows > 0;
                 }
             }
             rac::lifecycle::release_lifecycle_vad(&vad_ref);
-            return heard_speech ? TurnVadVerdict::speech : TurnVadVerdict::no_speech;
+            have_lifecycle_vad = false;
+            if (unusable) {
+                vad_error = RAC_ERROR_INVALID_STATE;
+                return TurnVadVerdict::error;
+            }
+            if (processed) {
+                return heard_speech ? TurnVadVerdict::speech : TurnVadVerdict::no_speech;
+            }
         }
         if (have_lifecycle_vad) {
             rac::lifecycle::release_lifecycle_vad(&vad_ref);
@@ -631,7 +661,9 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
     RAC_LOG_INFO("VoiceAgent", "turn VAD verdict: %s (%zu bytes)",
                  vad_verdict == TurnVadVerdict::speech
                      ? "speech"
-                     : (vad_verdict == TurnVadVerdict::no_speech ? "no speech" : "unavailable"),
+                     : (vad_verdict == TurnVadVerdict::no_speech
+                            ? "no speech"
+                            : (vad_verdict == TurnVadVerdict::error ? "error" : "unavailable")),
                  audio.size());
     cancellation.end_stage();
     if (cancellation.cancelled()) {
@@ -640,6 +672,15 @@ rac_result_t d7_process_utterance(rac_voice_agent_handle_t handle, const std::st
         d7_emit_cancelled(handle, runanywhere::v1::PIPELINE_STATE_LISTENING, session_id, turn_id,
                           request_id, event_callback, user_data);
         return RAC_ERROR_CANCELLED;
+    }
+    if (vad_verdict == TurnVadVerdict::error) {
+        constexpr const char* kMessage = "VAD model is unusable after a threshold restore failure";
+        turn_metrics.error_code = vad_error;
+        turn_metrics.error_message = kMessage;
+        d7_emit_error(handle, vad_error, "vad", kMessage, session_id, turn_id, request_id,
+                      event_callback, user_data, /*recoverable=*/false);
+        emit_component_failure(handle, "vad", vad_error, kMessage, /*recoverable=*/false);
+        return vad_error;
     }
     // A speech detector that has looked at the buffer and found no voice in it
     // ends the turn here — before STT, before the LLM, before anything is said

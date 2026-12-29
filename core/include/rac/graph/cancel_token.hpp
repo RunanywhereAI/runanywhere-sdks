@@ -86,6 +86,10 @@ class CancelToken : public std::enable_shared_from_this<CancelToken> {
         return child;
     }
 
+    /// Parent token, or nullptr for a root. Lets a node cancel the whole graph
+    /// instead of only its own child branch.
+    CancelToken* parent() const noexcept { return parent_.get(); }
+
    private:
     std::atomic<bool> cancelled_{false};
     std::shared_ptr<CancelToken> parent_;

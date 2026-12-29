@@ -152,6 +152,43 @@ rac_result_t rac_vad_sherpa_set_threshold(rac_handle_t handle, float threshold) 
     return h->vad->configure_vad(config) ? RAC_SUCCESS : RAC_ERROR_INFERENCE_FAILED;
 }
 
+rac_result_t rac_vad_sherpa_get_threshold(rac_handle_t handle, float* out_threshold) {
+    if (handle == nullptr || out_threshold == nullptr) {
+        return RAC_ERROR_NULL_POINTER;
+    }
+
+    auto* h = static_cast<rac_sherpa_vad_handle_impl*>(handle);
+    if (!h->vad) {
+        return RAC_ERROR_INVALID_HANDLE;
+    }
+
+    *out_threshold = h->vad->get_vad_config().threshold;
+    return RAC_SUCCESS;
+}
+
+rac_result_t rac_vad_sherpa_process_with_threshold(rac_handle_t handle, const float* samples,
+                                                   size_t num_samples, float threshold,
+                                                   rac_bool_t* out_is_speech) {
+    if (handle == nullptr || samples == nullptr || out_is_speech == nullptr) {
+        return RAC_ERROR_NULL_POINTER;
+    }
+
+    auto* h = static_cast<rac_sherpa_vad_handle_impl*>(handle);
+    if (!h->vad) {
+        return RAC_ERROR_INVALID_HANDLE;
+    }
+
+    std::vector<float> audio(samples, samples + num_samples);
+    const auto vad_config = h->vad->get_vad_config();
+    const int effective_rate = vad_config.sample_rate > 0 ? vad_config.sample_rate : 16000;
+    runanywhere::VADResult result;
+    if (!h->vad->process_with_threshold(audio, effective_rate, threshold, &result)) {
+        return RAC_ERROR_INFERENCE_FAILED;
+    }
+    *out_is_speech = result.is_speech ? RAC_TRUE : RAC_FALSE;
+    return RAC_SUCCESS;
+}
+
 rac_bool_t rac_vad_sherpa_is_speech_active(rac_handle_t handle) {
     if (handle == nullptr) {
         return RAC_FALSE;

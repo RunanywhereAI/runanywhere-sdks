@@ -491,6 +491,17 @@ static rac_result_t sherpa_vad_vtable_set_threshold(void* impl, float threshold)
     return rac_vad_sherpa_set_threshold(static_cast<rac_handle_t>(impl), threshold);
 }
 
+static rac_result_t sherpa_vad_vtable_get_threshold(void* impl, float* out_threshold) {
+    return rac_vad_sherpa_get_threshold(static_cast<rac_handle_t>(impl), out_threshold);
+}
+
+static rac_result_t sherpa_vad_vtable_process_with_threshold(void* impl, const float* samples,
+                                                             size_t num_samples, float threshold,
+                                                             rac_bool_t* out_is_speech) {
+    return rac_vad_sherpa_process_with_threshold(static_cast<rac_handle_t>(impl), samples,
+                                                 num_samples, threshold, out_is_speech);
+}
+
 static rac_bool_t sherpa_vad_vtable_is_speech_active(void* impl) {
     return rac_vad_sherpa_is_speech_active(static_cast<rac_handle_t>(impl));
 }
@@ -519,16 +530,21 @@ RAC_DEFINE_CREATE_ADAPTER(vad, sherpa)
 
 }  // namespace
 
-extern "C" RAC_SHERPA_API const rac_vad_service_ops_t g_sherpa_vad_ops = {
-    .process = sherpa_vad_vtable_process,
-    .start = sherpa_vad_vtable_start,
-    .stop = sherpa_vad_vtable_stop,
-    .reset = sherpa_vad_vtable_reset,
-    .set_threshold = sherpa_vad_vtable_set_threshold,
-    .is_speech_active = sherpa_vad_vtable_is_speech_active,
-    .destroy = sherpa_vad_vtable_destroy,
-    .initialize = sherpa_vad_vtable_initialize,
-    .create = sherpa_vad_create_impl,
+extern "C" RAC_SHERPA_API const rac_vad_service_ops_ext_v1_t g_sherpa_vad_ops = {
+    .legacy =
+        {
+            .process = sherpa_vad_vtable_process,
+            .start = sherpa_vad_vtable_start,
+            .stop = sherpa_vad_vtable_stop,
+            .reset = sherpa_vad_vtable_reset,
+            .set_threshold = sherpa_vad_vtable_set_threshold,
+            .is_speech_active = sherpa_vad_vtable_is_speech_active,
+            .destroy = sherpa_vad_vtable_destroy,
+            .initialize = sherpa_vad_vtable_initialize,
+            .create = sherpa_vad_create_impl,
+        },
+    .get_threshold = sherpa_vad_vtable_get_threshold,
+    .process_with_threshold = sherpa_vad_vtable_process_with_threshold,
 };
 
 // =============================================================================

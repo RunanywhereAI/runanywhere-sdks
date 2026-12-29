@@ -225,13 +225,16 @@ void set_error_detail(const std::string& op, const std::string& message) {
 }
 
 // Emit a terminal control signal so the SolutionRunner sees a clean failure
-// instead of silently dropping items. The PayloadTypeGuardNode treats the
-// terminal payload as a contract violation against the configured edge type
-// and cancels the graph; that is the desired behavior — better than silent
-// stub output.
+// instead of silently dropping items. Cancelling only this node's child token
+// leaves upstream producers blocked on a full input edge, so propagate to the
+// scheduler's root token and stop every node in the graph.
 void cancel_graph(rac::graph::CancelToken* token) {
-    if (token)
-        token->cancel();
+    if (!token)
+        return;
+    while (rac::graph::CancelToken* parent = token->parent()) {
+        token = parent;
+    }
+    token->cancel();
 }
 
 // ---------------------------------------------------------------------------
@@ -629,10 +632,24 @@ class DetectVoiceNode final : public OperatorNode {
     DetectVoiceNode(std::string name, const runanywhere::v1::OperatorSpec& spec)
         : PipelineNode(std::move(name), /*input*/ 8, /*output*/ 8, OverflowPolicy::BlockProducer),
           sample_rate_(param_int_or(spec, "sample_rate_hz", 16000)),
-          threshold_(param_float_or(spec, "threshold", 0.0f)) {}
+          has_threshold_(has_param(spec, "threshold")),
+          threshold_(0.0f) {
+        if (has_threshold_) {
+            if (!param_float_strict(spec, "threshold", 0.0f, &threshold_)) {
+                param_error_ = "detect_voice param 'threshold' must be a finite number";
+            } else if (threshold_ < 0.0f || threshold_ > 1.0f) {
+                param_error_ = "detect_voice param 'threshold' must be in 0.0...1.0";
+            }
+        }
+    }
 
    protected:
     void process(Item item, OutputEdge& out) override {
+        if (!param_error_.empty()) {
+            set_error_detail(name(), param_error_);
+            cancel_graph(this->cancel_token());
+            return;
+        }
         if (!item.is_audio_pcm_s16le()) {
             set_error_detail(name(), "detect_voice expected audio.pcm_s16le input but received '" +
                                          std::string(item.body_type_id()) + "'");
@@ -646,7 +663,7 @@ class DetectVoiceNode final : public OperatorNode {
         audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE);
         audio->set_sample_rate(sample_rate_);
         audio->set_channels(1);
-        if (threshold_ > 0.0f) {
+        if (has_threshold_) {
             request.mutable_options()->set_activation_threshold(threshold_);
         }
 
@@ -690,7 +707,9 @@ class DetectVoiceNode final : public OperatorNode {
 
    private:
     int sample_rate_;
-    float threshold_;
+    bool has_threshold_{false};
+    float threshold_{0.0f};
+    std::string param_error_;
 };
 
 // ---------------------------------------------------------------------------

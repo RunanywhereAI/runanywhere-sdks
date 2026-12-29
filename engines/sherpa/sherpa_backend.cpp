@@ -2382,7 +2382,8 @@ int32_t derive_sherpa_vad_window_size(const VADConfig& config) {
 
 }  // namespace
 
-void SherpaVAD::fill_sherpa_vad_config_locked(SherpaOnnxVadModelConfig& out) const {
+void SherpaVAD::fill_sherpa_vad_config_locked(const VADConfig& config,
+                                              SherpaOnnxVadModelConfig& out) const {
     // Translate VADConfig (ms-based, schema-aligned with Swift/Kotlin/Dart) into
     // the Sherpa-ONNX SilerVadModelConfig (seconds / samples). Single source of
     // truth used by both load_model() and configure_vad() so non-threshold
@@ -2398,19 +2399,19 @@ void SherpaVAD::fill_sherpa_vad_config_locked(SherpaOnnxVadModelConfig& out) con
     memset(&out, 0, sizeof(out));
 
     out.silero_vad.model = model_path_.c_str();
-    out.silero_vad.threshold = config_.threshold;
+    out.silero_vad.threshold = config.threshold;
     // VADConfig durations are in milliseconds; SilerVAD expects seconds.
     out.silero_vad.min_silence_duration =
-        static_cast<float>(config_.min_silence_duration_ms) / 1000.0f;
+        static_cast<float>(config.min_silence_duration_ms) / 1000.0f;
     out.silero_vad.min_speech_duration =
-        static_cast<float>(config_.min_speech_duration_ms) / 1000.0f;
+        static_cast<float>(config.min_speech_duration_ms) / 1000.0f;
     // max_speech_duration is not exposed via VADConfig; keep the prior default.
     out.silero_vad.max_speech_duration = 15.0f;
     // SilerVAD's window_size is in samples. Derive it from window_size_ms at
     // the configured sample rate so a caller who passes the Silero-native
     // window (e.g. 32 ms @ 16 kHz) gets the canonical 512-sample window.
-    out.silero_vad.window_size = derive_sherpa_vad_window_size(config_);
-    out.sample_rate = config_.sample_rate > 0 ? config_.sample_rate : 16000;
+    out.silero_vad.window_size = derive_sherpa_vad_window_size(config);
+    out.sample_rate = config.sample_rate > 0 ? config.sample_rate : 16000;
     out.num_threads = resolve_sherpa_num_threads();
     out.debug = 0;
     // Provider string must outlive the Sherpa create call that consumes `out`.
@@ -2442,6 +2443,7 @@ bool SherpaVAD::load_model(const std::string& model_path, VADModelType model_typ
         SherpaOnnxDestroyVoiceActivityDetector(sherpa_vad_);
         sherpa_vad_ = nullptr;
     }
+    destroy_override_detector_locked();
 
     // Resolve model_path: if it's a directory, find the .onnx file inside
     model_path_ = model_path;
@@ -2494,7 +2496,7 @@ bool SherpaVAD::load_model(const std::string& model_path, VADModelType model_typ
     }
 
     SherpaOnnxVadModelConfig vad_config;
-    fill_sherpa_vad_config_locked(vad_config);
+    fill_sherpa_vad_config_locked(config_, vad_config);
 
     try {
         sherpa_vad_ = SherpaOnnxCreateVoiceActivityDetector(&vad_config, 30.0f);
@@ -2533,6 +2535,7 @@ bool SherpaVAD::unload_model() {
         SherpaOnnxDestroyVoiceActivityDetector(sherpa_vad_);
         sherpa_vad_ = nullptr;
     }
+    destroy_override_detector_locked();
 #endif
 
     pending_samples_.clear();
@@ -2582,7 +2585,7 @@ bool SherpaVAD::configure_vad(const VADConfig& config) {
 
     if (sherpa_vad_ != nullptr && !model_path_.empty() && detector_changed) {
         SherpaOnnxVadModelConfig vad_config;
-        fill_sherpa_vad_config_locked(vad_config);
+        fill_sherpa_vad_config_locked(config_, vad_config);
 
         const SherpaOnnxVoiceActivityDetector* new_vad = nullptr;
         try {
@@ -2613,6 +2616,8 @@ bool SherpaVAD::configure_vad(const VADConfig& config) {
 
         SherpaOnnxDestroyVoiceActivityDetector(sherpa_vad_);
         sherpa_vad_ = new_vad;
+        // The override detector was built from the previous config snapshot.
+        destroy_override_detector_locked();
         pending_samples_.clear();
         last_is_speech_ = false;
         RAC_LOG_INFO("Sherpa.VAD",
@@ -2629,14 +2634,38 @@ bool SherpaVAD::configure_vad(const VADConfig& config) {
     return true;
 }
 
-VADResult SherpaVAD::process(const std::vector<float>& audio_samples, int sample_rate) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    VADResult result;
-
 #if SHERPA_ONNX_AVAILABLE
-    if (!sherpa_vad_ || audio_samples.empty()) {
-        return result;
+void SherpaVAD::destroy_override_detector_locked() {
+    if (override_vad_) {
+        SherpaOnnxDestroyVoiceActivityDetector(override_vad_);
+        override_vad_ = nullptr;
     }
+    override_threshold_ = -1.0f;
+}
+
+const SherpaOnnxVoiceActivityDetector*
+SherpaVAD::create_detector_locked(const VADConfig& config) const {
+    SherpaOnnxVadModelConfig vad_config;
+    fill_sherpa_vad_config_locked(config, vad_config);
+    try {
+        return SherpaOnnxCreateVoiceActivityDetector(&vad_config, 30.0f);
+    } catch (const std::exception& e) {
+        RAC_LOG_ERROR("Sherpa.VAD",
+                      "failed to create VAD detector with threshold=%.2f: %s",
+                      config.threshold, e.what());
+    } catch (...) {
+        RAC_LOG_ERROR("Sherpa.VAD", "failed to create VAD detector with threshold=%.2f",
+                      config.threshold);
+    }
+    return nullptr;
+}
+
+void SherpaVAD::feed_detectors_locked(const SherpaOnnxVoiceActivityDetector* primary,
+                                      const SherpaOnnxVoiceActivityDetector* secondary,
+                                      const std::vector<float>& audio_samples,
+                                      bool use_secondary_result, VADResult* out_result) {
+    if (!primary || audio_samples.empty())
+        return;
 
     const int32_t window_size = derive_sherpa_vad_window_size(config_);
 
@@ -2644,12 +2673,15 @@ VADResult SherpaVAD::process(const std::vector<float>& audio_samples, int sample
     // Audio capture may deliver chunks smaller than Silero's configured window.
     pending_samples_.insert(pending_samples_.end(), audio_samples.begin(), audio_samples.end());
 
-    // Feed complete configured windows to Silero VAD.
+    // Feed complete configured windows to every active detector.
     // Use offset tracking instead of repeated front-erase (O(n) per erase).
     size_t consumed = 0;
     while (consumed + window_size <= pending_samples_.size()) {
-        SherpaOnnxVoiceActivityDetectorAcceptWaveform(
-            sherpa_vad_, pending_samples_.data() + consumed, window_size);
+        const float* window = pending_samples_.data() + consumed;
+        SherpaOnnxVoiceActivityDetectorAcceptWaveform(primary, window, window_size);
+        if (secondary) {
+            SherpaOnnxVoiceActivityDetectorAcceptWaveform(secondary, window, window_size);
+        }
         consumed += window_size;
     }
     if (consumed > 0) {
@@ -2657,24 +2689,83 @@ VADResult SherpaVAD::process(const std::vector<float>& audio_samples, int sample
                                pending_samples_.begin() + static_cast<ptrdiff_t>(consumed));
     }
 
-    // Check if speech is currently detected in the latest frame
-    result.is_speech = SherpaOnnxVoiceActivityDetectorDetected(sherpa_vad_) != 0;
-    result.probability = result.is_speech ? 1.0f : 0.0f;
+    // Every live detector sees the same windows so their streaming state stays
+    // aligned; the caller picks which decision this request reports.
+    const auto* deciding = (use_secondary_result && secondary) ? secondary : primary;
+    out_result->is_speech = SherpaOnnxVoiceActivityDetectorDetected(deciding) != 0;
+    out_result->probability = out_result->is_speech ? 1.0f : 0.0f;
     // Cache for is_speech_active() so lifecycle/state queries reflect the
     // detector's actual frame state, not is_ready() (model-loaded flag).
-    last_is_speech_ = result.is_speech;
+    last_is_speech_ = out_result->is_speech;
 
     // Drain any completed speech segments (keeps internal queue from growing)
-    while (SherpaOnnxVoiceActivityDetectorEmpty(sherpa_vad_) == 0) {
-        const SherpaOnnxSpeechSegment* seg = SherpaOnnxVoiceActivityDetectorFront(sherpa_vad_);
-        if (seg) {
-            SherpaOnnxDestroySpeechSegment(seg);
+    const SherpaOnnxVoiceActivityDetector* detectors[] = {primary, secondary};
+    for (const auto* detector : detectors) {
+        if (!detector)
+            continue;
+        while (SherpaOnnxVoiceActivityDetectorEmpty(detector) == 0) {
+            const SherpaOnnxSpeechSegment* seg =
+                SherpaOnnxVoiceActivityDetectorFront(detector);
+            if (seg) {
+                SherpaOnnxDestroySpeechSegment(seg);
+            }
+            SherpaOnnxVoiceActivityDetectorPop(detector);
         }
-        SherpaOnnxVoiceActivityDetectorPop(sherpa_vad_);
     }
+}
+#endif
+
+VADResult SherpaVAD::process(const std::vector<float>& audio_samples, int sample_rate) {
+    (void)sample_rate;
+    std::lock_guard<std::mutex> lock(mutex_);
+    VADResult result;
+
+#if SHERPA_ONNX_AVAILABLE
+    if (!sherpa_vad_ || audio_samples.empty()) {
+        return result;
+    }
+    feed_detectors_locked(sherpa_vad_, override_vad_, audio_samples, false, &result);
 #endif
 
     return result;
+}
+
+bool SherpaVAD::process_with_threshold(const std::vector<float>& audio_samples, int sample_rate,
+                                       float threshold, VADResult* out_result) {
+    (void)sample_rate;
+    if (!out_result)
+        return false;
+    *out_result = {};
+    std::lock_guard<std::mutex> lock(mutex_);
+
+#if SHERPA_ONNX_AVAILABLE
+    if (!sherpa_vad_ || audio_samples.empty()) {
+        return true;
+    }
+    if (threshold == config_.threshold) {
+        feed_detectors_locked(sherpa_vad_, override_vad_, audio_samples, false, out_result);
+        return true;
+    }
+    if (!override_vad_ || override_threshold_ != threshold) {
+        VADConfig override_config = config_;
+        override_config.threshold = threshold;
+        const auto* created = create_detector_locked(override_config);
+        if (!created) {
+            return false;
+        }
+        destroy_override_detector_locked();
+        override_vad_ = created;
+        override_threshold_ = threshold;
+    }
+    // Keep the persistent detector fed so its streaming state stays current;
+    // the temporary detector produces this request's decision.
+    feed_detectors_locked(sherpa_vad_, override_vad_, audio_samples, true, out_result);
+    return true;
+#else
+    (void)audio_samples;
+    (void)threshold;
+    return true;
+#endif
 }
 
 void SherpaVAD::reset() {
@@ -2682,6 +2773,9 @@ void SherpaVAD::reset() {
 #if SHERPA_ONNX_AVAILABLE
     if (sherpa_vad_) {
         SherpaOnnxVoiceActivityDetectorReset(sherpa_vad_);
+    }
+    if (override_vad_) {
+        SherpaOnnxVoiceActivityDetectorReset(override_vad_);
     }
 #endif
     pending_samples_.clear();

@@ -27,6 +27,10 @@ rac_result_t rac_vad_sherpa_start(rac_handle_t handle);
 rac_result_t rac_vad_sherpa_stop(rac_handle_t handle);
 rac_result_t rac_vad_sherpa_reset(rac_handle_t handle);
 rac_result_t rac_vad_sherpa_set_threshold(rac_handle_t handle, float threshold);
+rac_result_t rac_vad_sherpa_get_threshold(rac_handle_t handle, float* out_threshold);
+rac_result_t rac_vad_sherpa_process_with_threshold(rac_handle_t handle, const float* samples,
+                                                   size_t num_samples, float threshold,
+                                                   rac_bool_t* out_is_speech);
 rac_bool_t rac_vad_sherpa_is_speech_active(rac_handle_t handle);
 void rac_vad_sherpa_destroy(rac_handle_t handle);
 

@@ -142,6 +142,13 @@ struct LoadedModel {
     int active_refs{0};
     std::atomic<bool> cancel_requested{false};
     std::function<void()> destroy;
+    rac_result_t (*vad_get_threshold)(void* impl, float* out_threshold){nullptr};
+    rac_result_t (*vad_process_with_threshold)(void* impl, const float* samples,
+                                               size_t num_samples, float threshold,
+                                               rac_bool_t* out_is_speech){nullptr};
+    // Set when a fallback set/process/restore override could not restore the
+    // backend threshold, so later requests cannot silently use the override.
+    bool vad_threshold_unusable{false};
 };
 
 // Canonical global lifecycle state. Declared here so accessor TUs can

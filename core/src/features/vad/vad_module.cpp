@@ -1455,11 +1455,6 @@ std::mutex& fallback_vad_mutex() {
     return m;
 }
 
-std::mutex& lifecycle_threshold_mutex() {
-    static std::mutex m;
-    return m;
-}
-
 // Peek at (nullptr, nullptr) or build/reconfigure. One detector per process.
 rac_energy_vad_handle_t fallback_vad_slot(const float* want_threshold,
                                           const int32_t* want_rate) {
@@ -1627,6 +1622,26 @@ rac_result_t emit_vad_service_state(const rac::lifecycle::LifecycleVadRef& ref, 
     return copy_proto(state, out_result);
 }
 
+bool acquire_vad_for_lifecycle(rac::lifecycle::LifecycleVadRef* ref, bool* have_model,
+                               rac_result_t* error) {
+    const rac_result_t rc = rac::lifecycle::acquire_lifecycle_vad(ref);
+    *have_model = rc == RAC_SUCCESS;
+    if (rc == RAC_SUCCESS || rc == RAC_ERROR_NOT_INITIALIZED) {
+        *error = RAC_SUCCESS;
+        return true;
+    }
+    *error = rc;
+    return false;
+}
+
+rac_result_t vad_acquire_error(rac_proto_buffer_t* out_result, rac_result_t rc) {
+    if (rc == RAC_ERROR_INVALID_STATE) {
+        return rac_proto_buffer_set_error(
+            out_result, rc, "VAD model is unusable after a threshold restore failure");
+    }
+    return rac_proto_buffer_set_error(out_result, rc, rac_error_message(rc));
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 [[maybe_unused]] rac_result_t feature_unavailable_lifecycle(rac_proto_buffer_t* out) {
@@ -1676,38 +1691,88 @@ rac_result_t rac_vad_process_lifecycle_proto(const uint8_t* request_proto_bytes,
                                                                   : RAC_VAD_DEFAULT_SAMPLE_RATE;
 
     rac::lifecycle::LifecycleVadRef ref;
-    const bool have_model = rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS;
+    bool have_model = false;
+    rac_result_t acquire_error = RAC_SUCCESS;
+    if (!acquire_vad_for_lifecycle(&ref, &have_model, &acquire_error))
+        return vad_acquire_error(out_result, acquire_error);
     rac_bool_t is_speech = RAC_FALSE;
 
     if (have_model) {
-        std::unique_lock<std::mutex> threshold_lock;
-        if (request.has_options() && request.options().has_activation_threshold()) {
-            threshold_lock = std::unique_lock<std::mutex>(lifecycle_threshold_mutex());
-            if (!ref.ops->set_threshold) {
+        const bool has_override =
+            request.has_options() && request.options().has_activation_threshold();
+        if (has_override) {
+            if (!ref.process_with_threshold && !ref.ops->set_threshold) {
                 rac::lifecycle::release_lifecycle_vad(&ref);
                 return rac_proto_buffer_set_error(
                     out_result, RAC_ERROR_NOT_SUPPORTED,
                     "VAD backend cannot apply activation_threshold");
             }
-            rc = ref.ops->set_threshold(ref.impl, threshold);
-            if (rc != RAC_SUCCESS) {
-                publish_vad_pipeline_event(false, 0.0f, 0.0f, 0, rc);
+            if (!ref.process_with_threshold && !ref.get_threshold) {
                 rac::lifecycle::release_lifecycle_vad(&ref);
-                return rac_proto_buffer_set_error(out_result, rc, rac_error_message(rc));
+                return rac_proto_buffer_set_error(
+                    out_result, RAC_ERROR_NOT_SUPPORTED,
+                    "VAD backend cannot restore activation_threshold");
             }
-        }
-        if (!ref.ops->process) {
+            if (!ref.process_with_threshold && !ref.ops->process) {
+                rac::lifecycle::release_lifecycle_vad(&ref);
+                return rac_proto_buffer_set_error(out_result, RAC_ERROR_NOT_SUPPORTED,
+                                                  "VAD backend does not implement process");
+            }
+        } else if (!ref.ops->process) {
             rac::lifecycle::release_lifecycle_vad(&ref);
             return rac_proto_buffer_set_error(out_result, RAC_ERROR_NOT_SUPPORTED,
                                               "VAD backend does not implement process");
         }
-        rc = ref.ops->process(ref.impl, samples.data(), samples.size(), &is_speech);
+        // Serialize every model process call and threshold configuration: a
+        // fallback override changes shared backend state between set/process/
+        // restore, so omitted-threshold requests and configure() must not
+        // interleave with it.
+        std::unique_lock<std::mutex> threshold_lock(rac::lifecycle::lifecycle_vad_mutex());
+        if (rac::lifecycle::lifecycle_vad_is_unusable(&ref)) {
+            threshold_lock.unlock();
+            rac::lifecycle::release_lifecycle_vad(&ref);
+            return vad_acquire_error(out_result, RAC_ERROR_INVALID_STATE);
+        }
+        if (has_override) {
+            if (ref.process_with_threshold) {
+                rc = ref.process_with_threshold(ref.impl, samples.data(), samples.size(),
+                                                threshold, &is_speech);
+            } else {
+                float restore_threshold = 0.0f;
+                bool restore = false;
+                if (ref.get_threshold) {
+                    rc = ref.get_threshold(ref.impl, &restore_threshold);
+                    restore = rc == RAC_SUCCESS;
+                } else {
+                    rc = RAC_SUCCESS;
+                }
+                if (rc == RAC_SUCCESS) {
+                    rc = ref.ops->set_threshold(ref.impl, threshold);
+                    if (rc == RAC_SUCCESS) {
+                        rc = ref.ops->process(ref.impl, samples.data(), samples.size(),
+                                              &is_speech);
+                        if (restore) {
+                            const rac_result_t restore_rc =
+                                ref.ops->set_threshold(ref.impl, restore_threshold);
+                            if (restore_rc != RAC_SUCCESS) {
+                                rac::lifecycle::mark_lifecycle_vad_unusable(&ref);
+                                if (rc == RAC_SUCCESS)
+                                    rc = restore_rc;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            rc = ref.ops->process(ref.impl, samples.data(), samples.size(), &is_speech);
+        }
         if (rc != RAC_SUCCESS) {
+            threshold_lock.unlock();
+            rac::lifecycle::release_lifecycle_vad(&ref);
             // Record the failure to telemetry — the handle-less path otherwise
             // dropped failures silently (publish_vad_pipeline_event marks the
             // event EVENT_CATEGORY_FAILURE with the error code/message).
             publish_vad_pipeline_event(false, 0.0f, 0.0f, 0, rc);
-            rac::lifecycle::release_lifecycle_vad(&ref);
             return rac_proto_buffer_set_error(out_result, rc, rac_error_message(rc));
         }
     } else {
@@ -1745,13 +1810,20 @@ rac_result_t rac_vad_process_lifecycle_proto(const uint8_t* request_proto_bytes,
     // event for the in-app event stream + edge-detected speech-activity rows
     // (started/ended with speech/silence duration + segment count). Without
     // this, standalone VAD via processLifecycle never reached telemetry.
-    emit_lifecycle_vad_telemetry(is_speech == RAC_TRUE, sample_rate, result.probability(), energy,
-                                 duration_ms, have_model ? ref.model_id : nullptr);
-
-    rc = copy_proto(result, out_result);
+    // Release the model pin first: event subscribers can unload the model, and
+    // unload waits for active refs to drain on this same thread.
+    std::string telemetry_model_id;
+    const bool has_model_id = have_model && ref.model_id != nullptr;
+    if (has_model_id) {
+        telemetry_model_id = ref.model_id;
+    }
     if (have_model) {
         rac::lifecycle::release_lifecycle_vad(&ref);
     }
+    emit_lifecycle_vad_telemetry(is_speech == RAC_TRUE, sample_rate, result.probability(), energy,
+                                 duration_ms, has_model_id ? telemetry_model_id.c_str() : nullptr);
+
+    rc = copy_proto(result, out_result);
     return rc;
 #endif
 }
@@ -1793,9 +1865,18 @@ rac_result_t rac_vad_configure_lifecycle_proto(const uint8_t* request_proto_byte
     }
 
     rac::lifecycle::LifecycleVadRef ref;
-    const bool have_model = rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS;
+    bool have_model = false;
+    rac_result_t acquire_error = RAC_SUCCESS;
+    if (!acquire_vad_for_lifecycle(&ref, &have_model, &acquire_error))
+        return vad_acquire_error(out_result, acquire_error);
     rac_result_t op_rc = RAC_SUCCESS;
     if (have_model) {
+        std::unique_lock<std::mutex> threshold_lock(rac::lifecycle::lifecycle_vad_mutex());
+        if (rac::lifecycle::lifecycle_vad_is_unusable(&ref)) {
+            threshold_lock.unlock();
+            rac::lifecycle::release_lifecycle_vad(&ref);
+            return vad_acquire_error(out_result, RAC_ERROR_INVALID_STATE);
+        }
         if (ref.ops && ref.ops->set_threshold) {
             op_rc = ref.ops->set_threshold(ref.impl, threshold);
         }
@@ -1824,7 +1905,10 @@ rac_result_t rac_vad_start_lifecycle_proto(rac_proto_buffer_t* out_result) {
     return feature_unavailable_lifecycle(out_result);
 #else
     rac::lifecycle::LifecycleVadRef ref;
-    const bool have_model = rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS;
+    bool have_model = false;
+    rac_result_t acquire_error = RAC_SUCCESS;
+    if (!acquire_vad_for_lifecycle(&ref, &have_model, &acquire_error))
+        return vad_acquire_error(out_result, acquire_error);
 
     rac_result_t op_rc = RAC_SUCCESS;
     if (have_model) {
@@ -1867,7 +1951,10 @@ rac_result_t rac_vad_stop_lifecycle_proto(rac_proto_buffer_t* out_result) {
     return feature_unavailable_lifecycle(out_result);
 #else
     rac::lifecycle::LifecycleVadRef ref;
-    const bool have_model = rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS;
+    bool have_model = false;
+    rac_result_t acquire_error = RAC_SUCCESS;
+    if (!acquire_vad_for_lifecycle(&ref, &have_model, &acquire_error))
+        return vad_acquire_error(out_result, acquire_error);
 
     rac_result_t op_rc = RAC_SUCCESS;
     if (have_model) {
@@ -1910,7 +1997,10 @@ rac_result_t rac_vad_reset_lifecycle_proto(rac_proto_buffer_t* out_result) {
     forget_vad_utterance_state(lifecycle_vad_key());
 
     rac::lifecycle::LifecycleVadRef ref;
-    const bool have_model = rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS;
+    bool have_model = false;
+    rac_result_t acquire_error = RAC_SUCCESS;
+    if (!acquire_vad_for_lifecycle(&ref, &have_model, &acquire_error))
+        return vad_acquire_error(out_result, acquire_error);
 
     rac_result_t op_rc = RAC_SUCCESS;
     if (have_model) {

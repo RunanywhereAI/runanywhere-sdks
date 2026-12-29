@@ -114,6 +114,9 @@ void destroy_loaded_model(const std::shared_ptr<LoadedModel>& model) {
     model->stt_ops = nullptr;
     model->tts_ops = nullptr;
     model->vad_ops = nullptr;
+    model->vad_get_threshold = nullptr;
+    model->vad_process_with_threshold = nullptr;
+    model->vad_threshold_unusable = false;
     model->embeddings_ops = nullptr;
     model->vlm_ops = nullptr;
     model->diffusion_ops = nullptr;
@@ -1240,6 +1243,13 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
         loaded->tts_ops = vt->tts_ops;
     } else if (primitive == RAC_PRIMITIVE_DETECT_VOICE) {
         loaded->vad_ops = vt->vad_ops;
+        if (vt->vad_ops &&
+            (vt->metadata.capability_flags & RAC_ENGINE_CAP_VAD_GET_THRESHOLD_V1) != 0) {
+            const auto* extended =
+                reinterpret_cast<const rac_vad_service_ops_ext_v1_t*>(vt->vad_ops);
+            loaded->vad_get_threshold = extended->get_threshold;
+            loaded->vad_process_with_threshold = extended->process_with_threshold;
+        }
     } else if (primitive == RAC_PRIMITIVE_EMBED) {
         loaded->embeddings_ops = vt->embedding_ops;
     } else if (primitive == RAC_PRIMITIVE_VLM) {

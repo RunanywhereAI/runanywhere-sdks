@@ -17,6 +17,7 @@
 //                            bounded time, no hang.
 //   split_merge_topology   — fan-out / fan-in DAG drains cleanly via scheduler.
 //   empty_scheduler        — start/stop/wait on an empty scheduler is a no-op.
+//   root_token_cancel_marks_not_running — root cancellation flips running() off.
 //
 // Same CHECK/TEST harness as test_graph_primitives.cpp.
 
@@ -323,6 +324,17 @@ TEST(empty_scheduler) {
     CHECK(!scheduler.running());
 }
 
+// Cancelling the root token directly (as an operator failure does) must make
+// running() report false even before stop()/wait().
+TEST(root_token_cancel_marks_not_running) {
+    GraphScheduler scheduler;
+    scheduler.start();
+    CHECK(scheduler.running());
+    scheduler.root_cancel_token()->cancel();
+    CHECK(!scheduler.running());
+    scheduler.wait();
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -333,6 +345,7 @@ int main() {
         run_test_backpressure();
         run_test_cancel_all_mid_stream();
         run_test_split_merge_topology();
+        run_test_root_token_cancel_marks_not_running();
         run_test_empty_scheduler();
 
         std::fprintf(stderr, "\n%d test(s) passed, %d test(s) failed\n", g_passed, g_failed);
