@@ -142,6 +142,7 @@ std::string g_dummy_llm_generate_last_prompt;
 std::string g_dummy_llm_stream_last_prompt;
 std::vector<std::string> g_dummy_embeddings_last_texts;
 std::string g_dummy_llm_stream_response;
+std::vector<std::string> g_dummy_llm_stream_chunks;
 
 bool serialize(const google::protobuf::MessageLite& message, std::vector<uint8_t>* out) {
     out->resize(message.ByteSizeLong());
@@ -644,6 +645,17 @@ rac_result_t dummy_llm_stream(void* impl, const char* prompt, const rac_llm_opti
         }
         return static_cast<rac_result_t>(
             g_dummy_llm_post_cancel_result.load(std::memory_order_acquire));
+    }
+    if (!g_dummy_llm_stream_chunks.empty()) {
+        for (const auto& chunk : g_dummy_llm_stream_chunks) {
+            if (callback(chunk.c_str(), RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) !=
+                RAC_TRUE) {
+                return static_cast<rac_result_t>(
+                    g_dummy_llm_consumer_stop_result.load(std::memory_order_acquire));
+            }
+        }
+        (void)callback("", RAC_TRUE, "stop", /*tokens_in_delta*/ 0, user_data);
+        return RAC_SUCCESS;
     }
     if (!g_dummy_llm_stream_response.empty()) {
         if (callback(g_dummy_llm_stream_response.c_str(), RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) ==
@@ -3108,6 +3120,179 @@ int test_rag_nul_byte_sanitization() {
     return 0;
 }
 
+struct RagStreamCapture {
+    std::vector<std::vector<uint8_t>> events;
+};
+
+rac_bool_t rag_stream_capture(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* capture = static_cast<RagStreamCapture*>(user_data);
+    capture->events.emplace_back(bytes, bytes + size);
+    return RAC_TRUE;
+}
+
+struct RagStreamOutcome {
+    rac_result_t rc{RAC_SUCCESS};
+    bool events_parse{true};
+    int completed{0};
+    std::vector<std::string> tokens;
+    std::string completed_answer;
+};
+
+RagStreamOutcome run_rag_stream_query(rac_handle_t session, const std::vector<uint8_t>& query_bytes,
+                                      const std::vector<std::string>& chunks) {
+    g_dummy_llm_stream_chunks = chunks;
+    RagStreamCapture capture;
+    RagStreamOutcome outcome;
+    outcome.rc = rac_rag_query_stream_proto(session, query_bytes.data(), query_bytes.size(),
+                                            rag_stream_capture, &capture);
+    for (const auto& event_bytes : capture.events) {
+        runanywhere::v1::RAGStreamEvent event;
+        if (!event.ParseFromArray(event_bytes.data(), static_cast<int>(event_bytes.size()))) {
+            outcome.events_parse = false;
+            continue;
+        }
+        if (event.kind() == runanywhere::v1::RAG_STREAM_EVENT_KIND_TOKEN) {
+            outcome.tokens.push_back(event.token());
+        } else if (event.kind() == runanywhere::v1::RAG_STREAM_EVENT_KIND_COMPLETED) {
+            ++outcome.completed;
+            outcome.completed_answer = event.result().answer();
+        }
+    }
+    return outcome;
+}
+
+// RAG stream events and the final RAGResult carry proto string fields, so the
+// answer chunks have to be valid UTF-8 before they leave the pipeline. A
+// character split across chunks is rejoined, an invalid byte is replaced and
+// an unfinished last character is dropped; the streamed tokens joined together
+// equal the final answer.
+int test_rag_stream_chunks_are_valid_utf8() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_llm_service_ops_t llm_ops = make_llm_ops(/*supports_lora=*/false);
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    rac_engine_vtable_t llamacpp = make_vtable("llamacpp", &llm_ops, nullptr, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS, "RAG UTF-8 embeddings plugin registers");
+    CHECK(rac_plugin_register(&llamacpp) == RAC_SUCCESS, "RAG UTF-8 LLM plugin registers");
+
+    auto root = temp_root("rag-utf8");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    auto llm_path = root / "mock-llm.gguf";
+    write_file(embedding_path, "ONNXembed");
+    write_file(llm_path, "GGUFllm");
+    std::string embedding_path_str = embedding_path.string();
+    std::string llm_path_str = llm_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.utf8");
+    embedding_model.name = const_cast<char*>("RAG UTF-8 Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "RAG UTF-8 embedding model registers");
+
+    rac_model_info_t llm_model{};
+    llm_model.id = const_cast<char*>("rag.llm.utf8");
+    llm_model.name = const_cast<char*>("RAG UTF-8 LLM");
+    llm_model.category = RAC_MODEL_CATEGORY_LANGUAGE;
+    llm_model.format = RAC_MODEL_FORMAT_GGUF;
+    llm_model.framework = RAC_FRAMEWORK_LLAMACPP;
+    llm_model.local_path = const_cast<char*>(llm_path_str.c_str());
+    CHECK(rac_register_model(&llm_model) == RAC_SUCCESS, "RAG UTF-8 LLM model registers");
+
+    runanywhere::v1::RAGConfiguration config;
+    config.set_embedding_model_id("rag.embedding.utf8");
+    config.set_llm_model_id("rag.llm.utf8");
+    config.set_embedding_dimension(3);
+    config.set_top_k(1);
+    config.set_score_threshold(0.0f);
+    config.set_chunk_size(256);
+    config.set_chunk_overlap(0);
+    std::vector<uint8_t> config_bytes;
+    CHECK(serialize(config, &config_bytes), "RAG UTF-8 config serializes");
+
+    rac_handle_t session = nullptr;
+    CHECK(rac_rag_session_create_proto(config_bytes.data(), config_bytes.size(), &session) ==
+                  RAC_SUCCESS &&
+              session != nullptr,
+          "RAG UTF-8 session creates");
+
+    runanywhere::v1::RAGDocument document;
+    document.set_id("utf8-doc");
+    document.set_text("RunAnywhere streams RAG answers through the LLM pipeline.");
+    std::vector<uint8_t> document_bytes;
+    CHECK(serialize(document, &document_bytes), "RAG UTF-8 document serializes");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t ingest_rc =
+        rac_rag_ingest_proto(session, document_bytes.data(), document_bytes.size(), &out);
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+    CHECK(ingest_rc == RAC_SUCCESS, "RAG UTF-8 document ingests");
+
+    runanywhere::v1::RAGQueryOptions query;
+    query.set_query("How does RAG stream answers?");
+    query.mutable_generation()->set_max_output_tokens(32);
+    std::vector<uint8_t> query_bytes;
+    CHECK(serialize(query, &query_bytes), "RAG UTF-8 query serializes");
+
+    // Split 3-byte character, invalid byte and unfinished last character.
+    const std::vector<std::string> split_chunks = {"\xE4\xBD", "\xA0 a\xFF", "b\xF0\x9F"};
+    const std::string split_answer =
+        "\xE4\xBD\xA0 a\xEF\xBF\xBD"
+        "b";
+    const RagStreamOutcome streamed = run_rag_stream_query(session, query_bytes, split_chunks);
+    CHECK(streamed.rc == RAC_SUCCESS, "RAG UTF-8 stream succeeds");
+    CHECK(streamed.events_parse, "every RAGStreamEvent parses");
+    CHECK(streamed.completed == 1, "RAG UTF-8 stream sends one COMPLETED event");
+    CHECK(streamed.completed_answer == split_answer,
+          "RAG stream COMPLETED result holds the repaired answer");
+    CHECK((streamed.tokens == std::vector<std::string>{"\xE4\xBD\xA0 a\xEF\xBF\xBD", "b"}),
+          "RAG stream rejoins the split character and replaces the invalid byte");
+    std::string joined;
+    for (const auto& token : streamed.tokens) {
+        joined += token;
+    }
+    CHECK(joined == split_answer, "streamed tokens joined equal the final answer");
+    rac_sdk_event_clear_queue();
+
+    // The unary query runs the same trampoline and must produce the same text.
+    g_dummy_llm_stream_chunks = split_chunks;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc =
+        rac_rag_query_proto(session, query_bytes.data(), query_bytes.size(), &out);
+    runanywhere::v1::RAGResult result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &result),
+          "RAG UTF-8 unary query returns a parsable RAGResult");
+    CHECK(result.answer() == split_answer, "RAG UTF-8 unary query answer holds the repaired text");
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+
+    // Trailing lead bytes that cannot start a valid character are replaced,
+    // not held and dropped.
+    const std::vector<std::string> lead_chunks = {"ok\xC0", "\xF5"};
+    const RagStreamOutcome lead_streamed = run_rag_stream_query(session, query_bytes, lead_chunks);
+    CHECK(lead_streamed.rc == RAC_SUCCESS, "RAG invalid-lead stream succeeds");
+    CHECK(lead_streamed.events_parse, "every invalid-lead RAGStreamEvent parses");
+    CHECK(lead_streamed.completed == 1, "RAG invalid-lead stream sends one COMPLETED event");
+    CHECK(lead_streamed.completed_answer == "ok\xEF\xBF\xBD\xEF\xBF\xBD",
+          "RAG invalid-lead stream result keeps both replaced bytes");
+    CHECK((lead_streamed.tokens == std::vector<std::string>{"ok\xEF\xBF\xBD", "\xEF\xBF\xBD"}),
+          "RAG stream replaces trailing invalid lead bytes instead of dropping them");
+
+    g_dummy_llm_stream_chunks.clear();
+    rac_rag_session_destroy_proto(session);
+    (void)rac_plugin_unregister("onnx");
+    (void)rac_plugin_unregister("llamacpp");
+    return 0;
+}
+
 int test_rag_search_retrieval_only() {
     g_dummy_embedding_output_dimension = 3;
     g_dummy_embedding_reported_dimension = 0;
@@ -3707,6 +3892,7 @@ int main() {
         test_rag_ingest_query_mocked_path();
         test_rag_dedup_reservation_lifecycle();
         test_rag_nul_byte_sanitization();
+        test_rag_stream_chunks_are_valid_utf8();
         test_rag_dedup_preserves_document_scopes();
         test_rag_search_retrieval_only();
 #if defined(RAC_TEST_HAVE_SOLUTIONS)
