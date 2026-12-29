@@ -32,11 +32,13 @@
 #include "pipeline.pb.h"
 #include "solutions.pb.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <locale>
 #include <memory>
 #include <optional>
@@ -908,15 +910,41 @@ rac_result_t populate_rag(const YamlNode& node, runanywhere::v1::RAGConfig* cfg)
     return RAC_SUCCESS;
 }
 
+bool validate_solution_text(const YamlNode& root, const std::string& wrapper,
+                            std::initializer_list<std::string_view> fields) {
+    const auto node = root.find(wrapper);
+    if (!node || node->kind != YamlNode::Kind::Mapping)
+        return true;
+    for (const auto& [key, value] : node->mapping) {
+        if (value->kind == YamlNode::Kind::Scalar ||
+            std::find(fields.begin(), fields.end(), key) == fields.end())
+            continue;
+        auto error = wrapper + "." + key + " must be a scalar";
+        if (value->kind == YamlNode::Kind::FlowCollection)
+            error += "; quote text starting with '{' or '['";
+        rac_error_set_details(error.c_str());
+        return false;
+    }
+    return true;
+}
+
 rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionConfig* cfg) {
     if (root.kind != YamlNode::Kind::Mapping) {
         rac_error_set_details("YAML root must be a mapping");
         return RAC_ERROR_INVALID_FORMAT;
     }
+    if (!validate_solution_text(root, "voice_agent",
+                                {"llm_model_id", "stt_model_id", "tts_model_id", "vad_model_id",
+                                 "audio_file_path", "system_prompt"}))
+        return RAC_ERROR_INVALID_FORMAT;
     if (auto n = root.find("voice_agent"); n && n->kind == YamlNode::Kind::Mapping) {
         populate_voice_agent(*n, cfg->mutable_voice_agent());
         return RAC_SUCCESS;
     }
+    if (!validate_solution_text(root, "rag",
+                                {"embed_model_id", "rerank_model_id", "llm_model_id",
+                                 "vector_store_path", "prompt_template"}))
+        return RAC_ERROR_INVALID_FORMAT;
     if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
         return populate_rag(*n, cfg->mutable_rag());
     }
