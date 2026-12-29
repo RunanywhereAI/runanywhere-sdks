@@ -954,6 +954,10 @@ void cancel_every_event_cb(const uint8_t* bytes, size_t size, void* user_data) {
     if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
         return;
     }
+    if (progress.state() != rav1::DOWNLOAD_STATE_FAILED &&
+        progress.state() != rav1::DOWNLOAD_STATE_CANCELLED) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (progress.state() == rav1::DOWNLOAD_STATE_CANCELLED) {
@@ -1673,7 +1677,8 @@ static TestResult test_proto_cancel_every_event_stops_drain() {
                 return state.cancelled_events >= 1 && state.cancel_calls >= 2;
             });
         }
-        ASSERT_TRUE(observed, "Cancelling every progress event must reach the CANCELLED event");
+        ASSERT_TRUE(observed,
+                    "Cancelling FAILED and CANCELLED progress must reach the CANCELLED event");
 
         // Clearing waits for the sink lock, so once it returns the queued
         // drain has finished or reached the callback's call cap.

@@ -1969,8 +1969,14 @@ bool run_parallel_direct_download_worker(const std::shared_ptr<proto_download_ta
         delete_partial = task->delete_partial_on_cancel;
     }
     const int64_t cancel_deleted = delete_planned_partials(task, delete_partial);
-    if (cancel_deleted > 0) {
+    if (delete_partial) {
         std::lock_guard<std::mutex> lock(task->mutex);
+        for (size_t i = 0;
+             i < task->parallel_file_done.size() && i < task->parallel_file_bytes.size(); ++i) {
+            if (!task->parallel_file_done[i]) {
+                task->parallel_file_bytes[i] = 0;
+            }
+        }
         task->last_deleted_bytes += cancel_deleted;
     }
 
