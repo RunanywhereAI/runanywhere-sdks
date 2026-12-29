@@ -188,6 +188,35 @@ static std::vector<const json*> root_schemas(ReferenceBudget& budget, const json
     return chain;
 }
 
+// Keep integer bounds exact even when a double cannot represent them (above 2^53).
+static int compare_numbers(const json& a, const json& b) {
+    if (a.is_number_float() && b.is_number_float())
+        return (a > b) - (a < b);
+    if (a.is_number_float())
+        return -compare_numbers(b, a);
+    if (b.is_number_float()) {
+        const double d = b.get<double>();
+        // Check the conversion range before truncating toward zero.
+        if (d < -0x1p63)
+            return 1;
+        if (d >= 0x1p64)
+            return -1;
+        const json whole = d < 0 ? json(static_cast<json::number_integer_t>(d))
+                                 : json(static_cast<json::number_unsigned_t>(d));
+        const int order = compare_numbers(a, whole);
+        if (order || d == std::trunc(d))
+            return order;
+        return d < 0 ? 1 : -1;
+    }
+    const bool negative_a = !a.is_number_unsigned() && a.get<json::number_integer_t>() < 0;
+    const bool negative_b = !b.is_number_unsigned() && b.get<json::number_integer_t>() < 0;
+    if (negative_a != negative_b)
+        return negative_a ? -1 : 1;
+    const auto left = a.get<json::number_unsigned_t>();
+    const auto right = b.get<json::number_unsigned_t>();
+    return (left > right) - (left < right);
+}
+
 static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                                          const json& document, const json& value,
                                          const json& schema, const std::string& path,
@@ -200,6 +229,8 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
         return;
     if (!resolved_ref && schema.contains("$ref")) {
         const auto roots = root_schemas(budget, document, schema);
+        if (budget.exhausted)
+            return;
         for (const auto* part : roots) {
             if (part->is_boolean()) {
                 if (!part->get<bool>())
@@ -216,6 +247,8 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                 break;  // Keep legacy behavior for a broken or cyclic reference.
             validate_json_against_schema(budget, depth + 1, document, value, *part, path, errors,
                                          unsupported, true, ancestors);
+            if (budget.exhausted)
+                return;
         }
         if (roots.size() > 1)
             return;
@@ -259,6 +292,25 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
     if (constant != schema.end() && value != *constant) {
         errors->push_back(path + " does not match const");
         return;
+    }
+    for (const auto* key : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}) {
+        const auto bound = schema.find(key);
+        if (bound == schema.end())
+            continue;
+        if (!bound->is_number()) {
+            errors->push_back(path + " requires a numeric bound for " + key);
+            return;
+        }
+        if (!value.is_number())
+            continue;
+        const int order = compare_numbers(value, *bound);
+        const std::string_view keyword(key);
+        if ((keyword == "minimum" && order < 0) || (keyword == "maximum" && order > 0) ||
+            (keyword == "exclusiveMinimum" && order <= 0) ||
+            (keyword == "exclusiveMaximum" && order >= 0)) {
+            errors->push_back(path + " violates " + key);
+            return;
+        }
     }
     if (value.is_primitive()) {
         for (auto it = schema.begin(); it != schema.end(); ++it) {
@@ -322,21 +374,6 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                     errors->push_back(path + " violates " + key);
                     return;
                 }
-            } else if (key == "minimum" || key == "maximum" || key == "exclusiveMinimum" ||
-                       key == "exclusiveMaximum") {
-                const auto& bound = it.value();
-                if (!bound.is_number()) {
-                    errors->push_back(path + " requires a numeric bound for " + key);
-                    return;
-                }
-                if (!value.is_number())
-                    continue;
-                if ((key == "minimum" && value < bound) || (key == "maximum" && value > bound) ||
-                    (key == "exclusiveMinimum" && value <= bound) ||
-                    (key == "exclusiveMaximum" && value >= bound)) {
-                    errors->push_back(path + " violates " + key);
-                    return;
-                }
             }
             // This lightweight validator ignores keywords it does not implement.
         }
@@ -364,7 +401,8 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
         ReferenceBudget child_budget;
         validate_json_against_schema(child_budget, depth + 1, document, child, rule, child_path,
                                      errors);
-        budget.exhausted = child_budget.exhausted;
+        if (child_budget.exhausted)
+            budget.exhausted = true;
     };
     const bool schema_describes_object =
         value.is_object() && (schema.contains("properties") || schema.contains("required") ||

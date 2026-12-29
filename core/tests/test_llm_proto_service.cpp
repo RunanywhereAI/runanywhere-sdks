@@ -735,6 +735,25 @@ void test_scalar_json_responses() {
                      false);
     check_constraint("[1]", R"({"items":{"anyOf":[{"minimum":10},{"const":1}]}})", true);
     check_constraint("[1]", R"({"items":{"oneOf":[{"minimum":10},{"const":1}]}})", true);
+    check_constraint("{}", R"({"type":"object","minimum":"0"})", false);
+    check_constraint("[]", R"({"maximum":null})", false);
+    check_constraint("{}", R"({"minimum":1})", true);
+    check_constraint("9007199254740992.0", R"({"minimum":9007199254740993})", false);
+    check_constraint("9007199254740993", R"({"exclusiveMinimum":9007199254740992.0})", true);
+    check_constraint("-9007199254740992.0", R"({"maximum":-9007199254740993})", false);
+    check_constraint("-1", R"({"minimum":18446744073709551615})", false);
+    check_constraint("18446744073709551615", R"({"exclusiveMaximum":18446744073709551616.0})",
+                     true);
+    check_constraint("0", R"({"exclusiveMinimum":-0.5})", true);
+    check_constraint("1.0", R"({"exclusiveMaximum":1})", false);
+    // Validating a sibling property must not clear an exhausted item reference chain.
+    std::string item_chain = R"({"items":{"$ref":"#/$defs/0","properties":{"x":{}}},"$defs":{)";
+    for (int i = 0; i < 4096; ++i) {
+        item_chain +=
+            "\"" + std::to_string(i) + R"(":{"$ref":"#/$defs/)" + std::to_string(i + 1) + R"("},)";
+    }
+    item_chain += R"("4096":false}})";
+    check_constraint(R"([{"x":0}])", item_chain.c_str(), false, nullptr, true);
     check_constraint("5", R"({"minimum":"0"})", false);
     check_constraint(R"({"age":5})", R"({"properties":{"age":{"maximum":null}}})", false);
     check_constraint("5", R"({"exclusiveMinimum":false})", false);
