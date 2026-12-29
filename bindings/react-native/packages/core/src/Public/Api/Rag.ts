@@ -126,7 +126,8 @@ function createSession(config: RagConfig | undefined): RagSession {
   /**
    * Queries and searches the native layer has not finished, oldest first. It
    * runs one at a time and refuses the others. Its cancel is per session, not
-   * per query, so it stops the oldest.
+   * per query, so it stops the oldest. A stream leaves at its last event,
+   * because the native layer is free again by then.
    */
   const pendingQueries = new Set<object>();
 
@@ -188,6 +189,7 @@ function createSession(config: RagConfig | undefined): RagSession {
         async (controller) => {
           const core = await preflight();
           if (controller.closed) return;
+          requireOpen();
           native = core;
           const requestBytes = encode(
             buildQueryOptions(question, options, config),
@@ -207,6 +209,7 @@ function createSession(config: RagConfig | undefined): RagSession {
                   }
                   break;
                 case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_COMPLETED:
+                  pendingQueries.delete(query);
                   controller.push({
                     type: 'completed',
                     result: toRagResult(event.result ?? RAGResult.fromPartial({})),
@@ -214,6 +217,7 @@ function createSession(config: RagConfig | undefined): RagSession {
                   controller.finish();
                   break;
                 case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_ERROR:
+                  pendingQueries.delete(query);
                   controller.fail(
                     event.error
                       ? new SDKException(event.error)
@@ -229,6 +233,9 @@ function createSession(config: RagConfig | undefined): RagSession {
             .catch((error: Error) => controller.fail(error));
         },
         async () => {
+          // Closing the session already cancelled its query, and the native
+          // layer may be serving the next session by now.
+          if (closed) return;
           const [runningQuery] = pendingQueries;
           if (runningQuery === query) await native?.ragCancelProto();
         }
