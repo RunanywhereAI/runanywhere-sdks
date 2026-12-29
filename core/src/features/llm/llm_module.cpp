@@ -1473,6 +1473,15 @@ void publish_generation_event(GenerationEventKind kind, const char* prompt, cons
     (void)publish_sdk_event(event);
 }
 
+// Ends a request whose structured-output schema was rejected. STARTED is
+// already out at that point, so it needs a matching FAILED event.
+void fail_rejected_schema(rac::llm::LifecycleLlmRef* ref, const std::string& prompt,
+                          const std::string& error) {
+    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(), nullptr,
+                             nullptr, error.c_str(), ref->model_id, 0, 0, 0, ref->framework_name);
+    rac::llm::release_lifecycle_llm(ref);
+}
+
 // Best-effort context-length lookup for the handle-less proto path (the
 // component path reads it from config; here we query the engine ops vtable).
 int32_t lifecycle_context_length(const rac::llm::LifecycleLlmRef& ref) {
@@ -1897,7 +1906,8 @@ struct ProtoStreamContext {
 void dispatch_stream_event(ProtoStreamContext* ctx, const char* token, bool is_final,
                            TokenKind kind, const char* finish_reason, const char* error_message,
                            const LLMGenerationResult* result = nullptr,
-                           const runanywhere::v1::ToolCall* tool_call = nullptr) {
+                           const runanywhere::v1::ToolCall* tool_call = nullptr,
+                           rac_result_t error_code = RAC_SUCCESS) {
     if (!ctx || !ctx->callback) {
         return;
     }
@@ -1908,6 +1918,7 @@ void dispatch_stream_event(ProtoStreamContext* ctx, const char* token, bool is_f
     params.kind = static_cast<int>(kind);
     params.finish_reason = finish_reason;
     params.error_message = error_message;
+    params.error_code = error_code;
     params.request_id = ctx->request_id.empty() ? nullptr : ctx->request_id.c_str();
     params.conversation_id = ctx->conversation_id.empty() ? nullptr : ctx->conversation_id.c_str();
     params.completion_tokens_generated = ctx->token_count;
@@ -2079,7 +2090,7 @@ void flush_pending_stream_text(ProtoStreamContext* ctx) {
 }
 
 void dispatch_terminal_once(ProtoStreamContext* ctx, const char* finish_reason,
-                            const char* error_message) {
+                            const char* error_message, rac_result_t error_code = RAC_SUCCESS) {
     if (!ctx || ctx->terminal_sent) {
         return;
     }
@@ -2201,13 +2212,14 @@ void dispatch_terminal_once(ProtoStreamContext* ctx, const char* finish_reason,
         static_cast<runanywhere::v1::FinishReason>(rac::llm::finish_reason_from_string(
             (finish_reason != nullptr) && finish_reason[0] != '\0' ? finish_reason : "stop")));
     if ((error_message != nullptr) && error_message[0] != '\0') {
-        rac::foundation::populate_sdk_error(final_result.mutable_error(),
-                                            RAC_ERROR_GENERATION_FAILED);
+        rac::foundation::populate_sdk_error(
+            final_result.mutable_error(),
+            error_code != RAC_SUCCESS ? error_code : RAC_ERROR_GENERATION_FAILED);
         final_result.mutable_error()->set_message(error_message);
     }
 
     dispatch_stream_event(ctx, "", true, runanywhere::v1::TOKEN_KIND_ANSWER, finish_reason,
-                          error_message, &final_result);
+                          error_message, &final_result, /*tool_call=*/nullptr, error_code);
 }
 
 rac_bool_t stream_token_callback(const char* token, rac_bool_t is_final, const char* finish_reason,
@@ -2338,7 +2350,7 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
     if (!structured_error.empty()) {
-        rac::llm::release_lifecycle_llm(&ref);
+        fail_rejected_schema(&ref, prompt, structured_error);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }
@@ -2556,10 +2568,6 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     rac_llm_options_t options =
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
-    if (!structured_error.empty()) {
-        rac::llm::release_lifecycle_llm(&ref);
-        return RAC_ERROR_INVALID_ARGUMENT;
-    }
     options.streaming_enabled = RAC_TRUE;
 
     ProtoStreamContext ctx;
@@ -2573,6 +2581,14 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
                         request.options().reasoning().include_in_output();
     ctx.request_id = request.request_id();
     ctx.conversation_id = request.conversation_id();
+    if (!structured_error.empty()) {
+        // The terminal event copies the thread's last error details, which can
+        // still hold the details of an earlier failure.
+        rac_error_clear_details();
+        dispatch_terminal_once(&ctx, "error", structured_error.c_str(), RAC_ERROR_INVALID_ARGUMENT);
+        fail_rejected_schema(&ref, prompt, structured_error);
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
     bool template_prefills_open_tag = false;
     thinking_tags_from_request_or_model(request, ref, &ctx.thinking_open_tag,
                                         &ctx.thinking_close_tag, &template_prefills_open_tag);
@@ -2813,7 +2829,7 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
     if (!structured_error.empty()) {
-        rac::llm::release_lifecycle_llm(&ref);
+        fail_rejected_schema(&ref, query, structured_error);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }

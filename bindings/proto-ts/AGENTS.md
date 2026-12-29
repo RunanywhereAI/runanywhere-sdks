@@ -12,8 +12,9 @@ covers what's specific to the TS output.
 
 ## Most of `src/` does not exist in a fresh clone
 
-`git ls-files` on this directory returns exactly these 12 tracked files: `package.json`,
-`package-lock.json`, `tsconfig.json`, `LICENSE`, `.gitignore`, and seven `.ts` files —
+`git ls-files` on this directory returns three groups of tracked files: the package files
+(`package.json`, `package-lock.json`, `tsconfig.json`, `LICENSE`, `.gitignore`, this guide
+and its `CLAUDE.md` symlink), the tests under `tests/`, and the hand-written `.ts` files —
 `src/index.ts`, `src/lifecycle_service.ts`, `src/convenience/_errors.ts`,
 `src/convenience/errors_category.ts`, `src/events/public_events.ts`,
 `src/streams/_streamFactory.ts`, `src/streams/push.ts`. Every other file you see under
@@ -21,9 +22,9 @@ covers what's specific to the TS output.
 helpers, `defaults/pool.ts`, the generated `streams/*_service_stream.ts` wrappers) is
 codegen output, gitignored by `../../.gitignore` (search `Shared TypeScript proto
 package`), and present in this working copy only because codegen already ran here. On a
-fresh clone `src/` has 7 files, not the 60+ generated files a checkout that's already run
-codegen accumulates, and `dist/` (also gitignored, ~130-140 files) does not exist at all
-until a build runs.
+fresh clone `src/` has only the hand-written files, not the 60+ generated files a checkout
+that's already run codegen accumulates, and `dist/` (also gitignored, ~130-140 files) does
+not exist at all until a build runs.
 
 Regenerate everything with:
 
@@ -39,7 +40,7 @@ Regenerate everything with:
 from `rac_*` field-option annotations, see `idl/codegen/CONVENIENCE_CODEGEN_DESIGN.md`)
 both write into `src/`; `idl/codegen/generate_streams.sh` writes `src/streams/*_service_stream.ts`.
 Never hand-edit a file any of these three scripts own — the next codegen run silently
-overwrites it. The 7 tracked files above are the *only* ones safe to hand-edit.
+overwrites it. In `src/`, the hand-written files above are the *only* ones safe to hand-edit.
 
 ## Commands
 
@@ -50,11 +51,11 @@ npm run test        # node --experimental-strip-types --test tests/*.test.mjs
 npm run clean       # rm -rf dist + remove stray .js/.d.ts that ended up under src/
 ```
 
-There is no lint script in this package. `npm run test` runs `tests/push.test.mjs`,
-the package's own coverage for the hand-written `src/streams/push.ts`, on Node's
-built-in test runner; the `web-typecheck` CI job runs it. The rest of verification
-is `typecheck` plus whatever consumes the types downstream (Web/RN/Electron
-`typecheck`).
+There is no lint script in this package. `npm run test` runs the files in `tests/` on
+Node's built-in test runner. They cover the hand-written stream helpers in `src/streams/`
+(`push.ts` and `_streamFactory.ts`), so a change to those should pass `npm run test` as
+well as `npm run typecheck`; the `web-typecheck` CI job runs both. The rest of
+verification is whatever consumes the types downstream (Web/RN/Electron `typecheck`).
 
 ## Why `tsconfig.json` uses `node16`/`node16`, not `node`
 

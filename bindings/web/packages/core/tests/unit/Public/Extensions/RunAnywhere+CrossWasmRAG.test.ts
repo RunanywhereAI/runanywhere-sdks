@@ -183,6 +183,52 @@ describe('CrossWasmRAGProvider', () => {
     ]);
   });
 
+  it('rejects native-only BM25/RRF/vector-store knobs on query and queryStream', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+    await expect(
+      provider.ragQuery('anything', { retrieval: { bm25K1: 1.5 } as never }),
+    ).rejects.toThrow(/bm25K1.*native RAG session provider/);
+    const stream = provider.ragQueryStream!('anything', { retrieval: { rrfK: 30 } as never });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow(/rrfK/);
+    // VECTOR_STORE_USEARCH (1): even the only on-device store is a native-session knob.
+    await expect(
+      provider.ragQuery('anything', { retrieval: { vectorStore: 1 } as never }),
+    ).rejects.toThrow(/vectorStore/);
+  });
+
+  it('rejects multi-query expansion and scope filtering it cannot honor (#1095)', async () => {
+    installBackendSpies();
+    vi.spyOn(Embeddings, 'embed').mockResolvedValue(
+      embeddingsResult([vector([1, 0], 'anything', 0)]),
+    );
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+    await expect(
+      provider.ragQuery('anything', { retrieval: { enableMultiQuery: true } as never }),
+    ).rejects.toThrow(/enableMultiQuery.*native RAG session provider/);
+    await expect(
+      provider.ragQuery('anything', { retrieval: { multiQueryCount: 3 } as never }),
+    ).rejects.toThrow(/multiQueryCount/);
+    const scoped = provider.ragQueryStream!('anything', {
+      retrieval: { scopePrefix: 'docs/' } as never,
+    });
+    await expect(scoped[Symbol.asyncIterator]().next()).rejects.toThrow(/scopePrefix/);
+
+    // The "off" values -- what the RunAnywhere.rag namespace sends on every query -- still
+    // run: an empty index answers ungrounded instead of tripping the guard.
+    await expect(provider.ragQuery('anything', {
+      retrieval: { enableMultiQuery: false, multiQueryCount: 0, scopePrefix: '' } as never,
+    })).resolves.toMatchObject({ retrievedChunks: [] });
+  });
+
   it('ingests a 140,000-code-point document through ragIngest without RangeError (#1014)', async () => {
     // splitRAGText alone never reaches the provider's append into its chunk index,
     // which is where a spread of ~140k chunks used to throw.
