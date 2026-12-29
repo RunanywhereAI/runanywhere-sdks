@@ -56,6 +56,9 @@ rac_result_t load_solution_from_proto_bytes(const void* data, size_t len,
 /// for settings, or write `options: {}` and `params: {}` for empty mappings.
 /// A blank `params:` also means no parameters.
 /// Top-level keys and keys within each settings mapping must be unique.
+/// Operator fields `name`, `type`, `pinned_engine`, `model_id` and edge fields
+/// `from`, `to` must each appear at most once per item and have scalar values.
+/// Omit unused fields or write `''` instead of leaving the value blank.
 /// The latency budget must be a non-negative int32. Boolean options
 /// accept true/false, yes/no, on/off and 1/0.
 /// Returns RAC_ERROR_INVALID_FORMAT on a syntax, type or structural error.

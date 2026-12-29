@@ -602,7 +602,7 @@ bool validate_typed_fields(const YamlNode& item, const std::string& key, size_t 
         } else if (key == "edges" && field == "capacity") {
             if (!parse_capacity(value->scalar))
                 error = " must be an integer between 0 and " + std::to_string(kMaxEdgeCapacity);
-        } else {
+        } else if (!string_field) {
             continue;
         }
         if (!error.empty() || !seen.insert(field).second) {
