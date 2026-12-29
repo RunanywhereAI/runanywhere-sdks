@@ -322,8 +322,15 @@ static void validate_json_against_schema(ReferenceBudget& budget, size_t depth,
                     errors->push_back(path + " violates " + key);
                     return;
                 }
-            } else if (value.is_number() && it->is_number()) {
+            } else if (key == "minimum" || key == "maximum" || key == "exclusiveMinimum" ||
+                       key == "exclusiveMaximum") {
                 const auto& bound = it.value();
+                if (!bound.is_number()) {
+                    errors->push_back(path + " requires a numeric bound for " + key);
+                    return;
+                }
+                if (!value.is_number())
+                    continue;
                 if ((key == "minimum" && value < bound) || (key == "maximum" && value > bound) ||
                     (key == "exclusiveMinimum" && value <= bound) ||
                     (key == "exclusiveMaximum" && value >= bound)) {

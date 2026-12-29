@@ -735,6 +735,12 @@ void test_scalar_json_responses() {
                      false);
     check_constraint("[1]", R"({"items":{"anyOf":[{"minimum":10},{"const":1}]}})", true);
     check_constraint("[1]", R"({"items":{"oneOf":[{"minimum":10},{"const":1}]}})", true);
+    check_constraint("5", R"({"minimum":"0"})", false);
+    check_constraint(R"({"age":5})", R"({"properties":{"age":{"maximum":null}}})", false);
+    check_constraint("5", R"({"exclusiveMinimum":false})", false);
+    check_constraint("[5]", R"({"items":{"exclusiveMaximum":[]}})", false);
+    check_constraint(R"("abc")", R"({"minimum":0})", true);
+    check_constraint("5", R"({"custom":"ignored"})", true);
     const auto* ages = R"({"properties":{"age":{"type":"integer","minimum":0,"maximum":10}}})";
     check_constraint(R"({"age":5})", ages, true);
     check_constraint(R"({"age":0})", ages, true);
