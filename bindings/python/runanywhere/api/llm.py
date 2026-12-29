@@ -188,11 +188,7 @@ class Llm:
         """
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        if opts.structured_output is not None:
-            _require_constrained_mode(opts.structured_output.mode)
-        opts.structured_output = StructuredOutput(schema=schema)
-        opts.tools = []
-        opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+        _constrain(opts, schema)
         result = _generation.collect(self._plain(text, opts))
         return _structured(result)
 
@@ -207,11 +203,7 @@ class Llm:
         """Async form of :meth:`generate_structured`."""
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        if opts.structured_output is not None:
-            _require_constrained_mode(opts.structured_output.mode)
-        opts.structured_output = StructuredOutput(schema=schema)
-        opts.tools = []
-        opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+        _constrain(opts, schema)
         result = await _generation.acollect(self._aplain(text, opts))
         return _structured(result)
 
@@ -330,6 +322,17 @@ def _require_constrained_mode(mode: StructuredOutputMode) -> None:
         raise SDKException.not_implemented(
             f"Python structured output mode {mode!r} (only CONSTRAINED is supported)"
         )
+
+
+def _constrain(opts: LlmOptions, schema: JsonSchema) -> None:
+    """Make ``opts`` decode to ``schema`` with tools off.
+
+    Keeps the caller's ``mode`` and ``strict``, so what ``generate`` refuses is refused here too.
+    """
+    wanted = opts.structured_output or StructuredOutput(schema=schema)
+    opts.structured_output = StructuredOutput(schema, strict=wanted.strict, mode=wanted.mode)
+    opts.tools = []
+    opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
 
 
 def _structured(result: GenerationResult) -> StructuredResult:
