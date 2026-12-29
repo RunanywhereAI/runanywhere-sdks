@@ -20,6 +20,7 @@
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
+#include "rac/plugin/rac_engine_ids.h"
 #include "rac/plugin/rac_plugin_entry.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -157,6 +158,11 @@ rac_result_t mlx_llm_create(const char* model_id, const char* config_json, void*
 
 rac_result_t llamacpp_llm_create(const char* model_id, const char* config_json, void** out_impl) {
     g_last_llm_engine = "llamacpp";
+    return dummy_llm_create(model_id, config_json, out_impl);
+}
+
+rac_result_t qhexrt_llm_create(const char* model_id, const char* config_json, void** out_impl) {
+    g_last_llm_engine = RAC_ENGINE_ID_QHEXRT;
     return dummy_llm_create(model_id, config_json, out_impl);
 }
 
@@ -935,6 +941,106 @@ int test_load_replaces_previous_model(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+int test_repeat_load_npu_policy_checks_resident_engine(
+    rac_model_registry_handle_t registry) {
+    g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
+    g_last_llm_engine.clear();
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    (void)rac_plugin_unregister("llamacpp");
+    (void)rac_plugin_unregister(RAC_ENGINE_ID_QHEXRT);
+
+    rac_llm_service_ops_t llama_ops{};
+    llama_ops.create = llamacpp_llm_create;
+    llama_ops.initialize = dummy_llm_initialize;
+    llama_ops.cleanup = dummy_llm_cleanup;
+    llama_ops.destroy = dummy_llm_destroy;
+    auto llama_vtable = make_named_llm_vtable("llamacpp", 100, &llama_ops);
+    CHECK(rac_plugin_register(&llama_vtable) == RAC_SUCCESS,
+          "npu-policy llama.cpp plugin registers");
+
+    runanywhere::v1::ModelInfo llama_model = build_llm_model();
+    llama_model.set_id("lifecycle.npu.llamacpp");
+    CHECK(register_model(registry, llama_model), "npu-policy llama.cpp model registers");
+
+    const auto do_load = [&](const runanywhere::v1::ModelLoadRequest& request,
+                             runanywhere::v1::ModelLoadResult* result) {
+        std::vector<uint8_t> bytes;
+        if (!serialize(request, &bytes)) {
+            return false;
+        }
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_model_lifecycle_load_proto(registry, bytes.data(), bytes.size(), &out);
+        const bool ok = rc == RAC_SUCCESS && parse_buffer(out, result);
+        rac_proto_buffer_free(&out);
+        return ok;
+    };
+
+    runanywhere::v1::ModelLoadRequest request;
+    request.set_model_id("lifecycle.npu.llamacpp");
+    runanywhere::v1::ModelLoadResult result;
+    CHECK(do_load(request, &result) && !result.has_error(),
+          "llama.cpp model loads without an NPU policy");
+    CHECK(g_create_count == 1 && g_last_llm_engine == "llamacpp",
+          "llama.cpp backend serves the initial load");
+
+    request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
+    CHECK(do_load(request, &result) && result.has_error(),
+          "repeat NPU-policy load on llama.cpp returns a load error");
+    CHECK(result.error().message().find("NPU (QHexRT)") != std::string::npos &&
+              result.error().message().find("resident model was preserved") !=
+                  std::string::npos,
+          "rejected NPU-policy repeat names QHexRT and preserved resident");
+    CHECK(g_create_count == 1 && g_initialize_count == 1 && g_cleanup_count == 0 &&
+              g_destroy_count == 0,
+          "rejected NPU-policy repeat leaves the resident backend untouched");
+
+    request.clear_accelerator_policy();
+    CHECK(do_load(request, &result) && !result.has_error(),
+          "resident llama.cpp model remains reusable after the rejection");
+    CHECK(g_create_count == 1 && g_destroy_count == 0,
+          "reusing after the rejection does not recreate the backend");
+
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    (void)rac_plugin_unregister("llamacpp");
+    g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
+    g_last_llm_engine.clear();
+
+    rac_llm_service_ops_t qhex_ops{};
+    qhex_ops.create = qhexrt_llm_create;
+    qhex_ops.initialize = dummy_llm_initialize;
+    qhex_ops.cleanup = dummy_llm_cleanup;
+    qhex_ops.destroy = dummy_llm_destroy;
+    auto qhex_vtable = make_named_llm_vtable(RAC_ENGINE_ID_QHEXRT, 150, &qhex_ops);
+    CHECK(rac_plugin_register(&qhex_vtable) == RAC_SUCCESS,
+          "npu-policy QHexRT plugin registers");
+
+    runanywhere::v1::ModelInfo qhex_model = build_llm_model();
+    qhex_model.set_id("lifecycle.npu.qhexrt");
+    qhex_model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT);
+    CHECK(register_model(registry, qhex_model), "npu-policy QHexRT model registers");
+
+    request.Clear();
+    request.set_model_id("lifecycle.npu.qhexrt");
+    request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
+    CHECK(do_load(request, &result) && !result.has_error(),
+          "NPU-policy load on QHexRT succeeds");
+    CHECK(g_create_count == 1 && g_last_llm_engine == RAC_ENGINE_ID_QHEXRT,
+          "QHexRT backend serves the initial NPU-policy load");
+    CHECK(do_load(request, &result) && !result.has_error(),
+          "repeat NPU-policy load on QHexRT succeeds");
+    CHECK(g_create_count == 1 && g_initialize_count == 1 && g_cleanup_count == 0 &&
+              g_destroy_count == 0,
+          "repeat NPU-policy load reuses the QHexRT backend");
+
+    (void)rac_plugin_unregister(RAC_ENGINE_ID_QHEXRT);
+    rac_model_lifecycle_reset();
+    return 0;
+}
+
 int test_resident_context_length_change_reloads_model(
     rac_model_registry_handle_t registry) {
     g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
@@ -1233,6 +1339,7 @@ int main() {
         test_reused_model_reports_current_fallback_reason(registry);
         test_vlm_lifecycle_resolved_artifacts(registry);
         test_load_replaces_previous_model(registry);
+        test_repeat_load_npu_policy_checks_resident_engine(registry);
         test_resident_context_length_change_reloads_model(registry);
         test_shutdown_resets_lifecycle_for_reinitialize(registry);
 

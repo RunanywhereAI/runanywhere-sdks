@@ -169,6 +169,17 @@ namespace {
 constexpr int32_t kAcceleratorPolicyUnspecified = 0;
 constexpr int32_t kAcceleratorPolicyNpu = 4;
 
+// QHexRT is the only engine that can satisfy an explicit NPU policy; every
+// other accelerator_policy value is advisory.
+bool accelerator_policy_allows_engine(const runanywhere::v1::ModelLoadRequest& request,
+                                      const std::string& engine_name) {
+    if (!request.has_accelerator_policy() ||
+        request.accelerator_policy() != kAcceleratorPolicyNpu) {
+        return true;
+    }
+    return engine_name == RAC_ENGINE_ID_QHEXRT;
+}
+
 // Query initialized backend state, not the context length originally requested.
 // Zero means unavailable (including engines that do not expose get_info).
 int32_t query_effective_context_length(const rac_engine_vtable_t* vt,
@@ -885,6 +896,24 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
                 placement.requested_backend = framework;
                 placement.fallback_reason =
                     fallback_reason_for_resident(request, framework, *existing->second);
+                if (!detail::accelerator_policy_allows_engine(
+                        request, existing->second->actual_device_id)) {
+                    const std::string engine_label =
+                        existing->second->actual_device_id.empty()
+                            ? "?"
+                            : existing->second->actual_device_id;
+                    const std::string message =
+                        "ModelLoadRequest.accelerator_policy=NPU was requested but the loaded "
+                        "model is served by engine '" +
+                        engine_label +
+                        "', not the NPU (QHexRT) engine; the resident model was preserved";
+                    ModelLoadResult result = detail::make_load_result(
+                        false, existing->second->model_id, existing->second->category,
+                        existing->second->framework, existing->second->resolved_path,
+                        existing->second->resolved_artifacts, existing->second->loaded_at_ms,
+                        message, placement);
+                    return detail::copy_proto(result, out_result);
+                }
                 // Repeating a previously requested positive context must not
                 // silently claim success if the backend reported a different
                 // window or cannot report it. Another reload with identical
@@ -1036,9 +1065,8 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
     // other accelerator_policy value is advisory (see load_options_json())
     // because commons cannot prove today whether e.g. llama.cpp's GPU
     // offload actually engaged for a given load.
-    if (vt && request.has_accelerator_policy() &&
-        request.accelerator_policy() == detail::kAcceleratorPolicyNpu &&
-        (!vt->metadata.name || std::string(vt->metadata.name) != RAC_ENGINE_ID_QHEXRT)) {
+    if (vt && !detail::accelerator_policy_allows_engine(
+                  request, vt->metadata.name ? vt->metadata.name : "")) {
         const std::string message =
             "ModelLoadRequest.accelerator_policy=NPU was requested but the selected engine '" +
             std::string(vt->metadata.name ? vt->metadata.name : "?") +
