@@ -585,6 +585,14 @@ void test_cluster_orchestration() {
           "FP32 activation tensor returns typed validation");
     CHECK(fp32_validation.accepted(), "Exact-size FP32 activation tensor is accepted");
 
+    v1::ClusterActivation bf16_activation = valid_activation;
+    bf16_activation.set_dtype(v1::CLUSTER_ACTIVATION_DTYPE_BF16);
+    v1::ConnectInvocationValidation bf16_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, bf16_activation,
+                     &bf16_validation) == RAC_SUCCESS,
+          "BF16 activation tensor returns typed validation");
+    CHECK(bf16_validation.accepted(), "Exact-size BF16 activation tensor is accepted");
+
     v1::ClusterActivation unspecified_dtype_activation = valid_activation;
     unspecified_dtype_activation.set_dtype(v1::CLUSTER_ACTIVATION_DTYPE_UNSPECIFIED);
     v1::ConnectInvocationValidation unspecified_dtype_validation;
