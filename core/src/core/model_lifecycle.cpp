@@ -557,6 +557,20 @@ bool is_lora_adapter_artifact(const runanywhere::v1::ModelInfo& model) {
     return false;
 }
 
+// NPU placement is a hard capability boundary this build CAN verify: QHexRT is
+// the only engine that ever executes on the Hexagon NPU. Every other
+// accelerator_policy value is advisory (see load_options_json()) because commons
+// cannot prove today whether e.g. llama.cpp's GPU offload actually engaged for a
+// given load. Used on both the first-load and reuse paths so a repeat load
+// asking for NPU cannot succeed on a resident engine that is not QHexRT.
+bool npu_placement_mismatch(const runanywhere::v1::ModelLoadRequest& request,
+                            const std::string& engine_name) {
+    return request.has_accelerator_policy() &&
+           request.accelerator_policy() ==
+               rac::core::model_lifecycle::detail::kAcceleratorPolicyNpu &&
+           engine_name != RAC_ENGINE_ID_QHEXRT;
+}
+
 // The reuse fast path reports the resident model's placement, but the fallback
 // reason must describe the current request rather than the one that first
 // loaded the model.
@@ -885,6 +899,25 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
                 placement.requested_backend = framework;
                 placement.fallback_reason =
                     fallback_reason_for_resident(request, framework, *existing->second);
+                // The first-load NPU check below never runs on this path, so a
+                // repeat load asking for NPU must be rejected here too instead
+                // of reporting success on a resident engine that is not QHexRT.
+                if (npu_placement_mismatch(request, existing->second->actual_device_id)) {
+                    const std::string resident_engine = existing->second->actual_device_id.empty()
+                                                            ? std::string("?")
+                                                            : existing->second->actual_device_id;
+                    const std::string message =
+                        "ModelLoadRequest.accelerator_policy=NPU was requested but the resident "
+                        "engine '" +
+                        resident_engine +
+                        "' is not the NPU (QHexRT) engine; the resident model was preserved";
+                    ModelLoadResult result = detail::make_load_result(
+                        false, existing->second->model_id, existing->second->category,
+                        existing->second->framework, existing->second->resolved_path,
+                        existing->second->resolved_artifacts, existing->second->loaded_at_ms,
+                        message, placement);
+                    return detail::copy_proto(result, out_result);
+                }
                 // Repeating a previously requested positive context must not
                 // silently claim success if the backend reported a different
                 // window or cannot report it. Another reload with identical
@@ -1031,14 +1064,7 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
         }
     }
 
-    // NPU placement is a hard capability boundary this build CAN verify:
-    // QHexRT is the only engine that ever executes on the Hexagon NPU. Every
-    // other accelerator_policy value is advisory (see load_options_json())
-    // because commons cannot prove today whether e.g. llama.cpp's GPU
-    // offload actually engaged for a given load.
-    if (vt && request.has_accelerator_policy() &&
-        request.accelerator_policy() == detail::kAcceleratorPolicyNpu &&
-        (!vt->metadata.name || std::string(vt->metadata.name) != RAC_ENGINE_ID_QHEXRT)) {
+    if (vt && npu_placement_mismatch(request, vt->metadata.name ? vt->metadata.name : "")) {
         const std::string message =
             "ModelLoadRequest.accelerator_policy=NPU was requested but the selected engine '" +
             std::string(vt->metadata.name ? vt->metadata.name : "?") +

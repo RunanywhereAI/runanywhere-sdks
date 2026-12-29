@@ -160,6 +160,11 @@ rac_result_t llamacpp_llm_create(const char* model_id, const char* config_json, 
     return dummy_llm_create(model_id, config_json, out_impl);
 }
 
+rac_result_t qhexrt_llm_create(const char* model_id, const char* config_json, void** out_impl) {
+    g_last_llm_engine = "qhexrt";
+    return dummy_llm_create(model_id, config_json, out_impl);
+}
+
 rac_result_t dummy_llm_initialize(void* impl, const char* model_path) {
     if (!impl || !model_path)
         return RAC_ERROR_NULL_POINTER;
@@ -758,6 +763,113 @@ int test_reused_model_reports_current_fallback_reason(rac_model_registry_handle_
     return 0;
 }
 
+int test_repeat_load_npu_placement_checks_resident_engine(rac_model_registry_handle_t registry) {
+    g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
+    g_last_llm_engine.clear();
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    (void)rac_plugin_unregister("llamacpp");
+    (void)rac_plugin_unregister("qhexrt");
+
+    rac_llm_service_ops_t llama_ops{};
+    llama_ops.create = llamacpp_llm_create;
+    llama_ops.initialize = dummy_llm_initialize;
+    llama_ops.cleanup = dummy_llm_cleanup;
+    llama_ops.destroy = dummy_llm_destroy;
+    auto llama_vtable = make_named_llm_vtable("llamacpp", 100, &llama_ops);
+    CHECK(rac_plugin_register(&llama_vtable) == RAC_SUCCESS, "llama.cpp LLM plugin registers");
+
+    rac_llm_service_ops_t qhexrt_ops{};
+    qhexrt_ops.create = qhexrt_llm_create;
+    qhexrt_ops.initialize = dummy_llm_initialize;
+    qhexrt_ops.cleanup = dummy_llm_cleanup;
+    qhexrt_ops.destroy = dummy_llm_destroy;
+    auto qhexrt_vtable = make_named_llm_vtable("qhexrt", 150, &qhexrt_ops);
+    CHECK(rac_plugin_register(&qhexrt_vtable) == RAC_SUCCESS, "QHexRT LLM plugin registers");
+
+    runanywhere::v1::ModelInfo llama_model = build_llm_model();
+    llama_model.set_id("lifecycle.npu.llama");
+    llama_model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    CHECK(register_model(registry, llama_model), "llama.cpp NPU-check model registers");
+    runanywhere::v1::ModelInfo qhexrt_model = build_llm_model();
+    qhexrt_model.set_id("lifecycle.npu.qhexrt");
+    qhexrt_model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT);
+    CHECK(register_model(registry, qhexrt_model), "QHexRT NPU-check model registers");
+
+    const auto load = [&](const runanywhere::v1::ModelLoadRequest& request,
+                          runanywhere::v1::ModelLoadResult* result) {
+        std::vector<uint8_t> bytes;
+        if (!serialize(request, &bytes)) {
+            return false;
+        }
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_model_lifecycle_load_proto(registry, bytes.data(), bytes.size(), &out);
+        const bool ok = rc == RAC_SUCCESS && parse_buffer(out, result);
+        rac_proto_buffer_free(&out);
+        return ok;
+    };
+
+    // A first load asking for NPU on a non-QHexRT engine is rejected before
+    // any backend is created.
+    runanywhere::v1::ModelLoadRequest request;
+    runanywhere::v1::ModelLoadResult result;
+    request.set_model_id("lifecycle.npu.llama");
+    request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
+    CHECK(load(request, &result) && result.has_error(), "first NPU load on llama.cpp is rejected");
+    CHECK(result.error().message().find("selected engine 'llamacpp'") != std::string::npos,
+          "first NPU rejection names the selected llama.cpp engine");
+    CHECK(g_create_count == 0, "rejected first NPU load creates no backend");
+
+    // Load the model normally, then repeat the load asking for NPU: the reuse
+    // path must reject it and keep the resident model.
+    request.clear_accelerator_policy();
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false, "plain llama.cpp load succeeds");
+    CHECK(g_last_llm_engine == "llamacpp" && g_create_count == 1,
+          "plain llama.cpp load uses the llama.cpp engine");
+
+    request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error(),
+          "repeat NPU load on a llama.cpp resident is rejected");
+    CHECK(result.error().message().find("resident engine 'llamacpp'") != std::string::npos,
+          "repeat NPU rejection names the resident llama.cpp engine");
+    CHECK(result.error().message().find("resident model was preserved") != std::string::npos,
+          "repeat NPU rejection says the resident model was preserved");
+    CHECK(g_create_count == 1 && g_destroy_count == 0,
+          "rejected repeat NPU load keeps the resident backend");
+
+    request.clear_accelerator_policy();
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false && g_create_count == 1,
+          "resident llama.cpp model still serves a plain load after the rejection");
+
+    // A model served by QHexRT can be loaded and reused with NPU placement.
+    request.Clear();
+    request.set_model_id("lifecycle.npu.qhexrt");
+    request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "NPU load on the QHexRT engine succeeds");
+    CHECK(g_last_llm_engine == "qhexrt" && g_create_count == 2,
+          "NPU load creates the QHexRT backend");
+
+    const int creates_before_reuse = g_create_count;
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "repeat NPU load on the QHexRT resident succeeds");
+    CHECK(g_create_count == creates_before_reuse,
+          "repeat NPU load on QHexRT reuses the resident backend");
+
+    rac_plugin_unregister("qhexrt");
+    rac_plugin_unregister("llamacpp");
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    return 0;
+}
+
 int test_vlm_lifecycle_resolved_artifacts(rac_model_registry_handle_t registry) {
     g_vlm_create_model_path.clear();
     g_vlm_create_config_json.clear();
@@ -1231,6 +1343,7 @@ int main() {
         test_success_current_snapshot_unload_events(registry);
         test_foundation_model_pins_platform_over_mlx(registry);
         test_reused_model_reports_current_fallback_reason(registry);
+        test_repeat_load_npu_placement_checks_resident_engine(registry);
         test_vlm_lifecycle_resolved_artifacts(registry);
         test_load_replaces_previous_model(registry);
         test_resident_context_length_change_reloads_model(registry);
