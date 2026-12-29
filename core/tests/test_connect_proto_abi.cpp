@@ -3,6 +3,7 @@
  * @brief Contract tests for the transport-independent Connect policy and handshake.
  */
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -373,6 +374,7 @@ void test_cluster_orchestration() {
     valid_request.set_cluster_id("cluster-alpha");
     valid_request.mutable_model()->set_model_id("llama-3-70b");
     valid_request.mutable_model()->set_display_name("Llama 3 70B");
+    valid_request.set_platform(v1::CONNECT_PLATFORM_MACOS);
     auto* v2_assign = valid_request.add_assignments();
     v2_assign->set_instance_id("android-snapdragon");
     v2_assign->set_layer_start(16);
@@ -390,6 +392,23 @@ void test_cluster_orchestration() {
     CHECK(active_state.is_active(), "Cluster state is marked active");
     CHECK(active_state.peer_count() == 2, "Cluster state tracks 2 participating devices");
     CHECK(active_state.cluster_id() == "cluster-alpha", "Cluster ID matches request");
+
+    // 4b. Cluster start rejects an unknown or non-host coordinator platform
+    v1::ClusterStartRequest no_platform_request = valid_request;
+    no_platform_request.set_cluster_id("cluster-no-platform");
+    no_platform_request.set_platform(v1::CONNECT_PLATFORM_UNSPECIFIED);
+    v1::ClusterState no_platform_state;
+    CHECK(call_proto(rac_connect_cluster_start_proto, no_platform_request, &no_platform_state) ==
+              RAC_ERROR_NOT_SUPPORTED,
+          "Cluster start rejects an unknown coordinator platform as NOT_SUPPORTED");
+
+    v1::ClusterStartRequest client_only_request = valid_request;
+    client_only_request.set_cluster_id("cluster-ios-coordinator");
+    client_only_request.set_platform(v1::CONNECT_PLATFORM_IOS);
+    v1::ClusterState client_only_state;
+    CHECK(call_proto(rac_connect_cluster_start_proto, client_only_request, &client_only_state) ==
+              RAC_ERROR_NOT_SUPPORTED,
+          "Cluster start rejects a coordinator whose host role is not enabled");
 
     // 5. Idempotent cluster start with same cluster_id
     v1::ClusterState idempotent_state;
@@ -426,6 +445,7 @@ void test_cluster_orchestration() {
     join_request.set_cluster_id("cluster-alpha");
     join_request.set_instance_id("android-snapdragon");
     join_request.mutable_peer_capability()->set_instance_id("android-snapdragon");
+    join_request.mutable_peer_capability()->set_platform(v1::CONNECT_PLATFORM_ANDROID);
     join_request.mutable_peer_capability()->set_available_memory_bytes(8589934592ULL);
     join_request.mutable_peer_capability()->set_acceleration(v1::ACCELERATION_PREFERENCE_NPU);
 
@@ -444,6 +464,24 @@ void test_cluster_orchestration() {
           "Undersized-capacity join returns typed validation response");
     CHECK(!undersized_response.accepted(), "Peer whose max_layers is below its span is rejected");
 
+    // 7c. Peers advertising an unknown or non-client platform are rejected
+    v1::ClusterJoinRequest unknown_platform_join = join_request;
+    unknown_platform_join.mutable_peer_capability()->set_platform(v1::CONNECT_PLATFORM_UNSPECIFIED);
+    v1::ClusterStartResponse unknown_platform_response;
+    CHECK(call_proto(rac_connect_cluster_join_proto, unknown_platform_join,
+                     &unknown_platform_response) == RAC_SUCCESS,
+          "Unknown-platform join returns typed validation response");
+    CHECK(!unknown_platform_response.accepted(), "Peer with an unknown platform is rejected");
+
+    v1::ClusterJoinRequest disabled_platform_join = join_request;
+    disabled_platform_join.mutable_peer_capability()->set_platform(v1::CONNECT_PLATFORM_WEB);
+    v1::ClusterStartResponse disabled_platform_response;
+    CHECK(call_proto(rac_connect_cluster_join_proto, disabled_platform_join,
+                     &disabled_platform_response) == RAC_SUCCESS,
+          "Planned-platform join returns typed validation response");
+    CHECK(!disabled_platform_response.accepted(),
+          "Peer on a platform without an enabled client role is rejected");
+
     // 8. Peer join with unknown instance_id is rejected
     v1::ClusterJoinRequest unknown_peer_join = join_request;
     unknown_peer_join.set_instance_id("unknown-device");
@@ -461,6 +499,7 @@ void test_cluster_orchestration() {
     valid_activation.set_tensor_data(std::string(4096 * 2, 'A'));
     valid_activation.set_seq_len(1);
     valid_activation.set_hidden_size(4096);
+    valid_activation.set_dtype(v1::CLUSTER_ACTIVATION_DTYPE_FP16);
 
     v1::ConnectInvocationValidation activation_validation;
     CHECK(call_proto(rac_connect_cluster_validate_activation_proto, valid_activation, &activation_validation) == RAC_SUCCESS,
@@ -501,13 +540,108 @@ void test_cluster_orchestration() {
           "Invalid layer boundary activation returns typed validation");
     CHECK(!invalid_boundary_validation.accepted(), "Invalid layer boundary is rejected");
 
-    // 11b. Activation validation rejection on undersized tensor bytes (e.g. 1 byte/element instead of min 2)
+    // 11a. from_layer 0 is the first stage's input, not an inter-stage handoff
+    v1::ClusterActivation layer_zero_activation = valid_activation;
+    layer_zero_activation.set_from_layer(0);
+    v1::ConnectInvocationValidation layer_zero_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, layer_zero_activation,
+                     &layer_zero_validation) == RAC_SUCCESS,
+          "Layer-zero activation returns typed validation");
+    CHECK(!layer_zero_validation.accepted(), "Activation from_layer 0 is rejected");
+    CHECK(layer_zero_validation.rejection_reason().find("first stage's input") != std::string::npos,
+          "Layer-zero rejection names the real cause, not a missing boundary");
+
+    // 11b. Undersized tensor bytes are rejected: 4096 bytes != 4096 elements * 2 FP16 bytes
     v1::ClusterActivation undersized_activation = valid_activation;
-    undersized_activation.set_tensor_data(std::string(4096 * 1, 'A')); // 4096 bytes < 4096 * 2 min_bytes
+    undersized_activation.set_tensor_data(std::string(4096 * 1, 'A'));
     v1::ConnectInvocationValidation undersized_validation;
     CHECK(call_proto(rac_connect_cluster_validate_activation_proto, undersized_activation, &undersized_validation) == RAC_SUCCESS,
           "Undersized activation tensor returns typed validation");
     CHECK(!undersized_validation.accepted(), "Undersized activation tensor bytes are rejected");
+
+    // 11c. Exact byte count is enforced for the named dtype
+    v1::ClusterActivation oversized_activation = valid_activation;
+    oversized_activation.set_tensor_data(std::string(4096 * 2 + 2, 'A'));
+    v1::ConnectInvocationValidation oversized_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, oversized_activation,
+                     &oversized_validation) == RAC_SUCCESS,
+          "Oversized activation tensor returns typed validation");
+    CHECK(!oversized_validation.accepted(), "Activation tensor with extra bytes is rejected");
+
+    v1::ClusterActivation wrong_format_activation = valid_activation;
+    wrong_format_activation.set_dtype(v1::CLUSTER_ACTIVATION_DTYPE_FP32);  // payload is FP16-sized
+    v1::ConnectInvocationValidation wrong_format_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, wrong_format_activation,
+                     &wrong_format_validation) == RAC_SUCCESS,
+          "Wrong-format activation tensor returns typed validation");
+    CHECK(!wrong_format_validation.accepted(), "FP16-sized payload declared as FP32 is rejected");
+
+    v1::ClusterActivation fp32_activation = valid_activation;
+    fp32_activation.set_dtype(v1::CLUSTER_ACTIVATION_DTYPE_FP32);
+    fp32_activation.set_tensor_data(std::string(4096 * 4, 'A'));
+    v1::ConnectInvocationValidation fp32_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, fp32_activation,
+                     &fp32_validation) == RAC_SUCCESS,
+          "FP32 activation tensor returns typed validation");
+    CHECK(fp32_validation.accepted(), "Exact-size FP32 activation tensor is accepted");
+
+    v1::ClusterActivation unspecified_dtype_activation = valid_activation;
+    unspecified_dtype_activation.set_dtype(v1::CLUSTER_ACTIVATION_DTYPE_UNSPECIFIED);
+    v1::ConnectInvocationValidation unspecified_dtype_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, unspecified_dtype_activation,
+                     &unspecified_dtype_validation) == RAC_SUCCESS,
+          "Activation without dtype returns typed validation");
+    CHECK(!unspecified_dtype_validation.accepted(),
+          "Activation with unspecified dtype is rejected");
+
+    // proto3 keeps unknown enum numbers, so the validator's default arm must reject them too.
+    v1::ClusterActivation unknown_dtype_activation = valid_activation;
+    unknown_dtype_activation.set_dtype(static_cast<v1::ClusterActivationDtype>(99));
+    v1::ConnectInvocationValidation unknown_dtype_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, unknown_dtype_activation,
+                     &unknown_dtype_validation) == RAC_SUCCESS,
+          "Activation with an unknown dtype value returns typed validation");
+    CHECK(!unknown_dtype_validation.accepted() &&
+              unknown_dtype_validation.rejection_reason().find("dtype is unspecified or unknown") !=
+                  std::string::npos,
+          "Activation with an unknown dtype value is rejected by the dtype check");
+
+    v1::ClusterActivation overflow_activation = valid_activation;
+    overflow_activation.set_seq_len(UINT32_MAX);
+    overflow_activation.set_hidden_size(UINT32_MAX);
+    v1::ConnectInvocationValidation overflow_validation;
+    CHECK(call_proto(rac_connect_cluster_validate_activation_proto, overflow_activation,
+                     &overflow_validation) == RAC_SUCCESS,
+          "Overflowing activation dimensions return typed validation");
+    CHECK(!overflow_validation.accepted(), "Overflowing activation dimensions are rejected");
+    // The wrapped product would also fail the size-equality check, so pin the overflow branch
+    // by its reason rather than by the rejection alone.
+    CHECK(overflow_validation.rejection_reason().find("overflow") != std::string::npos,
+          "Overflowing dimensions are rejected by the overflow guard, not the size check");
+
+    // 11d. start / join / stop share the ceiling. Each gets a request one byte over it with a
+    // 1-byte buffer behind it, so a check that runs after ParseFromArray would read out of bounds
+    // and fail here instead of returning INVALID_ARGUMENT.
+    {
+        const uint8_t one_byte = 0;
+        const size_t over_ceiling =
+            static_cast<size_t>(RAC_CONNECT_MAX_CLUSTER_ACTIVATION_BYTES) + 1u;
+        using EntryPoint = rac_result_t (*)(const uint8_t*, size_t, rac_proto_buffer_t*);
+        const EntryPoint entry_points[] = {rac_connect_cluster_start_proto,
+                                           rac_connect_cluster_join_proto,
+                                           rac_connect_cluster_stop_proto};
+        const char* names[] = {"start", "join", "stop"};
+        for (size_t i = 0; i < 3; ++i) {
+            rac_proto_buffer_t output;
+            rac_proto_buffer_init(&output);
+            const rac_result_t rc = entry_points[i](&one_byte, over_ceiling, &output);
+            rac_proto_buffer_free(&output);
+            CHECK(rc == RAC_ERROR_INVALID_ARGUMENT,
+                  (std::string("cluster ") + names[i] +
+                   " rejects an over-ceiling request before parsing it")
+                      .c_str());
+        }
+    }
 
     // 12. Stop cluster with mismatched cluster ID is rejected
     v1::ClusterStopRequest wrong_stop_request;

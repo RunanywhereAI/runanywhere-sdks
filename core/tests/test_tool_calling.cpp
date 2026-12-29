@@ -145,6 +145,31 @@ int test_default_repaired_key_collisions() {
         "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
         "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
+        // Under-escaped \b fails strict JSON parsing in the scan but passes
+        // extract_json_string, so scan decoded text starting with '{' fail-closed.
+        "{\"function\":{\"name\":\"grep\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"pattern\\\":\\\"\\bfoo\\\"}\"}}",
+        // A later call of a multi-element tool_calls array.
+        "{\"tool_calls\":[{\"name\":\"lookup\",\"arguments\":\"{\\\"x\\\":1}\"},"
+        "{\"name\":\"lookup\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}]}",
+        // nlohmann skips a byte-order mark before the encoded object.
+        "{\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"\\uFEFF{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // The repeated name leaves `tool` without a call, so `function` is read.
+        "{\"tool\":{\"name\":\"ignored\",\"name\":\"\"},\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // Not strict JSON: the parser falls through a missing `arguments` value...
+        "{\"function\":{\"name\":\"lookup\",\"arguments\":,"
+        "\"args\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // ...and does not decode the escaped direct name.
+        "{\"na\\u006de\":\"ignored\",\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"},extra:0}",
+        // The parser can also find a name the scan does not: here the name sits
+        // in an unclosed array, or its key only reads as `name` once unescaped.
+        "{\"function\":{\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
+        "\"tags\":[\"a\",\"name\":\"lookup\"}}",
+        "{\"function\":{\"na\\me\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
     };
     for (const char* input : normalize_collisions) {
         char* normalized = nullptr;
@@ -160,6 +185,31 @@ int test_default_repaired_key_collisions() {
         "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
         "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
+        // Under-escaped \b fails strict JSON parsing in the scan but passes
+        // extract_json_string, so scan decoded text starting with '{' fail-closed.
+        "{\"function\":{\"name\":\"grep\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"pattern\\\":\\\"\\bfoo\\\"}\"}}",
+        // A later call of a multi-element tool_calls array.
+        "{\"tool_calls\":[{\"name\":\"lookup\",\"arguments\":\"{\\\"x\\\":1}\"},"
+        "{\"name\":\"lookup\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}]}",
+        // nlohmann skips a byte-order mark before the encoded object.
+        "{\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"\\uFEFF{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // The repeated name leaves `tool` without a call, so `function` is read.
+        "{\"tool\":{\"name\":\"ignored\",\"name\":\"\"},\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // Not strict JSON: the parser falls through a missing `arguments` value...
+        "{\"function\":{\"name\":\"lookup\",\"arguments\":,"
+        "\"args\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // ...and does not decode the escaped direct name.
+        "{\"na\\u006de\":\"ignored\",\"function\":{\"name\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"},extra:0}",
+        // The parser can also find a name the scan does not: here the name sits
+        // in an unclosed array, or its key only reads as `name` once unescaped.
+        "{\"function\":{\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
+        "\"tags\":[\"a\",\"name\":\"lookup\"}}",
+        "{\"function\":{\"na\\me\":\"lookup\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
     };
     for (const char* input : call_collisions) {
         const std::string call_text = std::string("<tool_call>") + input + "</tool_call>";
@@ -198,6 +248,16 @@ int test_default_repaired_key_collisions() {
         {"{\"tool\":\"lookup\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}",
          "{\"tool\":\"lookup\",\"arguments\":\"{\\\"x\xEF\xBF\xBD\\\":1,"
          "\\\"x\xEF\xBF\xBD\\\":2}\"}"},
+        // Each element of a tool_calls array has its own key scope.
+        {"{\"tool_calls\":[{\"name\":\"a\",\"arguments\":\"{\\\"x\xFF\\\":1}\"},"
+         "{\"name\":\"b\",\"arguments\":\"{\\\"x\xFE\\\":2}\"}]}",
+         "{\"tool_calls\":[{\"name\":\"a\",\"arguments\":\"{\\\"x\xEF\xBF\xBD\\\":1}\"},"
+         "{\"name\":\"b\",\"arguments\":\"{\\\"x\xEF\xBF\xBD\\\":2}\"}]}"},
+        // In valid JSON `arguments` wins, so the unread `args` string is data.
+        {"{\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"y\\\":1}\","
+         "\"args\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+         "{\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"y\\\":1}\","
+         "\"args\":\"{\\\"x\xEF\xBF\xBD\\\":1,\\\"x\xEF\xBF\xBD\\\":2}\"}}"},
         // Object-valued arguments are passed through unchanged, so JSON text in
         // ordinary tool data is data, not keys.
         {"{\"tool\":\"lookup\",\"arguments\":{\"metadata\":{\"arguments\":"

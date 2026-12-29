@@ -132,6 +132,16 @@ using RAGTokenSink = std::function<bool(const std::string& token)>;
 rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_result);
 
 /**
+ * @brief Join retrieved chunks into the context a query puts in its prompt.
+ *
+ * Chunks are kept in order, separated by a blank line, and the join stops
+ * before the first chunk that would take it past `max_context_tokens`
+ * (counted as 4 characters a token). `run_rag_query` fills
+ * `RAGGraphResult::assembled_context` with this.
+ */
+std::string build_context(const std::vector<SearchResult>& results, size_t max_context_tokens);
+
+/**
  * @brief Run a single RAG query through a GraphScheduler-driven DAG.
  *
  * Constructs nodes for embed / retrieve / context-assembly / LLM, wires
