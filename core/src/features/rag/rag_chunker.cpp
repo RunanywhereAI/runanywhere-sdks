@@ -171,13 +171,8 @@ void perform_recursive_chunking(std::string_view text_view, const std::string& o
         if (current_length + split.length() > chunk_size_chars && !current_batch.empty()) {
             emit_chunk();
 
-            while (current_batch.size() > 1 &&
-                   (current_length > chunk_overlap_chars ||
-                    current_length + split.length() > chunk_size_chars)) {
-                current_length -= current_batch.front().length();
-                current_batch.erase(current_batch.begin());
-            }
-            if (!current_batch.empty() && current_length + split.length() > chunk_size_chars) {
+            while (!current_batch.empty() && (current_length > chunk_overlap_chars ||
+                                              current_length + split.length() > chunk_size_chars)) {
                 current_length -= current_batch.front().length();
                 current_batch.erase(current_batch.begin());
             }

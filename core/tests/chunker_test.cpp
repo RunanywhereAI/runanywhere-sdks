@@ -128,7 +128,7 @@ TEST_F(ChunkerTest, CustomChunkOverlap) {
     DocumentChunker overlap_chunker(config);
 
     std::string text;
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 100; ++i) {
         text += "This is a test sentence. ";
     }
 
@@ -138,6 +138,28 @@ TEST_F(ChunkerTest, CustomChunkOverlap) {
         size_t first_end = chunks[0].end_position;
         size_t second_start = chunks[1].start_position;
         EXPECT_LT(second_start, first_end);
+    }
+}
+
+TEST_F(ChunkerTest, OverlapStaysWithinTheLimit) {
+    // Paragraphs of 152 bytes: two fit in a chunk, and one is longer than either overlap.
+    std::string text;
+    for (int i = 0; i < 10; ++i) {
+        text += std::string(150, static_cast<char>('a' + i)) + "\n\n";
+    }
+
+    for (const size_t overlap_tokens : {0, 16}) {
+        ChunkerConfig config;
+        config.chunk_size = 100;
+        config.chunk_overlap = overlap_tokens;
+        config.chars_per_token = 4;
+        const auto chunks = DocumentChunker(config).chunk_document(text);
+
+        ASSERT_GT(chunks.size(), 1u);
+        for (size_t i = 1; i < chunks.size(); ++i) {
+            EXPECT_LE(chunks[i - 1].end_position,
+                      chunks[i].start_position + overlap_tokens * config.chars_per_token);
+        }
     }
 }
 
