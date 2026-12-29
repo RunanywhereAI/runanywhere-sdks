@@ -308,7 +308,14 @@ describe('extractStructuredOutput', () => {
     const module = makeStructuredOutputModule(() => ({
       json: '',
       rawText: '',
-      validation: { isValid: false },
+      validation: {
+        isValid: false,
+        containsJson: false,
+        validationErrors: [],
+        validationTimeMs: 0,
+        repairAttempted: false,
+        repairAttempts: 0,
+      },
     }));
     const originalParse = module._rac_structured_output_parse_proto!;
     module._rac_structured_output_parse_proto = (reqPtr, reqSize, outResult) => {
@@ -325,7 +332,14 @@ describe('extractStructuredOutput', () => {
     const module = makeStructuredOutputModule(() => ({
       json: '',
       rawText: '',
-      validation: { isValid: false },
+      validation: {
+        isValid: false,
+        containsJson: false,
+        validationErrors: [],
+        validationTimeMs: 0,
+        repairAttempted: false,
+        repairAttempts: 0,
+      },
     }));
     const originalParse = module._rac_structured_output_parse_proto!;
     module._rac_structured_output_parse_proto = (reqPtr, reqSize, outResult) => {
