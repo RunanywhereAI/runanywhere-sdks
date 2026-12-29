@@ -2033,6 +2033,7 @@ TEST(voice_agent_yaml_rejects_invalid_settings) {
         {"temperature", "0.5\n  temperature: 0"},
         {"temperature", "-0.1"},
         {"temperature", "2.1"},
+        {"temperature", "2.0000001"},
         {"enable_barge_in", "sure"},
         {"emit_partials", "flase"},
         {"emit_thoughts", "[]"},
@@ -2048,7 +2049,7 @@ TEST(voice_agent_yaml_rejects_invalid_settings) {
               RAC_ERROR_INVALID_FORMAT);
         CHECK(last_error_detail_contains(path));
         CHECK(!config.has_voice_agent());
-        rac_solution_handle_t handle = nullptr;
+        rac_solution_handle_t handle = &config;
         rac_error_clear_details();
         CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
         CHECK(last_error_detail_contains(path));
@@ -2079,9 +2080,20 @@ TEST(voice_agent_yaml_preserves_valid_and_omitted_settings) {
                                                   &decimal) == RAC_SUCCESS);
     CHECK(decimal.voice_agent().generation().temperature() == 0.75f);
 
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n  temperature: 2\n", &decimal) ==
+          RAC_SUCCESS);
+    CHECK(decimal.voice_agent().generation().temperature() == 2.0f);
+    CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n  temperature: 1e-7\n",
+                                                  &decimal) == RAC_SUCCESS);
+    CHECK(decimal.voice_agent().generation().temperature() == 1e-7f);
+
     SolutionConfig omitted;
     CHECK(rac::solutions::load_solution_from_yaml("voice_agent:\n  llm_model_id: demo\n",
                                                   &omitted) == RAC_SUCCESS);
+    CHECK(omitted.voice_agent().sample_rate_hz() == 0);
+    CHECK(omitted.voice_agent().chunk_ms() == 0);
+    CHECK(omitted.voice_agent().barge_in_threshold_ms() == 0);
+    CHECK(omitted.voice_agent().max_context_tokens() == 0);
     CHECK(!omitted.voice_agent().has_generation());
     CHECK(!omitted.voice_agent().has_enable_barge_in());
     CHECK(omitted.voice_agent().audio_source() == runanywhere::v1::AUDIO_SOURCE_UNSPECIFIED);

@@ -552,19 +552,22 @@ static std::optional<int32_t> parse_nonnegative_int(std::string_view text) {
     return value;
 }
 
-static std::optional<float> parse_decimal(const std::string& text) {
+static std::optional<float> parse_temperature(const std::string& text) {
     // YAML uses a decimal point even when the host locale uses a comma.
     std::istringstream stream(text);
     stream.imbue(std::locale::classic());
-    float value = 0;
-    if (!(stream >> std::noskipws >> value) || !stream.eof() || !std::isfinite(value))
+    // Check the range before narrowing to the protobuf float.
+    double value = 0;
+    if (!(stream >> std::noskipws >> value) || !stream.eof() || !std::isfinite(value) ||
+        value < 0 || value > 2)
         return std::nullopt;
     // Some streams silently round an underflow to zero, which selects greedy decoding.
-    if (value == 0 &&
+    const auto temperature = static_cast<float>(value);
+    if (temperature == 0 &&
         std::string_view(text).substr(0, text.find_first_of("eE")).find_first_of("123456789") !=
             std::string_view::npos)
         return std::nullopt;
-    return value;
+    return temperature;
 }
 
 runanywhere::v1::DeviceAffinity parse_device(const std::string& s) {
@@ -831,8 +834,8 @@ rac_result_t populate_voice_agent(const YamlNode& node, runanywhere::v1::Solutio
             else
                 cfg.mutable_generation()->mutable_reasoning()->set_include_in_output(*flag);
         } else if (key == "temperature") {
-            const auto temperature = parse_decimal(text);
-            if (!temperature || *temperature < 0 || *temperature > 2)
+            const auto temperature = parse_temperature(text);
+            if (!temperature)
                 return invalid("must be a number between 0 and 2");
             cfg.mutable_generation()->set_temperature(*temperature);
         } else if (key == "audio_source") {
