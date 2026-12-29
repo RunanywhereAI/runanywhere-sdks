@@ -37,10 +37,28 @@ public enum Cloud {
 
     // MARK: - Registration
 
+    private enum RegistrationState {
+        case unregistered
+        /// A native call is running. Only the caller that started it sets the next state.
+        case changing
+        case registered
+    }
+
     /// Guards the one-time plugin registration. Per AGENTS.md NSLock is
     /// forbidden — `OSAllocatedUnfairLock` only.
     private static let registrationState =
-        OSAllocatedUnfairLock<Bool>(initialState: false)
+        OSAllocatedUnfairLock<RegistrationState>(initialState: .unregistered)
+
+    /// Moves from `state` to `.changing` and returns true, or returns false in any other state.
+    /// The caller then makes the native call without the lock: that call logs, and an app's own
+    /// log destination may call back into this type.
+    private static func beginChange(from state: RegistrationState) -> Bool {
+        registrationState.withLock { current in
+            guard current == state else { return false }
+            current = .changing
+            return true
+        }
+    }
 
     /// Register the cloud backend with the commons plugin registry.
     ///
@@ -56,18 +74,15 @@ public enum Cloud {
     /// binaries. The registration result is logged rather than thrown so a host
     /// without the engine still boots.
     public static func register() {
-        // The lock also covers the native call, so the flag always matches the native state.
-        let attempt = registrationState.withLock { registered -> rac_result_t? in
-            if registered { return nil }
-            let result = rac_backend_cloud_register()
-            registered = result == RAC_SUCCESS || result == RAC_ERROR_MODULE_ALREADY_REGISTERED
-            return result
-        }
-        guard let result = attempt else {
-            logger.debug("Cloud already registered, returning")
+        guard beginChange(from: .unregistered) else {
+            logger.debug("Cloud already registered or changing, returning")
             return
         }
-        guard result == RAC_SUCCESS || result == RAC_ERROR_MODULE_ALREADY_REGISTERED else {
+        logger.info("Registering cloud backend with commons registry...")
+        let result = rac_backend_cloud_register()
+        let registered = result == RAC_SUCCESS || result == RAC_ERROR_MODULE_ALREADY_REGISTERED
+        registrationState.withLock { $0 = registered ? .registered : .unregistered }
+        guard registered else {
             let message = String(cString: rac_error_message(result))
             logger.error("Cloud registration failed: \(message)")
             return
@@ -77,15 +92,12 @@ public enum Cloud {
 
     /// Unregister the cloud backend from the commons registry.
     public static func unregister() {
-        let attempt = registrationState.withLock { registered -> rac_result_t? in
-            guard registered else { return nil }
-            let result = rac_backend_cloud_unregister()
-            // Only a confirmed unregister clears the flag, so a later retry can finish the teardown.
-            registered = !(result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND)
-            return result
-        }
-        guard let result = attempt else { return }
-        if result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND {
+        guard beginChange(from: .registered) else { return }
+        let result = rac_backend_cloud_unregister()
+        let unregistered = result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND
+        // Only a confirmed unregister ends the registration, so a later retry can finish the teardown.
+        registrationState.withLock { $0 = unregistered ? .unregistered : .registered }
+        if unregistered {
             logger.info("cloud backend unregistered")
         } else if result == RAC_ERROR_PLUGIN_BUSY {
             logger.warning(
