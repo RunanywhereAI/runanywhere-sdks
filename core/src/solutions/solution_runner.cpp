@@ -40,6 +40,10 @@ rac_result_t SolutionRunner::attach_rag_session(rac_handle_t session) {
     }
 
     std::lock_guard<std::mutex> lock(mu_);
+    if (init_status_ != RAC_SUCCESS) {
+        rac_error_set_details(init_error_detail_.c_str());
+        return init_status_;
+    }
     if (started_) {
         rac_error_set_details("RAG session must be attached before solution start");
         return RAC_ERROR_INVALID_STATE;
