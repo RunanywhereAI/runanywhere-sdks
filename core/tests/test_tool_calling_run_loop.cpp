@@ -2808,7 +2808,7 @@ int main() {
         test_required_with_no_tools_rejected();
         test_required_on_grammar_backend();
         test_grammar_backend_rejects_unknown_bare_call();
-        test_tool_decision_hint_gated_on_auto_path();
+        fail_count += test_tool_decision_hint_gated_on_auto_path();
         test_disable_thinking_directive_is_engine_gated();
         test_thinking_content_stripped_from_answer();
         test_max_tool_calls_capped();

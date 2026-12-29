@@ -2114,7 +2114,7 @@ int main() {
         test_none_vetoes_forced_name_in_session();
         test_none_blocks_session_call_when_validation_disabled();
         test_session_grammar_gated_on_framework();
-        test_session_decision_hint_on_auto_path();
+        fail_count += test_session_decision_hint_on_auto_path();
         test_session_grammar_keep_tools_bare_pythonic();
         fail_count += test_session_parallel_tool_calls_runs_batch_in_order();
         fail_count += test_session_parallel_tool_calls_validates_each_queued_call();
