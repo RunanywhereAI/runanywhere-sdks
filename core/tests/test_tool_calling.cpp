@@ -24,6 +24,7 @@
 #include <string>
 
 #include "features/llm/tool_calling_internal.h"
+#include "features/llm/tool_calling_key_repair_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/llm/rac_tool_calling.h"
@@ -284,6 +285,65 @@ int test_default_repaired_key_collisions() {
         ASSERT_TRUE(parsed.is_object());
         ASSERT_TRUE(parsed == nlohmann::json::parse(test.expected, nullptr, false));
         rac_free(normalized);
+    }
+    return 0;
+}
+
+/** @brief The generation-level scan follows the parser's repeated default-format
+ *         extraction: a later call without closing tags, a tag joined after an
+ *         earlier call is removed, and a call inside a root array are scanned
+ *         before repair can hide their colliding keys. */
+int test_default_key_collision_scan_shapes() {
+    using rac::llm::tool_calling::default_call_has_repaired_key_collision;
+    // Missing closing tags: the parser brace-matches the first call, removes
+    // it, and parses the next <tool_call> from what remains.
+    const std::string missing_tags =
+        std::string("<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"
+                    "<tool_call>{\"function\":{\"name\":\"read_file\",\"arguments\":"
+                    "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}");
+    ASSERT_TRUE(default_call_has_repaired_key_collision(missing_tags));
+
+    // Joined text: removing the first call concatenates `<tool_` and `call>`
+    // into a new <tool_call> tag around the second call.
+    const std::string joined_tag =
+        std::string("<tool_<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"
+                    "</tool_call>call>{\"function\":{\"name\":\"read_file\",\"arguments\":"
+                    "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}</tool_call>");
+    ASSERT_TRUE(default_call_has_repaired_key_collision(joined_tag));
+
+    // A root array: extract_json_value counts only braces, so the parser reads
+    // the element's keys and unwraps its function envelope like a root object.
+    const std::string root_array =
+        "<tool_call>[{\"function\":{\"name\":\"read_file\",\"arguments\":"
+        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]</tool_call>";
+    ASSERT_TRUE(default_call_has_repaired_key_collision(root_array));
+    {
+        rac_tool_call_t call{};
+        ASSERT_EQ_INT(rac_tool_call_parse(root_array.c_str(), &call), RAC_SUCCESS);
+        ASSERT_EQ_INT(call.has_tool_call, RAC_FALSE);
+        ASSERT_TRUE(call.arguments_json == nullptr);
+        rac_tool_call_free(&call);
+    }
+
+    // The same shapes with the invalid byte only in a value stay accepted.
+    const std::string missing_tags_ok =
+        "<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"
+        "<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"b\xFF.txt\"}}";
+    ASSERT_TRUE(!default_call_has_repaired_key_collision(missing_tags_ok));
+    const std::string joined_tag_ok =
+        "<tool_<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>"
+        "call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"b\xFF.txt\"}}</tool_call>";
+    ASSERT_TRUE(!default_call_has_repaired_key_collision(joined_tag_ok));
+    const std::string root_array_ok =
+        "<tool_call>[{\"function\":{\"name\":\"read_file\",\"arguments\":"
+        "\"{\\\"path\\\":\\\"a\xFF.txt\\\"}\"}}]</tool_call>";
+    ASSERT_TRUE(!default_call_has_repaired_key_collision(root_array_ok));
+    {
+        rac_tool_call_t call{};
+        ASSERT_EQ_INT(rac_tool_call_parse(root_array_ok.c_str(), &call), RAC_SUCCESS);
+        ASSERT_EQ_INT(call.has_tool_call, RAC_TRUE);
+        ASSERT_EQ_STR(call.tool_name, "read_file");
+        rac_tool_call_free(&call);
     }
     return 0;
 }
@@ -1653,6 +1713,8 @@ int main(int argc, char** argv) {
 
     TestCase cases[] = {
         {.name = "default_repaired_key_collisions", .fn = test_default_repaired_key_collisions},
+        {.name = "default_key_collision_scan_shapes",
+         .fn = test_default_key_collision_scan_shapes},
         {.name = "parse_default_structured", .fn = test_parse_default_structured},
         {.name = "parse_default_invalid_utf8", .fn = test_parse_default_invalid_utf8},
         {.name = "normalize_json_utf8_preserves_values",
