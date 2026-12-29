@@ -13,6 +13,7 @@
 
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
+#include "rac/core/capabilities/rac_lifecycle.h"
 #include "rac/core/rac_model_lifecycle.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -53,6 +54,9 @@ int g_cleanup_count = 0;
 int g_destroy_count = 0;
 std::string g_last_llm_engine;
 std::string g_last_llm_config_json;
+const rac_llm_service_ops_t* g_component_llm_ops = nullptr;
+int g_component_create_count = 0;
+int g_component_destroy_count = 0;
 
 struct DummyLlm {
     std::string model_path;
@@ -164,6 +168,34 @@ rac_result_t llamacpp_llm_create(const char* model_id, const char* config_json, 
 rac_result_t qhexrt_llm_create(const char* model_id, const char* config_json, void** out_impl) {
     g_last_llm_engine = RAC_ENGINE_ID_QHEXRT;
     return dummy_llm_create(model_id, config_json, out_impl);
+}
+
+rac_result_t component_llm_create(const char* model_path, void* user_data,
+                                  rac_handle_t* out_service) {
+    (void)user_data;
+    if (!model_path || !out_service || !g_component_llm_ops) {
+        return RAC_ERROR_NULL_POINTER;
+    }
+    auto* service = new rac_llm_service_t{};
+    auto* impl = new DummyLlm();
+    impl->model_path = model_path;
+    service->ops = g_component_llm_ops;
+    service->impl = impl;
+    service->model_id = model_path;
+    ++g_component_create_count;
+    *out_service = service;
+    return RAC_SUCCESS;
+}
+
+void component_llm_destroy(rac_handle_t service_handle, void* user_data) {
+    (void)user_data;
+    auto* service = static_cast<rac_llm_service_t*>(service_handle);
+    if (!service) {
+        return;
+    }
+    delete static_cast<DummyLlm*>(service->impl);
+    delete service;
+    ++g_component_destroy_count;
 }
 
 rac_result_t dummy_llm_initialize(void* impl, const char* model_path) {
@@ -945,6 +977,8 @@ int test_repeat_load_npu_policy_checks_resident_engine(
     rac_model_registry_handle_t registry) {
     g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
     g_last_llm_engine.clear();
+    g_component_llm_ops = nullptr;
+    g_component_create_count = g_component_destroy_count = 0;
     rac_model_lifecycle_reset();
     rac_sdk_event_clear_queue();
     (void)rac_plugin_unregister("llamacpp");
@@ -990,9 +1024,10 @@ int test_repeat_load_npu_policy_checks_resident_engine(
     CHECK(do_load(request, &result) && result.has_error(),
           "repeat NPU-policy load on llama.cpp returns a load error");
     CHECK(result.error().message().find("NPU (QHexRT)") != std::string::npos &&
+              result.error().message().find("'llamacpp'") != std::string::npos &&
               result.error().message().find("resident model was preserved") !=
                   std::string::npos,
-          "rejected NPU-policy repeat names QHexRT and preserved resident");
+          "rejected NPU-policy repeat names QHexRT, llamacpp, and preserved resident");
     CHECK(g_create_count == 1 && g_initialize_count == 1 && g_cleanup_count == 0 &&
               g_destroy_count == 0,
           "rejected NPU-policy repeat leaves the resident backend untouched");
@@ -1035,6 +1070,38 @@ int test_repeat_load_npu_policy_checks_resident_engine(
     CHECK(g_create_count == 1 && g_initialize_count == 1 && g_cleanup_count == 0 &&
               g_destroy_count == 0,
           "repeat NPU-policy load reuses the QHexRT backend");
+
+    runanywhere::v1::ModelInfo component_model = build_llm_model();
+    component_model.set_id("component.npu.qhexrt");
+    component_model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT);
+    CHECK(register_model(registry, component_model),
+          "component QHexRT model registers");
+    g_component_llm_ops = &qhex_ops;
+    rac_lifecycle_config_t lifecycle_config{};
+    lifecycle_config.resource_type = RAC_RESOURCE_TYPE_LLM_MODEL;
+    lifecycle_config.logger_category = "TestLifecycle";
+    rac_handle_t lifecycle = nullptr;
+    CHECK(rac_lifecycle_create(&lifecycle_config, component_llm_create, component_llm_destroy,
+                               &lifecycle) == RAC_SUCCESS,
+          "component lifecycle creates for QHexRT resident");
+    rac_handle_t component_service = nullptr;
+    CHECK(rac_lifecycle_load(lifecycle, "component.npu.qhexrt", "component.npu.qhexrt",
+                             "component", &component_service) == RAC_SUCCESS,
+          "component lifecycle loads a QHexRT resident");
+    const int component_creates = g_component_create_count;
+    const int destroys_before = g_destroy_count;
+    request.Clear();
+    request.set_model_id("component.npu.qhexrt");
+    request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
+    CHECK(do_load(request, &result) && !result.has_error(),
+          "NPU-policy proto reuse of a component-loaded QHexRT resident succeeds");
+    CHECK(g_component_create_count == component_creates &&
+              g_destroy_count == destroys_before,
+          "proto reuse of a component-loaded QHexRT resident does not recreate backend");
+    rac_lifecycle_destroy(lifecycle);
+    CHECK(g_component_destroy_count == 1,
+          "component lifecycle destroy releases the QHexRT resident");
+    g_component_llm_ops = nullptr;
 
     (void)rac_plugin_unregister(RAC_ENGINE_ID_QHEXRT);
     rac_model_lifecycle_reset();

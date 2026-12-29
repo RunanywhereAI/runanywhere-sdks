@@ -39,6 +39,7 @@
 #include "rac/core/capabilities/rac_lifecycle.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
+#include "rac/plugin/rac_plugin_entry.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include <map>
@@ -235,6 +236,57 @@ void decompose_service(SDKComponent component, rac_handle_t service, detail::Loa
     }
 }
 
+const void* service_ops_for_primitive(const detail::LoadedModel& entry) {
+    switch (entry.primitive) {
+        case RAC_PRIMITIVE_GENERATE_TEXT:
+            return entry.llm_ops;
+        case RAC_PRIMITIVE_TRANSCRIBE:
+            return entry.stt_ops;
+        case RAC_PRIMITIVE_SYNTHESIZE:
+            return entry.tts_ops;
+        case RAC_PRIMITIVE_DETECT_VOICE:
+            return entry.vad_ops;
+        case RAC_PRIMITIVE_EMBED:
+            return entry.embeddings_ops;
+        case RAC_PRIMITIVE_VLM:
+            return entry.vlm_ops;
+        case RAC_PRIMITIVE_DIFFUSION:
+            return entry.diffusion_ops;
+        case RAC_PRIMITIVE_DIARIZE:
+            return entry.diarization_ops;
+        case RAC_PRIMITIVE_SEGMENT:
+            return entry.segmentation_ops;
+        case RAC_PRIMITIVE_OCR:
+            return entry.ocr_ops;
+        case RAC_PRIMITIVE_DECIDE:
+            return entry.decision_ops;
+        default:
+            return nullptr;
+    }
+}
+
+// Component-loaded services bypass the registry load path that records engine
+// identity, so resolve it from the registered vtable whose ops pointer matches
+// the service's own ops. Leave identity empty when no registered vtable matches.
+const rac_engine_vtable_t* resident_vtable_for_service(const detail::LoadedModel& entry) {
+    const void* ops = service_ops_for_primitive(entry);
+    if (ops == nullptr) {
+        return nullptr;
+    }
+    const rac_engine_vtable_t* plugins[64];
+    size_t count = 0;
+    if (rac_plugin_list(entry.primitive, plugins, 64, &count) != RAC_SUCCESS) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (plugins[i] != nullptr &&
+            rac_engine_vtable_slot(plugins[i], entry.primitive) == ops) {
+            return plugins[i];
+        }
+    }
+    return nullptr;
+}
+
 // Erase the current occupant of g_loaded[component] (if any) and install
 // `entry`. Returns the displaced occupant (if any) so the caller can drain +
 // destroy it OUTSIDE g_lifecycle_mutex.
@@ -369,6 +421,19 @@ rac_result_t rac_lifecycle_load(rac_handle_t handle, const char* model_path, con
         entry->owner_lifecycle = mgr;
         entry->service_handle = service;
         decompose_service(mgr->component, service, entry.get());
+        if (const rac_engine_vtable_t* vt = resident_vtable_for_service(*entry)) {
+            const char* engine_name = vt->metadata.name ? vt->metadata.name : "";
+            entry->actual_device_id = engine_name;
+            entry->actual_device_name =
+                vt->metadata.display_name ? vt->metadata.display_name : engine_name;
+            entry->actual_device_kind = detail::device_kind_for_vtable(vt);
+            entry->runtime_version =
+                vt->metadata.engine_version ? vt->metadata.engine_version : "";
+            entry->abi_version = std::to_string(vt->metadata.abi_version);
+            entry->framework = detail::framework_for_engine_name(engine_name);
+            entry->framework_name =
+                runanywhere::v1::InferenceFramework_Name(entry->framework);
+        }
         if (entry->impl != nullptr) {
             if (entry->primitive == RAC_PRIMITIVE_GENERATE_TEXT && entry->llm_ops &&
                 entry->llm_ops->get_info) {
