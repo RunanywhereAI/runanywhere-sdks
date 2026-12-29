@@ -581,7 +581,11 @@ for release_doc in \
     "${REPO_ROOT}/bindings/swift/ARCHITECTURE.md" \
     "${REPO_ROOT}/bindings/swift/README.md" \
     "${REPO_ROOT}/bindings/swift/Sources/LlamaCPPRuntime/README.md" \
-    "${REPO_ROOT}/bindings/swift/Sources/ONNXRuntime/README.md"; do
+    "${REPO_ROOT}/bindings/swift/Sources/ONNXRuntime/README.md" \
+    "${REPO_ROOT}/bindings/python/README.md" \
+    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_qhexrt/README.md" \
+    "${REPO_ROOT}/bindings/kotlin/modules/runanywhere-core-qhexrt/README.md" \
+    "${REPO_ROOT}/bindings/react-native/packages/qhexrt/README.md"; do
     bump_all_on_line "$release_doc" "$CURRENT_VERSION_REGEX" "$NEW_VERSION"
 done
 # The root README pins every registry install command. Match each pin by its shape rather

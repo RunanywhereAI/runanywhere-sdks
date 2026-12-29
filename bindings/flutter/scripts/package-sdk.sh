@@ -70,6 +70,22 @@ echo ">> Flutter SDK packaging (mode=${RAC_BUILD_MODE})"
 # all resolve to nothing.
 "${REPO_ROOT}/idl/codegen/ensure_generated.sh" --only dart
 
+# The same two trees, relative to packages/runanywhere. The repository ignores them, and pub
+# leaves out ignored files unless the package's .pubignore names them.
+GENERATED_TREES=(
+    lib/generated
+    android/src/main/kotlin/com/runanywhere/sdk/generated
+)
+
+# Fails unless every generated file is in the file list `pub publish --dry-run` printed.
+validate_generated_files_published() {
+    local listing="$1" file
+    while IFS= read -r file; do
+        grep -Fq "── $(basename "$file") (" "$listing" || \
+            validation_failure "$file would be missing from the published package"
+    done < <(find "${GENERATED_TREES[@]}" -type f)
+}
+
 QHEXRT_ROOT="$FLUTTER_ROOT/packages/runanywhere_qhexrt"
 
 # A public packaging run must not inherit private binaries from a prior local
@@ -504,24 +520,29 @@ validate_public_remote_binary_contract() {
         package_manifest="$pkg_dir/ios/$pkg/Package.swift"
         cmp -s "$REPO_ROOT/LICENSE" "$pkg_dir/LICENSE" || { echo "ERROR: $pkg must ship the canonical RunAnywhere LICENSE" >&2; exit 1; }
         grep -Fq "s.license          = { :type => 'RunAnywhere License', :file => '../LICENSE' }" "$podspec" || { echo "ERROR: $pkg podspec has incorrect license metadata" >&2; exit 1; }
-        if [ "$pkg" = "runanywhere_mlx" ]; then
-            [ -f "$pkg_dir/.pubignore" ] || { echo "ERROR: runanywhere_mlx requires its reviewed generated-payload .pubignore" >&2; exit 1; }
-            expected_pubignore="$(printf '%s\n' \
-                '.dart_tool/' \
-                '.flutter-plugins' \
-                '.flutter-plugins-dependencies' \
-                'build/' \
-                '*.iml' \
-                'ios/runanywhere_mlx/Frameworks/' \
-                'ios/runanywhere_mlx/Resources/' \
-                'ios/runanywhere_mlx/ThirdPartyNotices/')"
+        expected_pubignore=""
+        case "$pkg" in
+            runanywhere)
+                expected_pubignore="$(printf '!%s/\n' "${GENERATED_TREES[@]}")"
+                ;;
+            runanywhere_mlx)
+                expected_pubignore="$(printf '%s\n' \
+                    '.dart_tool/' \
+                    '.flutter-plugins' \
+                    '.flutter-plugins-dependencies' \
+                    'build/' \
+                    '*.iml' \
+                    'ios/runanywhere_mlx/Frameworks/' \
+                    'ios/runanywhere_mlx/Resources/' \
+                    'ios/runanywhere_mlx/ThirdPartyNotices/')"
+                ;;
+        esac
+        actual_pubignore=""
+        if [ -e "$pkg_dir/.pubignore" ]; then
             actual_pubignore="$(sed -E '/^[[:space:]]*(#|$)/d' "$pkg_dir/.pubignore")"
-            if [ "$actual_pubignore" != "$expected_pubignore" ]; then
-                echo "ERROR: runanywhere_mlx .pubignore drifted from the reviewed generated-payload contract" >&2
-                exit 1
-            fi
-        elif [ -e "$pkg_dir/.pubignore" ]; then
-            echo "ERROR: $pkg .pubignore would override the remote-binary publish contract" >&2
+        fi
+        if [ "$actual_pubignore" != "$expected_pubignore" ]; then
+            echo "ERROR: $pkg .pubignore differs from the reviewed publish contract" >&2
             exit 1
         fi
 
@@ -663,8 +684,13 @@ for pkg_dir in "$FLUTTER_ROOT/packages"/*/; do
         if ! flutter pub get; then
             validation_failure "pub get failed for $pkg"
         fi
-        if ! flutter pub publish --dry-run; then
+        publish_listing="$(mktemp)"
+        trap 'rm -f "$publish_listing"' EXIT
+        if ! flutter pub publish --dry-run 2>&1 | tee "$publish_listing"; then
             validation_failure "pub publish dry-run failed for $pkg"
+        fi
+        if [ "$pkg" = "runanywhere" ]; then
+            validate_generated_files_published "$publish_listing"
         fi
     )
 done

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+from fractions import Fraction
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -276,6 +277,9 @@ def test_query_threads_bm25_rrf_and_vector_store_into_the_proto(rag_core) -> Non
         (RagRetrievalOptions(bm25_k1=True), r"bm25_k1"),  # type: ignore[arg-type]
         (RagRetrievalOptions(bm25_b="0.5"), r"bm25_b"),  # type: ignore[arg-type]
         (RagRetrievalOptions(top_k=2.5), r"top_k"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(rrf_k=Fraction(10**5000, 3)), r"rrf_k.*Fraction"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(vector_store=10**5000), r"vector_store must be"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(bm25_k1=10**400), r"bm25_k1.*too large"),
     ],
 )
 def test_query_rejects_malformed_retrieval_knobs_before_serializing(
@@ -350,6 +354,14 @@ def test_search_returns_only_matches(rag_core) -> None:
     assert rag_core.last_search.query == "capital"
     assert rag_core.last_search.retrieval.top_k == 2
     assert rag_core.last_query is None
+
+
+@pytest.mark.parametrize("top_k", [2.5, True, float("nan"), 2**31])
+def test_search_rejects_a_malformed_top_k_before_serializing(rag_core, top_k) -> None:
+    session = _open(rag_core)
+    with pytest.raises(SDKException, match=r"top_k"):
+        session.search("capital", top_k=top_k)
+    assert rag_core.last_search is None
 
 
 def test_search_requires_retrieval_abi(rag_core, monkeypatch) -> None:

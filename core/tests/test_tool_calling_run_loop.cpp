@@ -267,7 +267,8 @@ runanywhere::v1::ModelInfo build_llm_model(runanywhere::v1::InferenceFramework f
     // the mock GENERATE_TEXT vtable, so tests can exercise the grammar path with
     // the mock ops while loaded->framework reports QHEXRT.
     model.set_framework(framework);
-    model.set_local_path("/tmp/toolloop-test.gguf");
+    // Its own folder: for QHexRT the resolver scans the parent directory, which must not be /tmp.
+    model.set_local_path("/tmp/runanywhere-toolloop-test/model.gguf");
     // ModelInfo.is_downloaded (tag 32) was deleted outright: registry_status
     // is now the single downloaded-ness signal (idl/model_types.proto).
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
