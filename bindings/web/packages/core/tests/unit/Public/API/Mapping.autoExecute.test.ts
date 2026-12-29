@@ -38,4 +38,14 @@ describe('toProtoLlmOptions autoExecute forwarding', () => {
     const proto = toProtoLlmOptions({ autoExecute: false });
     expect(proto.toolCalling).toBeUndefined();
   });
+
+  it('leaves keepToolsAvailable off for required and forced choices', () => {
+    for (const toolChoice of [
+      { kind: 'required' as const },
+      { kind: 'forced' as const, name: 'get_weather' },
+    ]) {
+      const proto = toProtoLlmOptions({ toolChoice });
+      expect(proto.toolCalling?.keepToolsAvailable).toBe(false);
+    }
+  });
 });

@@ -48,7 +48,8 @@ constexpr const char* kJsonValueRules =
 ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOptions& tool_options,
                                         bool has_tool_choice,
                                         runanywhere::v1::ToolChoiceMode tool_choice,
-                                        const std::string& forced_tool_name, bool parallel) {
+                                        const std::string& forced_tool_name, bool parallel,
+                                        bool require_call) {
     ToolCallGrammar result;
     if (tool_options.tools_size() == 0) {
         return result;
@@ -74,8 +75,9 @@ ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOption
     }
 
     const bool must_call =
-        is_specific ||
-        (has_tool_choice && tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED);
+        require_call &&
+        (is_specific ||
+         (has_tool_choice && tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED));
 
     // --- qhexrt dialect: the native toolcall:/toolcall_opt: GrammarKinds
     // already do exactly this at the engine level (qhexrt_llm_ops.cpp), so
