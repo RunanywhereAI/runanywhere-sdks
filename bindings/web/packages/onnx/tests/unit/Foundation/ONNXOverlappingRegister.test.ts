@@ -68,7 +68,8 @@ vi.mock('../../../src/Foundation/SherpaONNXBridge.js', () => ({
       wasmUrl: '',
       isBackendRegistered: true,
       ensureLoaded: vi.fn(async () => { if (loadGate) await loadGate.promise; }),
-      unregister: vi.fn(),
+      // A finished teardown; PLUGIN_BUSY refusals are covered by the bridge tests.
+      unregister: vi.fn(() => true),
     },
   },
 }));
