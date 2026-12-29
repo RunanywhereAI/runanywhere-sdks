@@ -72,6 +72,12 @@ function normalizeQueryOptions(options?: RagQueryOptions | LlmOptions): RAGQuery
         `RagRetrievalOptions.vectorStore must be 'usearch' (the only on-device store); got ${String(vectorStore)}`,
       );
     }
+    const rrfK = options.retrieval?.rrfK;
+    if (rrfK !== undefined && (!Number.isInteger(rrfK) || rrfK < -(2 ** 31) || rrfK >= 2 ** 31)) {
+      throw SDKException.invalidConfiguration(
+        `RagRetrievalOptions.rrfK must be an int32 integer; got ${String(rrfK)}`,
+      );
+    }
     return {
       retrieval: {
         topK: options.retrieval?.topK,

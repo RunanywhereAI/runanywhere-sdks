@@ -192,7 +192,7 @@ def build_search(question: str, *, top_k: Optional[int] = None) -> bytes:
     """Serialize a RAGSearchRequest for the retrieval-only ABI."""
     request = _pb.RAGSearchRequest(query=question)
     if top_k is not None:
-        request.retrieval.top_k = int(top_k)
+        request.retrieval.top_k = _int32_option("top_k", top_k)
     return request.SerializeToString()
 
 

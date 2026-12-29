@@ -461,7 +461,7 @@ While `README.md` has a `TEMP: install pins stay on X until vY is on the package
 ```bash
 ./scripts/release/sync-versions.sh "$VERSION"
 bash scripts/validation/gates/check_release_version_coherence.sh
-git diff --stat   # expect README.md only; if anything else changed, stop and find out why
+git diff --stat   # expect README.md and the READMEs and docs under bindings/ that carry install pins; if anything else changed, stop and find out why
 ```
 
 Open a normal PR with the result.
