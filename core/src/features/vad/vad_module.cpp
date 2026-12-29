@@ -95,7 +95,7 @@ struct rac_vad_component {
     rac_vad_service_t* model_service;
 
     /** Whether a model-based VAD service is loaded */
-    bool is_model_loaded;
+    std::atomic<bool> is_model_loaded;
 
     /** Loaded model ID */
     char* loaded_model_id;
@@ -550,6 +550,7 @@ void drop_pending_for_registration_locked(
 struct ActivityLifetime {
     rac_vad_component* component = nullptr;
     bool accepting = true;
+    std::atomic<bool> destroying{false};
     int active_operations = 0;
 };
 
@@ -586,6 +587,7 @@ std::shared_ptr<ActivityLifetime> close_activity_lifetime(rac_handle_t handle) {
         return nullptr;
     }
     it->second->accepting = false;
+    it->second->destroying.store(true, std::memory_order_release);
     return it->second;
 }
 
@@ -616,7 +618,8 @@ struct WaiterCounter {
     std::atomic<int>& counter_;
 };
 
-void drain_activity(rac_vad_component* component) {
+void drain_activity(rac_vad_component* component,
+                    const std::shared_ptr<ActivityLifetime>& lifetime) {
     if (!component) {
         return;
     }
@@ -629,9 +632,17 @@ void drain_activity(rac_vad_component* component) {
     if (component->pending_activity.empty()) {
         return;
     }
+    if (lifetime && lifetime->destroying.load(std::memory_order_acquire)) {
+        drop_pending_locked(component);
+        return;
+    }
     component->activity_dispatcher = std::this_thread::get_id();
     t_activity_dispatch_stack.push_back(component);
     while (!component->pending_activity.empty()) {
+        if (lifetime && lifetime->destroying.load(std::memory_order_acquire)) {
+            drop_pending_locked(component);
+            break;
+        }
         ActivityEvent event = std::move(component->pending_activity.front());
         component->pending_activity.pop_front();
         component->activity_executing = event.registration;
@@ -647,9 +658,9 @@ void drain_activity(rac_vad_component* component) {
     component->activity_dispatcher = std::thread::id{};
 }
 
-class ActivityDispatchGuard {
+class ActivityLifetimeGuard {
    public:
-    explicit ActivityDispatchGuard(rac_handle_t handle) {
+    explicit ActivityLifetimeGuard(rac_handle_t handle) {
         if (!handle) {
             return;
         }
@@ -662,24 +673,33 @@ class ActivityDispatchGuard {
         component_ = lifetime_->component;
         ++lifetime_->active_operations;
     }
-    ~ActivityDispatchGuard() {
+    ~ActivityLifetimeGuard() {
         if (!lifetime_) {
             return;
         }
-        drain_activity(component_);
         std::lock_guard<std::mutex> lock(activity_lifetime_mutex());
         --lifetime_->active_operations;
         activity_lifetime_cv().notify_all();
     }
-    ActivityDispatchGuard(const ActivityDispatchGuard&) = delete;
-    ActivityDispatchGuard& operator=(const ActivityDispatchGuard&) = delete;
+    ActivityLifetimeGuard(const ActivityLifetimeGuard&) = delete;
+    ActivityLifetimeGuard& operator=(const ActivityLifetimeGuard&) = delete;
 
     explicit operator bool() const { return component_ != nullptr; }
     rac_vad_component* component() const { return component_; }
 
-   private:
+   protected:
     std::shared_ptr<ActivityLifetime> lifetime_;
     rac_vad_component* component_ = nullptr;
+};
+
+class ActivityDispatchGuard : public ActivityLifetimeGuard {
+   public:
+    using ActivityLifetimeGuard::ActivityLifetimeGuard;
+    ~ActivityDispatchGuard() {
+        if (lifetime_) {
+            drain_activity(component_, lifetime_);
+        }
+    }
 };
 
 std::shared_ptr<ActivityCallbackRegistration> make_activity_registration(
@@ -930,7 +950,7 @@ extern "C" rac_bool_t rac_vad_component_is_initialized(rac_handle_t handle) {
     if (!handle)
         return RAC_FALSE;
 
-    ActivityDispatchGuard activity_guard(handle);
+    ActivityLifetimeGuard activity_guard(handle);
     if (!activity_guard)
         return RAC_FALSE;
     auto* component = activity_guard.component();
@@ -1261,11 +1281,11 @@ extern "C" rac_bool_t rac_vad_component_is_loaded(rac_handle_t handle) {
     if (!handle)
         return RAC_FALSE;
 
-    ActivityDispatchGuard activity_guard(handle);
+    ActivityLifetimeGuard activity_guard(handle);
     if (!activity_guard)
         return RAC_FALSE;
     auto* component = activity_guard.component();
-    return component->is_model_loaded ? RAC_TRUE : RAC_FALSE;
+    return component->is_model_loaded.load(std::memory_order_acquire) ? RAC_TRUE : RAC_FALSE;
 }
 
 extern "C" rac_result_t rac_vad_component_unload(rac_handle_t handle) {
@@ -1456,12 +1476,12 @@ extern "C" rac_lifecycle_state_t rac_vad_component_get_state(rac_handle_t handle
     if (!handle)
         return RAC_LIFECYCLE_STATE_IDLE;
 
-    ActivityDispatchGuard activity_guard(handle);
+    ActivityLifetimeGuard activity_guard(handle);
     if (!activity_guard)
         return RAC_LIFECYCLE_STATE_IDLE;
     auto* component = activity_guard.component();
 
-    if (component->is_model_loaded) {
+    if (component->is_model_loaded.load(std::memory_order_acquire)) {
         return RAC_LIFECYCLE_STATE_LOADED;
     }
 

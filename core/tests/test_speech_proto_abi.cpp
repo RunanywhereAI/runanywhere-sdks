@@ -965,6 +965,47 @@ int test_vad_activity_callback_can_query_component() {
     return 0;
 }
 
+struct VadAudioQueryState {
+    rac_handle_t vad = nullptr;
+    int calls = 0;
+    rac_bool_t initialized = RAC_FALSE;
+    rac_bool_t loaded = RAC_TRUE;
+};
+
+void vad_audio_query_callback(const float*, size_t, void* user_data) {
+    auto* state = static_cast<VadAudioQueryState*>(user_data);
+    state->initialized = rac_vad_component_is_initialized(state->vad);
+    state->loaded = rac_vad_component_is_loaded(state->vad);
+    (void)rac_vad_component_get_state(state->vad);
+    ++state->calls;
+}
+
+// The raw audio callback runs while component->mtx is held, so lifecycle
+// queries must not try to drain activity or lock that mutex.
+int test_vad_audio_callback_can_query_component() {
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "audio-query VAD creates");
+    VadAudioQueryState state;
+    state.vad = vad;
+    CHECK(rac_vad_component_set_audio_callback(vad, vad_audio_query_callback, &state) ==
+              RAC_SUCCESS,
+          "audio-query callback registers");
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "audio-query VAD initializes");
+    const std::vector<float> samples(1600, 0.0f);
+    rac_bool_t is_speech = RAC_FALSE;
+    CHECK(rac_vad_component_process(vad, samples.data(), samples.size(), &is_speech) == RAC_SUCCESS,
+          "processing invokes the audio callback without deadlocking");
+    CHECK(state.calls == 1 && state.initialized == RAC_TRUE && state.loaded == RAC_FALSE,
+          "audio callback queries initialization and load state");
+    rac_vad_component_destroy(vad);
+    return 0;
+}
+
 struct VadReplacementState {
     rac_handle_t vad = nullptr;
     int old_started = 0;
@@ -1087,6 +1128,10 @@ int test_vad_activity_callback_replacement_waits_for_running_callback() {
     });
     CHECK(callback_entered, "blocked activity callback starts");
 
+    // Queue an ENDED event behind the blocked STARTED callback, then start
+    // teardown. The queued event must be discarded rather than delivered.
+    CHECK(rac_vad_component_stop(vad) == RAC_SUCCESS, "blocking callback VAD stops");
+
     std::atomic<bool> replace_done{false};
     std::atomic<rac_result_t> replace_result{RAC_ERROR_UNKNOWN};
     std::thread replace_thread([&] {
@@ -1124,6 +1169,7 @@ int test_vad_activity_callback_replacement_waits_for_running_callback() {
     destroy_thread.join();
 
     CHECK(state.exited, "old callback releases user_data before waiters return");
+    CHECK(state.calls == 1, "teardown discards queued activity events");
     CHECK(replace_result.load(std::memory_order_acquire) == RAC_SUCCESS,
           "callback replacement succeeds after the old callback returns");
     CHECK(destroy_done.load(std::memory_order_acquire),
@@ -1631,6 +1677,7 @@ int main() {
         test_mocked_vad_and_activity();
         test_vad_reconfigure_after_initialize();
         test_vad_activity_callback_can_query_component();
+        test_vad_audio_callback_can_query_component();
         test_vad_activity_callback_replacement_and_destroy();
         test_vad_activity_callback_replacement_waits_for_running_callback();
         test_voice_agent_proto_sequence_and_component_failure();
