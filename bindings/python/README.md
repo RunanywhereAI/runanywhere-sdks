@@ -143,6 +143,10 @@ with ra.rag.open(ModelRef("minilm"), ModelRef("qwen2.5-0.5b")) as session:
 
 Install `runanywhere[rag]` for RAG support.
 
+**Python API change:** `PoolingMode.MAX` was renamed to `PoolingMode.LAST`. Value `2`
+means last-token pooling in the C API. The Python SDK still supports only mean pooling.
+Leave `EmbedOptions.pooling` unset or use `PoolingMode.MEAN`.
+
 ## Models
 
 Catalog ids (`smollm2-360m`, `qwen2.5-0.5b`, `smolvlm-256m`, `minilm`, `whisper-base`,

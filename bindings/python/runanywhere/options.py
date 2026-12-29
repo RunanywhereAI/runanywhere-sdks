@@ -203,7 +203,7 @@ class PoolingMode(IntEnum):
 
     MEAN = 0
     CLS = 1
-    MAX = 2
+    LAST = 2
 
 
 @dataclass
