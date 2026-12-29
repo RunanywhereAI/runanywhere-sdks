@@ -221,6 +221,25 @@ int main() {
               "fuse_rankings skips keyword hit missing from vector store before top_k cut");
         CHECK(f.size() == 2 && f[0].text == "alpha passage" && f[1].text == "beta passage",
               "fuse_rankings returns committed chunk text for remaining top_k hits");
+
+        // Pool saturated with top_k uncommitted ids followed by committed matches.
+        BM25Index saturated;
+        saturated.add_chunks_batch({
+            {"ghost-1", "alpha beta gamma"},
+            {"ghost-2", "alpha beta gamma"},
+            {"doc-1", "alpha"},
+            {"doc-2", "beta"},
+        });
+        const auto all_hits = saturated.search("alpha beta gamma", 4);
+        std::vector<std::string> all_ids;
+        for (const auto& [id, _] : all_hits) {
+            all_ids.push_back(id);
+        }
+        CHECK(all_ids.size() == 4 && all_ids[0] == "ghost-1" && all_ids[1] == "ghost-2",
+              "saturated BM25 pool places top_k uncommitted hits ahead of committed matches");
+        const auto refilled = fuse_rankings({all_ids}, &store, 2);
+        CHECK(ids_of(refilled) == std::vector<std::string>({"doc-1", "doc-2"}),
+              "fuse_rankings returns committed hits past top_k uncommitted hits");
     }
 
     // --- variant parsing: dash list ---
