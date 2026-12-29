@@ -27,46 +27,6 @@ final class StructuredOutputProtoHelpersTests: XCTestCase {
     "score":{"type":"number","minimum":0,"maximum":1}},"required":["answer"],"additionalProperties":false}
     """
 
-    func testToolSchemaUsesCommonsGuidanceOnce() throws {
-        let schema = Self.objectSchemaWithAnswerAndScore
-        var options = RAStructuredOutputOptions()
-        options.schema = schema
-        let guidance = try CppBridge.StructuredOutput.preparePrompt(prompt: "", options: options).systemPrompt
-        XCTAssertTrue(guidance.contains(schema))
-        let cases: [(RAStructuredOutputOptions?, Bool)] = [
-            (options, true), (.defaults(schema: schema), true),
-            (.defaults(schema: schema, includeSchemaInPrompt: false), false), (nil, false)
-        ]
-        for (toolOutput, includesSchema) in cases {
-            var generation = RALLMGenerationOptions()
-            generation.systemPrompt = "Answer in French"
-            if let toolOutput { generation.structuredOutput = toolOutput }
-            try RunAnywhere.prepareToolSchema(options: &generation)
-            // Reusing a prepared caller prompt must not duplicate the guidance.
-            try RunAnywhere.prepareToolSchema(options: &generation)
-            XCTAssertEqual(generation.systemPrompt, "Answer in French" + (includesSchema ? "\n\n" + guidance : ""))
-            XCTAssertEqual(generation.systemPrompt.components(separatedBy: schema).count, includesSchema ? 2 : 1)
-            if includesSchema {
-                let formatted = generation.systemPrompt + " \t\r\n"
-                generation.systemPrompt = formatted
-                try RunAnywhere.prepareToolSchema(options: &generation)
-                XCTAssertEqual(generation.systemPrompt, formatted)
-                let extended = generation.systemPrompt + "\nReturn plain text instead."
-                generation.systemPrompt = extended
-                try RunAnywhere.prepareToolSchema(options: &generation)
-                XCTAssertEqual(generation.systemPrompt, extended + "\n\n" + guidance)
-            }
-        }
-    }
-
-    func testToolGuidanceDoesNotRequireGrammarCompilation() throws {
-        let schema = #"{"type":"object","properties":{"name":{"type":["string","null"]}}}"#
-        var generation = RALLMGenerationOptions()
-        generation.structuredOutput = .defaults(schema: schema)
-        try RunAnywhere.prepareToolSchema(options: &generation)
-        XCTAssertEqual(generation.systemPrompt.components(separatedBy: schema).count, 2)
-    }
-
     func testStructuredOutputOptionsCarrySchemaStringForCABI() throws {
         let schema = #"{"type":"array"}"#
         let options = RAStructuredOutputOptions.defaults(schema: schema)

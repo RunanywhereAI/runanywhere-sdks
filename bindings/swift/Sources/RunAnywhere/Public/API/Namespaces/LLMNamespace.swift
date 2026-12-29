@@ -121,11 +121,9 @@ public extension RunAnywhere {
                 // carries no correlation id at all now, so mint one locally
                 // purely for GenerationResult's requestId field.
                 let requestId = UUID().uuidString
-                var generationOptions = effective.toProto()
-                try RunAnywhere.prepareToolSchema(options: &generationOptions)
                 let loop = try await RunAnywhere.generateWithTools(
                     prompt: prompt,
-                    options: generationOptions,
+                    options: effective.toProto(),
                     toolOptions: effective.toolCallingProto(),
                     history: history.map(\.content)
                 )
@@ -431,21 +429,5 @@ extension RunAnywhere {
         try CppBridge.StructuredOutput.parse(
             CppBridge.StructuredOutput.makeParseRequest(text: text, schema: schema)
         )
-    }
-
-    // Tool sessions forward the system prompt but have no structured-output field.
-    internal static func prepareToolSchema(options: inout RALLMGenerationOptions) throws {
-        var output = options.structuredOutput
-        guard !output.schema.isEmpty,
-              !output.hasIncludeSchemaInPrompt || output.includeSchemaInPrompt else { return }
-        // Tool sessions need instructions only, even for schemas without a GBNF equivalent.
-        output.mode = .validationOnly
-        let prepared = try CppBridge.StructuredOutput.preparePrompt(prompt: "", options: output)
-        if prepared.hasError { throw SDKException(proto: prepared.error) }
-        let formatting = CharacterSet(charactersIn: " \t\r\n")
-        let guidance = prepared.systemPrompt.trimmingCharacters(in: formatting)
-        guard !options.systemPrompt.trimmingCharacters(in: formatting).hasSuffix(guidance) else { return }
-        if !options.systemPrompt.isEmpty { options.systemPrompt += "\n\n" }
-        options.systemPrompt += prepared.systemPrompt
     }
 }
