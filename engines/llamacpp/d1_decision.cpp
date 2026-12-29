@@ -127,6 +127,9 @@ float entropy_confidence(const std::vector<float>& probs) {
 
 float confidence_of(rac_llamacpp_d1_kind kind, rac_decision_question_type_t type,
                     const std::vector<float>& probs) {
+    if (kind == rac_llamacpp_d1_kind::lfm3) {
+        return probs.empty() ? 1.0f : *std::max_element(probs.begin(), probs.end());
+    }
     const bool is_d3 = kind == rac_llamacpp_d1_kind::d3;
     if (type == RAC_DECISION_QUESTION_NOUL && (is_d3 || kind == rac_llamacpp_d1_kind::kev)) {
         return 1.0f;  // their references give no confidence for a yes/no question
