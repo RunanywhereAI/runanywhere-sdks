@@ -24,18 +24,21 @@
  *     `rac_vlm_image_from_proto` return `rac_result_t` (`RAC_SUCCESS` on
  *     success, negative error code on failure). Callers MUST check.
  *   - On failure, partial allocations are released and owned pointers in a
- *     non-NULL destination are left NULL, so calling the matching free helper
- *     is still safe.
+ *     non-NULL destination are left NULL, so calling a matching free helper
+ *     is still safe when the destination's allocation matches what that helper
+ *     expects (note that helpers such as `rac_lora_entry_free` also free the
+ *     struct itself and must not be called on stack-allocated structs).
  *   - Adapters NEVER own memory in the destination object beyond what proto's
  *     own arena/string ownership rules dictate. C-side outputs must be
  *     pre-allocated by the caller; the adapter only copies fields.
  *   - For C-side `bytes` outputs (e.g. tts audio_data, diffusion image_data,
  *     vlm raw_rgb pixel buffer), `*_from_proto` allocates with rac_alloc and
  *     the caller is responsible for calling rac_free.
- *   - For C-side repeated outputs (words, alternatives, vectors,
- *     retrieved_chunks, models), `*_from_proto` allocates an array with
- *     rac_alloc; the caller frees with the corresponding `*_free` function
- *     (or rac_free + per-element string free).
+ *   - For C-side heap-allocated outputs (`rac_embedding_vector_from_proto`'s
+ *     float buffer and `rac_vlm_options_from_proto`'s chat template via
+ *     `rac_alloc`, or `rac_lora_entry_from_proto`'s `compatible_model_ids` via
+ *     `calloc` + `rac_strdup` per entry), the caller releases them with the
+ *     matching `*_free` helper (or `rac_free` / `free` matching the struct).
  *   - Optional proto fields with sentinel-bearing C counterparts map as:
  *       proto unset / 0  -> C sentinel value (-1, 0, "" depending on field)
  *       proto set        -> C value
@@ -43,17 +46,24 @@
  *
  * Drift table (see .cpp for inline notes per adapter):
  *   - TTS speed          : C struct has `rate`; proto `TTSOptions` names it
- *                          `speed`. Pure rename, no value conversion.
+ *                          `speed`. Nonpositive values (including proto3 0)
+ *                          retain the C default of `1.0`.
  *   - Diffusion seed     : Proto `seed` is `optional int64` (absent means
  *                          random); C struct uses `-1` as the random sentinel.
  *                          Adapter maps absent -> -1 and present -> literal
  *                          value (including 0).
  *   - VLM image          : C struct carries pointer + format enum; proto uses
- *                          oneof source (`raw_rgb` / `encoded` / `file_path`).
- *                          `rac_vlm_image_from_proto` decodes the active case
- *                          into `rac_vlm_image_t`.
- *   - Diffusion scheduler: Proto `DPMPP_2M_SDE` has no C enum value and falls
- *                          back to `RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_KARRAS`,
+ *                          oneof source (`file_path` / `raw_rgb` / `raw_rgba` /
+ *                          `base64` / `data`). `raw_rgb` and `raw_rgba` (alpha
+ *                          dropped) produce RGB pixels, `file_path` and
+ *                          `base64` pass through without decoding, and
+ *                          compressed `data` is rejected with
+ *                          `RAC_ERROR_DECODING_ERROR` (must be decoded before
+ *                          native dispatch).
+ *   - Diffusion scheduler: C defines `RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_SDE`,
+ *                          but this adapter currently leaves proto
+ *                          `DPMPP_2M_SDE` unmapped and falls back to
+ *                          `RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_KARRAS`,
  *                          matching `UNSPECIFIED`.
  *   - Errors             : C `rac_result_t` is a signed negative int (e.g.
  *                          -110 for MODEL_NOT_FOUND); proto ErrorCode enum
