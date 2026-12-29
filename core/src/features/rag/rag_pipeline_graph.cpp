@@ -323,13 +323,31 @@ rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_
             if (!dense_ids.empty())
                 rankings.push_back(std::move(dense_ids));
 
-            if (bm25) {
-                const auto bm = bm25->search(q, fetch_k, inputs.bm25_k1, inputs.bm25_b);
+            if (bm25 && fetch_k > 0) {
                 std::vector<std::string> bm_ids;
-                for (const auto& [id, score] : bm) {
-                    (void)score;
-                    if (!scoped || chunk_matches_scope(vstore, id, inputs.scope_prefix))
+                const size_t bm25_total = bm25->size();
+                size_t bm_fetch_k = fetch_k;
+                while (true) {
+                    const auto bm = bm25->search(q, bm_fetch_k, inputs.bm25_k1, inputs.bm25_b);
+                    bm_ids.clear();
+                    for (const auto& [id, score] : bm) {
+                        (void)score;
+                        if (scoped) {
+                            if (!chunk_matches_scope(vstore, id, inputs.scope_prefix))
+                                continue;
+                        } else if (vstore && !vstore->get_chunk(id)) {
+                            continue;
+                        }
                         bm_ids.push_back(id);
+                        if (bm_ids.size() >= fetch_k)
+                            break;
+                    }
+                    if (bm_ids.size() >= fetch_k || bm.size() < bm_fetch_k ||
+                        bm_fetch_k >= bm25_total) {
+                        break;
+                    }
+                    bm_fetch_k =
+                        bm_fetch_k <= bm25_total / 2 ? bm_fetch_k * 2 : bm25_total;
                 }
                 if (!bm_ids.empty())
                     rankings.push_back(std::move(bm_ids));
