@@ -1626,26 +1626,42 @@ static bool lfm2_arguments_to_json(const std::string& args, std::string* out_jso
     return true;
 }
 
-// Parse a Pythonic call `[name(arg="v", ...)]` (surrounding brackets/whitespace tolerated)
-// into an owned tool_name + args_json. Shared by the LFM2 parser (tag-wrapped) and the
-// bare-Pythonic parser (QHexRT grammar output, RUN-80). On failure, leaves the out params
-// untouched-null and allocates nothing (so callers need no partial cleanup).
-static ToolParseStatus parse_pythonic_call(const std::string& content, char** out_tool_name,
-                                           char** out_args_json) {
-    size_t start = 0, end = content.size();
-    while (start < end &&
-           (content[start] == ' ' || content[start] == '\n' || content[start] == '[')) {
-        start++;
+// Finds the ')' matching the '(' at @p open_paren, skipping quoted strings
+// (single/double, with backslash escapes) and nested parentheses. Returns
+// npos when the call is never closed.
+static size_t find_matching_paren(const std::string& text, size_t open_paren) {
+    int depth = 0;
+    char quote = 0;
+    bool escaped = false;
+    for (size_t i = open_paren; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (quote != 0) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+        } else if (ch == '(') {
+            ++depth;
+        } else if (ch == ')') {
+            if (--depth == 0) {
+                return i;
+            }
+        }
     }
-    while (end > start &&
-           (content[end - 1] == ' ' || content[end - 1] == '\n' || content[end - 1] == ']')) {
-        end--;
-    }
-    if (start >= end) {
-        return ToolParseStatus::kNoMatch;
-    }
-    const std::string call_str = content.substr(start, end - start);
+    return std::string::npos;
+}
 
+// Parses one `name(args)` entry into an owned tool_name + args_json. Leaves the
+// out params untouched-null and allocates nothing on failure.
+static ToolParseStatus parse_pythonic_single_call(const std::string& call_str,
+                                                  char** out_tool_name, char** out_args_json) {
     const size_t paren_pos = call_str.find('(');
     std::string func_name;
     std::string json_args;
@@ -1662,8 +1678,10 @@ static ToolParseStatus parse_pythonic_call(const std::string& content, char** ou
             return ToolParseStatus::kNoMatch;
         }
         const size_t args_start = paren_pos + 1;
-        size_t args_end = call_str.rfind(')');
-        if (args_end == std::string::npos || args_end < args_start) {
+        // End the arguments at this call's own ')': in a bracketed list like
+        // `[a(x="1"), b(y="2")]` the last ')' belongs to b, not to a.
+        size_t args_end = find_matching_paren(call_str, paren_pos);
+        if (args_end == std::string::npos) {
             args_end = call_str.size();
         }
         const std::string args_str = call_str.substr(args_start, args_end - args_start);
@@ -1688,6 +1706,78 @@ static ToolParseStatus parse_pythonic_call(const std::string& content, char** ou
     return ToolParseStatus::kSuccess;
 }
 
+// Parse a Pythonic call list `[name(arg="v"), name2(arg="w")]` (surrounding
+// brackets/whitespace tolerated) into an owned tool_name + args_json for the
+// first call. Shared by the LFM2 parser (tag-wrapped) and the bare-Pythonic
+// parser (QHexRT grammar output, RUN-80). When @p out_extra_calls is given, the
+// calls after the first are appended there in order, up to the sink's limit;
+// without a sink only the first call is returned, with its own arguments. On
+// failure, leaves the out params untouched-null and allocates nothing (so
+// callers need no partial cleanup).
+static ToolParseStatus parse_pythonic_call(const std::string& content, char** out_tool_name,
+                                           char** out_args_json,
+                                           ExtraToolCallSink* out_extra_calls = nullptr) {
+    size_t start = 0, end = content.size();
+    while (start < end &&
+           (content[start] == ' ' || content[start] == '\n' || content[start] == '[')) {
+        start++;
+    }
+    while (end > start &&
+           (content[end - 1] == ' ' || content[end - 1] == '\n' || content[end - 1] == ']')) {
+        end--;
+    }
+    if (start >= end) {
+        return ToolParseStatus::kNoMatch;
+    }
+    const std::string call_str = content.substr(start, end - start);
+
+    // Top-level commas separate the calls of a bracketed list; commas inside
+    // quotes or nested parentheses/braces/brackets stay part of one call.
+    const std::vector<std::string> calls = split_lfm2_arguments(call_str);
+    if (calls.empty()) {
+        return ToolParseStatus::kNoMatch;
+    }
+    const ToolParseStatus first_status =
+        parse_pythonic_single_call(calls[0], out_tool_name, out_args_json);
+    if (first_status != ToolParseStatus::kSuccess) {
+        return first_status;
+    }
+
+    if (out_extra_calls && calls.size() > 1) {
+        // Resolve every call in the list, like the JSON array path (even past
+        // the budget, so whether the list unwraps does not depend on it), and
+        // stage locally so a later failure leaves the caller's sink and out
+        // params untouched.
+        ExtraToolCallSink extra_calls;
+        extra_calls.limit = out_extra_calls->limit;
+        ToolParseStatus calls_status = ToolParseStatus::kSuccess;
+        for (size_t i = 1; i < calls.size(); ++i) {
+            char* name = nullptr;
+            char* args = nullptr;
+            calls_status = parse_pythonic_single_call(calls[i], &name, &args);
+            const std::unique_ptr<char, decltype(&std::free)> owned_name(name, &std::free);
+            const std::unique_ptr<char, decltype(&std::free)> owned_args(args, &std::free);
+            if (calls_status != ToolParseStatus::kSuccess) {
+                break;
+            }
+            if (extra_calls.calls.size() < extra_calls.limit) {
+                extra_calls.calls.push_back({owned_name.get(), owned_args.get()});
+            }
+        }
+        if (calls_status != ToolParseStatus::kSuccess) {
+            free(*out_tool_name);
+            free(*out_args_json);
+            *out_tool_name = nullptr;
+            *out_args_json = nullptr;
+            return calls_status;
+        }
+        out_extra_calls->calls.insert(out_extra_calls->calls.end(),
+                                      std::make_move_iterator(extra_calls.calls.begin()),
+                                      std::make_move_iterator(extra_calls.calls.end()));
+    }
+    return ToolParseStatus::kSuccess;
+}
+
 /**
  * @brief Parse LFM2 (Liquid AI) format: <|tool_call_start|>[func(arg="val")]<|tool_call_end|>
  *
@@ -1697,7 +1787,8 @@ static ToolParseStatus parse_pythonic_call(const std::string& content, char** ou
  * @return Structured parse status distinguishing no match from allocation failure
  */
 static ToolParseStatus parse_lfm2_format(const char* llm_output, char** out_tool_name,
-                                         char** out_args_json, char** out_clean_text) {
+                                         char** out_args_json, char** out_clean_text,
+                                         ExtraToolCallSink* out_extra_calls = nullptr) {
     *out_tool_name = nullptr;
     *out_args_json = nullptr;
     *out_clean_text = nullptr;
@@ -1734,9 +1825,9 @@ static ToolParseStatus parse_lfm2_format(const char* llm_output, char** out_tool
     size_t content_len = end_tag - content_start;
     std::string content(content_start, content_len);
 
-    // Parse the inner Pythonic call `[func(arg="v", ...)]` (shared with the bare parser).
+    // Parse the inner Pythonic call list `[func(arg="v"), ...]` (shared with the bare parser).
     const ToolParseStatus call_status =
-        parse_pythonic_call(content, out_tool_name, out_args_json);
+        parse_pythonic_call(content, out_tool_name, out_args_json, out_extra_calls);
     if (call_status != ToolParseStatus::kSuccess) {
         return call_status;
     }
@@ -1792,7 +1883,8 @@ static ToolParseStatus parse_lfm2_format(const char* llm_output, char** out_tool
  * a strict `[ident(...)]` prefix, so free-text answers (abstentions) never reach this path.
  */
 static ToolParseStatus parse_pythonic_format(const char* llm_output, char** out_tool_name,
-                                             char** out_args_json, char** out_clean_text) {
+                                             char** out_args_json, char** out_clean_text,
+                                             ExtraToolCallSink* out_extra_calls = nullptr) {
     *out_tool_name = nullptr;
     *out_args_json = nullptr;
     *out_clean_text = nullptr;
@@ -1834,7 +1926,7 @@ static ToolParseStatus parse_pythonic_format(const char* llm_output, char** out_
 
     const std::string content(open, static_cast<size_t>(close - open) + 1);
     const ToolParseStatus call_status =
-        parse_pythonic_call(content, out_tool_name, out_args_json);
+        parse_pythonic_call(content, out_tool_name, out_args_json, out_extra_calls);
     if (call_status != ToolParseStatus::kSuccess) {
         return call_status;
     }
@@ -2046,7 +2138,8 @@ static rac_result_t parse_tool_call_impl(const char* llm_output, rac_tool_call_f
 
             case RAC_TOOL_FORMAT_LFM2:
                 parse_status = parse_lfm2_format(llm_output, &parsed.tool_name,
-                                                &parsed.arguments_json, &parsed.clean_text);
+                                                &parsed.arguments_json, &parsed.clean_text,
+                                                out_extra_calls);
                 // Small LFM2 models often ignore the <|tool_call_start|> dialect and emit the
                 // more common JSON <tool_call> envelope instead. parse_lfm2_format nulls its
                 // outputs and bails without allocating when the LFM2 tag is absent, so a
@@ -2064,7 +2157,8 @@ static rac_result_t parse_tool_call_impl(const char* llm_output, rac_tool_call_f
 
             case RAC_TOOL_FORMAT_PYTHONIC:
                 parse_status = parse_pythonic_format(llm_output, &parsed.tool_name,
-                                                     &parsed.arguments_json, &parsed.clean_text);
+                                                     &parsed.arguments_json, &parsed.clean_text,
+                                                     out_extra_calls);
                 break;
 
             default:
