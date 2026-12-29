@@ -3319,7 +3319,8 @@ int test_rag_search_retrieval_only() {
     CHECK(serialize(pgvector_config, &pgv_bytes), "pgvector RAGConfiguration serializes");
     rac_handle_t pgv_session = nullptr;
     rc = rac_rag_session_create_proto(pgv_bytes.data(), pgv_bytes.size(), &pgv_session);
-    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "VECTOR_STORE_PGVECTOR is rejected at session creation");
+    CHECK(rc == RAC_ERROR_NOT_SUPPORTED,
+          "VECTOR_STORE_PGVECTOR is rejected at session creation");
 
     runanywhere::v1::RAGSearchRequest pgv_search;
     pgv_search.set_query("Where does RAG live?");
