@@ -800,6 +800,64 @@ def test_symlinked_directory_cycle_does_not_hang(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+
+def test_heredoc_command_substitution_single_quotes_are_literal(tmp_path):
+    relative = "scripts/setup/setup.sh"
+    sandbox = _mirror(tmp_path, writable={relative})
+    _append(
+        sandbox,
+        relative,
+        "cat <<EOF\n"
+        "$(printf %s '${NDK_VERSION:-1.12.18}')\n"
+        "EOF\n",
+    )
+    result = _run(sandbox)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_parameter_expansion_keeps_enclosing_quote_context(tmp_path):
+    relative = "scripts/setup/setup.sh"
+    for case, text in (
+        ("apostrophe", 'X="${OTHER:-"it\'s ready"}"\n'),
+        ("plain", 'X="${OTHER:-"its ready"}"\n'),
+    ):
+        sandbox = _mirror(tmp_path, writable={relative}, case=case)
+        line = _append(
+            sandbox,
+            relative,
+            text + 'NDK_VERSION="${NDK_VERSION:-1.12.18}"\n',
+        )
+        result = _run(sandbox)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"{relative}:{line + 1}:" in result.stderr
+
+
+def test_backtick_substitution_uses_its_own_quote_context(tmp_path):
+    relative = "scripts/setup/setup.sh"
+    sandbox = _mirror(tmp_path, writable={relative})
+    line = _append(
+        sandbox,
+        relative,
+        'X="`echo "it\'s"`"; echo "${NDK_VERSION:-1.12.18}"\n',
+    )
+    result = _run(sandbox)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{relative}:{line}:" in result.stderr
+
+
+def test_multiline_fallback_is_checked_and_reports_first_line(tmp_path):
+    relative = "scripts/setup/setup.sh"
+    sandbox = _mirror(tmp_path, writable={relative})
+    line = _append(
+        sandbox,
+        relative,
+        'NDK_VERSION="${NDK_VERSION:-\n1.12.18}"\n',
+    )
+    result = _run(sandbox)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{relative}:{line}:" in result.stderr
+    assert "1.12.18" in result.stderr
+
 if __name__ == "__main__":
     tests = sorted(
         (name, value)

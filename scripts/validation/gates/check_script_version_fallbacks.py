@@ -176,7 +176,6 @@ def _parse_heredoc(line, start):
 def logical_lines(text):
     """Split shell text into logical lines, dropping comments and continuations."""
     result = []
-    frames = [{"quote": None, "paren_depth": 0, "arith_parens": 0, "case_states": []}]
     chars = []
     line_numbers = []
     contexts = []
@@ -186,6 +185,19 @@ def logical_lines(text):
     pending_heredocs = []
     active_heredoc = None
     heredoc_continued = False
+
+    def make_frame(quote=None, backtick=False):
+        return {
+            "quote": quote,
+            "paren_depth": 0,
+            "arith_parens": 0,
+            "case_states": [],
+            "param_depth": 0,
+            "param_quote": None,
+            "backtick": backtick,
+        }
+
+    frames = [make_frame()]
 
     def append(ch, line_no, context, is_escaped=False):
         chars.append(ch)
@@ -245,6 +257,58 @@ def logical_lines(text):
             end == len(line) or line[end] in " \t;|&()<>"
         )
 
+    def scan_substitution(line, pos, line_no, terminator):
+        quote = None
+        depth = 1 if terminator == ")" else 0
+        while pos < len(line):
+            ch = line[pos]
+            if quote == "'":
+                append(ch, line_no, "'")
+                if ch == "'":
+                    quote = None
+                pos += 1
+                continue
+            if quote == '"':
+                if ch == "\\" and pos + 1 < len(line):
+                    append(ch, line_no, '"')
+                    append(line[pos + 1], line_no, '"', True)
+                    pos += 2
+                    continue
+                append(ch, line_no, '"')
+                if ch == '"':
+                    quote = None
+                pos += 1
+                continue
+            if ch == "\\" and pos + 1 < len(line):
+                append(ch, line_no, None)
+                append(line[pos + 1], line_no, None, True)
+                pos += 2
+                continue
+            if ch == "'":
+                quote = "'"
+                append(ch, line_no, "'")
+                pos += 1
+                continue
+            if ch == '"':
+                quote = '"'
+                append(ch, line_no, '"')
+                pos += 1
+                continue
+            if terminator == ")":
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        append(ch, line_no, '"')
+                        return pos + 1
+            elif ch == terminator:
+                append(ch, line_no, '"')
+                return pos + 1
+            append(ch, line_no, None)
+            pos += 1
+        return pos
+
     for line_no, line in enumerate(text.splitlines(), 1):
         if active_heredoc is not None:
             delimiter, quoted_delim, strip_tabs = active_heredoc
@@ -268,6 +332,20 @@ def logical_lines(text):
                             continue
                         line_continued = True
                         break
+                    if (
+                        ch == "$"
+                        and j + 1 < len(line)
+                        and line[j + 1] == "("
+                        and not line.startswith("$((", j)
+                    ):
+                        append(ch, line_no, '"')
+                        append("(", line_no, '"')
+                        j = scan_substitution(line, j + 2, line_no, ")")
+                        continue
+                    if ch == "`":
+                        append(ch, line_no, '"')
+                        j = scan_substitution(line, j + 1, line_no, "`")
+                        continue
                     append(ch, line_no, '"')
                     j += 1
                 heredoc_continued = line_continued
@@ -280,6 +358,11 @@ def logical_lines(text):
         while i < len(line):
             ch = line[i]
             frame = frames[-1]
+            if frame.get("backtick") and frame["quote"] is None and ch == "`":
+                append(ch, line_no, None)
+                frames.pop()
+                i += 1
+                continue
             if frame["arith_parens"] > 0:
                 if (
                     ch == "$"
@@ -289,14 +372,7 @@ def logical_lines(text):
                 ):
                     append(ch, line_no, frame["quote"])
                     append("(", line_no, frame["quote"])
-                    frames.append(
-                        {
-                            "quote": None,
-                            "paren_depth": 0,
-                            "arith_parens": 0,
-                            "case_states": [],
-                        }
-                    )
+                    frames.append(make_frame())
                     i += 2
                     continue
                 if ch == "(":
@@ -325,6 +401,72 @@ def logical_lines(text):
                 i += 1
                 continue
             if quote == '"':
+                if ch == "$" and i + 1 < len(line) and line[i + 1] == "{":
+                    append(ch, line_no, '"')
+                    append("{", line_no, '"')
+                    frames[-1]["param_depth"] = 1
+                    frames[-1]["param_quote"] = None
+                    i += 2
+                    continue
+                if frame.get("param_depth", 0) > 0:
+                    if ch == "\\" and i == len(line) - 1:
+                        continued = True
+                        break
+                    if frame["param_quote"] == "'":
+                        append(ch, line_no, "'")
+                        if ch == "'":
+                            frame["param_quote"] = None
+                        i += 1
+                        continue
+                    if frame["param_quote"] == '"':
+                        if ch == "\\" and i + 1 < len(line):
+                            append(ch, line_no, '"')
+                            append(line[i + 1], line_no, '"', True)
+                            i += 2
+                            continue
+                        append(ch, line_no, '"')
+                        if ch == '"':
+                            frame["param_quote"] = None
+                        i += 1
+                        continue
+                    if ch == "\\" and i + 1 < len(line):
+                        append(ch, line_no, '"')
+                        append(line[i + 1], line_no, '"', True)
+                        i += 2
+                        continue
+                    if ch == "'":
+                        frame["param_quote"] = "'"
+                        append(ch, line_no, "'")
+                        i += 1
+                        continue
+                    if ch == '"':
+                        frame["param_quote"] = '"'
+                        append(ch, line_no, '"')
+                        i += 1
+                        continue
+                    if ch == "{":
+                        frame["param_depth"] += 1
+                        append(ch, line_no, '"')
+                        i += 1
+                        continue
+                    if ch == "}":
+                        frame["param_depth"] -= 1
+                        append(ch, line_no, '"')
+                        i += 1
+                        continue
+                    if ch == "`":
+                        append(ch, line_no, '"')
+                        frames.append(make_frame(backtick=True))
+                        i += 1
+                        continue
+                    append(ch, line_no, '"')
+                    i += 1
+                    continue
+                if ch == "`":
+                    append(ch, line_no, '"')
+                    frames.append(make_frame(backtick=True))
+                    i += 1
+                    continue
                 if ch == "\\":
                     if i == len(line) - 1:
                         continued = True
@@ -351,20 +493,18 @@ def logical_lines(text):
                 ):
                     append(ch, line_no, '"')
                     append("(", line_no, '"')
-                    frames.append(
-                        {
-                            "quote": None,
-                            "paren_depth": 0,
-                            "arith_parens": 0,
-                            "case_states": [],
-                        }
-                    )
+                    frames.append(make_frame())
                     i += 2
                     continue
                 append(ch, line_no, '"')
                 i += 1
                 continue
 
+            if ch == "`":
+                append(ch, line_no, None)
+                frames.append(make_frame(backtick=True))
+                i += 1
+                continue
             if ch == "$" and i + 1 < len(line) and line[i + 1] == "'":
                 append(ch, line_no, None)
                 append("'", line_no, None)
@@ -500,6 +640,10 @@ def logical_lines(text):
             append(ch, line_no, None)
             i += 1
         if continued:
+            continue
+        if any(f.get("param_depth", 0) > 0 for f in frames):
+            frame = frames[-1]
+            append("\n", line_no, frame["quote"] if frame["quote"] != "'" else "'")
             continue
         flush()
         if pending_heredocs:
