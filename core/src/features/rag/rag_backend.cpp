@@ -443,21 +443,36 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         }
     }
 
-    if (!doc_chunks.empty() && !vector_store_->add_chunks_batch(doc_chunks)) {
-        LOGE("Failed to add chunks batch to vector store");
-        set_error(out_error, "The document index rejected this document's passages.");
-        return false;
-    }
+    auto rollback_bm25 = [&]() {
+        if (!bm25_index_)
+            return;
+        for (const auto& chunk : doc_chunks) {
+            bm25_index_->remove_chunk(chunk.id);
+        }
+    };
 
     if (bm25_index_ && !bm25_chunks.empty()) {
         try {
             bm25_index_->add_chunks_batch(bm25_chunks);
         } catch (...) {
-            for (const auto& chunk : doc_chunks) {
-                bm25_index_->remove_chunk(chunk.id);
-                vector_store_->remove_chunk(chunk.id);
-            }
+            rollback_bm25();
             throw;
+        }
+    }
+
+    if (!doc_chunks.empty()) {
+        bool stored = false;
+        try {
+            stored = vector_store_->add_chunks_batch(doc_chunks);
+        } catch (...) {
+            rollback_bm25();
+            throw;
+        }
+        if (!stored) {
+            rollback_bm25();
+            LOGE("Failed to add chunks batch to vector store");
+            set_error(out_error, "The document index rejected this document's passages.");
+            return false;
         }
     }
 
