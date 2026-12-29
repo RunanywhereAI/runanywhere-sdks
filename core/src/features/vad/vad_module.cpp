@@ -117,6 +117,8 @@ struct rac_vad_component {
     std::thread::id activity_dispatcher;
     /** Registration whose callback is currently running; guarded by mtx. */
     std::shared_ptr<ActivityCallbackRegistration> activity_executing;
+    /** Retired registrations that may still have callbacks in flight; guarded by mtx. */
+    std::vector<std::shared_ptr<ActivityCallbackRegistration>> retired_activity_registrations;
 
     /** Audio callback */
     rac_vad_audio_callback_fn audio_callback;
@@ -493,6 +495,23 @@ int activity_dispatch_depth(const rac_vad_component* component) {
                                        t_activity_dispatch_stack.end(), component));
 }
 
+struct ComponentOperationNode {
+    const rac_vad_component* component = nullptr;
+    const ComponentOperationNode* previous = nullptr;
+};
+
+thread_local const ComponentOperationNode* t_component_operation_stack = nullptr;
+
+bool component_operation_active_on_this_thread(const rac_vad_component* component) {
+    for (const ComponentOperationNode* node = t_component_operation_stack; node != nullptr;
+         node = node->previous) {
+        if (node->component == component) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void acquire_registration(const std::shared_ptr<ActivityCallbackRegistration>& registration) {
     if (!registration) {
         return;
@@ -519,6 +538,39 @@ void wait_for_registration_idle(
     }
     std::unique_lock<std::mutex> lock(registration->mutex);
     registration->idle_cv.wait(lock, [&] { return registration->in_flight == 0; });
+}
+
+bool registration_is_idle(const std::shared_ptr<ActivityCallbackRegistration>& registration) {
+    if (!registration) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(registration->mutex);
+    return registration->in_flight == 0;
+}
+
+void track_retired_registration_locked(
+    rac_vad_component* component,
+    const std::shared_ptr<ActivityCallbackRegistration>& registration) {
+    if (!registration) {
+        return;
+    }
+    for (const auto& tracked : component->retired_activity_registrations) {
+        if (tracked == registration) {
+            return;
+        }
+    }
+    component->retired_activity_registrations.push_back(registration);
+}
+
+void prune_idle_retired_registrations_locked(rac_vad_component* component) {
+    auto& retired = component->retired_activity_registrations;
+    for (auto it = retired.begin(); it != retired.end();) {
+        if (registration_is_idle(*it)) {
+            it = retired.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void drop_pending_locked(rac_vad_component* component) {
@@ -618,6 +670,31 @@ struct WaiterCounter {
     std::atomic<int>& counter_;
 };
 
+void wait_for_retired_registrations_idle(rac_vad_component* component) {
+    while (true) {
+        std::vector<std::shared_ptr<ActivityCallbackRegistration>> pending;
+        {
+            std::lock_guard<std::mutex> lock(component->mtx);
+            auto& retired = component->retired_activity_registrations;
+            for (auto it = retired.begin(); it != retired.end();) {
+                if (registration_is_idle(*it)) {
+                    it = retired.erase(it);
+                } else {
+                    pending.push_back(*it);
+                    ++it;
+                }
+            }
+        }
+        if (pending.empty()) {
+            return;
+        }
+        WaiterCounter waiting(g_activity_replace_waiters);
+        for (const auto& registration : pending) {
+            wait_for_registration_idle(registration);
+        }
+    }
+}
+
 void drain_activity(rac_vad_component* component,
                     const std::shared_ptr<ActivityLifetime>& lifetime) {
     if (!component) {
@@ -636,8 +713,32 @@ void drain_activity(rac_vad_component* component,
         drop_pending_locked(component);
         return;
     }
+    try {
+        t_activity_dispatch_stack.push_back(component);
+    } catch (...) {
+        // Without stack bookkeeping, nested callbacks could not detect dispatch
+        // depth; leave the events queued for a later attempt.
+        return;
+    }
     component->activity_dispatcher = std::this_thread::get_id();
-    t_activity_dispatch_stack.push_back(component);
+    struct DispatchCleanup {
+        rac_vad_component* component;
+        std::unique_lock<std::mutex>& lock;
+        ~DispatchCleanup() {
+            if (!lock.owns_lock()) {
+                try {
+                    lock.lock();
+                } catch (...) {
+                }
+            }
+            if (!t_activity_dispatch_stack.empty()) {
+                t_activity_dispatch_stack.pop_back();
+            }
+            if (lock.owns_lock()) {
+                component->activity_dispatcher = std::thread::id{};
+            }
+        }
+    } cleanup{component, lock};
     while (!component->pending_activity.empty()) {
         if (lifetime && lifetime->destroying.load(std::memory_order_acquire)) {
             drop_pending_locked(component);
@@ -647,15 +748,18 @@ void drain_activity(rac_vad_component* component,
         component->pending_activity.pop_front();
         component->activity_executing = event.registration;
         lock.unlock();
-        if (event.registration && event.registration->callback) {
-            event.registration->callback(event.activity, event.registration->user_data);
+        try {
+            if (event.registration && event.registration->callback) {
+                event.registration->callback(event.activity, event.registration->user_data);
+            }
+        } catch (...) {
+            // Activity callbacks use a C ABI; contain exceptions so guard
+            // teardown and dispatcher bookkeeping stay intact.
         }
         release_registration(event.registration);
         lock.lock();
         component->activity_executing.reset();
     }
-    t_activity_dispatch_stack.pop_back();
-    component->activity_dispatcher = std::thread::id{};
 }
 
 class ActivityLifetimeGuard {
@@ -672,11 +776,15 @@ class ActivityLifetimeGuard {
         lifetime_ = it->second;
         component_ = lifetime_->component;
         ++lifetime_->active_operations;
+        operation_node_.component = component_;
+        operation_node_.previous = t_component_operation_stack;
+        t_component_operation_stack = &operation_node_;
     }
     ~ActivityLifetimeGuard() {
         if (!lifetime_) {
             return;
         }
+        t_component_operation_stack = operation_node_.previous;
         std::lock_guard<std::mutex> lock(activity_lifetime_mutex());
         --lifetime_->active_operations;
         activity_lifetime_cv().notify_all();
@@ -690,6 +798,7 @@ class ActivityLifetimeGuard {
    protected:
     std::shared_ptr<ActivityLifetime> lifetime_;
     rac_vad_component* component_ = nullptr;
+    ComponentOperationNode operation_node_;
 };
 
 class ActivityDispatchGuard : public ActivityLifetimeGuard {
@@ -697,7 +806,11 @@ class ActivityDispatchGuard : public ActivityLifetimeGuard {
     using ActivityLifetimeGuard::ActivityLifetimeGuard;
     ~ActivityDispatchGuard() {
         if (lifetime_) {
-            drain_activity(component_, lifetime_);
+            try {
+                drain_activity(component_, lifetime_);
+            } catch (...) {
+                // Destructors must not propagate callback failures.
+            }
         }
     }
 };
@@ -716,11 +829,12 @@ rac_result_t set_activity_callback_for_component(
     rac_vad_component* component,
     std::shared_ptr<ActivityCallbackRegistration> next) {
     const bool inside_dispatch = activity_dispatch_depth(component) > 0;
-    std::shared_ptr<ActivityCallbackRegistration> previous;
     {
         std::lock_guard<std::mutex> lock(component->mtx);
-        previous = std::move(component->activity_registration);
+        std::shared_ptr<ActivityCallbackRegistration> previous =
+            std::move(component->activity_registration);
         component->activity_registration = std::move(next);
+        track_retired_registration_locked(component, previous);
         if (inside_dispatch) {
             // Waiting for the running callback would deadlock this thread.
             // Drop queued events for every replaced registration so user_data
@@ -728,10 +842,10 @@ rac_result_t set_activity_callback_for_component(
             drop_pending_for_registration_locked(component, previous);
             drop_pending_for_registration_locked(component, component->activity_executing);
         }
+        prune_idle_retired_registrations_locked(component);
     }
-    if (!inside_dispatch && previous) {
-        WaiterCounter waiting(g_activity_replace_waiters);
-        wait_for_registration_idle(previous);
+    if (!inside_dispatch) {
+        wait_for_retired_registrations_idle(component);
     }
     return RAC_SUCCESS;
 }
@@ -1001,9 +1115,10 @@ extern "C" void rac_vad_component_destroy(rac_handle_t handle) {
         return;
 
     auto* component = reinterpret_cast<rac_vad_component*>(handle);
-    if (activity_dispatch_depth(component) > 0) {
+    if (activity_dispatch_depth(component) > 0 ||
+        component_operation_active_on_this_thread(component)) {
         RAC_LOG_WARNING("VAD.Component",
-                        "rac_vad_component_destroy called from activity callback; ignoring");
+                        "rac_vad_component_destroy called from a component callback; ignoring");
         return;
     }
 
@@ -1022,6 +1137,7 @@ extern "C" void rac_vad_component_destroy(rac_handle_t handle) {
         previous = std::move(component->activity_registration);
         component->activity_registration.reset();
         drop_pending_locked(component);
+        component->retired_activity_registrations.clear();
     }
     wait_for_registration_idle(previous);
 

@@ -970,6 +970,7 @@ struct VadAudioQueryState {
     int calls = 0;
     rac_bool_t initialized = RAC_FALSE;
     rac_bool_t loaded = RAC_TRUE;
+    bool destroy_returned = false;
 };
 
 void vad_audio_query_callback(const float*, size_t, void* user_data) {
@@ -977,11 +978,14 @@ void vad_audio_query_callback(const float*, size_t, void* user_data) {
     state->initialized = rac_vad_component_is_initialized(state->vad);
     state->loaded = rac_vad_component_is_loaded(state->vad);
     (void)rac_vad_component_get_state(state->vad);
+    rac_vad_component_destroy(state->vad);
+    state->destroy_returned = true;
     ++state->calls;
 }
 
 // The raw audio callback runs while component->mtx is held, so lifecycle
-// queries must not try to drain activity or lock that mutex.
+// queries must not try to drain activity or lock that mutex, and destroy must
+// be rejected instead of waiting on the calling thread's own operation.
 int test_vad_audio_callback_can_query_component() {
     rac_handle_t vad = nullptr;
     CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "audio-query VAD creates");
@@ -1000,8 +1004,11 @@ int test_vad_audio_callback_can_query_component() {
     rac_bool_t is_speech = RAC_FALSE;
     CHECK(rac_vad_component_process(vad, samples.data(), samples.size(), &is_speech) == RAC_SUCCESS,
           "processing invokes the audio callback without deadlocking");
-    CHECK(state.calls == 1 && state.initialized == RAC_TRUE && state.loaded == RAC_FALSE,
-          "audio callback queries initialization and load state");
+    CHECK(state.calls == 1 && state.initialized == RAC_TRUE && state.loaded == RAC_FALSE &&
+              state.destroy_returned,
+          "audio callback queries state and its destroy call is rejected");
+    CHECK(rac_vad_component_is_initialized(vad) == RAC_TRUE,
+          "rejected audio-callback destroy keeps the component alive");
     rac_vad_component_destroy(vad);
     return 0;
 }
@@ -1174,6 +1181,78 @@ int test_vad_activity_callback_replacement_waits_for_running_callback() {
           "callback replacement succeeds after the old callback returns");
     CHECK(destroy_done.load(std::memory_order_acquire),
           "destroy completes after admitted operations return");
+    return 0;
+}
+
+int test_vad_concurrent_clears_wait_for_retired_callback() {
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "concurrent clear VAD creates");
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "concurrent clear VAD initializes");
+
+    const std::vector<float> silence(1600, 0.0f);
+    const std::vector<float> loud(1600, 0.5f);
+    rac_bool_t is_speech = RAC_FALSE;
+    for (int i = 0; i < 20; ++i) {
+        (void)rac_vad_component_process(vad, silence.data(), silence.size(), &is_speech);
+    }
+
+    VadBlockedActivityState state;
+    CHECK(rac_vad_component_set_activity_callback(vad, vad_blocking_activity_callback, &state) ==
+              RAC_SUCCESS,
+          "concurrent clear callback registers");
+
+    std::thread process_thread([&] {
+        rac_bool_t speech = RAC_FALSE;
+        (void)rac_vad_component_process(vad, loud.data(), loud.size(), &speech);
+    });
+    const bool callback_entered = wait_for_test_condition([&] {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        return state.entered;
+    });
+    CHECK(callback_entered, "concurrent clear callback starts");
+
+    std::atomic<bool> clear_a_done{false};
+    std::atomic<bool> clear_b_done{false};
+    std::atomic<rac_result_t> clear_a_result{RAC_ERROR_UNKNOWN};
+    std::atomic<rac_result_t> clear_b_result{RAC_ERROR_UNKNOWN};
+    std::thread clear_a([&] {
+        clear_a_result.store(rac_vad_component_set_activity_callback(vad, nullptr, nullptr),
+                             std::memory_order_release);
+        clear_a_done.store(true, std::memory_order_release);
+    });
+    std::thread clear_b([&] {
+        clear_b_result.store(rac_vad_component_set_activity_callback(vad, nullptr, nullptr),
+                             std::memory_order_release);
+        clear_b_done.store(true, std::memory_order_release);
+    });
+    const bool both_clears_waiting = wait_for_test_condition([] {
+        return rac::vad::activity_callback_replace_waiters_for_test() >= 2;
+    });
+    CHECK(both_clears_waiting, "both external clears wait for the retired callback");
+    CHECK(!clear_a_done.load(std::memory_order_acquire) &&
+              !clear_b_done.load(std::memory_order_acquire),
+          "neither clear returns before the retired callback finishes");
+
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+
+    process_thread.join();
+    clear_a.join();
+    clear_b.join();
+
+    CHECK(clear_a_result.load(std::memory_order_acquire) == RAC_SUCCESS &&
+              clear_b_result.load(std::memory_order_acquire) == RAC_SUCCESS,
+          "both external clears succeed after the callback returns");
+    CHECK(state.calls == 1, "cleared callback runs once");
+    rac_vad_component_destroy(vad);
     return 0;
 }
 
@@ -1680,6 +1759,7 @@ int main() {
         test_vad_audio_callback_can_query_component();
         test_vad_activity_callback_replacement_and_destroy();
         test_vad_activity_callback_replacement_waits_for_running_callback();
+        test_vad_concurrent_clears_wait_for_retired_callback();
         test_voice_agent_proto_sequence_and_component_failure();
         test_voice_agent_d7_process_turn_proto_full_flow();
         test_voice_agent_d7_queued_cancel_and_next_request_isolation();

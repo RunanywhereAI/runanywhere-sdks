@@ -230,9 +230,9 @@ RAC_API rac_result_t rac_vad_component_get_metrics(rac_handle_t handle,
 /**
  * @brief Destroy the VAD component
  *
- * A call from inside an activity callback is ignored and leaves the component
- * valid. Call rac_vad_component_destroy again from another thread after the
- * callback returns.
+ * A call from inside an activity or raw audio callback is ignored and leaves
+ * the component valid. Call rac_vad_component_destroy again from another
+ * thread after the callback returns.
  *
  * @param handle Component handle
  */
