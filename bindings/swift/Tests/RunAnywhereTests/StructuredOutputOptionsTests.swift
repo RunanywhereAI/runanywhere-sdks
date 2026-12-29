@@ -1,5 +1,5 @@
-import XCTest
 @testable import RunAnywhere
+import XCTest
 
 final class StructuredOutputOptionsTests: XCTestCase {
     func testSchemaPromptDefaultsOnAndPreservesFalse() {
