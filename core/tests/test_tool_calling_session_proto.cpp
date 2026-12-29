@@ -1751,14 +1751,31 @@ int test_session_parallel_tool_calls_validates_each_queued_call() {
 
     CHECK(sink.count_kind(EvCase::kToolCall) == 1,
           "invalid queued call is never published to the host");
-    CHECK(sink.count_kind(EvCase::kFinalResult) == 0, "failed batch emits no final_result");
-    CHECK(sink.count_kind(EvCase::kErrorBytes) == 1, "invalid queued call emits one error");
-    runanywhere::v1::SDKError error;
-    CHECK(parse_first_error(sink, &error), "queued validation error decodes");
-    CHECK(error.c_abi_code() == RAC_ERROR_VALIDATION_FAILED,
-          "queued validation error carries validation failure");
-    CHECK(error.message().find("location") != std::string::npos,
-          "queued validation error names the missing argument");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 0,
+          "failed batch reports through final_result instead of error_bytes");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+          "failed batch emits one final_result with the completed calls");
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    CHECK(final_ev != nullptr, "failed batch final_result captured");
+    if (final_ev) {
+        const auto& result = final_ev->final_result();
+        CHECK(result.error_code() == RAC_ERROR_VALIDATION_FAILED,
+              "failed batch final_result carries validation failure");
+        CHECK(result.error_message().find("location") != std::string::npos,
+              "failed batch final_result names the missing argument");
+        CHECK(!result.is_complete(), "failed batch final_result is not complete");
+        CHECK(result.tool_calls_size() == 2,
+              "failed batch final_result keeps the completed and rejected calls");
+        CHECK(result.tool_results_size() == 2,
+              "failed batch final_result keeps the completed result and failed call");
+        if (result.tool_results_size() == 2) {
+            CHECK(result.tool_results(0).result_json() == R"({"temp":25})" &&
+                      !result.tool_results(0).is_error(),
+                  "failed batch final_result keeps the completed result");
+            CHECK(result.tool_results(1).is_error(),
+                  "failed batch final_result marks the rejected call failed");
+        }
+    }
     CHECK(generate_calls() == 1, "invalid queued call does not start another generation");
 
     step.Clear();
@@ -1833,15 +1850,108 @@ int test_session_parallel_tool_calls_respects_max_tool_calls() {
     CHECK(rc == RAC_SUCCESS, "second turn result accepted");
 
     CHECK(sink.count_kind(EvCase::kToolCall) == 2, "over-budget batch call is never issued");
-    CHECK(sink.count_kind(EvCase::kFinalResult) == 0, "over-budget batch emits no final_result");
-    CHECK(sink.count_kind(EvCase::kErrorBytes) == 1, "over-budget batch emits one error");
-    runanywhere::v1::SDKError error;
-    CHECK(parse_first_error(sink, &error), "budget error decodes");
-    CHECK(error.c_abi_code() == RAC_ERROR_VALIDATION_FAILED,
-          "budget error carries validation failure");
-    CHECK(error.message() == "model requested another tool after max_tool_calls was reached",
-          "budget error carries the max_tool_calls message");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 0,
+          "over-budget batch reports through final_result instead of error_bytes");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+          "over-budget batch emits one final_result with the completed calls");
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    CHECK(final_ev != nullptr, "over-budget batch final_result captured");
+    if (final_ev) {
+        const auto& result = final_ev->final_result();
+        CHECK(result.error_code() == RAC_ERROR_VALIDATION_FAILED,
+              "over-budget batch final_result carries validation failure");
+        CHECK(result.error_message() ==
+                  "model requested another tool after max_tool_calls was reached",
+              "over-budget batch final_result carries the max_tool_calls message");
+        CHECK(!result.is_complete(), "over-budget batch final_result is not complete");
+        CHECK(result.tool_calls_size() == 2,
+              "over-budget batch final_result keeps the calls that ran");
+        CHECK(result.tool_results_size() == 2,
+              "over-budget batch final_result keeps the results that completed");
+    }
     CHECK(generate_calls() == 2, "over-budget batch does not start another generation");
+
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
+// #1572: a queued call rejected by tool-choice policy reports the calls and
+// results that completed before the failure, matching the run loop.
+int test_session_parallel_tool_calls_policy_reports_completed_calls() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)"
+        R"(<tool_call>{"tool":"calculate","arguments":{"expression":"6*7"}}</tool_call>)",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo and 6*7?");
+    *request.mutable_options()->add_tools() = make_calculate_tool();
+    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+    request.mutable_options()->set_forced_tool_name("get_weather");
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "policy batch session_create RAC_SUCCESS");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1,
+          "policy batch issues only the matching first call");
+
+    runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+    step.set_session_handle(handle);
+    if (const auto* first_ev = sink.find_first(EvCase::kToolCall)) {
+        step.set_tool_call_id(first_ev->tool_call().id());
+    }
+    step.set_result_json(R"({"temp":25})");
+    std::vector<uint8_t> step_bytes;
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "step reports the queued policy rejection via events");
+
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1,
+          "policy-rejected queued call is never published to the host");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 0,
+          "policy-rejected batch reports through final_result instead of error_bytes");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+          "policy-rejected batch emits one final_result with the completed calls");
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    CHECK(final_ev != nullptr, "policy-rejected batch final_result captured");
+    if (final_ev) {
+        const auto& result = final_ev->final_result();
+        CHECK(result.error_code() == RAC_ERROR_VALIDATION_FAILED,
+              "policy-rejected batch final_result carries validation failure");
+        CHECK(result.error_message() ==
+                  "Tool call must use tool_choice=SPECIFIC target: get_weather",
+              "policy-rejected batch final_result carries the policy message");
+        CHECK(!result.is_complete(), "policy-rejected batch final_result is not complete");
+        CHECK(result.tool_calls_size() == 2, "policy-rejected batch final_result keeps both calls");
+        CHECK(result.tool_results_size() == 2,
+              "policy-rejected batch final_result keeps the completed and failed results");
+        if (result.tool_results_size() == 2) {
+            CHECK(result.tool_results(0).result_json() == R"({"temp":25})" &&
+                      !result.tool_results(0).is_error(),
+                  "policy-rejected batch final_result keeps the completed result");
+            CHECK(result.tool_results(1).is_error() &&
+                      result.tool_results(1).error() ==
+                          "Tool call must use tool_choice=SPECIFIC target: get_weather",
+                  "policy-rejected batch final_result marks the rejected call failed");
+        }
+    }
+    CHECK(generate_calls() == 1, "policy-rejected batch does not start another generation");
+
+    step.Clear();
+    step.set_session_handle(handle);
+    step.set_result_json("{}");
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_ERROR_INVALID_STATE, "policy-rejected batch rejects further steps");
 
     rac_tool_calling_session_destroy_proto(handle);
     cleanup_environment();
@@ -2063,6 +2173,7 @@ int main() {
         fail_count += test_session_parallel_tool_calls_runs_batch_in_order();
         fail_count += test_session_parallel_tool_calls_validates_each_queued_call();
         fail_count += test_session_parallel_tool_calls_respects_max_tool_calls();
+        fail_count += test_session_parallel_tool_calls_policy_reports_completed_calls();
         fail_count += test_session_parallel_tool_calls_grammar_allows_batches();
         fail_count += test_session_parallel_specific_runs_consecutive_calls();
         fail_count += test_session_parallel_tool_calls_auto_execute_false_returns_batch();

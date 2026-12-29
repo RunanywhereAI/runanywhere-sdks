@@ -14,6 +14,8 @@
 import 'package:runanywhere/core/native/rac_native.dart';
 import 'package:runanywhere/generated/errors.pb.dart' as pb;
 import 'package:runanywhere/generated/errors.pbenum.dart' as pb_enum;
+import 'package:runanywhere/generated/tool_calling.pb.dart'
+    show ToolCallingResult;
 import 'package:runanywhere/native/dart_bridge_proto_utils.dart';
 
 /// Throwable wrapper around the canonical [pb.SDKError] proto.
@@ -31,7 +33,17 @@ class SDKException implements Exception {
   /// callers on other SDKs read the equivalent info out of the message text.
   final String? fieldPath;
 
-  SDKException(this.error, {this.underlyingError, this.fieldPath});
+  /// Failed tool-calling result carrying the calls and results that completed
+  /// before the session stopped (e.g. a queued batch call was rejected). Set
+  /// by [fromToolCallingResult]; null otherwise.
+  final ToolCallingResult? partialResult;
+
+  SDKException(
+    this.error, {
+    this.underlyingError,
+    this.fieldPath,
+    this.partialResult,
+  });
 
   /// Convenience: human-readable message from the underlying proto.
   String get message => error.message;
@@ -503,6 +515,28 @@ class SDKException implements Exception {
   static void throwIfError(int code) {
     final ex = fromResult(code);
     if (ex != null) throw ex;
+  }
+
+  /// Build an exception from a failed tool-calling result (`errorCode != 0`),
+  /// keeping the calls and results completed before the failure on
+  /// [partialResult]. Mirrors the Web SDK's
+  /// `SDKException.fromToolCallingResult` and the run loop's result shape.
+  static SDKException fromToolCallingResult(ToolCallingResult result) {
+    final message = result.errorMessage.isNotEmpty
+        ? result.errorMessage
+        : 'Tool-calling session failed';
+    final base = fromResult(result.errorCode);
+    return SDKException(
+      pb.SDKError(
+        code: base?.error.code ?? pb_enum.ErrorCode.ERROR_CODE_UNSPECIFIED,
+        category:
+            base?.error.category ??
+            pb_enum.ErrorCategory.ERROR_CATEGORY_INTERNAL,
+        message: message,
+        cAbiCode: result.errorCode,
+      ),
+      partialResult: result,
+    );
   }
 
   static String _formatBytes(int bytes) {

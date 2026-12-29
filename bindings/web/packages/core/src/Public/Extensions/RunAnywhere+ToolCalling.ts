@@ -617,7 +617,12 @@ async function generateWithToolsInBackendWorker(
         else if (event.errorBytes?.length) errorBytes = event.errorBytes;
         else if (event.toolCall) pendingToolCall = event.toolCall;
       }
-      if (finalResult) return finalResult;
+      if (finalResult) {
+        if (finalResult.errorCode !== 0) {
+          throw SDKException.fromToolCallingResult(finalResult);
+        }
+        return finalResult;
+      }
       if (errorBytes) {
         try {
           const decoded = SDKErrorMessage.decode(errorBytes);
@@ -1035,6 +1040,9 @@ export const ToolCalling = {
         }
 
         if (finalResult) {
+          if (finalResult.errorCode !== 0) {
+            throw SDKException.fromToolCallingResult(finalResult);
+          }
           return finalResult;
         }
         if (errorBytes) {
