@@ -986,6 +986,28 @@ struct BlockingProgressCleanup {
         if (starter != nullptr && starter->joinable()) {
             starter->join();
         }
+
+        bool started = false;
+        std::string task_id;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            started = state->start_ok;
+            task_id = state->task_id;
+        }
+        if (started && !task_id.empty()) {
+            rav1::DownloadCancelRequest request;
+            request.set_task_id(task_id);
+            request.set_delete_partial_bytes(false);
+            std::string cancel_bytes = serialize_msg(request);
+            rac_proto_buffer_t cancel_buffer;
+            rac_proto_buffer_init(&cancel_buffer);
+            (void)rac_download_cancel_proto(
+                reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+                &cancel_buffer);
+            rac_proto_buffer_free(&cancel_buffer);
+            rav1::DownloadProgress terminal;
+            (void)wait_for_terminal_ms(task_id, 5000, &terminal);
+        }
         rac_download_set_progress_proto_callback(nullptr, nullptr);
     }
 };

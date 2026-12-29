@@ -54,9 +54,11 @@ extern "C" {
  * rac_download_cancel_proto); progress those calls emit synchronously is queued
  * and delivered after the current callback returns. Cancelling a running task
  * from inside the callback is accepted without waiting for the worker to stop;
- * the response reports was_running=true and the partial bytes recorded so far,
- * and the worker finishes cancelling (including any requested partial deletion)
- * after the callback returns. Do not call
+ * the response reports was_running=true and partial_bytes_preserved (true only
+ * when delete_partial_bytes is false and recorded partial bytes exist), with
+ * partial_bytes_deleted=0 because deletion is deferred. The worker finishes
+ * cancelling (including any requested partial deletion) after the callback
+ * returns. Do not call
  * rac_download_set_progress_proto_callback from inside the callback: it returns
  * RAC_ERROR_INVALID_STATE without changing the registration. The callback
  * blocks progress delivery and callback changes on other threads while it runs,
