@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <unordered_set>
 
 #include "rac/core/rac_logger.h"
@@ -526,9 +527,19 @@ std::vector<SearchResult> RAGBackend::search_with_embedding(const std::string& q
 
         // BM25 keyword search
         std::vector<std::pair<std::string, float>> bm25_results;
-        if (bm25_index_) {
+        if (bm25_index_ && top_k > 0) {
             // Same session tuning the query path uses, so this route cannot silently diverge.
-            bm25_results = bm25_index_->search(query_text, top_k, config_.bm25_k1, config_.bm25_b);
+            // Score and sort once, then skip uncommitted BM25-only hits before taking top_k.
+            const auto all_bm25 = bm25_index_->search(
+                query_text, std::numeric_limits<size_t>::max(), config_.bm25_k1, config_.bm25_b);
+            bm25_results.reserve(std::min(all_bm25.size(), top_k));
+            for (const auto& [id, score] : all_bm25) {
+                if (vector_store_ && !vector_store_->get_chunk(id))
+                    continue;
+                bm25_results.emplace_back(id, score);
+                if (bm25_results.size() >= top_k)
+                    break;
+            }
         }
 
         auto fused = fuse_results(dense_results, bm25_results, top_k, config_.rrf_k);
