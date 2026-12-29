@@ -13,13 +13,22 @@
  *     under `src/generated/proto/` is linked), every adapter below is a real,
  *     symbol-emitting function.
  *   - When Protobuf is NOT available, these declarations are still visible
- *     (so headers compile) but resolve to no-op stubs in the .cpp that always
- *     return false. Callers SHOULD guard usage with `#ifdef RAC_HAVE_PROTOBUF`
- *     when they need a real conversion.
+ *     (so headers compile), but the whole .cpp body is compiled out: there
+ *     are no stubs. Calling any adapter without a `#ifdef RAC_HAVE_PROTOBUF`
+ *     guard fails to link, so callers MUST guard usage with
+ *     `#ifdef RAC_HAVE_PROTOBUF`.
  *
  * Conventions:
- *   - All adapters return `bool` — true on success, false on failure (NULL
+ *   - Most adapters return `bool` — true on success, false on failure (NULL
  *     pointer or otherwise unmappable input). Callers MUST check.
+ *   - The `*_options_from_proto` adapters and `rac_vlm_image_from_proto`
+ *     return `rac_result_t` instead: `RAC_SUCCESS` on success, a negative
+ *     `RAC_ERROR_*` code on failure (for example `RAC_ERROR_NULL_POINTER`,
+ *     `RAC_ERROR_OUT_OF_MEMORY`, `RAC_ERROR_DECODING_ERROR` or
+ *     `RAC_ERROR_INVALID_ARGUMENT`). Callers MUST check.
+ *   - The error-mapping helpers return `rac_error_category_t` or
+ *     `::runanywhere::v1::ErrorCategory`, and `populate_sdk_error` returns
+ *     `void`.
  *   - Adapters NEVER own memory in the destination object beyond what proto's
  *     own arena/string ownership rules dictate. C-side outputs must be
  *     pre-allocated by the caller; the adapter only copies fields.
@@ -36,38 +45,26 @@
  *     Inverse direction maps the C sentinel back to proto unset.
  *
  * Drift table (see .cpp for inline notes per adapter):
- *   - STTLanguage        : C uses BCP-47 string ("en-US"), proto uses enum.
- *                          Adapter strips region, looks up base code (see
- *                          stt_language_from_string / stt_language_to_string).
- *                          STT_LANGUAGE_UNSPECIFIED maps to "" / NULL.
- *   - VAD frame_length   : C uses float seconds (0.1), proto uses int32 ms.
- *                          Adapter multiplies / divides by 1000 with clamping.
- *   - VAD threshold      : C `energy_threshold_override` uses -1.0f sentinel,
- *                          proto `threshold` uses 0.0 (unset). Adapter maps
- *                          0.0 -> -1.0f and vice versa.
- *   - TTS speaking_rate  : C struct has `rate`; proto names it speaking_rate.
+ *   - TTS speed          : C struct has `rate`; proto names it `speed`.
  *                          Pure rename — no value conversion.
- *   - TTS use_ssml       : C struct has `use_ssml`; proto names it enable_ssml.
- *                          Pure rename.
- *   - Diffusion seed=-1  : C uses -1 for "random", proto preserves -1 verbatim.
+ *   - Diffusion seed     : C uses -1 for "random"; proto `seed` is
+ *                          `optional int64`, where absent means "pick a fresh
+ *                          random seed". Adapter maps absent -> -1 and keeps
+ *                          any present value (including 0) verbatim.
  *   - VLM image          : C struct carries pointer + format enum; proto uses
- *                          oneof source. Adapter inspects rac_vlm_image_t.format
- *                          and writes the matching oneof case.
- *   - Diffusion scheduler: C has DPM_PP_2M_SDE (=2) which the proto deliberately
- *                          drops in favour of folding to DPMPP_2M. Adapter
- *                          collapses C SDE -> proto DPMPP_2M.
- *   - Diffusion variant 0: C `RAC_DIFFUSION_MODEL_SD_1_5 = 0` collides with
- *                          proto `DIFFUSION_MODEL_VARIANT_UNSPECIFIED = 0`.
- *                          Adapter offsets by +1 in to-proto direction
- *                          (and SD_1_5 is the documented default when proto is
- *                          UNSPECIFIED).
+ *                          oneof source (file_path, raw_rgb, raw_rgba, base64,
+ *                          data). `rac_vlm_image_from_proto` inspects the oneof
+ *                          case and fills the matching C fields (RGBA is
+ *                          downsampled to RGB; `data` is rejected as undecoded
+ *                          container bytes).
+ *   - Diffusion scheduler: `rac_diffusion_options_from_proto` maps the proto
+ *                          scheduler enum to the C enum. `DPMPP_2M_SDE` (and
+ *                          `UNSPECIFIED`) fall back to
+ *                          `RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_KARRAS`.
  *   - Errors             : C `rac_result_t` is a signed negative int (e.g.
  *                          -110 for MODEL_NOT_FOUND); proto ErrorCode enum
  *                          mirrors absolute magnitudes. Adapter: code =
  *                          abs(rac_result), c_abi_code = rac_result.
- *   - Storage device.used_percent: C struct has no pre-computed percent;
- *                                  adapter computes used / total * 100.0f
- *                                  on the to-proto path.
  *
  * Files:
  *   - core/include/rac/foundation/rac_proto_adapters.h (this file)
@@ -153,6 +150,8 @@ namespace rac::foundation {
 
 bool rac_lora_entry_to_proto(const rac_lora_entry_t* in,
                              ::runanywhere::v1::LoraAdapterCatalogEntry* out);
+// On failure, releases any partial allocations and zeroes `*out`, so the
+// destination is safe to pass to rac_lora_entry_free().
 bool rac_lora_entry_from_proto(const ::runanywhere::v1::LoraAdapterCatalogEntry& in,
                                rac_lora_entry_t* out);
 
