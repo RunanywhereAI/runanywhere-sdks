@@ -2034,8 +2034,8 @@ endif()
 # rac_commons below.
 # =============================================================================
 
-# Decouple RAG from RAC_BUILD_BACKENDS so the proto C ABI symbols
-# (`rac_rag_query_proto` etc.) referenced from src/solutions/operators/
+# Decouple RAG from RAC_BUILD_BACKENDS so the RAG symbols
+# (`runanywhere::rag::search_context`) referenced from src/solutions/operators/
 # op_engine_backed.cpp are always resolvable inside librac_commons. RAG
 # only depends on USearch + nlohmann_json (header-only) — no llama.cpp /
 # ONNX runtime pull-in — so it is safe to enable on every host preset

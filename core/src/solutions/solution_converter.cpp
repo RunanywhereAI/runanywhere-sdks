@@ -118,7 +118,7 @@ void expand_voice_agent(const runanywhere::v1::VoiceAgentConfig& cfg, PipelineSp
 // ---------------------------------------------------------------------------
 // RAG — Query → Retrieve → Context → LLM solution signature.
 //
-// rac_rag_query_proto performs the embedding lookup internally against the
+// The retrieve operator performs the embedding lookup internally against the
 // host-provided RAG session, so the L5 graph carries 4 operators + 3 edges
 // rather than 5 + 4 (no separate embed stage).
 // ---------------------------------------------------------------------------

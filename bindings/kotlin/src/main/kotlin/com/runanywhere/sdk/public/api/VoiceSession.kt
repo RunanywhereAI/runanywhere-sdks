@@ -22,14 +22,19 @@ import com.runanywhere.sdk.infrastructure.logging.SDKLogger
 import com.runanywhere.sdk.public.RunAnywhere
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import ai.runanywhere.proto.v1.TokenKind as ProtoTokenKind
 import ai.runanywhere.proto.v1.VoiceEvent as ProtoVoiceEvent
@@ -47,14 +52,8 @@ public class VoiceSession internal constructor(
     private val ttsVoice: String?,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var micJob: Job? = null
-
-    /**
-     * Watches the core's own event stream for a barge-in. Owned by the session rather than by a
-     * caller's [events] subscription: stopping the speaker when the user takes the turn is the
-     * session's job and has to happen whether or not anybody is rendering events.
-     */
-    private var bargeInJob: Job? = null
+    private var runJob: Job? = null
+    private val watcherFailure = MutableStateFlow<Throwable?>(null)
 
     /**
      * The live capture/playout driver, retained so [interrupt] and the barge-in watcher can
@@ -77,45 +76,56 @@ public class VoiceSession internal constructor(
      *
      * Merges the core's own voice events with the driver's real playout phase, so
      * a subscriber is told "speaking" exactly while the reply is audible — and is
-     * told when it stops. Mirrors Swift `VoiceSession.events`.
+     * told when it stops. A watcher failure also fails late collectors until
+     * the next run starts. Registration refusal throws [IllegalStateException].
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     public val events: Flow<VoiceEvent> =
-        merge(
-            VoiceAgentStreamAdapter(handle).stream().mapNotNull { it.toVoiceEvent() },
-            playbackPhase,
-        )
+        watcherFailure.flatMapLatest { failure ->
+            if (failure != null) throw failure
+            merge(
+                VoiceAgentStreamAdapter(handle).stream().mapNotNull { it.toVoiceEvent() },
+                playbackPhase,
+            )
+        }
 
     /**
      * Open the microphone and begin taking turns.
      *
+     * If the barge-in watcher fails, the session stops capture and logs the failure.
+     * Calls during capture or cleanup are ignored. A new run clears the failure on [events].
+     *
      * @throws SDKException when audio capture cannot start.
      */
+    @Synchronized
     public fun start() {
-        if (micJob?.isActive == true) return
+        if (!scope.isActive || runJob?.isCompleted == false) return
         val driver =
             VoiceAgentMicDriver(handle) { phase ->
                 playbackPhase.tryEmit(VoiceEvent.AgentStateChanged(phase))
             }
         micDriver = driver
-        micJob = scope.launch(Dispatchers.IO) { driver.run() }
+        watcherFailure.value = null
 
-        // Speaking over the agent: the core decides whether an onset inside the audible window
-        // is a real interruption or the microphone hearing the loudspeaker, and says so with
-        // INTERRUPT_REASON_USER_BARGE_IN. Only this layer can stop the speaker, so this
-        // subscription is the other half of that handshake — without it the core's decision has
-        // no effect and the agent talks over the user to the end of its sentence. Mirrors Swift
-        // `VoiceSession.start`.
-        bargeInJob =
+        // The run completes only after both capture cleanup and watcher teardown.
+        runJob =
             scope.launch {
-                VoiceAgentStreamAdapter(handle).stream().collect { proto ->
-                    if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
-                        return@collect
+                val capture = launch(Dispatchers.IO) { driver.run() }
+                VoiceAgentStreamAdapter(handle)
+                    .stream()
+                    .catch { error ->
+                        watcherFailure.value = error
+                        capture.cancelAndJoin()
+                        voiceLogger.error("Barge-in watcher failed", throwable = error)
+                    }.collect { proto ->
+                        if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
+                            return@collect
+                        }
+                        voiceLogger.info("User barge-in: stopping playout, turn handed back")
+                        // The frames queued behind the onset are the rest of the user's sentence,
+                        // so they are kept — dropping them would clip the turn that caused this.
+                        micDriver?.stopPlayback(discardPendingInput = false)
                     }
-                    voiceLogger.info("User barge-in: stopping playout, turn handed back")
-                    // The frames queued behind the onset are the rest of the user's sentence,
-                    // so they are kept — dropping them would clip the turn that caused this.
-                    micDriver?.stopPlayback(discardPendingInput = false)
-                }
             }
     }
 
@@ -155,17 +165,14 @@ public class VoiceSession internal constructor(
 
     /** Stop capture, release the pipeline's components, and end the session. */
     public suspend fun close() {
+        val run =
+            synchronized(this) {
+                scope.cancel()
+                runJob
+            }
         micDriver?.stopPlayback(discardPendingInput = true)
         micDriver = null
-        // Both jobs are joined, not just the mic: the barge-in collector holds a subscription on
-        // the adapter's event stream, and leaving that collector is what deregisters the native
-        // proto callback. Returning before it has happened lets the deregistration land after
-        // `rac_voice_agent_cleanup` has already torn the pipeline down.
-        bargeInJob?.cancelAndJoin()
-        bargeInJob = null
-        micJob?.cancelAndJoin()
-        micJob = null
-        scope.cancel()
+        run?.join()
         CppBridgeVoiceAgent.cleanup()
         voiceLogger.info("Voice session closed")
     }
