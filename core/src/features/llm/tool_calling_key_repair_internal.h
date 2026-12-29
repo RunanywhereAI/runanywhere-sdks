@@ -34,6 +34,21 @@ inline bool is_argument_key(const std::string& key) {
 inline bool has_repaired_key_collision(const std::string& text, size_t* first_object_end = nullptr);
 inline bool encoded_object_has_repaired_key_collision(const std::string& text);
 
+// Decode a quoted key that is not valid JSON as the parser's extract_json_string
+// does: an unknown escape stands for the character itself.
+inline std::string decode_lenient_key(const std::string& quoted) {
+    std::string key;
+    for (size_t i = 1; i + 1 < quoted.size(); ++i) {
+        char ch = quoted[i];
+        if (ch == '\\') {
+            ch = quoted[++i];
+            ch = ch == 'n' ? '\n' : ch == 'r' ? '\r' : ch == 't' ? '\t' : ch;
+        }
+        key += ch;
+    }
+    return key;
+}
+
 // True when the value after the ':' at @p colon is an encoded object holding a collision.
 inline bool string_value_has_repaired_key_collision(const std::string& text, size_t colon) {
     const size_t start = text.find_first_not_of(" \t\r\n", colon + 1);
@@ -111,12 +126,10 @@ inline bool has_repaired_key_collision(const std::string& text, size_t* first_ob
             if (objects.empty() || next >= text.size() || text[next] != ':') {
                 continue;
             }
-            const auto key =
-                nlohmann::json::parse(text.substr(start, i - start + 1), nullptr, false);
-            if (!key.is_string()) {
-                continue;
-            }
-            const std::string tagged = key.get<std::string>();
+            const std::string quoted = text.substr(start, i - start + 1);
+            const auto key = nlohmann::json::parse(quoted, nullptr, false);
+            const std::string tagged =
+                key.is_string() ? key.get<std::string>() : decode_lenient_key(quoted);
             const std::string repaired = rac::llm::strip_utf8_repair_tags(tagged);
             const bool changed = repaired != tagged;
             // Last-wins drops an earlier "arguments" before the parser can see

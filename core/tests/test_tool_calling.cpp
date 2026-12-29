@@ -210,6 +210,10 @@ int test_collision_check_cannot_be_evaded() {
         // hides a brace. The parser accepts both.
         "{\"tool\":\"t\",\"a\\d\xFF\":1,\"a\\d\xFE\":2}",
         "{\"a\\d\xFF\":1,\"a\\d\xFE\":2}",
+        // Next to an unquoted key the parser reads \u0061 as u0061.
+        "{extra:1,\"tool\":\"t\",\"\\u0061\xFF\":1,\"u0061\xFE\":2}",
+        "{\"tool\":\"t\",\"arguments\":{\"a\\d\xFF\":1,\"a\\d\xFE\":2}}",
+        "{\"tool\":\"t\",\"arguments\":{\"a\\d\xFF\":1,\"ad\xFE\":2}}",
         // The same, when only parallel_tool_calls would unwrap the array.
         "{\"a\\d\xFF\":1,\"a\\d\xFE\":2,"
         "\"tool_calls\":[{\"name\":\"t\",\"args\":{}},{\"name\":\"t\",\"args\":{}}]}",
@@ -248,6 +252,17 @@ int test_collision_check_cannot_be_evaded() {
         ASSERT_EQ_INT(rac_tool_call_normalize_json(input, &kept), RAC_SUCCESS);
         rac_free(kept);
     }
+
+    // Tags must not change the key order, which decides the tool name here.
+    const std::string ordered =
+        "<tool_call>{\"x\xFF\":{\"first\":1},\"x\uFFFD"
+        "A\":{\"second\":2}}</tool_call>";
+    rac_tool_call_t first{};
+    ASSERT_EQ_INT(rac_tool_call_parse(ordered.c_str(), &first), RAC_SUCCESS);
+    ASSERT_EQ_INT(first.has_tool_call, RAC_TRUE);
+    ASSERT_TRUE(std::string(first.tool_name) == "x\uFFFD");
+    ASSERT_TRUE(std::string(first.arguments_json) == "{\"first\":1}");
+    rac_tool_call_free(&first);
 
     // Model text that looks like a tag is left exactly as written.
     char* normalized = nullptr;

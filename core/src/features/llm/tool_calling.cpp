@@ -993,7 +993,8 @@ static ToolParseStatus check_selected_call(const char* tagged) {
 }
 
 // Hand back @p tagged without its repair tags, unless repair made it ambiguous.
-static rac_result_t finish_normalized_json(const std::string& tagged, size_t repairs,
+// @p sorted says @p tagged was dumped from parsed JSON, so its keys are in order.
+static rac_result_t finish_normalized_json(const std::string& tagged, size_t repairs, bool sorted,
                                            char** out_normalized) {
     if (repairs > 0) {
         // Again on the repaired text, where unquoted keys are now visible.
@@ -1009,8 +1010,12 @@ static rac_result_t finish_normalized_json(const std::string& tagged, size_t rep
         }
     }
     // Untouched input carries no tags, and must come back byte for byte.
-    *out_normalized =
-        dup_owned_string(repairs > 0 ? rac::llm::strip_utf8_repair_tags(tagged) : tagged);
+    std::string plain = repairs > 0 ? rac::llm::strip_utf8_repair_tags(tagged) : tagged;
+    if (repairs > 0 && sorted) {
+        // The tags took part in the sort; the parser picks a tool by key order.
+        plain = json::parse(plain).dump();
+    }
+    *out_normalized = dup_owned_string(plain);
     return *out_normalized ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
 }
 
@@ -1050,7 +1055,7 @@ extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
     // a comma for candidate object keys (which could otherwise drop values).
     json parsed = json::parse(json_str, nullptr, false);
     if (!parsed.is_discarded()) {
-        return finish_normalized_json(parsed.dump(), repairs, out_normalized);
+        return finish_normalized_json(parsed.dump(), repairs, true, out_normalized);
     }
 
     size_t len = strlen(json_str);
@@ -1120,7 +1125,7 @@ extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
         result += c;
     }
 
-    return finish_normalized_json(result, repairs, out_normalized);
+    return finish_normalized_json(result, repairs, false, out_normalized);
 } catch (const std::bad_alloc&) {
     if (out_normalized) {
         *out_normalized = nullptr;
