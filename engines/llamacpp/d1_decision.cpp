@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -1116,6 +1117,9 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
         rac_error_set_details(error.what());
         rac_decision_result_free(output);
         return RAC_ERROR_TEXT_TOO_LONG;
+    } catch (const std::bad_alloc&) {
+        rac_decision_result_free(output);
+        return RAC_ERROR_OUT_OF_MEMORY;
     } catch (const std::exception&) {
         rac_decision_result_free(output);
         return RAC_ERROR_INFERENCE_FAILED;
