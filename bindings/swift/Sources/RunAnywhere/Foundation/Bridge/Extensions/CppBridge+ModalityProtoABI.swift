@@ -404,7 +404,17 @@ extension CppBridge.VAD {
         // captured closure). See comment record `mlt-001`.
         let previousPtr = swapActivityCallbackContextPtr(nil)
         if let previousPtr {
-            _ = setCallback(handle.rawValue, nil, nil)
+            let clearResult = setCallback(handle.rawValue, nil, nil)
+            guard clearResult == RAC_SUCCESS else {
+                // The C slot still holds the old registration, so restore
+                // ownership of its context instead of releasing it.
+                _ = swapActivityCallbackContextPtr(previousPtr)
+                throw SDKException(
+                    code: .processingFailed,
+                    message: "VAD activity callback clear failed: \(clearResult)",
+                    category: .component
+                )
+            }
             Unmanaged<ProtoProgressContext<RASpeechActivityEvent>>
                 .fromOpaque(previousPtr)
                 .release()

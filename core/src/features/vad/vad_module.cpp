@@ -488,11 +488,23 @@ namespace {
 // Queue events while that lock is held and invoke the user callback after it
 // is released. Events bind to the registration active when they were queued,
 // and one thread drains a component's queue at a time to keep delivery ordered.
-thread_local std::vector<const rac_vad_component*> t_activity_dispatch_stack;
+// Nodes live on the draining thread's stack so entering dispatch never allocates.
+struct ActivityDispatchNode {
+    const rac_vad_component* component = nullptr;
+    const ActivityDispatchNode* previous = nullptr;
+};
+
+thread_local const ActivityDispatchNode* t_activity_dispatch_stack = nullptr;
 
 int activity_dispatch_depth(const rac_vad_component* component) {
-    return static_cast<int>(std::count(t_activity_dispatch_stack.begin(),
-                                       t_activity_dispatch_stack.end(), component));
+    int depth = 0;
+    for (const ActivityDispatchNode* node = t_activity_dispatch_stack; node != nullptr;
+         node = node->previous) {
+        if (node->component == component) {
+            ++depth;
+        }
+    }
+    return depth;
 }
 
 struct ComponentOperationNode {
@@ -579,6 +591,7 @@ void drop_pending_locked(rac_vad_component* component) {
         component->pending_activity.pop_front();
         release_registration(event.registration);
     }
+    prune_idle_retired_registrations_locked(component);
 }
 
 void drop_pending_for_registration_locked(
@@ -672,7 +685,7 @@ struct WaiterCounter {
 
 void wait_for_retired_registrations_idle(rac_vad_component* component) {
     while (true) {
-        std::vector<std::shared_ptr<ActivityCallbackRegistration>> pending;
+        std::shared_ptr<ActivityCallbackRegistration> pending;
         {
             std::lock_guard<std::mutex> lock(component->mtx);
             auto& retired = component->retired_activity_registrations;
@@ -680,18 +693,16 @@ void wait_for_retired_registrations_idle(rac_vad_component* component) {
                 if (registration_is_idle(*it)) {
                     it = retired.erase(it);
                 } else {
-                    pending.push_back(*it);
-                    ++it;
+                    pending = *it;
+                    break;
                 }
             }
         }
-        if (pending.empty()) {
+        if (!pending) {
             return;
         }
         WaiterCounter waiting(g_activity_replace_waiters);
-        for (const auto& registration : pending) {
-            wait_for_registration_idle(registration);
-        }
+        wait_for_registration_idle(pending);
     }
 }
 
@@ -713,17 +724,14 @@ void drain_activity(rac_vad_component* component,
         drop_pending_locked(component);
         return;
     }
-    try {
-        t_activity_dispatch_stack.push_back(component);
-    } catch (...) {
-        // Without stack bookkeeping, nested callbacks could not detect dispatch
-        // depth; leave the events queued for a later attempt.
-        return;
-    }
+    const ActivityDispatchNode* previous_dispatch = t_activity_dispatch_stack;
+    ActivityDispatchNode dispatch_node{component, previous_dispatch};
+    t_activity_dispatch_stack = &dispatch_node;
     component->activity_dispatcher = std::this_thread::get_id();
     struct DispatchCleanup {
         rac_vad_component* component;
         std::unique_lock<std::mutex>& lock;
+        const ActivityDispatchNode* previous_dispatch;
         ~DispatchCleanup() {
             if (!lock.owns_lock()) {
                 try {
@@ -731,14 +739,12 @@ void drain_activity(rac_vad_component* component,
                 } catch (...) {
                 }
             }
-            if (!t_activity_dispatch_stack.empty()) {
-                t_activity_dispatch_stack.pop_back();
-            }
+            t_activity_dispatch_stack = previous_dispatch;
             if (lock.owns_lock()) {
                 component->activity_dispatcher = std::thread::id{};
             }
         }
-    } cleanup{component, lock};
+    } cleanup{component, lock, previous_dispatch};
     while (!component->pending_activity.empty()) {
         if (lifetime && lifetime->destroying.load(std::memory_order_acquire)) {
             drop_pending_locked(component);
@@ -759,6 +765,7 @@ void drain_activity(rac_vad_component* component,
         release_registration(event.registration);
         lock.lock();
         component->activity_executing.reset();
+        prune_idle_retired_registrations_locked(component);
     }
 }
 
@@ -832,9 +839,13 @@ rac_result_t set_activity_callback_for_component(
     {
         std::lock_guard<std::mutex> lock(component->mtx);
         std::shared_ptr<ActivityCallbackRegistration> previous =
-            std::move(component->activity_registration);
+            component->activity_registration;
+        try {
+            track_retired_registration_locked(component, previous);
+        } catch (const std::bad_alloc&) {
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
         component->activity_registration = std::move(next);
-        track_retired_registration_locked(component, previous);
         if (inside_dispatch) {
             // Waiting for the running callback would deadlock this thread.
             // Drop queued events for every replaced registration so user_data
@@ -890,10 +901,11 @@ static void vad_speech_activity_callback(rac_speech_activity_event_t event, void
     // event is dispatched once that lock is released.
     if (component->activity_registration) {
         auto registration = component->activity_registration;
-        acquire_registration(registration);
-        component->pending_activity.push_back(ActivityEvent{
+        ActivityEvent queued{
             event == RAC_SPEECH_ACTIVITY_STARTED ? RAC_SPEECH_STARTED : RAC_SPEECH_ENDED,
-            std::move(registration)});
+            registration};
+        component->pending_activity.push_back(std::move(queued));
+        acquire_registration(registration);
     }
 }
 
@@ -966,8 +978,10 @@ extern "C" rac_result_t rac_vad_component_create(rac_handle_t* out_handle) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
-    auto* component = new (std::nothrow) rac_vad_component();
-    if (!component) {
+    rac_vad_component* component = nullptr;
+    try {
+        component = new rac_vad_component();
+    } catch (const std::bad_alloc&) {
         return RAC_ERROR_OUT_OF_MEMORY;
     }
 
@@ -1185,7 +1199,11 @@ rac_vad_component_set_activity_callback(rac_handle_t handle, rac_vad_activity_ca
         return RAC_ERROR_INVALID_HANDLE;
     std::shared_ptr<ActivityCallbackRegistration> next;
     if (callback) {
-        next = make_activity_registration(callback, user_data);
+        try {
+            next = make_activity_registration(callback, user_data);
+        } catch (const std::bad_alloc&) {
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
     }
     return set_activity_callback_for_component(activity_guard.component(), std::move(next));
 }
@@ -1542,16 +1560,17 @@ extern "C" rac_result_t rac_vad_component_set_energy_threshold(rac_handle_t hand
     if (!handle)
         return RAC_ERROR_INVALID_HANDLE;
 
-    ActivityDispatchGuard activity_guard(handle);
-    if (!activity_guard)
-        return RAC_ERROR_INVALID_HANDLE;
-    auto* component = activity_guard.component();
-
-    // Validation - Ported from Swift VADConfiguration.validate()
+    // Validate before taking the dispatch guard: a raw audio callback already
+    // holds component->mtx, and the guard's drain would deadlock on it.
     if (!is_valid_vad_threshold(threshold)) {
         RAC_LOG_ERROR("VAD.Component", "Threshold must be between 0.0 and 1.0");
         return RAC_ERROR_INVALID_PARAMETER;
     }
+
+    ActivityDispatchGuard activity_guard(handle);
+    if (!activity_guard)
+        return RAC_ERROR_INVALID_HANDLE;
+    auto* component = activity_guard.component();
 
     std::lock_guard<std::mutex> lock(component->mtx);
 
@@ -1740,14 +1759,14 @@ extern "C" rac_result_t rac_vad_component_process_proto(rac_handle_t handle,
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           "VAD process proto requires a handle");
     }
+    if (!proto_bytes_valid(request_proto_bytes, request_proto_size)) {
+        return rac_proto_buffer_set_error(out_result, RAC_ERROR_DECODING_ERROR,
+                                          "VADProcessRequest bytes are invalid");
+    }
     ActivityDispatchGuard activity_guard(handle);
     if (!activity_guard) {
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_HANDLE,
                                           "VAD handle is invalid");
-    }
-    if (!proto_bytes_valid(request_proto_bytes, request_proto_size)) {
-        return rac_proto_buffer_set_error(out_result, RAC_ERROR_DECODING_ERROR,
-                                          "VADProcessRequest bytes are invalid");
     }
 
     runanywhere::v1::VADProcessRequest request;

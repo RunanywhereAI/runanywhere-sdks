@@ -971,6 +971,7 @@ struct VadAudioQueryState {
     rac_bool_t initialized = RAC_FALSE;
     rac_bool_t loaded = RAC_TRUE;
     bool destroy_returned = false;
+    rac_result_t invalid_threshold_rc = RAC_SUCCESS;
 };
 
 void vad_audio_query_callback(const float*, size_t, void* user_data) {
@@ -978,6 +979,7 @@ void vad_audio_query_callback(const float*, size_t, void* user_data) {
     state->initialized = rac_vad_component_is_initialized(state->vad);
     state->loaded = rac_vad_component_is_loaded(state->vad);
     (void)rac_vad_component_get_state(state->vad);
+    state->invalid_threshold_rc = rac_vad_component_set_energy_threshold(state->vad, -1.0f);
     rac_vad_component_destroy(state->vad);
     state->destroy_returned = true;
     ++state->calls;
@@ -1005,8 +1007,8 @@ int test_vad_audio_callback_can_query_component() {
     CHECK(rac_vad_component_process(vad, samples.data(), samples.size(), &is_speech) == RAC_SUCCESS,
           "processing invokes the audio callback without deadlocking");
     CHECK(state.calls == 1 && state.initialized == RAC_TRUE && state.loaded == RAC_FALSE &&
-              state.destroy_returned,
-          "audio callback queries state and its destroy call is rejected");
+              state.destroy_returned && state.invalid_threshold_rc == RAC_ERROR_INVALID_PARAMETER,
+          "audio callback queries state, gets threshold validation, and destroy is rejected");
     CHECK(rac_vad_component_is_initialized(vad) == RAC_TRUE,
           "rejected audio-callback destroy keeps the component alive");
     rac_vad_component_destroy(vad);
