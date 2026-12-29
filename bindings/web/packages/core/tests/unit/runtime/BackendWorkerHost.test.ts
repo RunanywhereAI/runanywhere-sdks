@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { getBackendWorkerHost } from '../../../src/runtime/BackendWorkerHostRegistry';
+import { getBackendWorkerHost } from '../../../src/runtime/BackendWorkerHostRegistry.js';
 
 import {
   BackendWorkerCrashedError,

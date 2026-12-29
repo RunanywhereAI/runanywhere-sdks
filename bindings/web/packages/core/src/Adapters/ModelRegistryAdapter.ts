@@ -260,6 +260,11 @@ export class ModelRegistryAdapter {
 
   private constructor(private readonly module: ModelRegistryModule) {}
 
+  /** Module this adapter dispatches registry calls to. */
+  get boundModule(): ModelRegistryModule {
+    return this.module;
+  }
+
   supportsProtoRegistry(): boolean {
     return this.getProtoRegistryAvailability().status === 'available';
   }

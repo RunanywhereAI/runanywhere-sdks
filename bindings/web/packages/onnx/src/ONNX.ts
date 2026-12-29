@@ -233,6 +233,8 @@ async function installONNXBackendWorker(
   const workerAvailable = typeof Worker !== 'undefined' && typeof URL !== 'undefined';
   const prefer = options.preferBackendWorker !== false && workerAvailable;
   if (!prefer) {
+    // A predecessor's host/factory must not outlive a successor that disables workers.
+    clearONNXBackendWorker();
     const reason = !workerAvailable
       ? 'Web Worker API unavailable; speech inference stays on the main thread.'
       : 'BackendWorker disabled via ONNX.register({ preferBackendWorker: false }).';

@@ -40,7 +40,7 @@ import {
   markModelOwnedByBackendWorker,
 } from '../../../../src/runtime/BackendWorkerModelOwnership';
 import { ModelRegistryAdapter } from '../../../../src/Adapters/ModelRegistryAdapter';
-import { ModelLifecycleAdapter } from '../../../../src/Adapters/ModelLifecycleAdapter';
+import { ModelLifecycleAdapter } from '../../../../src/Adapters/ModelLifecycleAdapter.js';
 import { EmbeddingsProtoAdapter } from '../../../../src/Adapters/EmbeddingsProtoAdapter';
 import {
   Runtime,

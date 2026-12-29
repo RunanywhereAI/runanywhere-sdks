@@ -181,4 +181,25 @@ describe('ONNX overlapping register()', () => {
     expect(backend.getBackendWorkerFactory()).toBe(factory);
     ONNX.unregister();
   });
+
+  it('worker-enabled A paused in init followed by worker-disabled B: predecessor disposed, factory cleared, diagnostics remain main, B stays registered after A settles', async () => {
+    const { ONNX, backend } = await load();
+    const older = ONNX.register(opts).catch((e: Error) => e);
+    await vi.waitFor(() => expect(hosts.length).toBe(1));
+
+    const newer = ONNX.register({ preferBackendWorker: false });
+    await vi.waitFor(() => expect(hosts[0].disposed).toBe(true));
+    expect(backend.getBackendWorkerFactory()).toBeNull();
+
+    hosts[0].resolve();
+    await newer;
+
+    expect(await older).toBeInstanceOf(Error);
+    expect(ONNX.registrationState).toBe('registered');
+    expect(ONNX.isRegistered).toBe(true);
+    expect(backend.setSpeechAccelerationMode).toHaveBeenLastCalledWith(
+      expect.objectContaining({ executionContext: 'main' }),
+    );
+    ONNX.unregister();
+  });
 });

@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EmscriptenRunanywhereModule } from '@runanywhere/web/backend';
-import { completeNativePhase1ForModule, modalityModuleFor } from '@runanywhere/web/backend';
+import {
+  completeNativePhase1ForModule,
+  modalityModuleFor,
+  registerWasmModule,
+  unregisterWasmModule,
+} from '@runanywhere/web/backend';
+import { ModelLifecycleAdapter, ModelRegistryAdapter } from '@runanywhere/web/internal';
 import { SherpaONNXBridge } from '../../../src/Foundation/SherpaONNXBridge.js';
 import { ONNX } from '../../../src/ONNX.js';
 
@@ -114,6 +120,9 @@ describe('SherpaONNXBridge pending loads', () => {
     const bridge = SherpaONNXBridge.shared;
     const old = moduleFixture();
     const successor = moduleFixture();
+    const llmOwner = moduleFixture();
+    registerWasmModule(['llm'], llmOwner as unknown as EmscriptenRunanywhereModule, ['llamacpp']);
+
     const waiting = gate();
     vi.spyOn(bridge as unknown as LoadableBridge, '_loadCommonsModule')
       .mockResolvedValueOnce(old as unknown as EmscriptenRunanywhereModule)
@@ -134,10 +143,14 @@ describe('SherpaONNXBridge pending loads', () => {
       expect(ONNX.registrationState).toBe('registered');
       expect(ONNX.isRegistered).toBe(true);
       expect(modalityModuleFor('stt')).toBe(successor);
+      expect(ModelLifecycleAdapter.tryDefault()?.boundModule).toBe(successor);
+      expect(ModelRegistryAdapter.tryDefault()?.boundModule).toBe(successor);
+      if (outcome === 'resolve') expect(old._rac_shutdown).toHaveBeenCalledTimes(1);
       expect(successor._rac_shutdown).not.toHaveBeenCalled();
     } finally {
       waiting.release();
       await stale;
+      unregisterWasmModule(llmOwner as unknown as EmscriptenRunanywhereModule);
     }
   });
 

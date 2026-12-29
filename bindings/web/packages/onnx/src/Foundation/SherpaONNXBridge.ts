@@ -255,10 +255,13 @@ export class SherpaONNXBridge {
     bridgeOwnedInit: boolean,
     onnxBackendRegistered: boolean,
     sherpaBackendRegistered: boolean,
+    published: boolean,
   ): void {
     if (sherpaBackendRegistered) this._callBackendUnregister(module, 'sherpa');
     if (onnxBackendRegistered) this._callBackendUnregister(module, 'onnx');
-    this._releaseNative(module, platformAdapter, bridgeOwnedInit);
+    // An unpublished module owns no registry slot, so skip the unregister that
+    // would otherwise re-elect lifecycle/registry defaults away from a live one.
+    this._releaseNative(module, platformAdapter, bridgeOwnedInit, published);
   }
 
   /** Shut down native state, then the adapter, then drop the capability slots. */
@@ -266,6 +269,7 @@ export class SherpaONNXBridge {
     module: CommonsModule | null,
     platformAdapter: PlatformAdapter | null,
     bridgeOwnedInit: boolean,
+    unregisterFromRegistry = true,
   ): void {
     if (module && bridgeOwnedInit) {
       try {
@@ -289,7 +293,7 @@ export class SherpaONNXBridge {
       }
     }
 
-    if (module) {
+    if (module && unregisterFromRegistry) {
       try {
         unregisterWasmModule(module);
       } catch (err) {
@@ -377,6 +381,7 @@ export class SherpaONNXBridge {
     const module = await this._loadCommonsModule(options);
     let platformAdapter: PlatformAdapter | null = null;
     let bridgeOwnedInit = false;
+    let published = false;
     let onnxBackendRegistered = false;
     let sherpaBackendRegistered = false;
     try {
@@ -445,6 +450,7 @@ export class SherpaONNXBridge {
         backend: 'onnx-sherpa',
         acceleration: 'cpu',
       });
+      published = true;
       // Cross-WASM composition is installed only through this explicit
       // backend hook once both sibling capability sets are available.
       registerRAGProvider();
@@ -463,7 +469,7 @@ export class SherpaONNXBridge {
       if (this._module !== module) {
         this._disposeModule(
           module, platformAdapter, bridgeOwnedInit,
-          onnxBackendRegistered, sherpaBackendRegistered,
+          onnxBackendRegistered, sherpaBackendRegistered, published,
         );
       }
     }
