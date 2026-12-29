@@ -112,8 +112,12 @@ describe('llm.generateStructured parser and empty-text handling', () => {
     });
     supportsProtoParse.mockReturnValue(false);
 
-    await expect(llm.generateStructured('Where is Paris?', schema)).rejects.toThrow(
-      /This Web WASM build does not export rac_structured_output_parse_proto/,
-    );
+    await expect(llm.generateStructured('Where is Paris?', schema)).rejects.toMatchObject({
+      proto: {
+        nestedMessage: expect.stringContaining(
+          'This Web WASM build does not export rac_structured_output_parse_proto',
+        ),
+      },
+    });
   });
 });

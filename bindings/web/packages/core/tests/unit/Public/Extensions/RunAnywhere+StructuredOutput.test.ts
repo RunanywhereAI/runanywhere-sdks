@@ -285,7 +285,13 @@ describe('extractStructuredOutput', () => {
 
   it('does not fall back to a TypeScript parser when the proto export is absent', () => {
     expect(() => extractStructuredOutput('{"city":"San Francisco"}', { jsonSchema: '{}' }))
-      .toThrow(/This Web WASM build does not export rac_structured_output_parse_proto/);
+      .toThrow(expect.objectContaining({
+        proto: expect.objectContaining({
+          nestedMessage: expect.stringContaining(
+            'This Web WASM build does not export rac_structured_output_parse_proto',
+          ),
+        }),
+      }));
   });
 
   it('throws a validation error for empty text before any missing-export fallback', () => {
