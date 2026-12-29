@@ -144,8 +144,9 @@ with ra.rag.open(ModelRef("minilm"), ModelRef("qwen2.5-0.5b")) as session:
 Install `runanywhere[rag]` for RAG support.
 
 **Python API change:** `PoolingMode.MAX` was renamed to `PoolingMode.LAST`. Value `2`
-means last-token pooling in the C API. The Python SDK still supports only mean pooling.
-Leave `EmbedOptions.pooling` unset or use `PoolingMode.MEAN`.
+means last-token pooling in the C API. Leave `EmbedOptions.pooling` unset to keep the
+model's default. The only explicit override Python accepts is `PoolingMode.MEAN`, which
+llama.cpp rejects if the model has fixed CLS or LAST pooling.
 
 ## Models
 
