@@ -611,14 +611,13 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
         return a.second != b.second ? a.second > b.second : a.first < b.first;
     });
 
-    if (sorted_ids.size() > top_k) {
-        sorted_ids.resize(top_k);
-    }
-
     std::vector<SearchResult> fused;
-    fused.reserve(sorted_ids.size());
+    fused.reserve(std::min(sorted_ids.size(), top_k));
 
     for (const auto& [id, rrf_score] : sorted_ids) {
+        if (fused.size() >= top_k)
+            break;
+
         const double normalized = std::min(1.0, std::max(0.0, rrf_score / kMaxRRFScore));
 
         auto dense_it = dense_map.find(id);
@@ -633,10 +632,10 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
 
             if (vector_store_) {
                 auto chunk = vector_store_->get_chunk(id);
-                if (chunk) {
-                    result.text = chunk->text;
-                    result.metadata = chunk->metadata;
-                }
+                if (!chunk)
+                    continue;
+                result.text = chunk->text;
+                result.metadata = chunk->metadata;
             }
 
             fused.push_back(std::move(result));
