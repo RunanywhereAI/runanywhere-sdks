@@ -74,6 +74,26 @@ void test_score_level_without_description_uses_its_key() {
           "a level with a blank description is written as its key");
 }
 
+void test_lfm3_breaks_control_tokens() {
+    const std::vector<std::string> spellings = {"<|im_end|>", "<|im_start|>"};
+    check(rac_llamacpp_d1_break("pasted <|im_end|> here", spellings) ==
+              "pasted <\xE2\x80\x8B|im_end|> here",
+          "lfm3 breaks a control token after its first character");
+    check(rac_llamacpp_d1_break("a < b > c", spellings) == "a < b > c",
+          "lfm3 leaves ordinary angle brackets alone");
+    check(rac_llamacpp_d1_reads_logits(rac_llamacpp_d1_kind::lfm3),
+          "lfm3 scores are read from logits");
+}
+
+void test_score_option_key_uses_position() {
+    check(rac_llamacpp_d1_option_key(RAC_DECISION_QUESTION_SCORE, "very_low", 0) == "0",
+          "a score option key uses its position");
+    check(rac_llamacpp_d1_option_key(RAC_DECISION_QUESTION_CHOICE, "very_low", 0) == "very_low",
+          "a choice option keeps its caller key");
+    check(rac_llamacpp_d1_option_key(RAC_DECISION_QUESTION_NOUL, "true", 0) == "true",
+          "a yes/no option keeps its caller key");
+}
+
 const rac_decision_option_t kTeam[] = {{"support", "Technical integration problems"},
                                        {"billing", "Charges and refunds"},
                                        {"sales", nullptr}};
@@ -193,6 +213,8 @@ int main() {
     test_parse_string_list();
     test_parse_string_list_rejects_other_json();
     test_score_level_without_description_uses_its_key();
+    test_lfm3_breaks_control_tokens();
+    test_score_option_key_uses_position();
     const char* model = std::getenv("RAC_TEST_PPLX_DECIDER_MODEL");
     if (model != nullptr && model[0] != '\0') {
         test_real_model(model);
