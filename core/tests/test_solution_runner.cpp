@@ -1298,6 +1298,13 @@ TEST(rag_invalid_tuning_fails_before_the_first_feed) {
     rac_solution_handle_t handle = nullptr;
     CHECK(rac_solution_create_from_proto(bytes.data(), bytes.size(), &handle) == RAC_SUCCESS);
     check_start(handle, "bm25_k1");
+
+    // A caller may attach a session before start(). The runner only stores its opaque ID.
+    int session = 0;
+    SolutionRunner runner(cfg);
+    rac_error_clear_details();
+    CHECK(runner.attach_rag_session(&session) == RAC_ERROR_INVALID_CONFIGURATION);
+    CHECK(last_error_detail_contains("bm25_k1"));
 }
 
 // ---------------------------------------------------------------------------
