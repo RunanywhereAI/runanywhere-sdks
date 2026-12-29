@@ -42,10 +42,8 @@ message VLMImage {
         string file_path = 1;
 
         // Compressed container bytes -- image/jpeg, image/png, image/webp.
-        // Must be decoded before native VLM dispatch (rac_vlm_image_from_proto
-        // rejects container bytes with RAC_ERROR_DECODING_ERROR). Set
-        // media_type alongside. Same slot name and meaning as
-        // ChatAttachment.data and Anthropic source.data.
+        // Decoded by commons. Set media_type alongside. Same slot name and
+        // meaning as ChatAttachment.data and Anthropic source.data.
         bytes  data      = 2;
 
         bytes  raw_rgb   = 3;   // 3 bytes/px
