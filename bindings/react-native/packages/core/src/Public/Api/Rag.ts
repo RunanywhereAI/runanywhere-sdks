@@ -27,7 +27,7 @@ import { decodeEvent, encode, preflight } from './Bridge';
 import { ensureModelLoaded } from './Models';
 import { toLlmOptions, toRagConfiguration } from './Options';
 import { toMatch, toRagResult, toRagStats } from './Results';
-import { pushStream } from './Stream';
+import { pushStream, type StreamController } from './Stream';
 import type {
   Match,
   ModelRef,
@@ -121,24 +121,22 @@ function buildQueryOptions(
   });
 }
 
+/** Settles when every native query, search and session change so far has ended. */
+let lastTurn: Promise<unknown> = Promise.resolve();
+
+/**
+ * Runs `call` after the ones before it have ended. The native layer has one
+ * session per process, runs one query at a time and can only cancel whichever
+ * is running, so a call must not start while another one can still be cancelled.
+ */
+function inTurn<T>(call: () => Promise<T>): Promise<T> {
+  const turn = lastTurn.then(call);
+  lastTurn = turn.catch(() => undefined);
+  return turn;
+}
+
 function createSession(config: RagConfig | undefined): RagSession {
   let closed = false;
-  /**
-   * Queries and searches the native layer has not finished, oldest first. It
-   * runs one at a time and refuses the others. Its cancel is per session, not
-   * per query, so it stops the oldest. A stream leaves at its last event,
-   * because the native layer is free again by then.
-   */
-  const pendingQueries = new Set<object>();
-
-  const trackQuery = async <T>(query: object, run: () => Promise<T>): Promise<T> => {
-    pendingQueries.add(query);
-    try {
-      return await run();
-    } finally {
-      pendingQueries.delete(query);
-    }
-  };
 
   const requireOpen = (): void => {
     if (closed) {
@@ -167,7 +165,10 @@ function createSession(config: RagConfig | undefined): RagSession {
           topK: topK ?? config?.topK ?? 0,
         },
       });
-      const response = await trackQuery({}, () => ragSearch(request));
+      const response = await inTurn(async () => {
+        requireOpen();
+        return ragSearch(request);
+      });
       if (response.error) {
         throw new SDKException(response.error);
       }
@@ -177,67 +178,69 @@ function createSession(config: RagConfig | undefined): RagSession {
     async query(question: string, options?: RagQueryOptions): Promise<RagResult> {
       requireOpen();
       const queryOptions = buildQueryOptions(question, options, config);
-      return toRagResult(await trackQuery({}, () => ragQuery(queryOptions)));
+      const result = await inTurn(async () => {
+        requireOpen();
+        return ragQuery(queryOptions);
+      });
+      return toRagResult(result);
     },
 
     queryStream(question: string, options?: RagQueryOptions): AsyncIterable<RagEvent> {
       requireOpen();
-      const query = {};
-      let native: Awaited<ReturnType<typeof preflight>> | null = null;
+      let cancel: (() => Promise<unknown>) | null = null;
+
+      const run = async (controller: StreamController<RagEvent>): Promise<void> => {
+        const native = await preflight();
+        if (controller.closed) return;
+        requireOpen();
+        const requestBytes = encode(
+          buildQueryOptions(question, options, config),
+          RAGQueryOptions
+        );
+        let cancelled: Promise<unknown> | undefined;
+        cancel = () => (cancelled ??= native.ragCancelProto().catch(() => undefined));
+        try {
+          await native.ragQueryStreamProto(requestBytes, (eventBytes: ArrayBuffer) => {
+            const event = decodeEvent(eventBytes, RAGStreamEvent);
+            switch (event.kind) {
+              case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_TOKEN:
+                if (event.token.length > 0) {
+                  controller.push({
+                    type: 'textDelta',
+                    text: event.token,
+                    kind: 'text',
+                  });
+                }
+                break;
+              case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_COMPLETED:
+                controller.push({
+                  type: 'completed',
+                  result: toRagResult(event.result ?? RAGResult.fromPartial({})),
+                });
+                controller.finish();
+                break;
+              case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_ERROR:
+                controller.fail(
+                  event.error
+                    ? new SDKException(event.error)
+                    : SDKException.generationFailedWith('RAG query failed')
+                );
+                break;
+              default:
+                break;
+            }
+          });
+          controller.finish();
+        } finally {
+          cancel = null;
+          await cancelled;
+        }
+      };
 
       return pushStream<RagEvent>(
-        async (controller) => {
-          const core = await preflight();
-          if (controller.closed) return;
-          requireOpen();
-          native = core;
-          const requestBytes = encode(
-            buildQueryOptions(question, options, config),
-            RAGQueryOptions
-          );
-          void trackQuery(query, () =>
-            core.ragQueryStreamProto(requestBytes, (eventBytes: ArrayBuffer) => {
-              const event = decodeEvent(eventBytes, RAGStreamEvent);
-              switch (event.kind) {
-                case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_TOKEN:
-                  if (event.token.length > 0) {
-                    controller.push({
-                      type: 'textDelta',
-                      text: event.token,
-                      kind: 'text',
-                    });
-                  }
-                  break;
-                case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_COMPLETED:
-                  pendingQueries.delete(query);
-                  controller.push({
-                    type: 'completed',
-                    result: toRagResult(event.result ?? RAGResult.fromPartial({})),
-                  });
-                  controller.finish();
-                  break;
-                case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_ERROR:
-                  pendingQueries.delete(query);
-                  controller.fail(
-                    event.error
-                      ? new SDKException(event.error)
-                      : SDKException.generationFailedWith('RAG query failed')
-                  );
-                  break;
-                default:
-                  break;
-              }
-            })
-          )
-            .then(() => controller.finish())
-            .catch((error: Error) => controller.fail(error));
-        },
+        (controller) => inTurn(() => run(controller)),
         async () => {
-          // Closing the session already cancelled its query, and the native
-          // layer may be serving the next session by now.
-          if (closed) return;
-          const [runningQuery] = pendingQueries;
-          if (runningQuery === query) await native?.ragCancelProto();
+          await cancel?.();
         }
       );
     },
@@ -256,7 +259,10 @@ function createSession(config: RagConfig | undefined): RagSession {
       if (closed) return;
       closed = true;
       if (activeSession === session) activeSession = null;
-      await ragDestroyPipeline();
+      // Does not wait for its turn: closing stops the query that is running.
+      const destroyed = ragDestroyPipeline();
+      lastTurn = Promise.allSettled([lastTurn, destroyed]);
+      await destroyed;
     },
   };
 
@@ -293,13 +299,12 @@ export const rag = {
         ModelCategory.MODEL_CATEGORY_LANGUAGE
       );
     }
-    await ragCreatePipeline(
-      toRagConfiguration(
-        options.embeddingModel.id,
-        options.llmModel?.id ?? '',
-        options.config
-      )
+    const configuration = toRagConfiguration(
+      options.embeddingModel.id,
+      options.llmModel?.id ?? '',
+      options.config
     );
+    await inTurn(() => ragCreatePipeline(configuration));
     const session = createSession(options.config);
     activeSession = session;
     return session;

@@ -1,14 +1,43 @@
 /**
- * The native RAG cancel stops whichever query is running, so closing a stream
- * may only call it while that stream's own query is in flight.
+ * The native RAG cancel stops whichever query is running, so queries, searches
+ * and new sessions take turns, and closing a stream may only cancel its own.
  */
 
+/** Runs one call at a time like the native layer, and records what reached it. */
 const mockNative = {
-  ragQueryStreamProto: jest.fn<
-    Promise<void>,
-    [ArrayBuffer, (eventBytes: ArrayBuffer) => void]
-  >(),
-  ragCancelProto: jest.fn<Promise<ArrayBuffer>, []>(),
+  log: [] as string[],
+  running: null as { name: string; end: () => void } | null,
+
+  start(name: string): Promise<void> {
+    if (this.running) throw new Error(`${name} started during ${this.running.name}`);
+    this.log.push(name);
+    return new Promise((resolve) => {
+      this.running = {
+        name,
+        end: () => {
+          this.running = null;
+          resolve();
+        },
+      };
+    });
+  },
+
+  /** Sends events to the running stream. */
+  emit: (_eventBytes: ArrayBuffer): void => undefined,
+
+  ragQueryStreamProto(
+    requestBytes: ArrayBuffer,
+    onEvent: (eventBytes: ArrayBuffer) => void
+  ): Promise<void> {
+    this.emit = onEvent;
+    return this.start(mockQuestion(requestBytes));
+  },
+
+  ragCancelProto(): Promise<ArrayBuffer> {
+    this.log.push(`cancel ${this.running?.name ?? 'nothing'}`);
+    this.running?.end();
+    return Promise.resolve(new ArrayBuffer(0));
+  },
 };
 
 jest.mock('../../../../src/Public/Api/Bridge', () => ({
@@ -20,14 +49,22 @@ jest.mock('../../../../src/Public/Api/Models', () => ({
   ensureModelLoaded: jest.fn(() => Promise.resolve()),
 }));
 
-const mockRagQuery = jest.fn<Promise<unknown>, [unknown]>();
-const mockRagSearch = jest.fn<Promise<unknown>, [unknown]>();
-
 jest.mock('../../../../src/Public/Extensions/RAG/RunAnywhere+RAG', () => ({
-  ragQuery: (options: unknown) => mockRagQuery(options),
-  ragSearch: (request: unknown) => mockRagSearch(request),
-  ragCreatePipeline: jest.fn(() => Promise.resolve()),
-  ragDestroyPipeline: jest.fn(() => Promise.resolve()),
+  ragQuery: async (options: RAGQueryOptions) => {
+    await mockNative.start(options.query);
+    return RAGResult.fromPartial({ answer: options.query });
+  },
+  ragSearch: async (request: RAGSearchRequest) => {
+    await mockNative.start(request.query);
+    return RAGSearchResponse.fromPartial({});
+  },
+  ragCreatePipeline: async () => {
+    mockNative.log.push('open');
+  },
+  ragDestroyPipeline: async () => {
+    mockNative.log.push('close');
+    mockNative.running?.end();
+  },
 }));
 
 jest.mock('react-native', () => ({
@@ -41,220 +78,156 @@ jest.mock('../../../../src/native', () => ({
 }));
 
 import {
+  RAGQueryOptions,
   RAGResult,
+  RAGSearchRequest,
   RAGSearchResponse,
   RAGStreamEvent,
   RAGStreamEventKind,
 } from '@runanywhere/proto-ts/rag';
 import { preflight } from '../../../../src/Public/Api/Bridge';
 import { rag } from '../../../../src/Public/Api/Rag';
-import type { RagQueryOptions, RagSession } from '../../../../src/Public/Api/Types';
+import type { RagEvent, RagQueryOptions, RagSession } from '../../../../src/Public/Api/Types';
 
-/** Lets the started promises run up to their next native call. */
-const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+const mockQuestion = (requestBytes: ArrayBuffer): string =>
+  RAGQueryOptions.decode(new Uint8Array(requestBytes)).query;
 
 const eventBytes = (kind: RAGStreamEventKind): ArrayBuffer =>
   Uint8Array.from(RAGStreamEvent.encode(RAGStreamEvent.fromPartial({ kind })).finish()).buffer;
 
+/** Lets the started promises run until each waits for the native layer. */
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+const openSession = (): Promise<RagSession> => rag.open({ embeddingModel: { id: 'minilm' } });
+
 describe('rag session queryStream cancel', () => {
   let session: RagSession;
 
+  const stream = (question: string, options?: RagQueryOptions): AsyncIterator<RagEvent> =>
+    session.queryStream(question, options)[Symbol.asyncIterator]();
+
   beforeEach(async () => {
-    mockNative.ragQueryStreamProto.mockReset();
-    mockNative.ragCancelProto.mockReset().mockResolvedValue(new ArrayBuffer(0));
-    session = await rag.open({ embeddingModel: { id: 'minilm' } });
+    session = await openSession();
+    mockNative.log = [];
   });
 
   afterEach(async () => {
     await session.close();
-  });
-
-  it('does not cancel when the options were refused', async () => {
-    const options = {
-      retrieval: { vectorStore: 'pgvector' },
-    } as unknown as RagQueryOptions;
-    const readAndClose = async (): Promise<void> => {
-      const iterator = session.queryStream('q', options)[Symbol.asyncIterator]();
-      try {
-        await iterator.next();
-      } finally {
-        await iterator.return?.();
-      }
-    };
-
-    await expect(readAndClose()).rejects.toThrow(/vectorStore/);
-
-    expect(mockNative.ragQueryStreamProto).not.toHaveBeenCalled();
-    expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
-  });
-
-  it('does not cancel once its own query has ended', async () => {
-    mockNative.ragQueryStreamProto.mockResolvedValue(undefined);
-    const iterator = session.queryStream('q')[Symbol.asyncIterator]();
-
-    expect((await iterator.next()).done).toBe(true);
-    await iterator.return?.();
-
-    expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
+    await settle();
   });
 
   it('cancels a query that is still running', async () => {
-    let started!: () => void;
-    const running = new Promise<void>((resolve) => {
-      started = resolve;
-    });
-    mockNative.ragQueryStreamProto.mockImplementation(() => {
-      started();
-      return new Promise<void>(() => undefined);
-    });
-    const iterator = session.queryStream('q')[Symbol.asyncIterator]();
-
-    const pending = iterator.next();
-    await running;
-    await iterator.return?.();
-
-    expect(mockNative.ragCancelProto).toHaveBeenCalledTimes(1);
-    expect((await pending).done).toBe(true);
-  });
-
-  it('does not cancel another stream that is still running', async () => {
-    let refuse!: (error: Error) => void;
-    mockNative.ragQueryStreamProto
-      .mockImplementationOnce(() => new Promise<void>(() => undefined))
-      .mockImplementationOnce(
-        () =>
-          new Promise<void>((_, reject) => {
-            refuse = reject;
-          })
-      );
-    const first = session.queryStream('first')[Symbol.asyncIterator]();
-    const second = session.queryStream('second')[Symbol.asyncIterator]();
-    const firstRead = first.next();
-    await settle();
-    const secondRead = second.next();
-    await settle();
-    expect(mockNative.ragQueryStreamProto).toHaveBeenCalledTimes(2);
-
-    await second.return?.();
-    expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
-    refuse(new Error('a RAG query is already active'));
+    const first = stream('first');
+    const read = first.next();
     await settle();
 
     await first.return?.();
-    expect(mockNative.ragCancelProto).toHaveBeenCalledTimes(1);
-    await Promise.all([firstRead, secondRead]);
+
+    expect(mockNative.log).toEqual(['first', 'cancel first']);
+    expect((await read).done).toBe(true);
   });
 
-  it('cancels a query that started before the previous one had settled', async () => {
-    let settleFirst!: () => void;
-    mockNative.ragQueryStreamProto
-      .mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            settleFirst = resolve;
-          })
-      )
-      .mockImplementationOnce(() => new Promise<void>(() => undefined));
-    const first = session.queryStream('first')[Symbol.asyncIterator]();
-    const second = session.queryStream('second')[Symbol.asyncIterator]();
-    const firstRead = first.next();
-    await settle();
-    const secondRead = second.next();
-    await settle();
-    settleFirst();
-    expect((await firstRead).done).toBe(true);
+  it('does not cancel when the options were refused', async () => {
+    const refused = stream('first', {
+      retrieval: { vectorStore: 'pgvector' },
+    } as unknown as RagQueryOptions);
 
-    await second.return?.();
+    await expect(refused.next()).rejects.toThrow(/vectorStore/);
+    await refused.return?.();
 
-    expect(mockNative.ragCancelProto).toHaveBeenCalledTimes(1);
-    await secondRead;
+    expect(mockNative.log).toEqual([]);
+  });
+
+  it('does not cancel once its own query has ended', async () => {
+    const first = stream('first');
+    const read = first.next();
+    await settle();
+    mockNative.running?.end();
+
+    expect((await read).done).toBe(true);
+    await first.return?.();
+
+    expect(mockNative.log).toEqual(['first']);
   });
 
   it.each([
-    {
-      name: 'query',
-      native: mockRagQuery,
-      result: RAGResult.fromPartial({ answer: 'ok' }),
-      call: () => session.query('first'),
-    },
-    {
-      name: 'search',
-      native: mockRagSearch,
-      result: RAGSearchResponse.fromPartial({}),
-      call: () => session.search('first'),
-    },
-  ])('does not cancel a $name that is still running', async ({ native, result, call }) => {
-    let answer!: (value: unknown) => void;
-    native.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        })
-    );
-    mockNative.ragQueryStreamProto.mockImplementation(
-      () => new Promise<void>(() => undefined)
-    );
+    { name: 'query', call: () => session.query('first') },
+    { name: 'search', call: () => session.search('first') },
+    { name: 'stream', call: () => stream('first').next() },
+  ])('neither starts during a running $name nor cancels it', async ({ call }) => {
     const running: Promise<unknown> = call();
-    const stream = session.queryStream('second')[Symbol.asyncIterator]();
-    const read = stream.next();
+    const second = stream('second');
+    const read = second.next();
     await settle();
 
-    await stream.return?.();
-    expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
+    await second.return?.();
+    await settle();
+    expect(mockNative.log).toEqual(['first']);
 
-    answer(result);
+    mockNative.running?.end();
     await running;
-    await read;
+    await settle();
+    expect(mockNative.log).toEqual(['first']);
+    expect((await read).done).toBe(true);
   });
 
   it.each([
     { name: 'completed', kind: RAGStreamEventKind.RAG_STREAM_EVENT_KIND_COMPLETED },
     { name: 'error', kind: RAGStreamEventKind.RAG_STREAM_EVENT_KIND_ERROR },
   ])('does not cancel the next query after its own $name event', async ({ kind }) => {
-    mockNative.ragQueryStreamProto
-      .mockImplementationOnce((_, onEvent) => {
-        onEvent(eventBytes(kind));
-        return new Promise<void>(() => undefined);
-      })
-      .mockImplementationOnce(() => new Promise<void>(() => undefined));
-    const first = session.queryStream('first')[Symbol.asyncIterator]();
-    await first.next().catch(() => undefined);
-    const second = session.queryStream('second')[Symbol.asyncIterator]();
-    const secondRead = second.next();
+    const first = stream('first');
+    const read = first.next().catch(() => undefined);
+    await settle();
+    mockNative.emit(eventBytes(kind));
+    await read;
+    const next = session.query('second');
     await settle();
 
     await first.return?.();
-    expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
-
-    await second.return?.();
-    expect(mockNative.ragCancelProto).toHaveBeenCalledTimes(1);
-    await secondRead;
-  });
-
-  it('does not run on the session that replaced its own', async () => {
-    const stale = session.queryStream('q')[Symbol.asyncIterator]();
-    await session.close();
-    session = await rag.open({ embeddingModel: { id: 'minilm' } });
-
-    await expect(stale.next()).rejects.toThrow(/closed/);
-
-    expect(mockNative.ragQueryStreamProto).not.toHaveBeenCalled();
-  });
-
-  it('does not cancel a query of the session that replaced its own', async () => {
-    mockNative.ragQueryStreamProto.mockImplementation(
-      () => new Promise<void>(() => undefined)
-    );
-    const stale = session.queryStream('q')[Symbol.asyncIterator]();
-    const read = stale.next();
+    mockNative.running?.end();
     await settle();
-    await session.close();
-    session = await rag.open({ embeddingModel: { id: 'minilm' } });
+    expect(mockNative.log).not.toContain('cancel second');
+    expect(mockNative.running?.name).toBe('second');
 
-    await stale.return?.();
+    mockNative.running?.end();
+    expect((await next).answer).toBe('second');
+  });
 
-    expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
-    await read;
+  it('starts the next query only after a cancel has ended', async () => {
+    let endCancel!: () => void;
+    const cancelProto = jest.spyOn(mockNative, 'ragCancelProto').mockImplementationOnce(() => {
+      mockNative.running?.end();
+      return new Promise((resolve) => {
+        endCancel = () => resolve(new ArrayBuffer(0));
+      });
+    });
+    const first = stream('first');
+    const read = first.next();
+    await settle();
+    const closing = first.return?.();
+    const next = session.query('second');
+    await settle();
+    expect(mockNative.log).toEqual(['first']);
+
+    endCancel();
+    await closing;
+    await settle();
+    expect(mockNative.log).toEqual(['first', 'second']);
+
+    mockNative.running?.end();
+    await Promise.all([read, next]);
+    cancelProto.mockRestore();
+  });
+
+  it('keeps going after a query fails', async () => {
+    jest.mocked(preflight).mockRejectedValueOnce(new Error('not ready'));
+    await expect(stream('first').next()).rejects.toThrow('not ready');
+
+    const next = session.query('second');
+    await settle();
+    mockNative.running?.end();
+
+    expect((await next).answer).toBe('second');
   });
 
   it('does not start a query that was closed before the native layer was ready', async () => {
@@ -265,15 +238,40 @@ describe('rag session queryStream cancel', () => {
           ready = () => resolve(mockNative as never);
         })
     );
-    const stream = session.queryStream('q')[Symbol.asyncIterator]();
-    const read = stream.next();
+    const first = stream('first');
+    const read = first.next();
     await settle();
 
-    await stream.return?.();
+    await first.return?.();
     ready();
     await settle();
 
-    expect(mockNative.ragQueryStreamProto).not.toHaveBeenCalled();
+    expect(mockNative.log).toEqual([]);
     expect((await read).done).toBe(true);
+  });
+
+  it('does not run on the session that replaced its own', async () => {
+    const stale = stream('first');
+    await session.close();
+    session = await openSession();
+
+    await expect(stale.next()).rejects.toThrow(/closed/);
+
+    expect(mockNative.log).toEqual(['close', 'open']);
+  });
+
+  it('opens the next session only after the queries of the last one have ended', async () => {
+    const running = stream('first').next();
+    const waiting = session.query('second');
+    await settle();
+
+    const closing = session.close();
+    const opening = openSession();
+
+    await expect(waiting).rejects.toThrow(/closed/);
+    await closing;
+    session = await opening;
+    expect((await running).done).toBe(true);
+    expect(mockNative.log).toEqual(['first', 'close', 'open']);
   });
 });
