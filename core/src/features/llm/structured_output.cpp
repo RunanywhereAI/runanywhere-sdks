@@ -993,9 +993,15 @@ extern "C" rac_result_t rac_structured_output_prepare_prompt_proto(
         if (options.has_regex() && !options.regex().empty()) {
             result.set_regex_pattern(options.regex());
         }
+        // VALIDATION_ONLY does not constrain decoding, so it must not fail on a
+        // schema the grammar compiler rejects (the generate path skips the same
+        // compile for this mode).
+        const auto mode = options.has_mode() ? options.mode()
+                                             : runanywhere::v1::STRUCTURED_OUTPUT_MODE_UNSPECIFIED;
+        const bool constrain = mode != runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY;
         if (options.has_grammar() && !options.grammar().empty()) {
             result.set_grammar(options.grammar());
-        } else if (options.has_schema() && !options.schema().empty()) {
+        } else if (constrain && options.has_schema() && !options.schema().empty()) {
             std::string gbnf;
             std::string err;
             if (!rac::llm::json_schema_to_gbnf(options.schema(), &gbnf, &err)) {
