@@ -912,20 +912,25 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     structured->set_include_schema_in_prompt(true);
     structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     check_prompt(instructions, instructions);
-    prepare.mutable_options()->set_schema(
-        R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})");
     prepare.mutable_options()->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
-    CHECK(serialize(prepare, &encoded), "serialize array reference");
-    rac_proto_buffer_init(&prepared);
-    CHECK(rac_structured_output_prepare_prompt_proto(encoded.data(), encoded.size(), &prepared) ==
-                  RAC_SUCCESS &&
-              parse_buffer(prepared, &result) &&
-              result.system_prompt().find("character [") != std::string::npos,
-          "array sibling determines prompt");
-    rac_proto_buffer_free(&prepared);
+    for (
+        const auto* schema :
+        {R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
+         R"({"anyOf":[{"type":"array"},{"type":"null"}],"$ref":"#/$defs/A","$defs":{"A":{"type":"array"}}})"}) {
+        prepare.mutable_options()->set_schema(schema);
+        CHECK(serialize(prepare, &encoded), "serialize array reference");
+        rac_proto_buffer_init(&prepared);
+        CHECK(rac_structured_output_prepare_prompt_proto(encoded.data(), encoded.size(),
+                                                         &prepared) == RAC_SUCCESS &&
+                  parse_buffer(prepared, &result) &&
+                  result.system_prompt().find("character [") != std::string::npos,
+              "an explicit array type takes precedence over root hints across references");
+        rac_proto_buffer_free(&prepared);
+    }
     for (const auto* schema :
          {R"({"$ref":"#/$defs/any","$defs":{"any":true}})",
           R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",
+          R"({"anyOf":[{"type":"string"},{"type":"null"}]})",
           R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
         structured->set_schema(schema);
         std::vector<uint8_t> bytes;

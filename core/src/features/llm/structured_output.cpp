@@ -542,6 +542,28 @@ static bool requires_container(ReferenceBudget& budget, const json& document, co
     return false;
 }
 
+static const char* json_root_hint(const json& schema) {
+    const auto type_it = schema.find("type");
+    if (type_it != schema.end() && type_it->is_string()) {
+        const std::string type = type_it->get<std::string>();
+        if (type == "array") {
+            return "array";
+        }
+        return type == "object" ? "object" : "value";
+    }
+
+    // Without an explicit container type, alternatives can permit scalar answers.
+    if (schema.contains("type") || schema.contains("oneOf") || schema.contains("anyOf") ||
+        schema.contains("allOf") || schema.contains("enum") || schema.contains("const")) {
+        return "value";
+    }
+    if (schema.contains("items") && !schema.contains("properties")) {
+        return "array";
+    }
+
+    return nullptr;
+}
+
 static const char* expected_json_root_name(const char* json_schema) {
     json document;
     if (!json_schema || !parse_json_value(json_schema, &document) || !document.is_object()) {
@@ -549,28 +571,16 @@ static const char* expected_json_root_name(const char* json_schema) {
     }
 
     ReferenceBudget budget;
-    const auto roots = root_schemas(budget, document, document);
-    for (const auto* part : roots) {
+    const char* hint = nullptr;
+    for (const auto* part : root_schemas(budget, document, document)) {
+        // An explicit type anywhere in the reference chain takes precedence over hints.
         const auto type = part->find("type");
-        if (type != part->end() && type->is_string()) {
-            if (*type == "array")
-                return "array";
-            return *type == "object" ? "object" : "value";
-        }
+        if (type != part->end() && type->is_string())
+            return json_root_hint(*part);
+        if (!hint)
+            hint = part->is_boolean() ? "value" : json_root_hint(*part);
     }
-    for (const auto* part : roots) {
-        const auto& schema = *part;
-        if (schema.is_boolean() || schema.contains("type") || schema.contains("oneOf") ||
-            schema.contains("anyOf") || schema.contains("allOf") || schema.contains("enum") ||
-            schema.contains("const")) {
-            return "value";
-        }
-        if (schema.contains("items") && !schema.contains("properties")) {
-            return "array";
-        }
-    }
-
-    return "object";
+    return hint ? hint : "object";
 }
 
 static const char* expected_start_token(const char* root_name) {
