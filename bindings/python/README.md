@@ -144,9 +144,10 @@ with ra.rag.open(ModelRef("minilm"), ModelRef("qwen2.5-0.5b")) as session:
 Install `runanywhere[rag]` for RAG support.
 
 **Python API change:** `PoolingMode.MAX` was renamed to `PoolingMode.LAST`. Value `2`
-means last-token pooling in the C API. Leave `EmbedOptions.pooling` unset to keep the
-model's default. The only explicit override Python accepts is `PoolingMode.MEAN`, which
-llama.cpp rejects if the model has fixed CLS or LAST pooling.
+means last-token pooling in the C API. Leaving `EmbedOptions.pooling` unset requests no
+override. llama.cpp keeps its native pooling mode when one is defined. The ONNX embedding
+provider uses mean pooling. Python accepts only `PoolingMode.MEAN` as an explicit override,
+which llama.cpp rejects for models with fixed CLS or LAST pooling.
 
 ## Models
 
