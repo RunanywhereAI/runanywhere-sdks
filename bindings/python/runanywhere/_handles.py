@@ -186,6 +186,7 @@ class LLMModel:
             system_prompt=kwargs.get("system_prompt"),
             grammar=kwargs.get("grammar"),
             structured_schema=kwargs.get("structured_schema"),
+            include_schema_in_prompt=kwargs.get("include_schema_in_prompt"),
             disable_thinking=kwargs.get("disable_thinking"),
             include_thoughts=bool(kwargs.get("include_thoughts")),
             stop_sequences=kwargs.get("stop_sequences"),

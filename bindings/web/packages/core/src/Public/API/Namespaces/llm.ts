@@ -18,7 +18,7 @@ import { ToolCalling, type ToolExecutor } from '../../Extensions/RunAnywhere+Too
 import { WebModelLifecycle } from '../../Extensions/RunAnywhere+ModelLifecycle.js';
 import { extractStructuredOutputAsync } from '../../Extensions/RunAnywhere+TextGeneration.js';
 import type { ChatMessage } from '../Inputs.js';
-import type { JsonSchema, LlmOptions, StructuredOutputMode } from '../Options.js';
+import type { JsonSchema, LlmOptions, StructuredOutput, StructuredOutputMode } from '../Options.js';
 import type { GenerationEvent } from '../Events.js';
 import type { GenerationResult, StructuredExtraction, StructuredResult } from '../Results.js';
 import {
@@ -303,9 +303,13 @@ export const llm = {
     prompt: string,
     schema: JsonSchema,
     mode: StructuredOutputMode = 'constrained',
-    options?: LlmOptions,
+    options?: LlmOptions & Pick<StructuredOutput, 'includeSchemaInPrompt'>,
   ): Promise<StructuredResult> {
-    const structuredOutput = toProtoStructuredOutputOptions(schema.json, mode);
+    const structuredOutput = toProtoStructuredOutputOptions(
+      schema.json,
+      mode,
+      options?.includeSchemaInPrompt,
+    );
     const generation = await generateCore(prompt, options, structuredOutput);
     const adapter = StructuredOutputProtoAdapter.tryDefault();
     if (!adapter?.supportsProtoParse()) {

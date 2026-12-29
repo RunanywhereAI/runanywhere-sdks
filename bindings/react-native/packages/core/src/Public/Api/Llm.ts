@@ -372,9 +372,9 @@ export const llm = {
     const effectiveOptions: LlmOptions = {
       ...options,
       structuredOutput: {
+        ...options?.structuredOutput,
         schema,
         mode: effectiveMode,
-        strict: options?.structuredOutput?.strict,
       },
       toolChoice: 'none',
     };
@@ -385,7 +385,7 @@ export const llm = {
         text,
         options: StructuredOutputOptions.fromPartial({
           schema,
-          includeSchemaInPrompt: true,
+          includeSchemaInPrompt: options?.structuredOutput?.includeSchemaInPrompt ?? true,
         }),
       });
       const resultBytes = await native.structuredOutputParseProto(

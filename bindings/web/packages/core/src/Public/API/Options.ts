@@ -70,6 +70,8 @@ export interface JsonSchema {
 
 /** Force the model's output to satisfy a schema. */
 export interface StructuredOutput {
+  /** Include schema instructions in the prompt. Defaults to true. */
+  includeSchemaInPrompt?: boolean;
   schema: JsonSchema;
   strict?: boolean;
 }

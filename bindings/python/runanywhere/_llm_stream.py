@@ -73,6 +73,7 @@ def build_llm_generate_request(
     system_prompt: Optional[str] = None,
     grammar: Optional[str] = None,
     structured_schema: Optional[str] = None,
+    include_schema_in_prompt: Optional[bool] = None,
     disable_thinking: Optional[bool] = None,
     include_thoughts: bool = False,
     stop_sequences: Optional[List[str]] = None,
@@ -118,6 +119,8 @@ def build_llm_generate_request(
             so.grammar = grammar
         else:
             so.schema = structured_schema  # type: ignore[assignment]
+            if include_schema_in_prompt is not None:
+                so.include_schema_in_prompt = include_schema_in_prompt
         so.mode = so_pb.STRUCTURED_OUTPUT_MODE_CONSTRAINED
         options.structured_output.CopyFrom(so)
     if disable_thinking:

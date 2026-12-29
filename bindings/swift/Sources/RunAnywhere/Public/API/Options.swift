@@ -94,19 +94,24 @@ public struct StructuredOutput: Sendable {
     /// generation is validated the same way regardless of this flag.
     public var strict: Bool = true
 
+    /// Include schema instructions in the prompt. Defaults to true.
+    public var includeSchemaInPrompt: Bool
+
     /// Build a structured-output constraint.
     public init(
         schema: JsonSchema,
         strict: Bool = true,
-        mode: StructuredEnforcementMode = .constrained
+        mode: StructuredEnforcementMode = .constrained,
+        includeSchemaInPrompt: Bool = true
     ) {
         self.schema = schema
         self.strict = strict
+        self.includeSchemaInPrompt = includeSchemaInPrompt
         self.mode = mode
     }
 
     func toProto() -> RAStructuredOutputOptions {
-        var proto = RAStructuredOutputOptions.defaults(schema: schema, includeSchemaInPrompt: true)
+        var proto = RAStructuredOutputOptions.defaults(schema: schema, includeSchemaInPrompt: includeSchemaInPrompt)
         switch mode {
         case .constrained:
             proto.mode = .constrained

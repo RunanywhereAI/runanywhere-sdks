@@ -188,11 +188,7 @@ class Llm:
         """
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        if opts.structured_output is not None:
-            _require_constrained_mode(opts.structured_output.mode)
-        opts.structured_output = StructuredOutput(schema=schema)
-        opts.tools = []
-        opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+        _configure_structured(opts, schema)
         result = _generation.collect(self._plain(text, opts))
         return _structured(result)
 
@@ -207,11 +203,7 @@ class Llm:
         """Async form of :meth:`generate_structured`."""
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        if opts.structured_output is not None:
-            _require_constrained_mode(opts.structured_output.mode)
-        opts.structured_output = StructuredOutput(schema=schema)
-        opts.tools = []
-        opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+        _configure_structured(opts, schema)
         result = await _generation.acollect(self._aplain(text, opts))
         return _structured(result)
 
@@ -256,7 +248,10 @@ class Llm:
         forced = opts.tool_choice.mode in (ToolChoiceMode.REQUIRED, ToolChoiceMode.FORCED)
         probe = LlmOptions(**{**opts.__dict__, "tools": [], "tool_choice": ToolChoice(ToolChoiceMode.NONE)})
         if forced:
-            probe.structured_output = StructuredOutput(schema=tool_call_schema(_specs(tools)))
+            # tool_call_prompt already requests a single JSON tool call.
+            probe.structured_output = StructuredOutput(
+                schema=tool_call_schema(_specs(tools)), include_schema_in_prompt=False
+            )
             reply = _generation.collect(self._plain(tool_call_prompt(text, _specs(tools)), probe)).text
             parsed = parse_structured(reply)
             if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str):
@@ -323,6 +318,16 @@ class Llm:
                 tool_call=event.tool_call,
                 result=event.result,
             )
+
+
+def _configure_structured(opts: LlmOptions, schema: JsonSchema) -> None:
+    structured = StructuredOutput(schema=schema)
+    if opts.structured_output is not None:
+        _require_constrained_mode(opts.structured_output.mode)
+        structured.include_schema_in_prompt = opts.structured_output.include_schema_in_prompt
+    opts.structured_output = structured
+    opts.tools = []
+    opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
 
 
 def _require_constrained_mode(mode: StructuredOutputMode) -> None:

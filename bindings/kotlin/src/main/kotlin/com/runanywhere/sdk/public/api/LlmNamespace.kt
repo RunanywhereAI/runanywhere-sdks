@@ -140,10 +140,7 @@ public class LlmNamespace internal constructor() {
         options: LlmOptions? = null,
     ): StructuredResult {
         val opts = options.orDefault().copy(toolChoice = ToolChoice.None)
-        val effectiveSchema = opts.structuredOutput?.schema ?: schema
-        val effectiveMode = opts.structuredOutput?.mode ?: mode
-        val effectiveStrict = opts.structuredOutput?.strict ?: true
-        val structuredOutput = StructuredOutput(schema = effectiveSchema, strict = effectiveStrict, mode = effectiveMode)
+        val structuredOutput = opts.structuredOutput ?: StructuredOutput(schema = schema, mode = mode)
         val generation = generateStructuredUnary(prompt, opts, structuredOutput)
         val parsed = parseStructuredOutput(generation, structuredOutput)
 
@@ -151,7 +148,7 @@ public class LlmNamespace internal constructor() {
             value = parsed.json,
             raw = parsed.raw_text ?: generation.text,
             valid = parsed.validation?.is_valid == true,
-            mode = effectiveMode,
+            mode = structuredOutput.mode,
             inputTokens = generation.inputTokens,
             outputTokens = generation.outputTokens,
             timeToFirstTokenMs = generation.timeToFirstTokenMs,

@@ -316,6 +316,7 @@ export function vlmToGenerationResult(result: VLMResult, requestId = ''): Genera
 export function toProtoStructuredOutputOptions(
   json: string,
   mode?: StructuredOutputMode,
+  includeSchemaInPrompt = true,
 ): StructuredOutputOptions {
   let protoMode: ProtoStructuredOutputMode | undefined;
   if (mode === 'constrained') {
@@ -326,7 +327,7 @@ export function toProtoStructuredOutputOptions(
     protoMode = ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_REPAIR;
   }
   return {
-    includeSchemaInPrompt: true,
+    includeSchemaInPrompt,
     schema: json,
     ...(protoMode !== undefined ? { mode: protoMode } : {}),
   };

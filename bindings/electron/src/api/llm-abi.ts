@@ -138,7 +138,7 @@ export function toProtoOptions(
     structuredOutput: schema
       ? {
           schema: JSON.stringify(schema),
-          includeSchemaInPrompt: true,
+          includeSchemaInPrompt: o.structuredOutput?.includeSchemaInPrompt ?? true,
           mode: strict
             ? StructuredOutputMode.STRUCTURED_OUTPUT_MODE_CONSTRAINED
             : StructuredOutputMode.STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY,

@@ -50,6 +50,8 @@ export interface ThinkingPattern {
 
 /** A schema the output must satisfy. */
 export interface StructuredOutput {
+  /** Include schema instructions in the prompt. Defaults to true. */
+  includeSchemaInPrompt?: boolean;
   schema: JsonSchema;
   /** Constrain decoding so the output cannot violate the schema. Default true. */
   strict?: boolean;

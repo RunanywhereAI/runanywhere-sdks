@@ -138,6 +138,8 @@ export interface ReasoningOptions {
 
 /** Schema-constrained output for a generation. */
 export interface StructuredOutput {
+  /** Include schema instructions in the prompt. Defaults to true. */
+  includeSchemaInPrompt?: boolean;
   schema: JsonSchema;
   mode?: StructuredOutputMode;
   strict?: boolean;
