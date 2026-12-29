@@ -1701,6 +1701,7 @@ int test_parallel_tool_prompt_wording() {
             false));
         ASSERT_TRUE(has(on, "one or more tools in the same reply"));
         ASSERT_TRUE(!has(on, "exactly one"));
+        ASSERT_TRUE(!off.empty());
         ASSERT_TRUE(!has(off, "one or more"));
     }
     // REQUIRED default format.
@@ -1739,7 +1740,23 @@ int test_parallel_tool_prompt_wording() {
             false));
         ASSERT_TRUE(has(on, "one or more tools in the same reply"));
         ASSERT_TRUE(!has(on, "exactly one"));
+        ASSERT_TRUE(!off.empty());
+        ASSERT_TRUE(has(off, "<|tool_call_start|>"));
         ASSERT_TRUE(!has(off, "one or more"));
+
+        // The definitions-based format prompt still carries the original
+        // single-call wording for LFM2.
+        rac_tool_parameter_t param = {"q", RAC_TOOL_PARAM_STRING, "query", RAC_TRUE, nullptr};
+        rac_tool_definition_t tool = {"do_thing", "test tool", &param, 1, nullptr};
+        char* definition_prompt = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_format_prompt_with_format(&tool, 1, RAC_TOOL_FORMAT_LFM2,
+                                                              &definition_prompt),
+                      RAC_SUCCESS);
+        ASSERT_TRUE(definition_prompt != nullptr);
+        ASSERT_TRUE(std::strstr(definition_prompt,
+                                "To call a tool, output exactly one call in this format:") !=
+                    nullptr);
+        rac_free(definition_prompt);
     }
     // Bare-Pythonic grammar path stays single-call even when the option is on.
     {
