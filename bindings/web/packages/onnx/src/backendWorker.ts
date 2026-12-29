@@ -5,7 +5,7 @@ import {
   type BackendWorkerScope,
   type EmscriptenRunanywhereModule,
 } from '@runanywhere/web/backend';
-import { createRAGCallQueue } from './ragCallQueue.js';
+import { createBackendCallQueue } from './backendCallQueue.js';
 import { WorkerOnnxRuntime, type WorkerOnnxModule } from './workerOnnxRuntime.js';
 
 interface WorkerLoadPayload {
@@ -24,7 +24,7 @@ interface RAGSessionPayload {
 }
 
 const runtime = new WorkerOnnxRuntime();
-const runRAGSerialized = createRAGCallQueue();
+const queue = createBackendCallQueue();
 let activeStreamCancel: (() => void) | null = null;
 
 async function withHeapBytes<T>(
@@ -357,6 +357,7 @@ async function* streamLifecycle(
     if (failure) throw failure;
   } finally {
     activeStreamCancel = null;
+    await operation;
   }
 }
 
@@ -381,26 +382,30 @@ runBackendWorker(workerScope, {
   },
 
   async loadModel(modality, payload: unknown): Promise<unknown> {
-    if (!['stt', 'tts', 'vad', 'embeddings'].includes(modality)) {
-      throw new Error(`Unsupported ONNX model modality: ${modality}`);
-    }
-    const body = payload as WorkerLoadPayload;
-    if (!body?.requestBytes) throw new Error('loadModel requires requestBytes');
-    const module = runtime.requireModule();
-    if (body.modelInfoBytes?.byteLength) await registerModelInfo(module, body.modelInfoBytes);
-    await hydratePaths(module, body.hydratePaths ?? []);
-    return { resultBytes: await callLoad(module, body.requestBytes) };
+    return queue(async () => {
+      if (!['stt', 'tts', 'vad', 'embeddings'].includes(modality)) {
+        throw new Error(`Unsupported ONNX model modality: ${modality}`);
+      }
+      const body = payload as WorkerLoadPayload;
+      if (!body?.requestBytes) throw new Error('loadModel requires requestBytes');
+      const module = runtime.requireModule();
+      if (body.modelInfoBytes?.byteLength) await registerModelInfo(module, body.modelInfoBytes);
+      await hydratePaths(module, body.hydratePaths ?? []);
+      return { resultBytes: await callLoad(module, body.requestBytes) };
+    });
   },
 
   async unloadModel(_modality, payload: unknown): Promise<unknown> {
     const body = payload as WorkerRequestPayload;
     if (!body?.requestBytes) return { ok: true };
-    return { resultBytes: await callUnload(runtime.requireModule(), body.requestBytes) };
+    return queue(async () => ({
+      resultBytes: await callUnload(runtime.requireModule(), body.requestBytes),
+    }));
   },
 
   async infer(kind, payload: unknown): Promise<unknown> {
-    if (kind.startsWith('rag.')) {
-      return runRAGSerialized(async () => {
+    return queue(async () => {
+      if (kind.startsWith('rag.')) {
         const body = payload as RAGSessionPayload;
         const module = runtime.requireModule();
         if (kind === 'rag.sessionCreate') {
@@ -428,41 +433,62 @@ runBackendWorker(workerScope, {
           return { resultBytes: await callRAGStats(module, exportName, body.session) };
         }
         throw new Error(`Unsupported ONNX infer kind: ${kind}`);
-      });
-    }
-    // VAD session verbs carry no request payload — the detector they act on is
-    // the one this worker's lifecycle already owns.
-    const stateOnlyExport = ({
-      'vad.start': 'rac_vad_start_lifecycle_proto',
-      'vad.stop': 'rac_vad_stop_lifecycle_proto',
-      'vad.reset': 'rac_vad_reset_lifecycle_proto',
-    } as Partial<Record<string, string>>)[kind];
-    if (stateOnlyExport) {
-      return { resultBytes: await callLifecycleStateOnly(runtime.requireModule(), stateOnlyExport) };
-    }
-    const body = payload as WorkerRequestPayload;
-    if (!body?.requestBytes) throw new Error('infer requires requestBytes');
-    const exportName = ({
-      'stt.transcribe': 'rac_stt_transcribe_lifecycle_proto',
-      'tts.synthesize': 'rac_tts_synthesize_lifecycle_proto',
-      'vad.process': 'rac_vad_process_lifecycle_proto',
-      'vad.configure': 'rac_vad_configure_lifecycle_proto',
-      'embeddings.embed': 'rac_embeddings_embed_batch_lifecycle_proto',
-    } as Partial<Record<string, string>>)[kind];
-    if (!exportName) throw new Error(`Unsupported ONNX infer kind: ${kind}`);
-    return { resultBytes: await callLifecycle(runtime.requireModule(), exportName, body.requestBytes) };
+      }
+      // VAD session verbs carry no request payload — the detector they act on is
+      // the one this worker's lifecycle already owns.
+      const stateOnlyExport = ({
+        'vad.start': 'rac_vad_start_lifecycle_proto',
+        'vad.stop': 'rac_vad_stop_lifecycle_proto',
+        'vad.reset': 'rac_vad_reset_lifecycle_proto',
+      } as Partial<Record<string, string>>)[kind];
+      if (stateOnlyExport) {
+        return {
+          resultBytes: await callLifecycleStateOnly(runtime.requireModule(), stateOnlyExport),
+        };
+      }
+      const body = payload as WorkerRequestPayload;
+      if (!body?.requestBytes) throw new Error('infer requires requestBytes');
+      const exportName = ({
+        'stt.transcribe': 'rac_stt_transcribe_lifecycle_proto',
+        'tts.synthesize': 'rac_tts_synthesize_lifecycle_proto',
+        'vad.process': 'rac_vad_process_lifecycle_proto',
+        'vad.configure': 'rac_vad_configure_lifecycle_proto',
+        'embeddings.embed': 'rac_embeddings_embed_batch_lifecycle_proto',
+      } as Partial<Record<string, string>>)[kind];
+      if (!exportName) throw new Error(`Unsupported ONNX infer kind: ${kind}`);
+      return {
+        resultBytes: await callLifecycle(runtime.requireModule(), exportName, body.requestBytes),
+      };
+    });
   },
 
   stream(kind, payload: unknown): AsyncIterable<unknown> {
-    const body = payload as WorkerRequestPayload;
-    if (!body?.requestBytes) throw new Error('stream requires requestBytes');
-    if (kind === 'stt.transcribe') {
-      return streamLifecycle(runtime.requireModule(), 'rac_stt_transcribe_stream_lifecycle_proto', body.requestBytes);
-    }
-    if (kind === 'tts.synthesize') {
-      return streamLifecycle(runtime.requireModule(), 'rac_tts_synthesize_stream_lifecycle_proto', body.requestBytes);
-    }
-    throw new Error(`Unsupported ONNX stream kind: ${kind}`);
+    return (async function* (): AsyncGenerator<unknown> {
+      const release = await queue.acquire();
+      try {
+        const body = payload as WorkerRequestPayload;
+        if (!body?.requestBytes) throw new Error('stream requires requestBytes');
+        if (kind === 'stt.transcribe') {
+          yield* streamLifecycle(
+            runtime.requireModule(),
+            'rac_stt_transcribe_stream_lifecycle_proto',
+            body.requestBytes,
+          );
+          return;
+        }
+        if (kind === 'tts.synthesize') {
+          yield* streamLifecycle(
+            runtime.requireModule(),
+            'rac_tts_synthesize_stream_lifecycle_proto',
+            body.requestBytes,
+          );
+          return;
+        }
+        throw new Error(`Unsupported ONNX stream kind: ${kind}`);
+      } finally {
+        release();
+      }
+    })();
   },
 
   cancel(): void {

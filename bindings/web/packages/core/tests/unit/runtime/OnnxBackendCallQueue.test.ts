@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { createRAGCallQueue } from '../../../../onnx/src/ragCallQueue.js';
+import { createBackendCallQueue } from '../../../../onnx/src/backendCallQueue.js';
 
-describe('ONNX RAG call serialization queue', () => {
+describe('ONNX backend call serialization queue', () => {
   it('runs overlapping rag.* calls strictly one at a time in FIFO order', async () => {
-    const enqueue = createRAGCallQueue();
+    const enqueue = createBackendCallQueue();
     const events: string[] = [];
     let releaseFirst!: () => void;
     let active = 0;
@@ -45,7 +45,7 @@ describe('ONNX RAG call serialization queue', () => {
   });
 
   it('allows two overlapping same-text ingests to both complete without interleaving', async () => {
-    const enqueue = createRAGCallQueue();
+    const enqueue = createBackendCallQueue();
     const seen = new Set<string>();
     const results: string[] = [];
     let releaseFirst!: () => void;
@@ -70,7 +70,7 @@ describe('ONNX RAG call serialization queue', () => {
   });
 
   it('propagates a rejection without blocking subsequent queued calls', async () => {
-    const enqueue = createRAGCallQueue();
+    const enqueue = createBackendCallQueue();
     const events: string[] = [];
 
     const failing = enqueue(async () => {
