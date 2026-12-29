@@ -55,10 +55,16 @@ describe('rag session queryStream cancel', () => {
     const options = {
       retrieval: { vectorStore: 'pgvector' },
     } as unknown as RagQueryOptions;
-    const iterator = session.queryStream('q', options)[Symbol.asyncIterator]();
+    const readAndClose = async (): Promise<void> => {
+      const iterator = session.queryStream('q', options)[Symbol.asyncIterator]();
+      try {
+        await iterator.next();
+      } finally {
+        await iterator.return?.();
+      }
+    };
 
-    await expect(iterator.next()).rejects.toThrow(/vectorStore/);
-    await iterator.return?.();
+    await expect(readAndClose()).rejects.toThrow(/vectorStore/);
 
     expect(mockNative.ragQueryStreamProto).not.toHaveBeenCalled();
     expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
