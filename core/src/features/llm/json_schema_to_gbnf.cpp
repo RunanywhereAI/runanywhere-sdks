@@ -29,8 +29,10 @@ namespace {
 using nlohmann::json;
 
 const char* kPrimitiveWs = "ws ::= [ \\t\\n]*";
+// JSON forbids raw control characters in strings, and allows four-digit unicode escapes.
 const char* kPrimitiveString =
-    "string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" [\"\\\\/bfnrt] )* \"\\\"\"";
+    "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1F] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] "
+    "[0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* \"\\\"\"";
 const char* kPrimitiveInteger = "integer ::= \"-\"? ( \"0\" | [1-9] [0-9]* )";
 const char* kPrimitiveNumber =
     "number ::= \"-\"? ( \"0\" | [1-9] [0-9]* ) ( \".\" [0-9]+ )? ( [eE] [-+]? [0-9]+ )?";
@@ -126,6 +128,51 @@ bool has_constraints_besides(const json& s, const char* keyword) {
     return false;
 }
 
+// Local references only: "#" or a "#/..." JSON pointer into `document`.
+const json* resolve_local_ref(const json& document, const json& ref, std::string* error) {
+    if (!ref.is_string()) {
+        *error = "$ref must be a string, got " + ref.dump();
+        return nullptr;
+    }
+    const auto& text = ref.get_ref<const std::string&>();
+    if (text != "#" && text.compare(0, 2, "#/") != 0) {
+        *error = "$ref \"" + text + "\" is not a local reference";
+        return nullptr;
+    }
+    std::string pointer;
+    if (!percent_decode(text.substr(1), &pointer)) {
+        *error = "$ref \"" + text + "\" has an invalid percent escape";
+        return nullptr;
+    }
+    try {
+        return &document.at(json::json_pointer(pointer));
+    } catch (const json::exception&) {
+        *error = "$ref \"" + text + "\" does not resolve to a schema in this document";
+        return nullptr;
+    }
+}
+
+bool is_known_type(const std::string& type) {
+    return type == "object" || type == "array" || type == "string" || type == "integer" ||
+           type == "number" || type == "boolean" || type == "null";
+}
+
+bool matches_type(const json& v, const std::string& type) {
+    if (type == "integer") {
+        if (v.is_number_integer()) {
+            return true;
+        }
+        if (!v.is_number_float()) {
+            return false;
+        }
+        const double d = v.get<double>();
+        return std::isfinite(d) && std::floor(d) == d;
+    }
+    return (type == "string" && v.is_string()) || (type == "number" && v.is_number()) ||
+           (type == "boolean" && v.is_boolean()) || (type == "null" && v.is_null()) ||
+           (type == "object" && v.is_object()) || (type == "array" && v.is_array());
+}
+
 struct DepthGuard {
     explicit DepthGuard(int& depth) : depth_(depth) { ++depth_; }
     ~DepthGuard() { --depth_; }
@@ -148,6 +195,14 @@ struct Builder {
     int array_item_rules = 0;
     int depth = 0;
     std::string error;
+    // Set with `error` when the failing schema admits no value at all (as
+    // opposed to one the compiler cannot express), so an anyOf/oneOf branch
+    // that fails this way can be dropped like a `false` branch.
+    bool unsatisfiable = false;
+    // Parallel to `rules`, and the reference targets in memo order, so a
+    // dropped branch can take back the rules it added.
+    std::vector<std::string> rule_names;
+    std::vector<const json*> ref_log;
     // One rule per reference target, so repeated and recursive references
     // stay linear in size and recursion becomes a recursive rule.
     std::map<const json*, std::string> ref_rules;
@@ -156,6 +211,35 @@ struct Builder {
     // that are not generated rules (primitives, literals) always terminate.
     std::map<std::string, std::vector<std::vector<std::string>>> rule_alternatives;
     std::map<std::string, std::vector<std::string>> rule_first;
+
+    struct Checkpoint {
+        size_t rules;
+        size_t refs;
+        int array_item_rules;
+    };
+
+    Checkpoint checkpoint() const { return {rules.size(), ref_log.size(), array_item_rules}; }
+
+    void rollback(const Checkpoint& c) {
+        for (size_t i = c.rules; i < rule_names.size(); ++i) {
+            rule_alternatives.erase(rule_names[i]);
+            rule_first.erase(rule_names[i]);
+        }
+        rules.resize(c.rules);
+        rule_names.resize(c.rules);
+        for (size_t i = c.refs; i < ref_log.size(); ++i) {
+            ref_rules.erase(ref_log[i]);
+        }
+        ref_log.resize(c.refs);
+        array_item_rules = c.array_item_rules;
+        error.clear();
+        unsatisfiable = false;
+    }
+
+    void fail_unsatisfiable(std::string reason) {
+        error = std::move(reason);
+        unsatisfiable = true;
+    }
 
     void mark_used(const char* name) {
         if (used_order.find(name) == used_order.end()) {
@@ -180,6 +264,7 @@ struct Builder {
             return;
         }
         rules.push_back(name + " ::= " + rhs);
+        rule_names.push_back(name);
         rule_alternatives[name] = std::move(alternatives);
         rule_first[name] = std::move(first);
     }
@@ -195,7 +280,7 @@ struct Builder {
             if (s.get<bool>()) {
                 return use_value();
             }
-            error = "the false schema admits no value";
+            fail_unsatisfiable("the false schema admits no value");
             return {};
         }
         if (!s.is_object()) {
@@ -210,36 +295,34 @@ struct Builder {
         if (s.contains("allOf")) {
             return build_all_of(s);
         }
-        if (s.contains("anyOf") && s["anyOf"].is_array() && !s["anyOf"].empty()) {
-            return build_alternatives("any", s["anyOf"]);
-        }
         // A grammar cannot require exactly one match, so oneOf compiles to the
         // same alternation as anyOf and the validator checks exclusivity.
-        if (s.contains("oneOf") && s["oneOf"].is_array() && !s["oneOf"].empty()) {
-            return build_alternatives("one", s["oneOf"]);
-        }
-        if (s.contains("const")) {
-            const std::string name = "const" + std::to_string(counter++);
-            add_rule(name, lit(json_stringify_scalar(s["const"])), {{}});
-            return name;
-        }
-        if (s.contains("enum") && s["enum"].is_array() && !s["enum"].empty()) {
-            const std::string name = "enum" + std::to_string(counter++);
-            std::ostringstream rhs;
-            bool first = true;
-            for (const auto& v : s["enum"]) {
-                if (!first) {
-                    rhs << " | ";
-                }
-                first = false;
-                rhs << lit(json_stringify_scalar(v));
+        for (const char* key : {"anyOf", "oneOf"}) {
+            if (!s.contains(key)) {
+                continue;
             }
-            add_rule(name, rhs.str(), {{}});
-            return name;
+            const json& branches = s[key];
+            if (!branches.is_array() || branches.empty()) {
+                error = std::string(key) + " requires a nonempty array";
+                return {};
+            }
+            const char* prefix = key[0] == 'a' ? "any" : "one";
+            if (!has_grammar_keys_besides(s, key)) {
+                return build_alternatives(prefix, branches, nullptr);
+            }
+            // Siblings that shape the value (type, properties, the other
+            // composition keyword, ...) apply to every branch.
+            json rest = s;
+            rest.erase(key);
+            return build_alternatives(prefix, branches, &rest);
+        }
+        if (s.contains("const") || s.contains("enum")) {
+            return build_values(s);
         }
 
         std::string type;
-        if (s.contains("type")) {
+        const bool has_type = s.contains("type");
+        if (has_type) {
             // A non-string type (e.g. ["string","null"]) throws json::type_error,
             // reported by json_schema_to_gbnf with its existing message.
             type = s["type"].get<std::string>();
@@ -274,7 +357,7 @@ struct Builder {
         if (type == "null") {
             return "\"null\"";
         }
-        if (type.empty()) {
+        if (type.empty() && !has_type) {
             // No shape keyword: any JSON value. Value-only keywords such as
             // pattern or minimum are left to the validator.
             return use_value();
@@ -372,7 +455,51 @@ struct Builder {
         return name;
     }
 
-    std::string build_alternatives(const char* prefix, const json& branches) {
+    // const and enum, narrowed by each other and by a sibling type.
+    std::string build_values(const json& s) {
+        std::vector<json> values;
+        if (s.contains("const")) {
+            values.push_back(s["const"]);
+        }
+        if (s.contains("enum")) {
+            const json& options = s["enum"];
+            if (!options.is_array()) {
+                error = "enum must be an array";
+                return {};
+            }
+            if (values.empty()) {
+                values.assign(options.begin(), options.end());
+            } else if (std::find(options.begin(), options.end(), values.front()) == options.end()) {
+                values.clear();
+            }
+        }
+        if (s.contains("type") && s["type"].is_string()) {
+            const std::string type = s["type"].get<std::string>();
+            if (!is_known_type(type)) {
+                error = "unsupported type \"" + type + "\"";
+                return {};
+            }
+            values.erase(std::remove_if(values.begin(), values.end(),
+                                        [&](const json& v) { return !matches_type(v, type); }),
+                         values.end());
+        }
+        if (values.empty()) {
+            fail_unsatisfiable("no value satisfies the schema's const, enum and type together");
+            return {};
+        }
+        const std::string name =
+            (s.contains("const") ? "const" : "enum") + std::to_string(counter++);
+        std::ostringstream rhs;
+        for (size_t i = 0; i < values.size(); ++i) {
+            rhs << (i == 0 ? "" : " | ") << lit(json_stringify_scalar(values[i]));
+        }
+        add_rule(name, rhs.str(), {{}});
+        return name;
+    }
+
+    // One alternative per branch. With `rest`, each branch is compiled as
+    // allOf [rest, branch]. Branches that admit no value are dropped.
+    std::string build_alternatives(const char* prefix, const json& branches, const json* rest) {
         const std::string name = prefix + std::to_string(counter++);
         std::ostringstream rhs;
         std::vector<std::vector<std::string>> alternatives;
@@ -382,19 +509,26 @@ struct Builder {
             if (sub.is_boolean() && !sub.get<bool>()) {
                 continue;  // A false branch never matches; it adds no alternative.
             }
+            const Checkpoint before = checkpoint();
+            const std::string branch =
+                rest ? build(json{{"allOf", json::array({*rest, sub})}}) : build(sub);
+            if (!error.empty()) {
+                if (!unsatisfiable) {
+                    return {};
+                }
+                rollback(before);
+                continue;
+            }
             if (!first) {
                 rhs << " | ";
             }
             first = false;
-            const std::string branch = build(sub);
-            if (!error.empty()) {
-                return {};
-            }
             rhs << branch;
             alternatives.push_back({branch});
             first_symbols.push_back(branch);
         }
         if (alternatives.empty()) {
+            unsatisfiable = true;
             error = std::string(prefix == std::string("one") ? "oneOf" : "anyOf") +
                     " has no branch that admits a value";
             return {};
@@ -403,29 +537,7 @@ struct Builder {
         return name;
     }
 
-    // Local references only: "#" or a "#/..." JSON pointer into this document.
-    const json* resolve_ref(const json& ref) {
-        if (!ref.is_string()) {
-            error = "$ref must be a string, got " + ref.dump();
-            return nullptr;
-        }
-        const auto& text = ref.get_ref<const std::string&>();
-        if (text != "#" && text.compare(0, 2, "#/") != 0) {
-            error = "$ref \"" + text + "\" is not a local reference";
-            return nullptr;
-        }
-        std::string pointer;
-        if (!percent_decode(text.substr(1), &pointer)) {
-            error = "$ref \"" + text + "\" has an invalid percent escape";
-            return nullptr;
-        }
-        try {
-            return &document.at(json::json_pointer(pointer));
-        } catch (const json::exception&) {
-            error = "$ref \"" + text + "\" does not resolve to a schema in this document";
-            return nullptr;
-        }
-    }
+    const json* resolve_ref(const json& ref) { return resolve_local_ref(document, ref, &error); }
 
     std::string build_ref(const json& ref) {
         const json* target = resolve_ref(ref);
@@ -438,6 +550,7 @@ struct Builder {
         }
         const std::string name = "ref" + std::to_string(counter++);
         ref_rules.emplace(target, name);
+        ref_log.push_back(target);
         const std::string body = build(*target);
         if (!error.empty()) {
             return {};
@@ -447,8 +560,10 @@ struct Builder {
     }
 
     // Flatten allOf branches and references into the schemas they combine.
+    // A target already collected adds nothing (A and A is A), which keeps
+    // repeated references linear instead of exponential.
     bool collect_all_of(const json& s, std::vector<json>* parts,
-                        std::vector<const json*>* active_refs) {
+                        std::vector<const json*>* active_refs, std::set<const json*>* done_refs) {
         const DepthGuard guard(depth);
         if (depth > kMaxSchemaDepth) {
             error =
@@ -459,7 +574,7 @@ struct Builder {
             if (s.get<bool>()) {
                 return true;
             }
-            error = "the false schema admits no value";
+            fail_unsatisfiable("the false schema admits no value");
             return false;
         }
         if (!s.is_object()) {
@@ -476,11 +591,14 @@ struct Builder {
                 error = "allOf reference cycle through \"" + s["$ref"].get<std::string>() + "\"";
                 return false;
             }
-            active_refs->push_back(target);
-            const bool ok = collect_all_of(*target, parts, active_refs);
-            active_refs->pop_back();
-            if (!ok) {
-                return false;
+            if (done_refs->count(target) == 0) {
+                active_refs->push_back(target);
+                const bool ok = collect_all_of(*target, parts, active_refs, done_refs);
+                active_refs->pop_back();
+                if (!ok) {
+                    return false;
+                }
+                done_refs->insert(target);
             }
             rest.erase("$ref");
         }
@@ -490,7 +608,7 @@ struct Builder {
                 return false;
             }
             for (const auto& branch : s["allOf"]) {
-                if (!collect_all_of(branch, parts, active_refs)) {
+                if (!collect_all_of(branch, parts, active_refs, done_refs)) {
                     return false;
                 }
             }
@@ -565,10 +683,44 @@ struct Builder {
                     }
                     continue;
                 }
-                if (key == "type" || key == "const" || key == "enum" || key == "anyOf" ||
-                    key == "oneOf") {
-                    error = "allOf combines different \"" + key +
-                            "\" values, which the grammar compiler cannot intersect";
+                if (key == "enum" && value.is_array() && out[key].is_array()) {
+                    json common = json::array();
+                    for (const auto& v : out[key]) {
+                        if (std::find(value.begin(), value.end(), v) != value.end()) {
+                            common.push_back(v);
+                        }
+                    }
+                    out[key] = std::move(common);  // build_values reports an empty one.
+                    continue;
+                }
+                if ((key == "anyOf" || key == "oneOf") && value.is_array() && out[key].is_array()) {
+                    // Both alternations hold: one alternative per pair of branches.
+                    if (out[key].size() * value.size() > kMaxGrammarRules) {
+                        error = "allOf combines " + key + " lists into more than " +
+                                std::to_string(kMaxGrammarRules) + " alternatives";
+                        return false;
+                    }
+                    json pairs = json::array();
+                    for (const auto& a : out[key]) {
+                        for (const auto& b : value) {
+                            pairs.push_back(json{{"allOf", json::array({a, b})}});
+                        }
+                    }
+                    out[key] = std::move(pairs);
+                    continue;
+                }
+                if (key == "type" && (!value.is_string() || !out[key].is_string())) {
+                    error =
+                        "allOf combines type lists, which the grammar compiler cannot intersect";
+                    return false;
+                }
+                if (key == "type" || key == "const") {
+                    fail_unsatisfiable("allOf combines different \"" + key +
+                                       "\" values, so no value satisfies it");
+                    return false;
+                }
+                if (key == "enum" || key == "anyOf" || key == "oneOf") {
+                    error = key + " must be an array";
                     return false;
                 }
                 // Value-only keywords: the grammar ignores them either way.
@@ -581,7 +733,8 @@ struct Builder {
     std::string build_all_of(const json& s) {
         std::vector<json> parts;
         std::vector<const json*> active_refs;
-        if (!collect_all_of(s, &parts, &active_refs)) {
+        std::set<const json*> done_refs;
+        if (!collect_all_of(s, &parts, &active_refs, &done_refs)) {
             return {};
         }
         json merged;
@@ -684,6 +837,23 @@ struct Builder {
 };
 
 }  // namespace
+
+const json& json_schema_root(const json& document) {
+    const json* schema = &document;
+    for (int i = 0; i < kMaxSchemaDepth; ++i) {
+        if (!schema->is_object() || !schema->contains("$ref") ||
+            has_grammar_keys_besides(*schema, "$ref")) {
+            break;
+        }
+        std::string error;
+        const json* target = resolve_local_ref(document, (*schema)["$ref"], &error);
+        if (!target) {
+            break;
+        }
+        schema = target;
+    }
+    return *schema;
+}
 
 bool json_schema_to_gbnf(const std::string& schema_json, std::string* out_grammar,
                          std::string* out_error) {

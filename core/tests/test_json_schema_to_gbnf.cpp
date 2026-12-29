@@ -14,7 +14,7 @@ namespace {
 #define ASSERT_TRUE(cond)                                                                 \
     do {                                                                                  \
         if (!(cond)) {                                                                    \
-            std::fprintf(stderr, "ASSERT FAIL @ %s:%d: " #cond "\n", __FILE__, __LINE__); \
+            std::fprintf(stderr, "ASSERT FAIL @ %s:%d: %s\n", __FILE__, __LINE__, #cond); \
             return 1;                                                                     \
         }                                                                                 \
     } while (0)
@@ -424,6 +424,142 @@ int test_recursive_ref_with_value_only_siblings_stays_shared() {
     return 0;
 }
 
+int test_alternatives_keep_their_siblings() {
+    std::string grammar;
+    std::string error;
+    // allOf with an anyOf branch: the other branch's object applies to it.
+    ASSERT_TRUE(compile(R"({"allOf":[{"type":"object","properties":{"a":{"type":"integer"}},)"
+                        R"("required":["a"]},{"anyOf":[{"type":"object",)"
+                        R"("properties":{"b":{"type":"integer"}},"required":["b"]}]}]})",
+                        &grammar, &error));
+    ASSERT_SUBSTR(grammar, R"(obj1 ::= "{" ws "\"a\"" ws ":" ws integer ws "," ws "\"b\"")");
+
+    // $ref with an anyOf sibling: the target's properties reach every branch.
+    ASSERT_TRUE(compile(R"({"$ref":"#/$defs/O","anyOf":[{"properties":{"x":{"type":"integer"}}},)"
+                        R"({"properties":{"y":{"type":"boolean"}}}],)"
+                        R"("$defs":{"O":{"type":"object","properties":{"id":{"type":"string"}}}}})",
+                        &grammar, &error));
+    ASSERT_SUBSTR(grammar, R"("\"id\"" ws ":" ws string ws "," ws "\"x\"" ws ":" ws integer)");
+    ASSERT_SUBSTR(grammar, R"("\"id\"" ws ":" ws string ws "," ws "\"y\"" ws ":" ws boolean)");
+
+    // anyOf and oneOf together: both hold.
+    ASSERT_TRUE(compile(R"({"anyOf":[{"type":"string"},{"type":"integer"}],)"
+                        R"("oneOf":[{"type":"integer"},{"type":"null"}]})",
+                        &grammar, &error));
+    ASSERT_SUBSTR(grammar, "one2 ::= integer\n");
+    ASSERT_SUBSTR(grammar, "any0 ::= one2\n");
+    return 0;
+}
+
+int test_repeated_allof_references_stay_linear() {
+    // D_i = allOf [D_(i-1), D_(i-1)]: expanding every reference would collect
+    // 2^24 copies of D0.
+    std::string schema = R"({"allOf":[{"$ref":"#/$defs/D24"}],"$defs":{"D0":{"type":"string"})";
+    for (int i = 1; i <= 24; ++i) {
+        const std::string prev = "{\"$ref\":\"#/$defs/D" + std::to_string(i - 1) + "\"}";
+        schema += ",\"D" + std::to_string(i) + "\":{\"allOf\":[" + prev + "," + prev + "]}";
+    }
+    schema += "}}";
+    std::string grammar;
+    std::string error;
+    ASSERT_TRUE(compile(schema, &grammar, &error));
+    ASSERT_SUBSTR(grammar, "root ::= string\n");
+    return 0;
+}
+
+int test_values_narrow_each_other() {
+    std::string grammar;
+    std::string error;
+    ASSERT_TRUE(compile(R"({"allOf":[{"const":1},{"enum":[1,2]}]})", &grammar, &error));
+    ASSERT_SUBSTR(grammar, "const0 ::= \"1\"");
+    ASSERT_TRUE(compile(R"({"type":"string","enum":["a",1,"b"]})", &grammar, &error));
+    ASSERT_SUBSTR(grammar, R"(enum0 ::= "\"a\"" | "\"b\"")");
+    ASSERT_TRUE(
+        compile(R"({"allOf":[{"enum":["a","b","c"]},{"enum":["c","b"]}]})", &grammar, &error));
+    ASSERT_SUBSTR(grammar, R"(enum0 ::= "\"b\"" | "\"c\"")");
+    return 0;
+}
+
+int test_schemas_that_admit_no_value_fail() {
+    const char* schemas[] = {
+        R"({"allOf":[{"const":1},{"enum":[2]}]})",
+        R"({"allOf":[{"type":"string"},{"const":1}]})",
+        R"({"$ref":"#/$defs/one","enum":[2],"$defs":{"one":{"const":1}}})",
+        R"({"type":"integer","enum":["a"]})",
+        R"({"enum":[]})",
+        R"({"anyOf":[{"type":"string","const":1},false]})",
+    };
+    for (const char* schema : schemas) {
+        std::string grammar;
+        std::string error;
+        ASSERT_TRUE(!compile(schema, &grammar, &error));
+        ASSERT_TRUE(!error.empty());
+    }
+    return 0;
+}
+
+int test_branches_that_admit_no_value_are_dropped() {
+    std::string grammar;
+    std::string error;
+    ASSERT_TRUE(
+        compile(R"({"anyOf":[{"type":"string","const":1},{"type":"integer"}]})", &grammar, &error));
+    ASSERT_SUBSTR(grammar, "any0 ::= integer\n");
+
+    // The dropped branch's rules, including its reference rule, are taken
+    // back, so the kept branch builds its own instead of naming a missing one.
+    ASSERT_TRUE(compile(R"({"anyOf":[{"type":"object","properties":{"r":{"$ref":"#/$defs/R"},)"
+                        R"("bad":{"type":"string","const":1}}},{"type":"object",)"
+                        R"("properties":{"r":{"$ref":"#/$defs/R"}}}],)"
+                        R"("$defs":{"R":{"type":"integer"}}})",
+                        &grammar, &error));
+    ASSERT_SUBSTR(grammar, "ref3 ::= integer\n");
+    ASSERT_TRUE(grammar.find("ref1") == std::string::npos);
+    return 0;
+}
+
+int test_empty_compositions_and_types_fail() {
+    struct {
+        const char* schema;
+        const char* error;
+    } cases[] = {
+        {R"({"anyOf":[]})", "anyOf requires a nonempty array"},
+        {R"({"oneOf":[]})", "oneOf requires a nonempty array"},
+        {R"({"anyOf":{}})", "anyOf requires a nonempty array"},
+        {R"({"type":""})", "unsupported type \"\""},
+    };
+    for (const auto& c : cases) {
+        std::string grammar;
+        std::string error;
+        ASSERT_TRUE(!compile(c.schema, &grammar, &error));
+        ASSERT_SUBSTR(error, c.error);
+    }
+    return 0;
+}
+
+int test_string_rule_matches_json_strings() {
+    std::string grammar;
+    std::string error;
+    ASSERT_TRUE(compile(R"({"type":"string"})", &grammar, &error));
+    // No raw control characters, and \u escapes with four hex digits.
+    ASSERT_SUBSTR(grammar, R"([^"\\\x00-\x1F])");
+    ASSERT_SUBSTR(grammar, R"("u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])");
+    return 0;
+}
+
+int test_schema_root_follows_root_ref() {
+    const auto document = nlohmann::json::parse(
+        R"({"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/L"},"L":{"type":"array"}}})");
+    ASSERT_TRUE(rac::llm::json_schema_root(document) == document["$defs"]["L"]);
+
+    const auto with_type = nlohmann::json::parse(
+        R"({"$ref":"#/$defs/L","type":"object","$defs":{"L":{"type":"array"}}})");
+    ASSERT_TRUE(&rac::llm::json_schema_root(with_type) == &with_type);
+
+    const auto remote = nlohmann::json::parse(R"({"$ref":"https://example.com/s.json"})");
+    ASSERT_TRUE(&rac::llm::json_schema_root(remote) == &remote);
+    return 0;
+}
+
 int test_repair_prompt_is_deterministic() {
     const std::string prompt = rac::llm::structured_output_repair_prompt(
         "Extract the person", "{\"name\":1}",
@@ -471,6 +607,14 @@ int main() {
         {"percent_encoded_pointer_resolves", test_percent_encoded_pointer_resolves},
         {"recursive_ref_with_value_only_siblings_stays_shared",
          test_recursive_ref_with_value_only_siblings_stays_shared},
+        {"alternatives_keep_their_siblings", test_alternatives_keep_their_siblings},
+        {"repeated_allof_references_stay_linear", test_repeated_allof_references_stay_linear},
+        {"values_narrow_each_other", test_values_narrow_each_other},
+        {"schemas_that_admit_no_value_fail", test_schemas_that_admit_no_value_fail},
+        {"branches_that_admit_no_value_are_dropped", test_branches_that_admit_no_value_are_dropped},
+        {"empty_compositions_and_types_fail", test_empty_compositions_and_types_fail},
+        {"string_rule_matches_json_strings", test_string_rule_matches_json_strings},
+        {"schema_root_follows_root_ref", test_schema_root_follows_root_ref},
         {"repair_prompt_is_deterministic", test_repair_prompt_is_deterministic},
     };
 
