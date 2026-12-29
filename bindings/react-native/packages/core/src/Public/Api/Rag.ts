@@ -124,8 +124,9 @@ function buildQueryOptions(
 function createSession(config: RagConfig | undefined): RagSession {
   let closed = false;
   /**
-   * Queries the native layer has not finished, oldest first. It runs one at a
-   * time and refuses the others, so the oldest is the one its cancel stops.
+   * Queries and searches the native layer has not finished, oldest first. It
+   * runs one at a time and refuses the others. Its cancel is per session, not
+   * per query, so it stops the oldest.
    */
   const pendingQueries = new Set<object>();
 
@@ -159,14 +160,13 @@ function createSession(config: RagConfig | undefined): RagSession {
 
     async search(query: string, topK?: number): Promise<Match[]> {
       requireOpen();
-      const response = await ragSearch(
-        RAGSearchRequest.fromPartial({
-          query,
-          retrieval: {
-            topK: topK ?? config?.topK ?? 0,
-          },
-        })
-      );
+      const request = RAGSearchRequest.fromPartial({
+        query,
+        retrieval: {
+          topK: topK ?? config?.topK ?? 0,
+        },
+      });
+      const response = await trackQuery({}, () => ragSearch(request));
       if (response.error) {
         throw new SDKException(response.error);
       }
@@ -187,6 +187,7 @@ function createSession(config: RagConfig | undefined): RagSession {
       return pushStream<RagEvent>(
         async (controller) => {
           const core = await preflight();
+          if (controller.closed) return;
           native = core;
           const requestBytes = encode(
             buildQueryOptions(question, options, config),

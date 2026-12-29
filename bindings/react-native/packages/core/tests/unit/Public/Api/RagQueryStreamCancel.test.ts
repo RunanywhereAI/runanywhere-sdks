@@ -21,9 +21,11 @@ jest.mock('../../../../src/Public/Api/Models', () => ({
 }));
 
 const mockRagQuery = jest.fn<Promise<unknown>, [unknown]>();
+const mockRagSearch = jest.fn<Promise<unknown>, [unknown]>();
 
 jest.mock('../../../../src/Public/Extensions/RAG/RunAnywhere+RAG', () => ({
   ragQuery: (options: unknown) => mockRagQuery(options),
+  ragSearch: (request: unknown) => mockRagSearch(request),
   ragCreatePipeline: jest.fn(() => Promise.resolve()),
   ragDestroyPipeline: jest.fn(() => Promise.resolve()),
 }));
@@ -38,7 +40,8 @@ jest.mock('../../../../src/native', () => ({
   requireNativeModule: jest.fn(() => mockNative),
 }));
 
-import { RAGResult } from '@runanywhere/proto-ts/rag';
+import { RAGResult, RAGSearchResponse } from '@runanywhere/proto-ts/rag';
+import { preflight } from '../../../../src/Public/Api/Bridge';
 import { rag } from '../../../../src/Public/Api/Rag';
 import type { RagQueryOptions, RagSession } from '../../../../src/Public/Api/Types';
 
@@ -159,9 +162,22 @@ describe('rag session queryStream cancel', () => {
     await secondRead;
   });
 
-  it('does not cancel a plain query that is still running', async () => {
-    let answer!: (result: unknown) => void;
-    mockRagQuery.mockImplementationOnce(
+  it.each([
+    {
+      name: 'query',
+      native: mockRagQuery,
+      result: RAGResult.fromPartial({ answer: 'ok' }),
+      call: () => session.query('first'),
+    },
+    {
+      name: 'search',
+      native: mockRagSearch,
+      result: RAGSearchResponse.fromPartial({}),
+      call: () => session.search('first'),
+    },
+  ])('does not cancel a $name that is still running', async ({ native, result, call }) => {
+    let answer!: (value: unknown) => void;
+    native.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           answer = resolve;
@@ -170,7 +186,7 @@ describe('rag session queryStream cancel', () => {
     mockNative.ragQueryStreamProto.mockImplementation(
       () => new Promise<void>(() => undefined)
     );
-    const query = session.query('first');
+    const running: Promise<unknown> = call();
     const stream = session.queryStream('second')[Symbol.asyncIterator]();
     const read = stream.next();
     await settle();
@@ -178,8 +194,28 @@ describe('rag session queryStream cancel', () => {
     await stream.return?.();
     expect(mockNative.ragCancelProto).not.toHaveBeenCalled();
 
-    answer(RAGResult.fromPartial({ answer: 'ok' }));
-    await query;
+    answer(result);
+    await running;
     await read;
+  });
+
+  it('does not start a query that was closed before the native layer was ready', async () => {
+    let ready!: () => void;
+    jest.mocked(preflight).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          ready = () => resolve(mockNative as never);
+        })
+    );
+    const stream = session.queryStream('q')[Symbol.asyncIterator]();
+    const read = stream.next();
+    await settle();
+
+    await stream.return?.();
+    ready();
+    await settle();
+
+    expect(mockNative.ragQueryStreamProto).not.toHaveBeenCalled();
+    expect((await read).done).toBe(true);
   });
 });
