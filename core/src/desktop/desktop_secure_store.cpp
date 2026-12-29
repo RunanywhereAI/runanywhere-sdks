@@ -12,6 +12,9 @@
  *   - success               → *out_value heap-allocated, freed via rac_free()
  */
 
+#if defined(_WIN32)
+#include <atomic>
+#endif
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +93,50 @@ std::string key_path_locked(const char* key) {
 #endif
     return secure_dir + "/" + encode_key(key);
 }
+
+#if defined(_WIN32)
+// Write a file through a temporary one in the same directory, so a failed or
+// interrupted write leaves the previous file as it was.
+bool replace_file(const fs::path& path, const void* data, DWORD size) {
+    static std::atomic<unsigned> next_id{0};
+    fs::path temp;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    // CREATE_NEW: a file left behind by a crashed process may have the same name.
+    for (int attempt = 0; attempt < 100 && file == INVALID_HANDLE_VALUE; ++attempt) {
+        temp = path.parent_path() / (L".rac-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                     std::to_wstring(next_id++) + L".tmp");
+        file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) {
+            return false;
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    bool ok =
+        WriteFile(file, data, size, &written, nullptr) && written == size && FlushFileBuffers(file);
+    ok = CloseHandle(file) && ok;
+    if (ok) {
+        // Windows refuses to replace a file while a reader has it open, so retry briefly.
+        for (int attempt = 0;; ++attempt) {
+            ok = MoveFileExW(temp.c_str(), path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+            const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            if (ok || attempt == 20 ||
+                (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+                break;
+            }
+            Sleep(10);
+        }
+    }
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+    }
+    return ok;
+}
+#endif
 
 }  // namespace
 
@@ -177,13 +224,7 @@ rac_result_t secure_set(const char* key, const char* value, void* /*user_data*/)
                           CRYPTPROTECT_UI_FORBIDDEN, &protected_blob)) {
         return RAC_ERROR_SECURE_STORAGE_FAILED;
     }
-    FILE* file = utf8_fopen(path.c_str(), "wb");
-    bool ok = false;
-    if (file) {
-        const size_t written = std::fwrite(protected_blob.pbData, 1, protected_blob.cbData, file);
-        const int close_rc = std::fclose(file);
-        ok = written == protected_blob.cbData && close_rc == 0;
-    }
+    const bool ok = replace_file(utf8_to_path(path), protected_blob.pbData, protected_blob.cbData);
     LocalFree(protected_blob.pbData);
     return ok ? RAC_SUCCESS : RAC_ERROR_SECURE_STORAGE_FAILED;
 #else

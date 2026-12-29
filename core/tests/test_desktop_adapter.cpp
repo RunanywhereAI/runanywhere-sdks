@@ -21,7 +21,12 @@
 #include <string>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -292,6 +297,56 @@ TestResult test_secure_store() {
     return result;
 }
 
+#if defined(_WIN32)
+// A write that cannot replace the key file must keep the old value and leave no
+// temporary file behind.
+TestResult test_secure_store_failed_write_keeps_value() {
+    TestResult result;
+    result.test_name = "secure_store_failed_write_keeps_value";
+
+    TempDir tmp;
+    rac_platform_adapter_t adapter{};
+    if (tmp.path.empty() || !make_adapter(tmp.path + "/cfg", &adapter) ||
+        adapter.secure_set("key", "old", nullptr) != RAC_SUCCESS) {
+        result.details = "setup failed";
+        return result;
+    }
+
+    const fs::path dir =
+        fs::path(reinterpret_cast<const char8_t*>(tmp.path.c_str())) / "cfg/secure";
+    // An open handle blocks the replacement but still allows reads and writes.
+    const HANDLE blocker =
+        CreateFileW((dir / "key").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (blocker == INVALID_HANDLE_VALUE) {
+        result.details = "could not open the key file";
+        return result;
+    }
+    const rac_result_t blocked = adapter.secure_set("key", "new", nullptr);
+    CloseHandle(blocker);
+
+    char* value = nullptr;
+    const rac_result_t read = adapter.secure_get("key", &value, nullptr);
+    const bool kept = read == RAC_SUCCESS && value && std::strcmp(value, "old") == 0;
+    free(value);
+    value = nullptr;
+    const auto files = std::distance(fs::directory_iterator(dir), fs::directory_iterator());
+    if (blocked != RAC_ERROR_SECURE_STORAGE_FAILED || !kept || files != 1) {
+        result.details = "a failed write must keep the old value and no other file";
+        return result;
+    }
+
+    if (adapter.secure_set("key", "new", nullptr) != RAC_SUCCESS ||
+        adapter.secure_get("key", &value, nullptr) != RAC_SUCCESS) {
+        result.details = "secure_set failed once the file was closed";
+        return result;
+    }
+    result.passed = value && std::strcmp(value, "new") == 0;
+    free(value);
+    return result;
+}
+#endif
+
 TestResult test_memory_info_and_clock() {
     TestResult result;
     result.test_name = "memory_info_and_clock";
@@ -428,6 +483,9 @@ int main(int argc, char** argv) {
     suite.add("file_roundtrip", test_file_roundtrip);
     suite.add("list_directory", test_list_directory);
     suite.add("secure_store", test_secure_store);
+#if defined(_WIN32)
+    suite.add("secure_store_failed_write_keeps_value", test_secure_store_failed_write_keeps_value);
+#endif
     suite.add("memory_info_and_clock", test_memory_info_and_clock);
     suite.add("http_transport_registration", test_http_transport_registration);
     suite.add("model_paths_desktop_dedup", test_model_paths_desktop_dedup);

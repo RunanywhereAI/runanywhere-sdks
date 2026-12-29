@@ -10,8 +10,8 @@
 #endif
 #include <windows.h>
 #include <wincrypt.h>  // DPAPI: CryptProtectData / CryptUnprotectData (crypt32)
-#include <io.h>        // _commit, _fileno
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -259,6 +259,48 @@ rac_result_t win_secure_get(const char* key, char** out_value, void*) {
     return RAC_SUCCESS;
 }
 
+// Write a file through a temporary one in the same directory, so a failed or
+// interrupted write leaves the previous file as it was.
+bool replace_file(const fs::path& path, const void* data, DWORD size) {
+    static std::atomic<unsigned> next_id{0};
+    fs::path temp;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    // CREATE_NEW: a file left behind by a crashed process may have the same name.
+    for (int attempt = 0; attempt < 100 && file == INVALID_HANDLE_VALUE; ++attempt) {
+        temp = path.parent_path() / (L".rac-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                     std::to_wstring(next_id++) + L".tmp");
+        file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) {
+            return false;
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    bool ok =
+        WriteFile(file, data, size, &written, nullptr) && written == size && FlushFileBuffers(file);
+    ok = CloseHandle(file) && ok;
+    if (ok) {
+        // Windows refuses to replace a file while a reader has it open, so retry briefly.
+        for (int attempt = 0;; ++attempt) {
+            ok = MoveFileExW(temp.c_str(), path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+            const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            if (ok || attempt == 20 ||
+                (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+                break;
+            }
+            Sleep(10);
+        }
+    }
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+    }
+    return ok;
+}
+
 rac_result_t win_secure_set(const char* key, const char* value, void*) {
     if (!key || !value) return RAC_ERROR_INVALID_ARGUMENT;
     if (!secure_key_ok(key)) return RAC_ERROR_INVALID_ARGUMENT;
@@ -272,19 +314,7 @@ rac_result_t win_secure_set(const char* key, const char* value, void*) {
                           CRYPTPROTECT_UI_FORBIDDEN, &out)) {
         return RAC_ERROR_SECURE_STORAGE_FAILED;
     }
-    FILE* f = wfopen_utf8(secure_path(key), L"wb");
-    if (!f) {
-        LocalFree(out.pbData);
-        return RAC_ERROR_SECURE_STORAGE_FAILED;
-    }
-    size_t put = out.cbData ? fwrite(out.pbData, 1, out.cbData, f) : 0;
-    // The blob is far smaller than the stdio buffer, so the bytes only leave
-    // the CRT in fflush, and _commit asks the OS to write them to disk. Every
-    // step is checked, including fclose, so a failed write is never reported
-    // as success.
-    const bool flushed = fflush(f) == 0 && _commit(_fileno(f)) == 0;
-    int close_rc = fclose(f);
-    bool ok = (put == out.cbData && flushed && close_rc == 0);
+    const bool ok = replace_file(secure_path(key), out.pbData, out.cbData);
     LocalFree(out.pbData);
     return ok ? RAC_SUCCESS : RAC_ERROR_SECURE_STORAGE_FAILED;
 }
