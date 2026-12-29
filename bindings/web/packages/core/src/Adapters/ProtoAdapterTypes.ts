@@ -741,6 +741,33 @@ function noopBarrier(): void {
   /* cooperative-yield barrier; intentionally empty */
 }
 
+/**
+ * Decode a protobuf payload from WASM memory and invoke a JS handler without
+ * letting synchronous throws or async rejections escape across the Emscripten
+ * callback frame. Keeps diagnostics free of payload and error data.
+ */
+export function invokeProtoEventHandler<T>(
+  module: ModalityProtoModule,
+  bytesPtr: number,
+  size: number,
+  codec: ProtoCodec<T>,
+  handler: ProtoEventHandler<T>,
+  warningMessage: string,
+): void {
+  if (!bytesPtr || size <= 0) return;
+  try {
+    const bytes = module.HEAPU8!.slice(bytesPtr, bytesPtr + size);
+    const result: unknown = handler(codec.decode(bytes));
+    if (result != null && typeof (result as { then?: unknown }).then === 'function') {
+      void Promise.resolve(result).catch(() => {
+        modalityLogger.warning(warningMessage);
+      });
+    }
+  } catch {
+    modalityLogger.warning(warningMessage);
+  }
+}
+
 export function collectCallback<T>(
   module: ModalityProtoModule,
   codec: ProtoCodec<T>,
@@ -752,10 +779,18 @@ export function collectCallback<T>(
     return null;
   }
   const values: T[] = [];
+  let decodeFailed = false;
   const callbackPtr = module.addFunction((bytesPtr: number, size: number): void => {
     if (!bytesPtr || size <= 0) return;
-    const bytes = module.HEAPU8!.slice(bytesPtr, bytesPtr + size);
-    values.push(codec.decode(bytes));
+    try {
+      const bytes = module.HEAPU8!.slice(bytesPtr, bytesPtr + size);
+      values.push(codec.decode(bytes));
+    } catch {
+      // Never unwind a decode exception through the Emscripten callback frame.
+      // Keep diagnostics free of payload/error data.
+      decodeFailed = true;
+      modalityLogger.warning(`${functionName}: callback decode failed`);
+    }
   }, 'viii');
   try {
     const rc = call(callbackPtr);
@@ -763,6 +798,7 @@ export function collectCallback<T>(
       modalityLogger.warning(`${functionName} returned ${formatRacResult(rc)}`);
       return null;
     }
+    if (decodeFailed) return null;
     return values;
   } finally {
     module.removeFunction(callbackPtr);
@@ -782,9 +818,14 @@ export function withOptionalCallback<T, R>(
     return null;
   }
   const callbackPtr = module.addFunction((bytesPtr: number, size: number): number => {
-    if (!bytesPtr || size <= 0) return 1;
-    const bytes = module.HEAPU8!.slice(bytesPtr, bytesPtr + size);
-    handler(codec.decode(bytes));
+    invokeProtoEventHandler(
+      module,
+      bytesPtr,
+      size,
+      codec,
+      handler,
+      `${functionName}: callback failed`,
+    );
     return 1;
   }, callbackSignature(true));
   try {
