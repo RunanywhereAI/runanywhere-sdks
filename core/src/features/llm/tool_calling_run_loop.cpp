@@ -129,6 +129,7 @@ struct LoopContext {
     // GBNF (llamacpp) paths.
     bool parallel_tool_calls = false;
     rac::llm::tool_calling::GenerationState generation;
+    std::string final_system_prompt;
 
     // request-level tool_choice / forced_tool_name overrides.
     // When present, build_options_snapshot copies them onto the synthesized
@@ -232,9 +233,6 @@ runanywhere::v1::ToolCallingOptions build_options_snapshot(const LoopContext& ct
     // (idl/tool_calling.proto, llm-tool-options-no-shadow) — they duplicated
     // the enclosing LLMGenerationOptions wherever one exists; there is no
     // field here to forward ctx.generation.{max_tokens,temperature} onto.
-    if (!ctx.generation.system_prompt.empty()) {
-        options.set_system_prompt(ctx.generation.system_prompt);
-    }
     // Honor ToolCallingSessionCreateRequest.tool_choice / forced_tool_name
     // The request-level fields take precedence over any
     // tool_options the caller might have pre-populated, so the high-level
@@ -266,6 +264,10 @@ std::string format_prompt_proto(const LoopContext& ctx,
     runanywhere::v1::ToolPromptFormatRequest request;
     request.set_user_prompt(ctx.user_prompt);
     *request.mutable_options() = build_options_snapshot(ctx);
+    if (tool_results.empty()) {
+        rac::llm::tool_calling::prepare_initial_tool_options(request.mutable_options(),
+                                                             ctx.generation);
+    }
     for (const auto& tr : tool_results) {
         *request.add_tool_results() = tr;
     }
@@ -463,12 +465,6 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
     // (e.g. Swift withTaskCancellationHandler) will land on the live state.
     on_handle_published(handle, on_handle_user_data);
 
-    // Reuse ToolCallingSessionCreateRequest as the input shape. The
-    // API-realignment pass (tools-collapse-options-and-session-request)
-    // collapsed this message to 3 fields — prompt(1), history(2),
-    // ToolCallingOptions options(3) — deleting the 14 knobs that used to be
-    // re-published here; every one of them now lives on `options` alone (or,
-    // for temperature/max_tokens, nowhere — see below).
     runanywhere::v1::ToolCallingSessionCreateRequest request;
     if (in_size > 0 && !request.ParseFromArray(in_request_bytes, static_cast<int>(in_size))) {
         emit_failure(out_result, RAC_ERROR_DECODING_ERROR,
@@ -490,6 +486,12 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
     // keep GenerationState's own defaults (0 / 0.0f == explicit greedy).
     ctx.generation.top_p = req_options.top_p();
     ctx.generation.system_prompt = req_options.system_prompt();
+    const auto prompt_rc = rac::llm::tool_calling::prepare_final_prompt(
+        request.structured_output(), ctx.generation.system_prompt, &ctx.final_system_prompt);
+    if (prompt_rc != RAC_SUCCESS) {
+        emit_failure(out_result, prompt_rc, "failed to prepare final schema prompt");
+        return prompt_rc;
+    }
     // Derive the wire format from the loaded model when the caller left it
     // UNSPECIFIED — a bare JSON default garbles models whose native dialect
     // differs (e.g. LFM2). This aligns prompt + grammar + parser (#607 shipped
@@ -591,6 +593,7 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         current_prompt = ctx.user_prompt;
     }
 
+    bool synthesize = false;
     uint32_t iteration = 0;
     bool is_complete = false;
     std::string final_text;
@@ -630,12 +633,16 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
             ctx.keep_tools_available &&
             static_cast<uint32_t>(final_result.tool_calls_size()) < ctx.max_tool_calls;
         const bool tools_live_this_turn =
+            !synthesize && (ctx.final_system_prompt.empty() || ctx.tool_options.tools_size() > 0) &&
             rac::llm::tool_calling::tool_grammar_constrained_this_turn(
                 ctx.has_tool_choice && ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
                 final_result.tool_calls_size() > 0, more_tools_allowed);
         if (!tools_live_this_turn) {
             step_generation.grammar_gbnf.clear();
             step_generation.grammar_qhexrt.clear();
+            if (!ctx.final_system_prompt.empty()) {
+                step_generation.system_prompt = ctx.final_system_prompt;
+            }
         } else if (ctx.has_tool_choice &&
                    ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
                    !ctx.forced_tool_name.empty()) {
@@ -698,9 +705,10 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
             return finish_cancelled();
         }
 
-        std::string clean_text;
+        std::string clean_text = response;
         std::vector<runanywhere::v1::ToolCall> parsed_calls;
         const bool has_call =
+            (tools_live_this_turn || ctx.final_system_prompt.empty()) &&
             parse_tool_call_from_output(ctx, response, &clean_text, &parsed_calls);
         final_text = clean_text;
 
@@ -711,6 +719,21 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
                 final_result.set_error_message(msg);
                 is_complete = false;
                 break;
+            }
+            // AUTO can decline a call while tools are still advertised. Ask once
+            // more without tools, retaining any results from earlier turns.
+            if (tools_live_this_turn && !ctx.final_system_prompt.empty()) {
+                synthesize = true;
+                ctx.keep_tools_available = false;
+                current_prompt = ctx.user_prompt;
+                if (final_result.tool_results_size() > 0) {
+                    const auto& results = final_result.tool_results();
+                    auto follow = format_prompt_proto(ctx, {results.begin(), results.end()});
+                    if (!follow.empty()) {
+                        current_prompt = std::move(follow);
+                    }
+                }
+                continue;
             }
             RAC_LOG_DEBUG(kTag, "no tool call; loop complete after iter %u", iteration);
             is_complete = true;
