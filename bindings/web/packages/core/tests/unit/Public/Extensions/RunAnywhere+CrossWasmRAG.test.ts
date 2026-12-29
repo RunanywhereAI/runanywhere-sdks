@@ -10,7 +10,7 @@ import {
   LLMStreamEvent,
   LLMStreamEventKind,
 } from '@runanywhere/proto-ts/llm_service';
-import { SDKError } from '@runanywhere/proto-ts/errors';
+import { ErrorCode, SDKError } from '@runanywhere/proto-ts/errors';
 import { type RAGSearchResult, type RAGStreamEvent } from '@runanywhere/proto-ts/rag';
 import { FinishReason } from '@runanywhere/proto-ts/finish_reason';
 import { ReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
@@ -181,6 +181,52 @@ describe('CrossWasmRAGProvider', () => {
       { id: 'zephyr', name: 'Zephyr Notes', chunkCount: 1 },
       { id: 'maple', name: 'Maple Notes', chunkCount: 1 },
     ]);
+  });
+
+  it('rejects native-only BM25/RRF/vector-store knobs on query and queryStream', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+    await expect(
+      provider.ragQuery('anything', { retrieval: { bm25K1: 1.5 } as never }),
+    ).rejects.toThrow(/bm25K1.*native RAG session provider/);
+    const stream = provider.ragQueryStream!('anything', { retrieval: { rrfK: 30 } as never });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow(/rrfK/);
+    // VECTOR_STORE_USEARCH (1): even the only on-device store is a native-session knob.
+    await expect(
+      provider.ragQuery('anything', { retrieval: { vectorStore: 1 } as never }),
+    ).rejects.toThrow(/vectorStore/);
+  });
+
+  it('rejects multi-query expansion and scope filtering it cannot honor (#1095)', async () => {
+    installBackendSpies();
+    vi.spyOn(Embeddings, 'embed').mockResolvedValue(
+      embeddingsResult([vector([1, 0], 'anything', 0)]),
+    );
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+    await expect(
+      provider.ragQuery('anything', { retrieval: { enableMultiQuery: true } as never }),
+    ).rejects.toThrow(/enableMultiQuery.*native RAG session provider/);
+    await expect(
+      provider.ragQuery('anything', { retrieval: { multiQueryCount: 3 } as never }),
+    ).rejects.toThrow(/multiQueryCount/);
+    const scoped = provider.ragQueryStream!('anything', {
+      retrieval: { scopePrefix: 'docs/' } as never,
+    });
+    await expect(scoped[Symbol.asyncIterator]().next()).rejects.toThrow(/scopePrefix/);
+
+    // The "off" values -- what the RunAnywhere.rag namespace sends on every query -- still
+    // run: an empty index answers ungrounded instead of tripping the guard.
+    await expect(provider.ragQuery('anything', {
+      retrieval: { enableMultiQuery: false, multiQueryCount: 0, scopePrefix: '' } as never,
+    })).resolves.toMatchObject({ retrievedChunks: [] });
   });
 
   it('ingests a 140,000-code-point document through ragIngest without RangeError (#1014)', async () => {
@@ -435,6 +481,81 @@ describe('CrossWasmRAGProvider', () => {
       clearModelOwnedByBackendWorker('all-minilm-l6-v2', 'onnx');
       clearModelOwnedByBackendWorker('onnx-local-llm', 'onnx');
     }
+  });
+
+  it.each([
+    ['rerankerModelId', { rerankerModelId: 'bge-reranker-v2-m3' }],
+    ['rerankResults', { rerankResults: true }],
+  ])('rejects %s instead of ignoring it (#1498)', async (field, override) => {
+    const { loadModel } = installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      ...override,
+    }))).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      message: expect.stringContaining(field),
+    });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('rejects rerankerModelId before loading models by id (#1498)', async () => {
+    const { loadModel } = installBackendSpies();
+
+    await expect(ragCreatePipeline('all-minilm-l6-v2', 'lfm2-350m-q4_k_m', {
+      rerankerModelId: 'bge-reranker-v2-m3',
+    })).rejects.toMatchObject({ code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('leaves the facade untouched when it rejects rerankResults (#1498)', async () => {
+    installBackendSpies();
+    const configuration = createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankResults: true,
+    });
+
+    // No provider yet: the rejected one must not be registered.
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(RAG.availability().source).not.toBe('cross-wasm');
+
+    // A live native session must survive.
+    const ragDestroyPipeline = vi.fn(async () => {});
+    RAG.setProvider({
+      providerKind: 'wasm-session',
+      async ragCreatePipeline() {},
+      ragDestroyPipeline,
+      async ragIngest() {},
+      async ragQuery() {
+        return { answer: '', retrievedChunks: [] } as never;
+      },
+      async ragClearDocuments() {},
+      async ragGetDocumentCount() {
+        return 1;
+      },
+    });
+    const before = RAG.pipelineState();
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(ragDestroyPipeline).not.toHaveBeenCalled();
+    expect(RAG.pipelineState()).toEqual(before);
+  });
+
+  it('accepts an empty rerankerModelId (#1498)', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankerModelId: '',
+    }))).resolves.toBeUndefined();
   });
 
   it('rethrows a mid-stream failure from ragQueryStream without leaking an unhandled rejection', async () => {

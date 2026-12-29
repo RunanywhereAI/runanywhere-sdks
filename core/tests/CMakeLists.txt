@@ -63,6 +63,24 @@ function(rac_test_define_have_solutions target)
     endif()
 endfunction()
 
+# Enable test-side rac_alloc/rac_free/rac_strdup interposition for OOM tests.
+# Requires protobuf (the injection tests live under RAC_HAVE_PROTOBUF) and
+# either a static rac_commons archive (the test's definitions supersede
+# rac_memory.cpp's archive member) or a shared Linux build (ELF default
+# visibility lets the executable preempt calls inside librac_commons.so).
+# Uses CMAKE_SYSTEM_NAME STREQUAL "Linux" rather than UNIX AND NOT APPLE so
+# Android stays excluded. Shared macOS (two-level namespace) and Windows (DLL
+# binding) keep calling rac_commons's own copies and stay disabled.
+function(rac_test_enable_memory_interposition target)
+    get_target_property(_rac_commons_type rac_commons TYPE)
+    if(_RAC_COMMONS_TESTS_HAVE_PROTOBUF AND
+       (_rac_commons_type STREQUAL "STATIC_LIBRARY" OR
+        CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        target_compile_definitions(${target} PRIVATE
+            RAC_TEST_INTERPOSE_RAC_MEMORY=1)
+    endif()
+endfunction()
+
 # --- Connect role policy + transport-independent handshake -----------------
 # Covers the shared contract used by Swift, Kotlin, Flutter, and React Native:
 # role admission, protocol negotiation, model adoption, and reconnect
@@ -1019,14 +1037,7 @@ target_link_libraries(test_nonllm_lifecycle_proto_abi PRIVATE rac_commons)
 rac_link_archive_deps(test_nonllm_lifecycle_proto_abi)
 target_compile_features(test_nonllm_lifecycle_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_nonllm_lifecycle_proto_abi)
-# A static rac_commons lets the test supply its own rac_alloc/rac_free/rac_strdup
-# (rac_memory.cpp's archive member is then never pulled in) to inject allocation
-# failures; a shared library would keep binding its own copies.
-get_target_property(_rac_commons_type rac_commons TYPE)
-if(_rac_commons_type STREQUAL "STATIC_LIBRARY")
-    target_compile_definitions(test_nonllm_lifecycle_proto_abi PRIVATE
-        RAC_TEST_INTERPOSE_RAC_MEMORY=1)
-endif()
+rac_test_enable_memory_interposition(test_nonllm_lifecycle_proto_abi)
 add_test(NAME nonllm_lifecycle_proto_abi_tests COMMAND test_nonllm_lifecycle_proto_abi)
 
 # --- Standalone speaker-diarization proto/lifecycle/stream ABI tests --------
@@ -1055,6 +1066,12 @@ if(TARGET rac_backend_rag)
     rac_link_archive_deps(test_advanced_modality_proto_abi)
     target_compile_features(test_advanced_modality_proto_abi PRIVATE cxx_std_17)
     rac_test_define_have_protobuf(test_advanced_modality_proto_abi)
+    # The retrieve-operator test drives a Solutions pipeline over a real RAG
+    # session, so it needs the Solutions runtime in rac_commons.
+    if(RAC_SOLUTIONS_RUNTIME_ENABLED)
+        target_compile_definitions(test_advanced_modality_proto_abi PRIVATE
+            RAC_TEST_HAVE_SOLUTIONS=1)
+    endif()
     add_test(NAME advanced_modality_proto_abi_tests COMMAND test_advanced_modality_proto_abi)
 endif()
 
@@ -1073,13 +1090,7 @@ target_link_libraries(test_lora_proto_abi PRIVATE rac_commons)
 rac_link_archive_deps(test_lora_proto_abi)
 target_compile_features(test_lora_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_lora_proto_abi)
-get_target_property(_rac_commons_type rac_commons TYPE)
-
-if(_RAC_COMMONS_TESTS_HAVE_PROTOBUF AND
-   (_rac_commons_type STREQUAL "STATIC_LIBRARY" OR (UNIX AND NOT APPLE)))
-    target_compile_definitions(test_lora_proto_abi PRIVATE
-        RAC_TEST_INTERPOSE_RAC_MEMORY=1)
-endif()
+rac_test_enable_memory_interposition(test_lora_proto_abi)
 add_test(NAME lora_proto_abi_tests COMMAND test_lora_proto_abi)
 
 # --- Speech/VAD/voice-agent proto-byte ABI tests -----------------------------

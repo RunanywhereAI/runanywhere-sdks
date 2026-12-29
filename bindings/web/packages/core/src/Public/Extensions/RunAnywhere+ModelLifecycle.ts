@@ -941,6 +941,28 @@ function isIncompleteDownloadError(err: unknown): boolean {
   );
 }
 
+function modelArtifactPaths(modelSnapshot: ModelInfo): string[] {
+  if (!modelSnapshot.localPath) return [];
+  const files = modelSnapshot.multiFile?.files ?? [];
+  if (files.length > 1) {
+    return files
+      .filter((file) => Boolean(file.filename))
+      .map((file) => `${modelSnapshot.localPath}/${file.filename}`);
+  }
+  return [modelSnapshot.localPath];
+}
+
+function releaseModelArtifactsFromMEMFS(
+  modelSnapshot: ModelInfo | null,
+  adapter: ModelLifecycleAdapter,
+): void {
+  if (!modelSnapshot?.localPath) return;
+  const modules = [lifecycleModuleAsEmscripten(adapter)];
+  for (const filePath of modelArtifactPaths(modelSnapshot)) {
+    OPFSBridge.removeFromMEMFS(modules, filePath);
+  }
+}
+
 async function ensureModelArtifactsReadyForLoad(
   modelSnapshot: ModelInfo | null,
   adapter: ModelLifecycleAdapter,
@@ -974,15 +996,8 @@ async function ensureModelArtifactsReadyForLoad(
     // single file silently produces zero bytes — the C++ engine then
     // fails with "No such file or directory" (e.g. SmolVLM2 load).
     // Iterate each file under the folder and restore individually.
-    const files = modelSnapshot.multiFile?.files ?? [];
-    if (files.length > 1) {
-      for (const file of files) {
-        if (!file.filename) continue;
-        const filePath = `${modelSnapshot.localPath}/${file.filename}`;
-        await OPFSBridge.ensureModelPathReadyForLoad(modules, filePath);
-      }
-    } else {
-      await OPFSBridge.ensureModelPathReadyForLoad(modules, modelSnapshot.localPath);
+    for (const filePath of modelArtifactPaths(modelSnapshot)) {
+      await OPFSBridge.ensureModelPathReadyForLoad(modules, filePath);
     }
   } catch (err) {
     // Only clear downloaded status if OPFS is actually missing/incomplete.
@@ -1098,9 +1113,13 @@ export const WebModelLifecycle = {
     while (hasInFlightAccelerationSwitch()) {
       await awaitInFlightAccelerationSwitch();
     }
-    const loadRoute = selectModelLoadRoute(request, modelSnapshot);
-    const { adapter } = loadRoute;
-    const workerRoute = backendWorkerLoadRoute(modelSnapshot, request, loadRoute.framework);
+    let adapter: ModelLifecycleAdapter | null;
+    let workerRoute: BackendWorkerLoadRoute | null;
+    {
+      const loadRoute = selectModelLoadRoute(request, modelSnapshot);
+      adapter = loadRoute.adapter;
+      workerRoute = backendWorkerLoadRoute(modelSnapshot, request, loadRoute.framework);
+    }
     const workerEligible = Boolean(
       workerRoute && getActiveBackendWorkerHost(workerRoute.backendId),
     );
@@ -1133,6 +1152,10 @@ export const WebModelLifecycle = {
       return result;
     } catch (error) {
       if (typeof error === 'object' && error !== null && staleWorkerHostErrors.has(error)) throw error;
+      // Capture and clear the original adapter binding so this frame does not
+      // retain the failed WASM module once recovery switches modules.
+      let failedAdapter: ModelLifecycleAdapter | null = adapter;
+      adapter = null;
       const recovered = await recoverModelLoadFailure({
         request,
         model: modelSnapshot,
@@ -1149,6 +1172,15 @@ export const WebModelLifecycle = {
       }
       const retryRoute = selectModelLoadRoute(request, modelSnapshot);
       const retryAdapter = retryRoute.adapter;
+      if (
+        failedAdapter
+        && lifecycleModuleAsEmscripten(failedAdapter) !== lifecycleModuleAsEmscripten(retryAdapter)
+      ) {
+        // Release the failed module's MEMFS model files without touching OPFS
+        // before hydrating the replacement module.
+        releaseModelArtifactsFromMEMFS(modelSnapshot, failedAdapter);
+      }
+      failedAdapter = null;
       const retryWorkerRoute = backendWorkerLoadRoute(
         modelSnapshot,
         request,

@@ -1214,6 +1214,61 @@ TEST(rag_retrieval_params_reach_the_retrieve_operator) {
 }
 
 // ---------------------------------------------------------------------------
+// 10c. An explicit solution-YAML zero reaches the retrieve operator instead of
+//      collapsing into "unset" (issue #1076), and garbage fails at load time.
+// ---------------------------------------------------------------------------
+TEST(rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator) {
+    ScopedSolutionStandins standins;
+
+    SolutionConfig cfg;
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  llm_model_id: \"qwen3-4b\"\n"
+                                                  "  bm25_k1: 0\n"
+                                                  "  bm25_b: 0\n"
+                                                  "  rrf_k: 0\n",
+                                                  &cfg) == RAC_SUCCESS);
+    CHECK(cfg.rag().has_bm25_k1() && cfg.rag().has_bm25_b() && cfg.rag().has_rrf_k());
+
+    SolutionRunner runner(cfg);
+    CHECK(runner.start() == RAC_SUCCESS);
+    const runanywhere::v1::OperatorSpec* retrieve = nullptr;
+    for (const auto& op : runner.spec().operators()) {
+        if (op.name() == "retrieve")
+            retrieve = &op;
+    }
+    CHECK(retrieve != nullptr);
+    if (retrieve != nullptr) {
+        // Present, so the operator's "> 0" guard sees bm25_k1/rrf_k and rejects them,
+        // and bm25_b = 0 (no length normalization) is honored instead of dropped.
+        const auto& params = retrieve->params();
+        CHECK(params.count("bm25_k1") == 1 && params.at("bm25_k1") == "0");
+        CHECK(params.count("bm25_b") == 1 && params.at("bm25_b") == "0");
+        CHECK(params.count("rrf_k") == 1 && params.at("rrf_k") == "0");
+    }
+    runner.close_input();
+    runner.wait();
+
+    // An unset key still means "session default": nothing is forwarded.
+    SolutionConfig defaults_cfg;
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  llm_model_id: \"qwen3-4b\"\n",
+                                                  &defaults_cfg) == RAC_SUCCESS);
+    CHECK(!defaults_cfg.rag().has_bm25_k1() && !defaults_cfg.rag().has_rrf_k());
+
+    // Garbage used to become 0 through to_float(); it is a load error now.
+    SolutionConfig garbage_cfg;
+    rac_error_clear_details();
+    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
+                                                  "  embed_model_id: \"bge-small\"\n"
+                                                  "  bm25_b: \"abc\"\n",
+                                                  &garbage_cfg) == RAC_ERROR_INVALID_FORMAT);
+    const char* details = rac_error_get_details();
+    CHECK(details != nullptr && std::string(details).find("rag.bm25_b") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
 // 11. C ABI end-to-end: proto-bytes path.
 // ---------------------------------------------------------------------------
 TEST(c_abi_proto_bytes_lifecycle) {
@@ -1409,6 +1464,52 @@ TEST(c_abi_yaml_pipeline_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(yaml_pipeline_requires_scalar_string_fields) {
+    const struct {
+        const char* yaml;
+        const char* path;
+    } cases[] = {
+        {"name:\n  id: demo\noperators: []", "name"},
+        {"name: []\noperators: []", "name"},
+        {"operators:\n- name: src\n- name: [gen]", "operators[1].name"},
+        {"operators:\n- type:\n    - generate_text", "operators[0].type"},
+        {"operators:\n- pinned_engine: {}", "operators[0].pinned_engine"},
+        {"operators:\n- name: gen\n  type: generate_text\n  model_id:\n    id: demo",
+         "operators[0].model_id"},
+        {"operators:\n- model_id: {id: demo}", "operators[0].model_id"},
+        {"operators:\n- model_id:", "operators[0].model_id"},
+        {"edges:\n- from:\n    port: out", "edges[0].from"},
+        {"edges:\n- to:\n  - sink.in", "edges[0].to"},
+    };
+    for (const auto& c : cases) {
+        const auto error = std::string(c.path) + " must be a scalar";
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(c.yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error.c_str()));
+        CHECK(spec.ByteSizeLong() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(c.yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error.c_str()));
+        CHECK(handle == nullptr);
+    }
+
+    PipelineSpec spec;
+    const char* yaml =
+        "name: '[]'\noperators:\n- name: gen\n  type: generate_text\n"
+        "  model_id: '{id: demo}'\n  pinned_engine: ''\n  extra: [ignored]\n"
+        "edges:\n- from: 'gen.out'\n  to: \"[sink.in]\"\n  extra:\n    id: ignored\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.name() == "[]");
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).model_id() == "{id: demo}");
+    CHECK(spec.operators(0).pinned_engine().empty());
+    CHECK(spec.edges_size() == 1);
+    CHECK(spec.edges(0).to() == "[sink.in]");
+}
+
 TEST(yaml_pipeline_preserves_typed_fields_and_defaults) {
     const char* yaml =
         "operators:\n- name: src\n- device: CPU\n- device: gpu\n- device: AnE\n"
@@ -1532,6 +1633,68 @@ TEST(yaml_pipeline_accepts_explicit_empty_lists) {
     CHECK(spec.operators(0).params().contains("text"));
     CHECK(spec.operators(0).params().at("text") == "[]");
     CHECK(spec.options().strict_validation());
+}
+
+TEST(yaml_pipeline_rejects_flow_blocks_and_list_items) {
+    for (const auto* yaml :
+         {"options:\n  {strict_validation: true}\n",
+          "operators:\n- name: src\n  params:\n    [size: 3]\n",
+          "operators:\n- {name: src, type: source}\n", "edges:\n- [from: src.out, to: snk.in]\n",
+          "operators:\n-\n  {name: src}\n", "operators:\n- name: src\n  {type: source}\n"}) {
+        PipelineSpec spec;
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(spec.operators_size() == 0);
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(yaml_pipeline_rejects_indentation_after_inline_item_values) {
+    for (const auto* yaml : {"operators:\n- name: src\n  params: {}\n    size: 3\n",
+                             "operators:\n- params: {}\n    type: source\n",
+                             "operators:\n- name: src\n    model_id: demo\n"}) {
+        PipelineSpec spec;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains("unexpected indentation"));
+        CHECK(spec.operators_size() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(handle == nullptr);
+    }
+
+    PipelineSpec spec;
+    const char* aligned = "operators:\n  -   params: {}\n      name: src\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(aligned, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).name() == "src");
+}
+
+TEST(yaml_pipeline_empty_mappings_and_quoted_settings) {
+    PipelineSpec spec;
+    const char* yaml = "operators:\n- name: src\n  'params': {}\noptions: {} # defaults\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().empty());
+    CHECK(spec.has_options());
+    CHECK(spec.options().ByteSizeLong() == 0);
+
+    const char* quoted =
+        "operators:\n- 'params':\n    '{key}': '{}'\noptions:\n  \"strict_validation\": true\n";
+    CHECK(rac::solutions::load_pipeline_from_yaml(quoted, &spec) == RAC_SUCCESS);
+    CHECK(spec.options().strict_validation());
+    CHECK(spec.operators_size() == 1);
+    CHECK(spec.operators(0).params().contains("{key}"));
+    CHECK(spec.operators(0).params().at("{key}") == "{}");
+
+    for (const auto* invalid :
+         {"options: '{}'\n", "operators:\n- params: \"{}\"\n",
+          "operators: []\n\"operators\":\n- name: src\n",
+          "options:\n  strict_validation: true\n  'strict_validation': false\n"}) {
+        CHECK(rac::solutions::load_pipeline_from_yaml(invalid, &spec) == RAC_ERROR_INVALID_FORMAT);
+    }
 }
 
 TEST(yaml_sequences_at_mapping_key_indent) {
@@ -2086,17 +2249,22 @@ int main() {
     run_test_rag_solution_compiles();
     run_test_rag_yaml_unknown_vector_store_is_a_load_error();
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
+    run_test_rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
     run_test_yaml_accepts_leading_utf8_bom();
     run_test_c_abi_yaml_solution_lifecycle();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
+    run_test_yaml_pipeline_requires_scalar_string_fields();
     run_test_yaml_pipeline_preserves_typed_fields_and_defaults();
     run_test_yaml_pipeline_rejects_malformed_settings();
     run_test_yaml_pipeline_rejects_duplicate_top_level_keys();
     run_test_yaml_pipeline_accepts_boolean_aliases_and_integer_budget();
     run_test_yaml_pipeline_accepts_explicit_empty_lists();
+    run_test_yaml_pipeline_rejects_flow_blocks_and_list_items();
+    run_test_yaml_pipeline_rejects_indentation_after_inline_item_values();
+    run_test_yaml_pipeline_empty_mappings_and_quoted_settings();
     run_test_yaml_sequences_at_mapping_key_indent();
     run_test_yaml_sequence_at_later_key_indent_preserves_siblings();
     run_test_yaml_rejects_unread_sequence_after_scalar();

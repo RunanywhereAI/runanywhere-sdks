@@ -749,6 +749,22 @@ static jboolean invokeProtoListener(JNIEnv* env, jobject listener, const uint8_t
     return env->ExceptionCheck() ? JNI_FALSE : keepGoing;
 }
 
+// invokeProtoListener leaves a listener's exception pending so streaming calls
+// can hand it back to their Java caller. Callbacks that run on a native thread
+// have no such caller, and the next JNI call on that thread would abort, so
+// they log and clear it here instead.
+//
+// Clear before logging: LOGe reaches the platform adapter's log callback, which
+// makes JNI calls of its own and would otherwise run with the exception pending.
+static void clearListenerException(JNIEnv* env, const char* operation) {
+    if (env == nullptr || env->ExceptionCheck() != JNI_TRUE) {
+        return;
+    }
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    LOGe("%s: listener threw; exception cleared", operation);
+}
+
 struct JByteArrayView {
     JNIEnv* env = nullptr;
     jbyteArray array = nullptr;
@@ -4146,16 +4162,58 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racToolCallValidateProt
 // File Manager JNI Wrappers
 // =============================================================================
 
-// Global reference for file callbacks object
+struct FileCallbackMethods {
+    jmethodID create_directory = nullptr;
+    jmethodID delete_path = nullptr;
+    jmethodID list_directory = nullptr;
+    jmethodID path_exists = nullptr;
+    jmethodID is_directory = nullptr;
+    jmethodID get_file_size = nullptr;
+    jmethodID get_available_space = nullptr;
+    jmethodID get_total_space = nullptr;
+};
+
+// Registered file callbacks object (global reference) and its method IDs.
+// Guarded by g_file_callbacks_mutex, a leaf lock: it is never held across a call
+// into Java, so callbacks may overlap or re-enter registration.
+static std::mutex g_file_callbacks_mutex;
 static jobject g_file_callbacks_obj = nullptr;
-static jmethodID g_fc_create_directory = nullptr;
-static jmethodID g_fc_delete_path = nullptr;
-static jmethodID g_fc_list_directory = nullptr;
-static jmethodID g_fc_path_exists = nullptr;
-static jmethodID g_fc_is_directory = nullptr;
-static jmethodID g_fc_get_file_size = nullptr;
-static jmethodID g_fc_get_available_space = nullptr;
-static jmethodID g_fc_get_total_space = nullptr;
+static FileCallbackMethods g_file_callback_methods;
+
+// Snapshot of the registered callbacks for one jni_fc_* call. The local reference
+// keeps the object (and so its method IDs) alive if another thread re-registers or
+// releases the callbacks while the call is in flight.
+class FileCallbacksSnapshot {
+   public:
+    explicit FileCallbacksSnapshot(JNIEnv* env) : env_(env) {
+        if (env_ == nullptr)
+            return;
+        std::lock_guard<std::mutex> lock(g_file_callbacks_mutex);
+        if (g_file_callbacks_obj == nullptr)
+            return;
+        obj_ = env_->NewLocalRef(g_file_callbacks_obj);
+        if (obj_ == nullptr)
+            jniClearPendingException(env_);
+        methods_ = g_file_callback_methods;
+    }
+    ~FileCallbacksSnapshot() {
+        if (obj_ != nullptr)
+            env_->DeleteLocalRef(obj_);
+    }
+    FileCallbacksSnapshot(const FileCallbacksSnapshot&) = delete;
+    FileCallbacksSnapshot& operator=(const FileCallbacksSnapshot&) = delete;
+
+    // Registration only publishes a complete set of method IDs, so a non-null
+    // object is enough to know that every method can be called.
+    bool valid() const { return obj_ != nullptr; }
+    jobject obj() const { return obj_; }
+    const FileCallbackMethods& methods() const { return methods_; }
+
+   private:
+    JNIEnv* env_ = nullptr;
+    jobject obj_ = nullptr;
+    FileCallbackMethods methods_;
+};
 
 static void free_directory_entry_copies(char** entries, size_t count) {
     if (entries == nullptr)
@@ -4173,14 +4231,15 @@ static rac_result_t jni_fc_create_directory(const char* path, int recursive, voi
     if (path == nullptr)
         return RAC_ERROR_NULL_POINTER;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_create_directory == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_ERROR_NOT_INITIALIZED;
     jstring jPath = env->NewStringUTF(path);
     if (jniClearPendingException(env) || jPath == nullptr) {
         env->DeleteLocalRef(jPath);
         return RAC_ERROR_OUT_OF_MEMORY;
     }
-    jint result = env->CallIntMethod(g_file_callbacks_obj, g_fc_create_directory, jPath,
+    jint result = env->CallIntMethod(callbacks.obj(), callbacks.methods().create_directory, jPath,
                                      static_cast<jboolean>(recursive != 0));
     const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
@@ -4191,14 +4250,15 @@ static rac_result_t jni_fc_delete_path(const char* path, int recursive, void* us
     if (path == nullptr)
         return RAC_ERROR_NULL_POINTER;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_delete_path == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_ERROR_NOT_INITIALIZED;
     jstring jPath = env->NewStringUTF(path);
     if (jniClearPendingException(env) || jPath == nullptr) {
         env->DeleteLocalRef(jPath);
         return RAC_ERROR_OUT_OF_MEMORY;
     }
-    jint result = env->CallIntMethod(g_file_callbacks_obj, g_fc_delete_path, jPath,
+    jint result = env->CallIntMethod(callbacks.obj(), callbacks.methods().delete_path, jPath,
                                      static_cast<jboolean>(recursive != 0));
     const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
@@ -4218,7 +4278,8 @@ static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries,
     }
 
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_list_directory == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_ERROR_NOT_INITIALIZED;
 
     jstring jPath = env->NewStringUTF(path);
@@ -4227,7 +4288,7 @@ static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries,
         return RAC_ERROR_OUT_OF_MEMORY;
     }
     jobjectArray jEntries = static_cast<jobjectArray>(
-        env->CallObjectMethod(g_file_callbacks_obj, g_fc_list_directory, jPath));
+        env->CallObjectMethod(callbacks.obj(), callbacks.methods().list_directory, jPath));
     const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
 
@@ -4309,7 +4370,8 @@ static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_direct
     if (path == nullptr)
         return RAC_FALSE;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_path_exists == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_FALSE;
 
     jstring jPath = env->NewStringUTF(path);
@@ -4317,15 +4379,17 @@ static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_direct
         env->DeleteLocalRef(jPath);
         return RAC_FALSE;
     }
-    jboolean exists = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_path_exists, jPath);
+    jboolean exists =
+        env->CallBooleanMethod(callbacks.obj(), callbacks.methods().path_exists, jPath);
     if (jniClearPendingException(env)) {
         // Do not probe the type using a method result from an exceptional call.
         env->DeleteLocalRef(jPath);
         return RAC_FALSE;
     }
 
-    if (out_is_directory != nullptr && exists && g_fc_is_directory != nullptr) {
-        jboolean isDir = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_is_directory, jPath);
+    if (out_is_directory != nullptr && exists) {
+        jboolean isDir =
+            env->CallBooleanMethod(callbacks.obj(), callbacks.methods().is_directory, jPath);
         if (!jniClearPendingException(env)) {
             *out_is_directory = isDir ? RAC_TRUE : RAC_FALSE;
         }
@@ -4339,14 +4403,15 @@ static int64_t jni_fc_get_file_size(const char* path, void* user_data) {
     if (path == nullptr)
         return -1;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_get_file_size == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return -1;
     jstring jPath = env->NewStringUTF(path);
     if (jniClearPendingException(env) || jPath == nullptr) {
         env->DeleteLocalRef(jPath);
         return -1;
     }
-    jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_file_size, jPath);
+    jlong size = env->CallLongMethod(callbacks.obj(), callbacks.methods().get_file_size, jPath);
     const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
     return failed ? -1 : static_cast<int64_t>(size);
@@ -4354,17 +4419,20 @@ static int64_t jni_fc_get_file_size(const char* path, void* user_data) {
 
 static int64_t jni_fc_get_available_space(void* user_data) {
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_get_available_space == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return -1;
-    const jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_available_space);
+    const jlong size =
+        env->CallLongMethod(callbacks.obj(), callbacks.methods().get_available_space);
     return jniClearPendingException(env) ? -1 : static_cast<int64_t>(size);
 }
 
 static int64_t jni_fc_get_total_space(void* user_data) {
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_get_total_space == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return -1;
-    const jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_total_space);
+    const jlong size = env->CallLongMethod(callbacks.obj(), callbacks.methods().get_total_space);
     return jniClearPendingException(env) ? -1 : static_cast<int64_t>(size);
 }
 
@@ -4528,18 +4596,21 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_nativeFileManagerRegist
     }
 
     // Only commit when all method IDs and global ref succeeded
-    if (g_file_callbacks_obj != nullptr) {
-        env->DeleteGlobalRef(g_file_callbacks_obj);
+    {
+        std::lock_guard<std::mutex> lock(g_file_callbacks_mutex);
+        std::swap(g_file_callbacks_obj, cbRef);
+        g_file_callback_methods.create_directory = m_create_directory;
+        g_file_callback_methods.delete_path = m_delete_path;
+        g_file_callback_methods.list_directory = m_list_directory;
+        g_file_callback_methods.path_exists = m_path_exists;
+        g_file_callback_methods.is_directory = m_is_directory;
+        g_file_callback_methods.get_file_size = m_get_file_size;
+        g_file_callback_methods.get_available_space = m_get_available_space;
+        g_file_callback_methods.get_total_space = m_get_total_space;
     }
-    g_file_callbacks_obj = cbRef;
-    g_fc_create_directory = m_create_directory;
-    g_fc_delete_path = m_delete_path;
-    g_fc_list_directory = m_list_directory;
-    g_fc_path_exists = m_path_exists;
-    g_fc_is_directory = m_is_directory;
-    g_fc_get_file_size = m_get_file_size;
-    g_fc_get_available_space = m_get_available_space;
-    g_fc_get_total_space = m_get_total_space;
+    if (cbRef != nullptr) {
+        env->DeleteGlobalRef(cbRef);
+    }
 
     LOGi("File manager callbacks registered");
     return RAC_SUCCESS;
@@ -4596,6 +4667,7 @@ static void sdk_event_jni_callback(const uint8_t* proto_bytes, size_t proto_size
     auto* listener = static_cast<jobject>(user_data);
     JNIEnv* env = getJNIEnv();
     invokeProtoListener(env, listener, proto_bytes, proto_size, "sdkEventCallback");
+    clearListenerException(env, "sdkEventCallback");
 }
 
 JNIEXPORT jlong JNICALL
@@ -4727,6 +4799,7 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
     }
     t_in_download_proto_callback = true;
     invokeProtoListener(env, listener, proto_bytes, proto_size, "downloadProtoCallback");
+    clearListenerException(env, "downloadProtoCallback");
     t_in_download_proto_callback = false;
     if (env != nullptr && listener != nullptr) {
         env->DeleteLocalRef(listener);
@@ -9032,17 +9105,13 @@ void rac_jni_release_all_listener_global_refs(JNIEnv* env) {
         toolCallingCtxMap().clear();
     }
 
-    if (g_file_callbacks_obj != nullptr) {
-        env->DeleteGlobalRef(g_file_callbacks_obj);
-        g_file_callbacks_obj = nullptr;
-        g_fc_create_directory = nullptr;
-        g_fc_delete_path = nullptr;
-        g_fc_list_directory = nullptr;
-        g_fc_path_exists = nullptr;
-        g_fc_is_directory = nullptr;
-        g_fc_get_file_size = nullptr;
-        g_fc_get_available_space = nullptr;
-        g_fc_get_total_space = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_file_callbacks_mutex);
+        if (g_file_callbacks_obj != nullptr) {
+            env->DeleteGlobalRef(g_file_callbacks_obj);
+            g_file_callbacks_obj = nullptr;
+            g_file_callback_methods = {};
+        }
     }
 }
 

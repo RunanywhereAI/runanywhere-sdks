@@ -229,6 +229,25 @@ def test_generate_structured_rejects_unsupported_mode(sdk, gguf, mode, asynchron
     assert sdk.last_kwargs is None
 
 
+@pytest.mark.parametrize(
+    "mode", [StructuredOutputMode.VALIDATION_ONLY, StructuredOutputMode.REPAIR]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_rejects_unsupported_mode_in_options(
+    sdk, gguf, mode, asynchronous
+) -> None:
+    from runanywhere import StructuredOutput
+
+    options = _opts(gguf, structured_output=StructuredOutput(schema={"type": "object"}, mode=mode))
+    with pytest.raises(SDKException, match=mode.name) as error:
+        if asynchronous:
+            asyncio.run(ra.llm.agenerate_structured("x", {"type": "object"}, options))
+        else:
+            ra.llm.generate_structured("x", {"type": "object"}, options)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
+
+
 def test_generate_structured_reports_invalid_output(sdk, gguf) -> None:
     sdk.tokens = ["not json"]
     result = ra.llm.generate_structured("Where?", {"type": "object"}, _opts(gguf))
