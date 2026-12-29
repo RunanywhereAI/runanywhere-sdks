@@ -940,10 +940,59 @@ void cancel_running_cb(const uint8_t* bytes, size_t size, void* user_data) {
     state->cv.notify_all();
 }
 
+struct CancelEveryEventState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int cancel_calls = 0;
+    int cancelled_events = 0;
+    bool cancel_ok = true;
+};
+
+void cancel_every_event_cb(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* state = static_cast<CancelEveryEventState*>(user_data);
+    rav1::DownloadProgress progress;
+    if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (progress.state() == rav1::DOWNLOAD_STATE_CANCELLED) {
+            ++state->cancelled_events;
+        }
+        // Cap the calls so a pre-fix feedback loop ends and fails on counts
+        // instead of hanging the test.
+        if (state->cancel_calls >= 3) {
+            state->cv.notify_all();
+            return;
+        }
+    }
+
+    rav1::DownloadCancelRequest request;
+    request.set_task_id(progress.task_id());
+    request.set_delete_partial_bytes(false);
+    std::string cancel_bytes = serialize_msg(request);
+    rac_proto_buffer_t cancel_buffer;
+    rac_proto_buffer_init(&cancel_buffer);
+    const rac_result_t rc = rac_download_cancel_proto(
+        reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+        &cancel_buffer);
+    rav1::DownloadCancelResult cancel_result;
+    const bool parsed = parse_cancel(cancel_buffer, &cancel_result);
+    rac_proto_buffer_free(&cancel_buffer);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        ++state->cancel_calls;
+        state->cancel_ok = state->cancel_ok && rc == RAC_SUCCESS && parsed &&
+                           !cancel_result.has_error();
+        state->cv.notify_all();
+    }
+}
+
 struct BlockingProgressState {
     std::mutex mutex;
     std::condition_variable cv;
     std::atomic<bool> block_next{true};
+    std::atomic<bool> clear_returned{false};
     bool entered = false;
     bool release = false;
     bool clear_started = false;
@@ -1593,6 +1642,69 @@ static TestResult test_proto_cancel_failed_from_progress_callback() {
     return r;
 }
 
+static TestResult test_proto_cancel_every_event_stops_drain() {
+    TestResult r;
+    r.test_name = "proto_cancel_every_event_stops_drain";
+
+    FakeTransport fake;
+    ScopedFakeTransport scoped(&fake);
+
+    std::string base_dir = create_temp_dir("proto_cancel_every_event");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-cancel-every-event", "http://fake/fail/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+
+    CancelEveryEventState state;
+    {
+        ScopedRawProgressCallback progress_scope(cancel_every_event_cb, &state);
+
+        rav1::DownloadStartResult start;
+        ASSERT_TRUE(start_from_plan(plan, &start), "Start should return result");
+        ASSERT_TRUE(start.accepted(), "Start should be accepted");
+
+        bool observed = false;
+        {
+            std::unique_lock<std::mutex> lock(state.mutex);
+            observed = state.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return state.cancelled_events >= 1 && state.cancel_calls >= 2;
+            });
+        }
+        ASSERT_TRUE(observed, "Cancelling every progress event must reach the CANCELLED event");
+
+        // Clearing waits for the sink lock, so once it returns the queued
+        // drain has finished or reached the callback's call cap.
+        rac_download_set_progress_proto_callback(nullptr, nullptr);
+
+        int cancel_calls = 0;
+        int cancelled_events = 0;
+        bool cancel_ok = false;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            cancel_calls = state.cancel_calls;
+            cancelled_events = state.cancelled_events;
+            cancel_ok = state.cancel_ok;
+        }
+        ASSERT_TRUE(cancel_ok, "Cancelling an already-cancelled task should still succeed");
+        ASSERT_TRUE(cancelled_events == 1,
+                    "Repeated cancellation must not queue another CANCELLED event");
+        ASSERT_TRUE(cancel_calls == 2,
+                    "Callback should cancel once for FAILED and once for CANCELLED");
+
+        rav1::DownloadProgress terminal;
+        ASSERT_TRUE(wait_for_terminal(start.task_id(), &terminal), "Task should terminal");
+        ASSERT_TRUE(terminal.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                    "Task should end in CANCELLED");
+    }
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
 static TestResult test_proto_cancel_running_from_progress_callback() {
     TestResult r;
     r.test_name = "proto_cancel_running_from_progress_callback";
@@ -1689,7 +1801,6 @@ static TestResult test_proto_clear_progress_callback_waits_for_inflight() {
                     "Worker should enter the blocking progress callback");
     }
 
-    std::atomic<bool> clear_returned{false};
     clearer = std::thread([&] {
         {
             std::lock_guard<std::mutex> lock(state.mutex);
@@ -1697,7 +1808,7 @@ static TestResult test_proto_clear_progress_callback_waits_for_inflight() {
         }
         state.cv.notify_all();
         rac_download_set_progress_proto_callback(nullptr, nullptr);
-        clear_returned.store(true);
+        state.clear_returned.store(true);
     });
     {
         std::unique_lock<std::mutex> lock(state.mutex);
@@ -1711,7 +1822,7 @@ static TestResult test_proto_clear_progress_callback_waits_for_inflight() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const bool setter_reached = rac::download::progress_callback_setter_waiters_for_test() > 0;
-    const bool returned_while_blocked = clear_returned.load();
+    const bool returned_while_blocked = state.clear_returned.load();
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         state.release = true;
@@ -1723,7 +1834,7 @@ static TestResult test_proto_clear_progress_callback_waits_for_inflight() {
     ASSERT_TRUE(setter_reached, "Clear thread should be blocked inside the setter");
     ASSERT_TRUE(!returned_while_blocked,
                 "Clearing the callback must wait for an in-flight callback on another thread");
-    ASSERT_TRUE(clear_returned.load(), "Clearing should return after the callback finishes");
+    ASSERT_TRUE(state.clear_returned.load(), "Clearing should return after the callback finishes");
 
     std::string task_id;
     {
@@ -2146,6 +2257,8 @@ int main(int argc, char** argv) {
                   test_proto_start_from_progress_callback);
         suite.add("proto_cancel_failed_from_progress_callback",
                   test_proto_cancel_failed_from_progress_callback);
+        suite.add("proto_cancel_every_event_stops_drain",
+                  test_proto_cancel_every_event_stops_drain);
         suite.add("proto_cancel_running_from_progress_callback",
                   test_proto_cancel_running_from_progress_callback);
         suite.add("proto_clear_progress_callback_waits_for_inflight",
