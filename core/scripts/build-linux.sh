@@ -84,18 +84,18 @@ fi
 
 # A library that needs one we did not stage loads on the build machine only, where the build
 # folders in its RUNPATH still exist.
-missing_dependencies="$(for library in "${DIST_DIR}"/lib/*.so; do
-    readelf -d "${library}" \
-        | sed -nE 's/.*\(NEEDED\).*\[(lib(rac_|runanywhere_|onnxruntime|sherpa-onnx)[^]]*)\].*/\1/p' \
-        | while read -r needed; do
-            [ -e "${DIST_DIR}/lib/${needed}" ] || echo "$(basename "${library}") needs ${needed}"
-        done
-done)"
-if [ -n "${missing_dependencies}" ]; then
-    echo "error: libraries missing from the Linux archive:" >&2
-    printf '%s\n' "${missing_dependencies}" >&2
-    exit 1
-fi
+missing_dependencies=0
+for library in "${DIST_DIR}"/lib/*.so; do
+    dynamic_section="$(readelf -d "${library}")"
+    while read -r needed; do
+        if [ ! -e "${DIST_DIR}/lib/${needed}" ]; then
+            echo "error: $(basename "${library}") needs ${needed}, which is not in the Linux archive" >&2
+            missing_dependencies=1
+        fi
+    done < <(sed -nE 's/.*\(NEEDED\).*\[(lib(rac_|runanywhere_|onnxruntime|sherpa-onnx)[^]]*)\].*/\1/p' \
+        <<< "${dynamic_section}")
+done
+[ "${missing_dependencies}" -eq 0 ] || exit 1
 
 # Pack the staged tree into the versioned release tarball + .sha256 under dist/.
 # Version: RAC_RELEASE_VERSION (the release tag) or PROJECT_VERSION standalone.
