@@ -79,6 +79,7 @@ set(RAG_PIPELINE_SOURCES
 set(RAG_PIPELINE_HEADERS
     rag_backend.h
     rag_pipeline_graph.h
+    rag_search_internal.h
     rag_rerank.h
     vector_store_usearch.h
     rag_chunker.h

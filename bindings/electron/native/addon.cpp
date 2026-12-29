@@ -2826,8 +2826,8 @@ Napi::Value SecureGet(const Napi::CallbackInfo& info) {
     if (!g_adapter.secure_get)
         return env.Null();
     std::string key = info[0].As<Napi::String>().Utf8Value();
-    // A miss is not a failure: resolve null rather than reject, which is what the
-    // synchronous version returned and what every caller still expects.
+    // A miss is not a failure: resolve null rather than reject. Any other error
+    // rejects, so a key that could not be read is never taken for an absent one.
     auto value = std::make_shared<std::string>();
     auto found = std::make_shared<bool>(false);
     return RunNativeCall(
@@ -2841,7 +2841,7 @@ Napi::Value SecureGet(const Napi::CallbackInfo& info) {
             }
             if (out)
                 rac_free(out);
-            return RAC_SUCCESS;
+            return rc == RAC_ERROR_FILE_NOT_FOUND ? RAC_SUCCESS : rc;
         },
         [value, found](Napi::Env e) -> Napi::Value {
             if (!*found)

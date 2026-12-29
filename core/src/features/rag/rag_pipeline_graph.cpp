@@ -140,26 +140,6 @@ std::vector<std::string> generate_query_variants(rac_handle_t llm_handle, const 
     return parse_query_variants(text, query, count);
 }
 
-std::string build_context(const std::vector<SearchResult>& results, size_t max_context_tokens) {
-    static constexpr size_t kCharsPerToken = 4;
-    const size_t max_chars = max_context_tokens * kCharsPerToken;
-
-    std::string context;
-    for (size_t i = 0; i < results.size(); ++i) {
-        const std::string& chunk_text = results[i].text;
-        const size_t separator_len = (i > 0) ? 2 : 0;
-        if (context.size() + separator_len + chunk_text.size() > max_chars) {
-            LOGI("Context budget reached at chunk %zu/%zu (%zu chars, limit ~%zu)", i,
-                 results.size(), context.size(), max_chars);
-            break;
-        }
-        if (i > 0)
-            context += "\n\n";
-        context += chunk_text;
-    }
-    return context;
-}
-
 std::string format_prompt(const std::string& query, const std::string& context,
                           const std::string& tmpl) {
     static constexpr const char* kQueryPlaceholder = "{query}";
@@ -235,6 +215,26 @@ rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
 }
 
 }  // namespace
+
+std::string build_context(const std::vector<SearchResult>& results, size_t max_context_tokens) {
+    static constexpr size_t kCharsPerToken = 4;
+    const size_t max_chars = max_context_tokens * kCharsPerToken;
+
+    std::string context;
+    for (size_t i = 0; i < results.size(); ++i) {
+        const std::string& chunk_text = results[i].text;
+        const size_t separator_len = (i > 0) ? 2 : 0;
+        if (context.size() + separator_len + chunk_text.size() > max_chars) {
+            LOGI("Context budget reached at chunk %zu/%zu (%zu chars, limit ~%zu)", i,
+                 results.size(), context.size(), max_chars);
+            break;
+        }
+        if (i > 0)
+            context += "\n\n";
+        context += chunk_text;
+    }
+    return context;
+}
 
 // ---------------------------------------------------------------------------
 // run_rag_retrieve — embed → retrieve (+ optional multi-query / rerank).
