@@ -26,8 +26,11 @@ namespace {
 using nlohmann::json;
 
 const char* kPrimitiveWs = "ws ::= [ \\t\\n]*";
+// Same string as tool_calling_grammar.cpp's kJsonValueRules: no raw control characters, and
+// \uXXXX is a valid escape.
 const char* kPrimitiveString =
-    "string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" [\"\\\\/bfnrt] )* \"\\\"\"";
+    "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] "
+    "[0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* \"\\\"\"";
 const char* kPrimitiveInteger = "integer ::= \"-\"? ( \"0\" | [1-9] [0-9]* )";
 const char* kPrimitiveNumber =
     "number ::= \"-\"? ( \"0\" | [1-9] [0-9]* ) ( \".\" [0-9]+ )? ( [eE] [-+]? [0-9]+ )?";
@@ -133,7 +136,8 @@ struct Builder {
                     parts << " ws \",\" ws ";
                 }
                 first = false;
-                parts << lit(std::string("\"") + it.key() + "\"") << " ws \":\" ws "
+                // The key as JSON text, so a quote, backslash or control character is escaped.
+                parts << lit(json_stringify_scalar(it.key())) << " ws \":\" ws "
                       << build(it.value());
                 if (!error.empty()) {
                     return {};

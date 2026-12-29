@@ -153,6 +153,43 @@ int test_anyof_schema_still_compiles() {
     return 0;
 }
 
+int test_string_rule_is_strict_json() {
+    std::string grammar;
+    ASSERT_TRUE(rac::llm::json_schema_to_gbnf(R"({"type":"string"})", &grammar, nullptr));
+    // Control characters are excluded and \uXXXX is accepted, as in tool_calling_grammar.cpp.
+    ASSERT_SUBSTR(grammar,
+                  "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | "
+                  "\"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* \"\\\"\"");
+    return 0;
+}
+
+int test_property_names_are_json_escaped() {
+    std::string grammar;
+    // Property `say "hi"` must be matched as the JSON text "say \"hi\"".
+    ASSERT_TRUE(rac::llm::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"say \"hi\"":{"type":"integer"}}})", &grammar, nullptr));
+    ASSERT_SUBSTR(grammar, "\"{\" ws \"\\\"say \\\\\\\"hi\\\\\\\"\\\"\" ws \":\" ws integer");
+
+    // Property `a\b` must be matched as the JSON text "a\\b".
+    ASSERT_TRUE(rac::llm::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"a\\b":{"type":"integer"}}})", &grammar, nullptr));
+    ASSERT_SUBSTR(grammar, "\"{\" ws \"\\\"a\\\\\\\\b\\\"\" ws \":\" ws integer");
+
+    // Property `a<newline>b` must be matched as the JSON text "a\nb".
+    ASSERT_TRUE(rac::llm::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"a\nb":{"type":"integer"}}})", &grammar, nullptr));
+    ASSERT_SUBSTR(grammar, "\"{\" ws \"\\\"a\\\\nb\\\"\" ws \":\" ws integer");
+
+    // Plain and non-ASCII names are written as before.
+    ASSERT_TRUE(
+        rac::llm::json_schema_to_gbnf(R"({"type":"object","properties":{"name":{"type":"integer"},)"
+                                      R"("café":{"type":"integer"}}})",
+                                      &grammar, nullptr));
+    ASSERT_SUBSTR(grammar, "\"\\\"name\\\"\" ws \":\" ws integer");
+    ASSERT_SUBSTR(grammar, "\"\\\"caf\xc3\xa9\\\"\" ws \":\" ws integer");
+    return 0;
+}
+
 int test_repair_prompt_is_deterministic() {
     const std::string prompt = rac::llm::structured_output_repair_prompt(
         "Extract the person", "{\"name\":1}",
@@ -179,6 +216,8 @@ int main() {
         {"nested_array_max_items_share_the_limit", test_nested_array_max_items_share_the_limit},
         {"unsupported_schema_types_fail", test_unsupported_schema_types_fail},
         {"anyof_schema_still_compiles", test_anyof_schema_still_compiles},
+        {"string_rule_is_strict_json", test_string_rule_is_strict_json},
+        {"property_names_are_json_escaped", test_property_names_are_json_escaped},
         {"repair_prompt_is_deterministic", test_repair_prompt_is_deterministic},
     };
 
