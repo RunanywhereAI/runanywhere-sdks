@@ -54,7 +54,7 @@ export interface DownloadModule extends ProtoWasmModule {
 export type ProtoDownloadProgressHandler = (progress: ProtoDownloadProgress) => void;
 
 let defaultModule: DownloadModule | null = null;
-let defaultProgressCallbackPtr = 0;
+const progressCallbackPtrs = new WeakMap<DownloadModule, number>();
 
 export class DownloadAdapter {
   static setDefaultModule(module: DownloadModule): void {
@@ -62,12 +62,26 @@ export class DownloadAdapter {
   }
 
   static clearDefaultModule(): void {
-    if (defaultModule && defaultProgressCallbackPtr) {
-      defaultModule._rac_download_set_progress_proto_callback?.(0, 0);
-      defaultModule.removeFunction?.(defaultProgressCallbackPtr);
-    }
-    defaultProgressCallbackPtr = 0;
+    const mod = defaultModule;
     defaultModule = null;
+    if (!mod) return;
+    const callbackPtr = progressCallbackPtrs.get(mod);
+    if (!callbackPtr) return;
+    if (!mod._rac_download_set_progress_proto_callback) {
+      logger.warning(
+        'clearDefaultModule: module missing _rac_download_set_progress_proto_callback; keeping progress callback registration',
+      );
+      return;
+    }
+    const rc = mod._rac_download_set_progress_proto_callback(0, 0);
+    if (rc !== 0) {
+      logger.warning(
+        `clearDefaultModule: rac_download_set_progress_proto_callback(0) returned rc=${rc}; keeping progress callback registration`,
+      );
+      return;
+    }
+    mod.removeFunction?.(callbackPtr);
+    progressCallbackPtrs.delete(mod);
   }
 
   static tryDefault(): DownloadAdapter | null {
@@ -161,18 +175,38 @@ export class DownloadAdapter {
       return false;
     }
 
-    if (defaultProgressCallbackPtr) {
-      mod._rac_download_set_progress_proto_callback!(0, 0);
-      mod.removeFunction(defaultProgressCallbackPtr);
-      defaultProgressCallbackPtr = 0;
+    const previousPtr = progressCallbackPtrs.get(mod) ?? 0;
+
+    if (!handler) {
+      if (!previousPtr) return true;
+      const rc = mod._rac_download_set_progress_proto_callback!(0, 0);
+      if (rc !== 0) {
+        logger.warning(
+          `setProgressHandler: rac_download_set_progress_proto_callback(0) returned rc=${rc}`,
+        );
+        return false;
+      }
+      mod.removeFunction(previousPtr);
+      progressCallbackPtrs.delete(mod);
+      return true;
     }
-    if (!handler) return true;
 
     const callbackPtr = mod.addFunction((bytesPtr: number, size: number) => {
       if (!bytesPtr || size <= 0) return;
-      const bytes = mod.HEAPU8!.slice(bytesPtr, bytesPtr + size);
-      handler(DownloadProgress.decode(bytes));
+      try {
+        const bytes = mod.HEAPU8!.slice(bytesPtr, bytesPtr + size);
+        handler(DownloadProgress.decode(bytes));
+      } catch {
+        // Never unwind a decoder or consumer exception through the Emscripten
+        // callback frame: Commons must always regain control and release its
+        // in-flight dispatch guard. Keep diagnostics free of payload/error data.
+        logger.warning('DownloadProgress callback failed');
+      }
     }, 'viii');
+    if (!callbackPtr) {
+      logger.warning('setProgressHandler: addFunction returned null callback pointer');
+      return false;
+    }
 
     const rc = mod._rac_download_set_progress_proto_callback!(callbackPtr, 0);
     if (rc !== 0) {
@@ -180,7 +214,10 @@ export class DownloadAdapter {
       logger.warning(`rac_download_set_progress_proto_callback returned rc=${rc}`);
       return false;
     }
-    defaultProgressCallbackPtr = callbackPtr;
+    if (previousPtr) {
+      mod.removeFunction(previousPtr);
+    }
+    progressCallbackPtrs.set(mod, callbackPtr);
     return true;
   }
 
