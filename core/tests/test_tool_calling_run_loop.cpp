@@ -641,6 +641,36 @@ int test_second_default_envelope_collision_never_executes() {
     return 0;
 }
 
+/** @brief A collision in a later tool_calls element (parallel_tool_calls) never dispatches. */
+int test_second_tool_calls_element_collision_never_executes() {
+    if (!load_mock_llm())
+        return 1;
+    // parallel_tool_calls unwraps every element of the array, so the second
+    // call would run with one of its values dropped.
+    set_responses({
+        "<tool_call>{\"tool_calls\":["
+        "{\"function\":{\"name\":\"get_weather\","
+        "\"arguments\":\"{\\\"location\\\":\\\"Paris\\\"}\"}},"
+        "{\"function\":{\"name\":\"get_weather\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}</tool_call>",
+    });
+    auto request = make_request("Look up the weather twice.");
+    request.mutable_options()->set_validate_calls(false);
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "tool_calls collision request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(exec.invocation_count == 0, "tool_calls collision never reaches executor");
+    CHECK(generate_calls() == 1, "tool_calls collision does not synthesize a result");
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "tool_calls collision returns invalid argument");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
 /** @brief A collision inside encoded function.arguments never dispatches. */
 int test_envelope_string_arguments_collision_never_executes() {
     if (!load_mock_llm())
@@ -722,6 +752,90 @@ int test_nested_tool_data_arguments_string_still_executes() {
     const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
     CHECK(rc == RAC_SUCCESS, "nested tool-data arguments string does not fail the turn");
     CHECK(exec.invocation_count == 1, "nested tool-data call still executes once");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
+/** @brief An unquoted wrapper key must not hide an encoded argument collision. */
+int test_unquoted_envelope_arguments_collision_never_executes() {
+    if (!load_mock_llm())
+        return 1;
+    // The normalizer quotes `function:`, so the parser unwraps this envelope and
+    // decodes its arguments; the scan has to see the unquoted key too.
+    set_responses({
+        "<tool_call>{function:{\"name\":\"get_weather\",\"arguments\":"
+        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}</tool_call>",
+    });
+    auto request = make_request("Look up the weather.");
+    request.mutable_options()->set_validate_calls(false);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "unquoted-envelope collision request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(exec.invocation_count == 0, "unquoted-envelope collision never reaches executor");
+    CHECK(generate_calls() == 1, "unquoted-envelope collision does not synthesize a result");
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT,
+          "unquoted-envelope collision returns invalid argument");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
+/** @brief A repeated tool alias must not let a colliding envelope through. */
+int test_repeated_tool_alias_collision_never_executes() {
+    if (!load_mock_llm())
+        return 1;
+    // Valid JSON keeps the last `tool`, so the parser unwraps the envelope and
+    // decodes its arguments even though the first `tool` named the call directly.
+    set_responses({
+        "<tool_call>{\"tool\":\"ignored\",\"tool\":{\"name\":\"get_weather\",\"arguments\":"
+        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}</tool_call>",
+    });
+    auto request = make_request("Look up the weather.");
+    request.mutable_options()->set_validate_calls(false);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "repeated-alias collision request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(exec.invocation_count == 0, "repeated-alias collision never reaches executor");
+    CHECK(generate_calls() == 1, "repeated-alias collision does not synthesize a result");
+    CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "repeated-alias collision returns invalid argument");
+    rac_proto_buffer_free(&out);
+    cleanup_environment();
+    return 0;
+}
+
+/** @brief A direct tool name keeps a nested tool object as flat data. */
+int test_direct_name_with_nested_tool_object_still_executes() {
+    if (!load_mock_llm())
+        return 1;
+    // A direct `name` wins, so the parser never unwraps `tool`: its arguments
+    // string is plain data and is repaired, not rejected.
+    set_responses({
+        "<tool_call>{\"name\":\"get_weather\",\"tool\":{\"arguments\":"
+        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}</tool_call>",
+        "The weather lookup completed.",
+    });
+    auto request = make_request("Look up the weather.");
+    request.mutable_options()->set_validate_calls(false);
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(request, &bytes), "direct-name request serializes");
+    ExecutorState exec;
+    rac_proto_buffer_t out{};
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+    CHECK(rc == RAC_SUCCESS, "direct name with nested tool object does not fail the turn");
+    CHECK(exec.invocation_count == 1, "direct name with nested tool object executes once");
+    if (!exec.received_calls.empty()) {
+        CHECK(exec.received_calls[0].name() == "get_weather", "executor saw the direct name");
+        CHECK(exec.received_calls[0].arguments_json().find("\xEF\xBF\xBD") != std::string::npos,
+              "nested tool data keeps the repaired string");
+    }
     rac_proto_buffer_free(&out);
     cleanup_environment();
     return 0;
@@ -2616,8 +2730,12 @@ int main() {
         test_pythonic_invalid_utf8_reaches_executor();
         test_default_repaired_key_collision_never_executes();
         test_second_default_envelope_collision_never_executes();
+        test_second_tool_calls_element_collision_never_executes();
         test_envelope_string_arguments_collision_never_executes();
         test_envelope_unicode_escaped_arguments_collision_never_executes();
+        test_unquoted_envelope_arguments_collision_never_executes();
+        test_repeated_tool_alias_collision_never_executes();
+        test_direct_name_with_nested_tool_object_still_executes();
         test_nested_tool_data_arguments_string_still_executes();
         test_grammar_backend_ignores_collision_inside_think_block();
         test_forced_tool_name_only_is_narrowed_and_independently_budgeted();
