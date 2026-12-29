@@ -180,7 +180,7 @@ def test_generate_preserves_schema_prompt_choice(recording_core, gguf, include):
     assert so.include_schema_in_prompt is include
 
 
-def test_forced_tool_keeps_constraint_without_extra_prompt(recording_core, gguf):
+def test_forced_tool_keeps_constraint_and_schema_guidance(recording_core, gguf):
     recording_core.reply = '{"name":"weather","arguments":{}}'
     options = ra.LlmOptions(
         model=gguf,
@@ -192,4 +192,4 @@ def test_forced_tool_keeps_constraint_without_extra_prompt(recording_core, gguf)
     so = _parse_request(recording_core.last_request).options.structured_output
     assert so.WhichOneof("constraint") == "schema"
     assert so.HasField("include_schema_in_prompt")
-    assert so.include_schema_in_prompt is False
+    assert so.include_schema_in_prompt is True

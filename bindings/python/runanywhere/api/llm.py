@@ -248,10 +248,9 @@ class Llm:
         forced = opts.tool_choice.mode in (ToolChoiceMode.REQUIRED, ToolChoiceMode.FORCED)
         probe = LlmOptions(**{**opts.__dict__, "tools": [], "tool_choice": ToolChoice(ToolChoiceMode.NONE)})
         if forced:
-            # tool_call_prompt already requests a single JSON tool call.
-            probe.structured_output = StructuredOutput(
-                schema=tool_call_schema(_specs(tools)), include_schema_in_prompt=False
-            )
+            # Keep schema guidance: tool_call_prompt lists tool names and descriptions,
+            # but does not describe their argument schemas.
+            probe.structured_output = StructuredOutput(schema=tool_call_schema(_specs(tools)))
             reply = _generation.collect(self._plain(tool_call_prompt(text, _specs(tools)), probe)).text
             parsed = parse_structured(reply)
             if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str):
