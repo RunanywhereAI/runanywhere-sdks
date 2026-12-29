@@ -260,9 +260,11 @@ function createSession(config: RagConfig | undefined): RagSession {
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
-      if (activeSession === session) activeSession = null;
-      // Does not wait for its turn: closing stops the query that is running.
-      const destroyed = ragDestroyPipeline();
+      // Does not wait for its turn: closing stops the query that is running. The session
+      // stays the active one until then, so an open() that is already waiting is refused.
+      const destroyed = ragDestroyPipeline().finally(() => {
+        activeSession = null;
+      });
       lastTurn = Promise.allSettled([lastTurn, destroyed]);
       await destroyed;
     },

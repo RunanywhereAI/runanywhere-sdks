@@ -67,10 +67,10 @@ jest.mock('../../../../src/Public/Extensions/RAG/RunAnywhere+RAG', () => ({
   ragCreatePipeline: async () => {
     mockNative.log.push('open');
   },
-  ragDestroyPipeline: async () => {
+  ragDestroyPipeline: jest.fn(async () => {
     mockNative.log.push('close');
     mockNative.running?.end();
-  },
+  }),
 }));
 
 jest.mock('react-native', () => ({
@@ -95,6 +95,7 @@ import {
 } from '@runanywhere/proto-ts/rag';
 import { preflight } from '../../../../src/Public/Api/Bridge';
 import { rag } from '../../../../src/Public/Api/Rag';
+import { ragDestroyPipeline } from '../../../../src/Public/Extensions/RAG/RunAnywhere+RAG';
 import type { RagEvent, RagQueryOptions, RagSession } from '../../../../src/Public/Api/Types';
 
 const mockQuestion = (requestBytes: ArrayBuffer): string =>
@@ -284,6 +285,31 @@ describe('rag session queryStream cancel', () => {
     await closing;
     session = await opening;
     expect((await running).done).toBe(true);
+    expect(mockNative.log).toEqual(['first', 'close', 'open']);
+  });
+
+  it('refuses a session that was asked for before the last one had closed', async () => {
+    let destroyed!: () => void;
+    jest.mocked(ragDestroyPipeline).mockImplementationOnce(() => {
+      mockNative.log.push('close');
+      mockNative.running?.end();
+      return new Promise((resolve) => {
+        destroyed = resolve;
+      });
+    });
+    const running = session.query('first');
+    const early = openSession();
+    await settle();
+
+    const closing = session.close();
+    await expect(early).rejects.toThrow(/already open/);
+    const opening = openSession();
+    await settle();
+    expect(mockNative.log).toEqual(['first', 'close']);
+
+    destroyed();
+    await Promise.all([running, closing]);
+    session = await opening;
     expect(mockNative.log).toEqual(['first', 'close', 'open']);
   });
 
