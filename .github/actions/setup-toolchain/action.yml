@@ -81,6 +81,12 @@ runs:
           exit 1
         fi
 
+    # The iOS CMake presets use the Ninja generator.
+    - name: Install Ninja (iOS)
+      if: inputs.platform == 'ios'
+      shell: bash
+      run: brew install ninja
+
     - name: Setup JDK (Android/SDK)
       if: inputs.platform == 'android' || inputs.platform == 'java'
       uses: actions/setup-java@v5
