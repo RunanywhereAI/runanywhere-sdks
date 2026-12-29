@@ -7,6 +7,7 @@
 #include "pipeline.pb.h"
 #include "solutions.pb.h"
 
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -122,7 +123,22 @@ void expand_voice_agent(const runanywhere::v1::VoiceAgentConfig& cfg, PipelineSp
 // host-provided RAG session, so the L5 graph carries 4 operators + 3 edges
 // rather than 5 + 4 (no separate embed stage).
 // ---------------------------------------------------------------------------
-void expand_rag(const runanywhere::v1::RAGConfig& cfg, PipelineSpec* out) {
+rac_result_t expand_rag(const runanywhere::v1::RAGConfig& cfg, PipelineSpec* out) {
+    // Reject invalid tuning before starting workers. The C API has no wait() to
+    // report an error discovered when the retrieve operator processes its first item.
+    if (cfg.has_bm25_k1() && (!std::isfinite(cfg.bm25_k1()) || cfg.bm25_k1() <= 0.0f)) {
+        rac_error_set_details("rag.bm25_k1 must be finite and > 0");
+        return RAC_ERROR_INVALID_CONFIGURATION;
+    }
+    if (cfg.has_bm25_b() && !(cfg.bm25_b() >= 0.0f && cfg.bm25_b() <= 1.0f)) {
+        rac_error_set_details("rag.bm25_b must be in [0, 1]");
+        return RAC_ERROR_INVALID_CONFIGURATION;
+    }
+    if (cfg.has_rrf_k() && cfg.rrf_k() <= 0) {
+        rac_error_set_details("rag.rrf_k must be > 0");
+        return RAC_ERROR_INVALID_CONFIGURATION;
+    }
+
     out->set_name("rag");
 
     add_op(out, "query", "source");
@@ -157,9 +173,7 @@ void expand_rag(const runanywhere::v1::RAGConfig& cfg, PipelineSpec* out) {
         (*retrieve->mutable_params())["vector_store"] =
             runanywhere::v1::VectorStore_Name(cfg.vector_store());
     }
-    // Forward by presence, not value: a value test here turned an explicit 0 into "unset"
-    // (silently 1.2 / 60, and bm25_b = 0 dropped entirely) before the retrieve operator's
-    // range check could see the key.
+    // Forward only explicit values, including bm25_b = 0 (no length normalization).
     if (cfg.has_bm25_k1()) {
         (*retrieve->mutable_params())["bm25_k1"] = format_float_param(cfg.bm25_k1());
     }
@@ -174,6 +188,7 @@ void expand_rag(const runanywhere::v1::RAGConfig& cfg, PipelineSpec* out) {
     add_edge(out, "query.out", "retrieve.in");
     add_edge(out, "retrieve.results", "context.in");
     add_edge(out, "context.out", "llm.in");
+    return RAC_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,8 +272,7 @@ rac_result_t convert_solution_to_pipeline(const SolutionConfig& config, Pipeline
             expand_voice_agent(config.voice_agent(), out_spec);
             return RAC_SUCCESS;
         case SolutionConfig::kRag:
-            expand_rag(config.rag(), out_spec);
-            return RAC_SUCCESS;
+            return expand_rag(config.rag(), out_spec);
         case SolutionConfig::kAgentLoop:
             expand_agent_loop(config.agent_loop(), out_spec);
             return RAC_SUCCESS;

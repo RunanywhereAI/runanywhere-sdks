@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <string>
@@ -1214,8 +1215,7 @@ TEST(rag_retrieval_params_reach_the_retrieve_operator) {
 }
 
 // ---------------------------------------------------------------------------
-// 10c. An explicit solution-YAML zero reaches the retrieve operator instead of
-//      collapsing into "unset" (issue #1076), and garbage fails at load time.
+// 10c. Zero disables length normalization, while absent keys use session defaults.
 // ---------------------------------------------------------------------------
 TEST(rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator) {
     ScopedSolutionStandins standins;
@@ -1224,11 +1224,10 @@ TEST(rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator) {
     CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
                                                   "  embed_model_id: \"bge-small\"\n"
                                                   "  llm_model_id: \"qwen3-4b\"\n"
-                                                  "  bm25_k1: 0\n"
-                                                  "  bm25_b: 0\n"
-                                                  "  rrf_k: 0\n",
+                                                  "  bm25_b: 0\n",
                                                   &cfg) == RAC_SUCCESS);
-    CHECK(cfg.rag().has_bm25_k1() && cfg.rag().has_bm25_b() && cfg.rag().has_rrf_k());
+    CHECK(cfg.rag().has_bm25_b());
+    CHECK(!cfg.rag().has_bm25_k1() && !cfg.rag().has_rrf_k());
 
     SolutionRunner runner(cfg);
     CHECK(runner.start() == RAC_SUCCESS);
@@ -1238,24 +1237,11 @@ TEST(rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator) {
             retrieve = &op;
     }
     CHECK(retrieve != nullptr);
-    if (retrieve != nullptr) {
-        // Present, so the operator's "> 0" guard sees bm25_k1/rrf_k and rejects them,
-        // and bm25_b = 0 (no length normalization) is honored instead of dropped.
-        const auto& params = retrieve->params();
-        CHECK(params.count("bm25_k1") == 1 && params.at("bm25_k1") == "0");
-        CHECK(params.count("bm25_b") == 1 && params.at("bm25_b") == "0");
-        CHECK(params.count("rrf_k") == 1 && params.at("rrf_k") == "0");
-    }
+    const auto& params = retrieve->params();
+    CHECK(params.count("bm25_b") == 1 && params.at("bm25_b") == "0");
+    CHECK(params.count("bm25_k1") == 0 && params.count("rrf_k") == 0);
     runner.close_input();
     runner.wait();
-
-    // An unset key still means "session default": nothing is forwarded.
-    SolutionConfig defaults_cfg;
-    CHECK(rac::solutions::load_solution_from_yaml("rag:\n"
-                                                  "  embed_model_id: \"bge-small\"\n"
-                                                  "  llm_model_id: \"qwen3-4b\"\n",
-                                                  &defaults_cfg) == RAC_SUCCESS);
-    CHECK(!defaults_cfg.rag().has_bm25_k1() && !defaults_cfg.rag().has_rrf_k());
 
     // Garbage used to become 0 through to_float(); it is a load error now.
     SolutionConfig garbage_cfg;
@@ -1266,6 +1252,59 @@ TEST(rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator) {
                                                   &garbage_cfg) == RAC_ERROR_INVALID_FORMAT);
     const char* details = rac_error_get_details();
     CHECK(details != nullptr && std::string(details).find("rag.bm25_b") != std::string::npos);
+}
+
+TEST(rag_invalid_tuning_fails_before_the_first_feed) {
+    ScopedSolutionStandins standins;
+    auto check_start = [](rac_solution_handle_t handle, const char* key) {
+        // The caller may start on another thread or after intervening API calls.
+        rac_error_clear_details();
+        const auto status = rac_solution_start(handle);
+        const bool names_key = last_error_detail_contains(key);
+        rac_solution_destroy(handle);
+        CHECK(status == RAC_ERROR_INVALID_CONFIGURATION);
+        CHECK(names_key);
+    };
+
+    struct Case {
+        const char* key;
+        const char* value;
+    };
+    const Case cases[] = {
+        {"bm25_k1", "0"},
+        {"bm25_b", "-0.5"},
+        {"bm25_b", "2"},
+        {"rrf_k", "0"},
+    };
+    for (const auto& [key, value] : cases) {
+        const std::string yaml =
+            std::string("rag:\n  embed_model_id: bge-small\n  llm_model_id: qwen3-4b\n  ") + key +
+            ": " + value + "\n";
+        rac_solution_handle_t handle = nullptr;
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_SUCCESS);
+        check_start(handle, key);
+
+        SolutionConfig cfg;
+        CHECK(rac::solutions::load_solution_from_yaml(yaml, &cfg) == RAC_SUCCESS);
+        const std::string bytes = cfg.SerializeAsString();
+        CHECK(rac_solution_create_from_proto(bytes.data(), bytes.size(), &handle) == RAC_SUCCESS);
+        check_start(handle, key);
+    }
+
+    // A proto caller can supply non-finite floats that the YAML loader rejects.
+    SolutionConfig cfg;
+    cfg.mutable_rag()->set_bm25_k1(std::numeric_limits<float>::infinity());
+    const std::string bytes = cfg.SerializeAsString();
+    rac_solution_handle_t handle = nullptr;
+    CHECK(rac_solution_create_from_proto(bytes.data(), bytes.size(), &handle) == RAC_SUCCESS);
+    check_start(handle, "bm25_k1");
+
+    // A caller may attach a session before start(). The runner only stores its opaque ID.
+    int session = 0;
+    SolutionRunner runner(cfg);
+    rac_error_clear_details();
+    CHECK(runner.attach_rag_session(&session) == RAC_ERROR_INVALID_CONFIGURATION);
+    CHECK(last_error_detail_contains("bm25_k1"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2250,6 +2289,7 @@ int main() {
     run_test_rag_yaml_unknown_vector_store_is_a_load_error();
     run_test_rag_retrieval_params_reach_the_retrieve_operator();
     run_test_rag_yaml_explicit_zero_tuning_reaches_the_retrieve_operator();
+    run_test_rag_invalid_tuning_fails_before_the_first_feed();
     run_test_c_abi_proto_bytes_lifecycle();
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
     run_test_yaml_accepts_leading_utf8_bom();
