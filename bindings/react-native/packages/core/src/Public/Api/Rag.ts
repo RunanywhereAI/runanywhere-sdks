@@ -123,6 +123,20 @@ function buildQueryOptions(
 
 function createSession(config: RagConfig | undefined): RagSession {
   let closed = false;
+  /**
+   * Queries the native layer has not finished, oldest first. It runs one at a
+   * time and refuses the others, so the oldest is the one its cancel stops.
+   */
+  const pendingQueries = new Set<object>();
+
+  const trackQuery = async <T>(query: object, run: () => Promise<T>): Promise<T> => {
+    pendingQueries.add(query);
+    try {
+      return await run();
+    } finally {
+      pendingQueries.delete(query);
+    }
+  };
 
   const requireOpen = (): void => {
     if (closed) {
@@ -161,28 +175,25 @@ function createSession(config: RagConfig | undefined): RagSession {
 
     async query(question: string, options?: RagQueryOptions): Promise<RagResult> {
       requireOpen();
-      return toRagResult(
-        await ragQuery(buildQueryOptions(question, options, config))
-      );
+      const queryOptions = buildQueryOptions(question, options, config);
+      return toRagResult(await trackQuery({}, () => ragQuery(queryOptions)));
     },
 
     queryStream(question: string, options?: RagQueryOptions): AsyncIterable<RagEvent> {
       requireOpen();
-      let cancel: (() => Promise<void>) | null = null;
+      const query = {};
+      let native: Awaited<ReturnType<typeof preflight>> | null = null;
 
       return pushStream<RagEvent>(
         async (controller) => {
-          const native = await preflight();
+          const core = await preflight();
+          native = core;
           const requestBytes = encode(
             buildQueryOptions(question, options, config),
             RAGQueryOptions
           );
-          // Set only while this query runs: the native cancel stops whichever query is running.
-          cancel = async () => {
-            await native.ragCancelProto().catch(() => undefined);
-          };
-          void native
-            .ragQueryStreamProto(requestBytes, (eventBytes: ArrayBuffer) => {
+          void trackQuery(query, () =>
+            core.ragQueryStreamProto(requestBytes, (eventBytes: ArrayBuffer) => {
               const event = decodeEvent(eventBytes, RAGStreamEvent);
               switch (event.kind) {
                 case RAGStreamEventKind.RAG_STREAM_EVENT_KIND_TOKEN:
@@ -212,14 +223,13 @@ function createSession(config: RagConfig | undefined): RagSession {
                   break;
               }
             })
-            .finally(() => {
-              cancel = null;
-            })
+          )
             .then(() => controller.finish())
             .catch((error: Error) => controller.fail(error));
         },
         async () => {
-          await cancel?.();
+          const [runningQuery] = pendingQueries;
+          if (runningQuery === query) await native?.ragCancelProto();
         }
       );
     },
