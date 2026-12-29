@@ -1090,14 +1090,18 @@ int test_repeat_load_npu_policy_checks_resident_engine(
           "component lifecycle loads a QHexRT resident");
     const int component_creates = g_component_create_count;
     const int destroys_before = g_destroy_count;
+    const int creates_before = g_create_count;
     request.Clear();
     request.set_model_id("component.npu.qhexrt");
     request.set_accelerator_policy(runanywhere::v1::ACCELERATOR_POLICY_NPU);
     CHECK(do_load(request, &result) && !result.has_error(),
           "NPU-policy proto reuse of a component-loaded QHexRT resident succeeds");
-    CHECK(g_component_create_count == component_creates &&
+    CHECK(g_create_count == creates_before &&
+              g_component_create_count == component_creates &&
               g_destroy_count == destroys_before,
           "proto reuse of a component-loaded QHexRT resident does not recreate backend");
+    CHECK(g_component_destroy_count == 0,
+          "proto reuse leaves the component service alive");
     rac_lifecycle_destroy(lifecycle);
     CHECK(g_component_destroy_count == 1,
           "component lifecycle destroy releases the QHexRT resident");
