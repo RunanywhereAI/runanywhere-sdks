@@ -13,6 +13,7 @@ const harness = vi.hoisted(() => {
   }
   const pending: PendingCall[] = [];
   const heap = new Uint8Array(4096);
+  let tornDown = false;
   let callback: ((bytesPtr: number, size: number) => void) | null = null;
   const module = {
     HEAPU8: heap,
@@ -39,9 +40,12 @@ const harness = vi.hoisted(() => {
   };
   const runtime = {
     ensureLoaded: vi.fn(async () => undefined),
-    requireModule: vi.fn(() => module),
+    requireModule: vi.fn(() => {
+      if (tornDown) throw new Error('runtime torn down');
+      return module;
+    }),
     setLogLevel: vi.fn(),
-    teardown: vi.fn(async () => undefined),
+    teardown: vi.fn(async () => { tornDown = true; }),
     isLoaded: true,
     acceleration: 'cpu' as const,
     threadCount: 1,
@@ -59,6 +63,9 @@ const harness = vi.hoisted(() => {
     module,
     runtime,
     callAsync,
+    reset(): void {
+      tornDown = false;
+    },
     emitStreamChunk(text: string): void {
       const bytes = new TextEncoder().encode(text);
       heap.set(bytes, 256);
@@ -127,6 +134,7 @@ describe('ONNX backend worker call serialization', () => {
   beforeEach(() => {
     harness.pending.length = 0;
     harness.callAsync.mockClear();
+    harness.reset();
     vi.unstubAllGlobals();
   });
 
@@ -216,9 +224,43 @@ describe('ONNX backend worker call serialization', () => {
     expect(harness.pending).toHaveLength(1);
 
     harness.pending[0]!.resolve(0);
-    await scope.waitFor(() => harness.pending.length === 2);
-    expect(harness.pending[1]!.exportName).toBe('rac_model_lifecycle_unload_proto');
-    harness.pending[1]!.resolve(0);
-    await scope.waitFor((responses) => responses.filter((r) => r.type === 'result').length === 2);
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'embed-1' && r.type === 'result'),
+    );
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'unload-1' && r.type === 'error'),
+    );
+    expect(harness.pending).toHaveLength(1);
+  });
+
+  it('cancels a queued stream without touching the active stream', async () => {
+    const scope = await createWorkerScope();
+    scope.send({
+      type: 'stream',
+      requestId: 'stream-1',
+      kind: 'stt.transcribe',
+      payload: { requestBytes: new Uint8Array([1]) },
+    });
+    await scope.waitFor(() => harness.pending.length === 1);
+    scope.send({
+      type: 'stream',
+      requestId: 'stream-2',
+      kind: 'stt.transcribe',
+      payload: { requestBytes: new Uint8Array([2]) },
+    });
+    scope.send({ type: 'cancel', requestId: 'cancel-2', targetRequestId: 'stream-2' });
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'cancel-2' && r.type === 'complete'),
+    );
+    expect(harness.pending).toHaveLength(1);
+
+    harness.pending[0]!.resolve(0);
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'stream-1' && r.type === 'complete'),
+    );
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'stream-2' && r.type === 'complete'),
+    );
+    expect(harness.pending).toHaveLength(1);
   });
 });

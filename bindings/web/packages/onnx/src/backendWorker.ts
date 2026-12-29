@@ -26,6 +26,16 @@ interface RAGSessionPayload {
 const runtime = new WorkerOnnxRuntime();
 const queue = createBackendCallQueue();
 let activeStreamCancel: (() => void) | null = null;
+let activeStreamId: string | null = null;
+const pendingStreamIds = new Set<string>();
+const cancelledStreamIds = new Set<string>();
+let runtimeEpoch = 0;
+
+function requireLiveRuntime(epoch: number): void {
+  if (epoch !== runtimeEpoch) {
+    throw new Error('Worker runtime was torn down before the call started');
+  }
+}
 
 async function withHeapBytes<T>(
   module: WorkerOnnxModule,
@@ -382,7 +392,9 @@ runBackendWorker(workerScope, {
   },
 
   async loadModel(modality, payload: unknown): Promise<unknown> {
+    const epoch = runtimeEpoch;
     return queue(async () => {
+      requireLiveRuntime(epoch);
       if (!['stt', 'tts', 'vad', 'embeddings'].includes(modality)) {
         throw new Error(`Unsupported ONNX model modality: ${modality}`);
       }
@@ -398,13 +410,17 @@ runBackendWorker(workerScope, {
   async unloadModel(_modality, payload: unknown): Promise<unknown> {
     const body = payload as WorkerRequestPayload;
     if (!body?.requestBytes) return { ok: true };
-    return queue(async () => ({
-      resultBytes: await callUnload(runtime.requireModule(), body.requestBytes),
-    }));
+    const epoch = runtimeEpoch;
+    return queue(async () => {
+      requireLiveRuntime(epoch);
+      return { resultBytes: await callUnload(runtime.requireModule(), body.requestBytes) };
+    });
   },
 
   async infer(kind, payload: unknown): Promise<unknown> {
+    const epoch = runtimeEpoch;
     return queue(async () => {
+      requireLiveRuntime(epoch);
       if (kind.startsWith('rag.')) {
         const body = payload as RAGSessionPayload;
         const module = runtime.requireModule();
@@ -462,10 +478,17 @@ runBackendWorker(workerScope, {
     });
   },
 
-  stream(kind, payload: unknown): AsyncIterable<unknown> {
+  stream(kind, payload: unknown, requestId: string): AsyncIterable<unknown> {
+    pendingStreamIds.add(requestId);
     return (async function* (): AsyncGenerator<unknown> {
-      const release = await queue.acquire();
+      let release: (() => void) | null = null;
       try {
+        if (cancelledStreamIds.has(requestId)) return;
+        const epoch = runtimeEpoch;
+        release = await queue.acquire();
+        if (cancelledStreamIds.has(requestId)) return;
+        requireLiveRuntime(epoch);
+        activeStreamId = requestId;
         const body = payload as WorkerRequestPayload;
         if (!body?.requestBytes) throw new Error('stream requires requestBytes');
         if (kind === 'stt.transcribe') {
@@ -486,16 +509,27 @@ runBackendWorker(workerScope, {
         }
         throw new Error(`Unsupported ONNX stream kind: ${kind}`);
       } finally {
-        release();
+        if (activeStreamId === requestId) {
+          activeStreamId = null;
+          activeStreamCancel = null;
+        }
+        pendingStreamIds.delete(requestId);
+        cancelledStreamIds.delete(requestId);
+        release?.();
       }
     })();
   },
 
-  cancel(): void {
-    activeStreamCancel?.();
+  cancel(requestId: string): void {
+    if (activeStreamId === requestId) {
+      activeStreamCancel?.();
+      return;
+    }
+    if (pendingStreamIds.has(requestId)) cancelledStreamIds.add(requestId);
   },
 
   async teardown(): Promise<void> {
+    runtimeEpoch += 1;
     activeStreamCancel?.();
     await runtime.teardown();
   },

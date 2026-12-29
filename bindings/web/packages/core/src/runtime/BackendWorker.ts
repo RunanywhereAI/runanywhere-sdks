@@ -34,6 +34,7 @@ export interface BackendWorkerHandlers {
   stream?(
     kind: BackendWorkerInferenceKind,
     payload: unknown,
+    requestId: string,
   ): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>;
   cancel?(requestId: string): Promise<void> | void;
   teardown?(): Promise<void> | void;
@@ -74,7 +75,11 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
     scope.postMessage({ type: 'result', requestId: request.requestId, result });
   };
   const runStream = async (request: BackendWorkerStreamInferenceRequest): Promise<void> => {
-    const stream = await requireHandler(handlers.stream, 'stream')(request.kind, request.payload);
+    const stream = await requireHandler(handlers.stream, 'stream')(
+      request.kind,
+      request.payload,
+      request.requestId,
+    );
     for await (const payload of stream) {
       if (cancelled.has(request.requestId)) break;
       scope.postMessage({ type: 'streamEvent', requestId: request.requestId, payload });
