@@ -3827,11 +3827,11 @@ extern "C" rac_result_t rac_download_cancel_proto(const uint8_t* request_bytes, 
             task->last_deleted_bytes = deleted;
             task->last_partial_bytes = preserved_bytes;
         }
+        set_task_progress(task, rav1::DOWNLOAD_STATE_CANCELLED,
+                          preserved_bytes, total_bytes, 0,
+                          task->files.empty() ? "" : task->files.front().storage_key, "",
+                          "download cancelled");
         if (!already_cancelled) {
-            set_task_progress(task, rav1::DOWNLOAD_STATE_CANCELLED,
-                              preserved_bytes, total_bytes, 0,
-                              task->files.empty() ? "" : task->files.front().storage_key, "",
-                              "download cancelled");
             emit_progress(task);
         }
     }
