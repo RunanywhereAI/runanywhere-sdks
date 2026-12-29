@@ -281,6 +281,10 @@ void record_component_engine_identity(detail::LoadedModel* entry) {
     if (rac_plugin_list(entry->primitive, plugins, 64, &count) != RAC_SUCCESS) {
         return;
     }
+    struct LeaseGuard {
+        const rac_engine_vtable_t* vtable;
+        ~LeaseGuard() { rac_plugin_registry_release(vtable); }
+    };
     for (size_t i = 0; i < count; ++i) {
         const rac_engine_vtable_t* vt = plugins[i];
         if (vt == nullptr) {
@@ -291,6 +295,7 @@ void record_component_engine_identity(detail::LoadedModel* entry) {
             continue;
         }
         (void)manifest;
+        LeaseGuard lease{vt};
         if (rac_engine_vtable_slot(vt, entry->primitive) == ops) {
             const char* engine_name = vt->metadata.name ? vt->metadata.name : "";
             entry->actual_device_id = engine_name;
@@ -303,10 +308,8 @@ void record_component_engine_identity(detail::LoadedModel* entry) {
             entry->framework = detail::framework_for_engine_name(engine_name);
             entry->framework_name =
                 runanywhere::v1::InferenceFramework_Name(entry->framework);
-            rac_plugin_registry_release(vt);
             return;
         }
-        rac_plugin_registry_release(vt);
     }
 }
 
