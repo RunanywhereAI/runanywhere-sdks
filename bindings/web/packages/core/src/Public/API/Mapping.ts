@@ -160,7 +160,12 @@ export function toProtoLlmOptions(options?: LlmOptions): LLMGenerationOptions {
     };
   }
 
-  if (options?.tools?.length || options?.toolChoice || options?.maxToolCalls !== undefined) {
+  if (
+    options?.tools?.length ||
+    options?.toolChoice ||
+    options?.maxToolCalls !== undefined ||
+    options?.parallelToolCalls !== undefined
+  ) {
     partial.toolCalling = {
       tools: options.tools ?? [],
       replaceSystemPrompt: false,
@@ -174,7 +179,7 @@ export function toProtoLlmOptions(options?: LlmOptions): LLMGenerationOptions {
       // explicit caller `autoExecute: false` must survive this hop instead
       // of being hardcoded away.
       autoExecute: options.autoExecute ?? true,
-      parallelToolCalls: false,
+      parallelToolCalls: options.parallelToolCalls ?? false,
     };
   }
 
