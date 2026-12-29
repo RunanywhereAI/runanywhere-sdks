@@ -121,13 +121,14 @@ function buildQueryOptions(
   });
 }
 
-/** Settles when every native query, search and session change so far has ended. */
+/** Settles when every call to the native session so far has ended. */
 let lastTurn: Promise<unknown> = Promise.resolve();
 
 /**
  * Runs `call` after the ones before it have ended. The native layer has one
- * session per process, runs one query at a time and can only cancel whichever
- * is running, so a call must not start while another one can still be cancelled.
+ * session per process and can only cancel whichever query is running, so a
+ * call must not overlap another query or a change of session. A turn must not
+ * wait for another turn.
  */
 function inTurn<T>(call: () => Promise<T>): Promise<T> {
   const turn = lastTurn.then(call);
@@ -144,12 +145,20 @@ function createSession(config: RagConfig | undefined): RagSession {
     }
   };
 
+  /** Takes a turn on this session, which may have been closed in the meantime. */
+  const onSession = <T>(call: () => Promise<T>): Promise<T> =>
+    inTurn(async () => {
+      requireOpen();
+      return call();
+    });
+
   const session: RagSession = {
     async ingest(document: RagDocument | RagDocument[]): Promise<void> {
       requireOpen();
       const batch = Array.isArray(document) ? document : [document];
       for (const item of batch) {
-        await ragIngest(await toRagDocument(item));
+        const ragDocument = await toRagDocument(item);
+        await onSession(() => ragIngest(ragDocument));
       }
     },
 
@@ -165,10 +174,7 @@ function createSession(config: RagConfig | undefined): RagSession {
           topK: topK ?? config?.topK ?? 0,
         },
       });
-      const response = await inTurn(async () => {
-        requireOpen();
-        return ragSearch(request);
-      });
+      const response = await onSession(() => ragSearch(request));
       if (response.error) {
         throw new SDKException(response.error);
       }
@@ -178,11 +184,7 @@ function createSession(config: RagConfig | undefined): RagSession {
     async query(question: string, options?: RagQueryOptions): Promise<RagResult> {
       requireOpen();
       const queryOptions = buildQueryOptions(question, options, config);
-      const result = await inTurn(async () => {
-        requireOpen();
-        return ragQuery(queryOptions);
-      });
-      return toRagResult(result);
+      return toRagResult(await onSession(() => ragQuery(queryOptions)));
     },
 
     queryStream(question: string, options?: RagQueryOptions): AsyncIterable<RagEvent> {
@@ -238,7 +240,7 @@ function createSession(config: RagConfig | undefined): RagSession {
       };
 
       return pushStream<RagEvent>(
-        (controller) => inTurn(() => run(controller)),
+        (controller) => onSession(() => run(controller)),
         async () => {
           await cancel?.();
         }
@@ -247,12 +249,12 @@ function createSession(config: RagConfig | undefined): RagSession {
 
     async stats(): Promise<RagStats> {
       requireOpen();
-      return toRagStats(await ragGetStatistics());
+      return toRagStats(await onSession(ragGetStatistics));
     },
 
     async clear(): Promise<void> {
       requireOpen();
-      await ragClearDocuments();
+      await onSession(ragClearDocuments);
     },
 
     async close(): Promise<void> {
@@ -275,7 +277,8 @@ export const rag = {
    * Open a session over an embedding model, optionally with an answer model.
    *
    * commons keeps one RAG pipeline per process today, so a second concurrent
-   * session is rejected instead of silently replacing the first.
+   * session is rejected instead of silently replacing the first. Calls on a
+   * session run one after another, so a second query waits for the first.
    *
    * @example
    * const session = await RunAnywhere.rag.open({ embeddingModel: { id: 'all-minilm' } });
@@ -284,29 +287,32 @@ export const rag = {
    * @throws SDKException when a session is already open or the models fail to load.
    */
   async open(options: RagOpenOptions): Promise<RagSession> {
-    if (activeSession) {
-      throw SDKException.invalidState(
-        'A RAG session is already open; close it before opening another'
-      );
-    }
-    await ensureModelLoaded(
-      options.embeddingModel.id,
-      ModelCategory.MODEL_CATEGORY_EMBEDDING
-    );
-    if (options.llmModel) {
+    return inTurn(async () => {
+      if (activeSession) {
+        throw SDKException.invalidState(
+          'A RAG session is already open; close it before opening another'
+        );
+      }
       await ensureModelLoaded(
-        options.llmModel.id,
-        ModelCategory.MODEL_CATEGORY_LANGUAGE
+        options.embeddingModel.id,
+        ModelCategory.MODEL_CATEGORY_EMBEDDING
       );
-    }
-    const configuration = toRagConfiguration(
-      options.embeddingModel.id,
-      options.llmModel?.id ?? '',
-      options.config
-    );
-    await inTurn(() => ragCreatePipeline(configuration));
-    const session = createSession(options.config);
-    activeSession = session;
-    return session;
+      if (options.llmModel) {
+        await ensureModelLoaded(
+          options.llmModel.id,
+          ModelCategory.MODEL_CATEGORY_LANGUAGE
+        );
+      }
+      await ragCreatePipeline(
+        toRagConfiguration(
+          options.embeddingModel.id,
+          options.llmModel?.id ?? '',
+          options.config
+        )
+      );
+      const session = createSession(options.config);
+      activeSession = session;
+      return session;
+    });
   },
 };

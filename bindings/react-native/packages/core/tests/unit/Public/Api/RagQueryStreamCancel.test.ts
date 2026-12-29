@@ -1,6 +1,6 @@
 /**
- * The native RAG cancel stops whichever query is running, so queries, searches
- * and new sessions take turns, and closing a stream may only cancel its own.
+ * The native layer has one RAG session and its cancel stops whichever query is
+ * running, so calls take turns, and closing a stream may only cancel its own.
  */
 
 /** Runs one call at a time like the native layer, and records what reached it. */
@@ -58,6 +58,12 @@ jest.mock('../../../../src/Public/Extensions/RAG/RunAnywhere+RAG', () => ({
     await mockNative.start(request.query);
     return RAGSearchResponse.fromPartial({});
   },
+  ragIngest: (document: RAGDocument) => mockNative.start(`ingest ${document.text}`),
+  ragGetStatistics: async () => {
+    await mockNative.start('stats');
+    return RAGStatistics.fromPartial({});
+  },
+  ragClearDocuments: () => mockNative.start('clear'),
   ragCreatePipeline: async () => {
     mockNative.log.push('open');
   },
@@ -78,10 +84,12 @@ jest.mock('../../../../src/native', () => ({
 }));
 
 import {
+  type RAGDocument,
   RAGQueryOptions,
   RAGResult,
   RAGSearchRequest,
   RAGSearchResponse,
+  RAGStatistics,
   RAGStreamEvent,
   RAGStreamEventKind,
 } from '@runanywhere/proto-ts/rag';
@@ -154,20 +162,24 @@ describe('rag session queryStream cancel', () => {
     { name: 'query', call: () => session.query('first') },
     { name: 'search', call: () => session.search('first') },
     { name: 'stream', call: () => stream('first').next() },
-  ])('neither starts during a running $name nor cancels it', async ({ call }) => {
+    { name: 'ingest', native: 'ingest first', call: () => session.ingest({ text: 'first' }) },
+    { name: 'stats', native: 'stats', call: () => session.stats() },
+    { name: 'clear', native: 'clear', call: () => session.clear() },
+  ])('neither starts during a running $name nor cancels it', async ({ call, native = 'first' }) => {
     const running: Promise<unknown> = call();
+    await settle();
     const second = stream('second');
     const read = second.next();
     await settle();
 
     await second.return?.();
     await settle();
-    expect(mockNative.log).toEqual(['first']);
+    expect(mockNative.log).toEqual([native]);
 
     mockNative.running?.end();
     await running;
     await settle();
-    expect(mockNative.log).toEqual(['first']);
+    expect(mockNative.log).toEqual([native]);
     expect((await read).done).toBe(true);
   });
 
@@ -273,5 +285,28 @@ describe('rag session queryStream cancel', () => {
     session = await opening;
     expect((await running).done).toBe(true);
     expect(mockNative.log).toEqual(['first', 'close', 'open']);
+  });
+
+  it('does not write a document into the session that replaced its own', async () => {
+    const running = session.query('first');
+    const late = session.ingest([{ text: 'one' }, { text: 'two' }]);
+    await settle();
+    const closing = session.close();
+    const opening = openSession();
+
+    await expect(late).rejects.toThrow(/closed/);
+    await Promise.all([running, closing]);
+    session = await opening;
+    expect(mockNative.log).toEqual(['first', 'close', 'open']);
+  });
+
+  it('refuses the second of two sessions opened at the same time', async () => {
+    await session.close();
+    const [first, second] = await Promise.allSettled([openSession(), openSession()]);
+
+    expect(first.status).toBe('fulfilled');
+    expect(second.status).toBe('rejected');
+    expect(mockNative.log).toEqual(['close', 'open']);
+    if (first.status === 'fulfilled') session = first.value;
   });
 });
