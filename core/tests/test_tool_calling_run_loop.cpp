@@ -1543,14 +1543,128 @@ int test_forced_choice_grammar_drops_at_budget() {
         if (captures.size() == 3) {
             CHECK(captures[0].grammar == "toolcall:get_weather",
                   "forced budget run_loop constrains the initial turn");
-            CHECK(captures[1].grammar == "toolcall:get_weather",
-                  "forced budget run_loop keeps the grammar while budget remains");
+            CHECK(captures[1].grammar == "toolcall_opt:get_weather",
+                  "forced budget run_loop relaxes to the optional grammar after the first call");
             CHECK(captures[2].grammar.empty(),
                   "forced budget run_loop drops the grammar at the budget");
             CHECK(captures[2].prompt.find("You may use another tool") == std::string::npos,
                   "forced budget final prompt does not invite another call");
         }
         rac_proto_buffer_free(&out);
+    }
+    cleanup_environment();
+    return 0;
+}
+
+// #1688: REQUIRED/SPECIFIC mean at least one call, not a call on every turn.
+// Once a call has been made, the follow-up turn uses the optional-call (AUTO)
+// grammar — toolcall_opt: on QHexRT, no GBNF on llama.cpp — so the model can
+// finish with a plain-text answer while budget remains.
+int test_forced_choice_allows_plain_text_after_first_call() {
+    const std::string kHint = "call a tool only when the user's request genuinely requires it";
+    for (const auto mode : {runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+                            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC}) {
+        // QHexRT (grammar backend): must-call spec first, optional spec after.
+        if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+            return 1;
+        set_responses({
+            R"([get_weather(location="Tokyo")])",
+            "The weather in Tokyo is sunny.",
+        });
+        {
+            auto request = make_request("Weather in Tokyo?", /*max_tool_calls=*/3);
+            request.mutable_options()->set_keep_tools_available(true);
+            request.mutable_options()->set_tool_choice(mode);
+            if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+                request.mutable_options()->set_forced_tool_name("get_weather");
+            }
+            std::vector<uint8_t> bytes;
+            serialize(request, &bytes);
+            ExecutorState exec;
+            exec.result_jsons = {R"({"temp":25})"};
+            rac_proto_buffer_t out;
+            rac_proto_buffer_init(&out);
+            const rac_result_t rc =
+                run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+            CHECK(rc == RAC_SUCCESS, "forced plain-text run_loop returns RAC_SUCCESS");
+
+            runanywhere::v1::ToolCallingResult result;
+            if (out.data && out.size > 0) {
+                (void)result.ParseFromArray(out.data, static_cast<int>(out.size));
+            }
+            CHECK(result.is_complete(), "forced plain-text run_loop completes with an answer");
+            CHECK(result.tool_calls_size() == 1, "forced plain-text run_loop records one call");
+            CHECK(result.text() == "The weather in Tokyo is sunny.",
+                  "forced plain-text run_loop preserves the final answer");
+            CHECK(exec.invocation_count == 1, "forced plain-text run_loop executes one call");
+
+            const auto captures = generation_captures();
+            CHECK(captures.size() == 2, "forced plain-text run_loop runs two generations");
+            if (captures.size() == 2) {
+                CHECK(captures[0].grammar == "toolcall:get_weather",
+                      "forced plain-text run_loop forces a call on the first turn");
+                CHECK(captures[0].system_prompt.find(kHint) == std::string::npos,
+                      "forced plain-text run_loop withholds the hint while forcing a call");
+                CHECK(captures[1].grammar == "toolcall_opt:get_weather",
+                      "forced plain-text run_loop uses the optional grammar after the call");
+                CHECK(captures[1].prompt.find("You may use additional tools if needed") !=
+                          std::string::npos,
+                      "forced plain-text run_loop follow-up invites an optional call");
+                CHECK(captures[1].system_prompt.find(kHint) != std::string::npos,
+                      "forced plain-text run_loop adds the decision hint on the follow-up");
+            }
+            rac_proto_buffer_free(&out);
+        }
+
+        // llama.cpp (GBNF): must-call grammar first, unconstrained after.
+        if (!load_mock_llm())
+            return 1;
+        set_responses({
+            R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)",
+            "The weather in Tokyo is sunny.",
+        });
+        {
+            auto request = make_request("Weather in Tokyo?", /*max_tool_calls=*/3);
+            request.mutable_options()->set_keep_tools_available(true);
+            request.mutable_options()->set_tool_choice(mode);
+            if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+                request.mutable_options()->set_forced_tool_name("get_weather");
+            }
+            std::vector<uint8_t> bytes;
+            serialize(request, &bytes);
+            ExecutorState exec;
+            exec.result_jsons = {R"({"temp":25})"};
+            rac_proto_buffer_t out;
+            rac_proto_buffer_init(&out);
+            const rac_result_t rc =
+                run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out);
+            CHECK(rc == RAC_SUCCESS, "forced plain-text GBNF run_loop returns RAC_SUCCESS");
+
+            runanywhere::v1::ToolCallingResult result;
+            if (out.data && out.size > 0) {
+                (void)result.ParseFromArray(out.data, static_cast<int>(out.size));
+            }
+            CHECK(result.is_complete(),
+                  "forced plain-text GBNF run_loop completes with an answer");
+            CHECK(result.tool_calls_size() == 1,
+                  "forced plain-text GBNF run_loop records one call");
+            CHECK(result.text() == "The weather in Tokyo is sunny.",
+                  "forced plain-text GBNF run_loop preserves the final answer");
+            CHECK(exec.invocation_count == 1, "forced plain-text GBNF run_loop executes one call");
+
+            const auto captures = generation_captures();
+            CHECK(captures.size() == 2,
+                  "forced plain-text GBNF run_loop runs two generations");
+            if (captures.size() == 2) {
+                CHECK(!captures[0].grammar.empty(),
+                      "forced plain-text GBNF run_loop constrains the first turn");
+                CHECK(captures[1].grammar.empty(),
+                      "forced plain-text GBNF run_loop drops the GBNF grammar after the call");
+                CHECK(captures[1].system_prompt.find(kHint) != std::string::npos,
+                      "forced plain-text GBNF run_loop adds the decision hint on the follow-up");
+            }
+            rac_proto_buffer_free(&out);
+        }
     }
     cleanup_environment();
     return 0;
@@ -2763,6 +2877,7 @@ int main() {
         test_max_tool_calls_capped();
         test_max_tool_calls_blocks_extra_side_effect();
         fail_count += test_forced_choice_grammar_drops_at_budget();
+        fail_count += test_forced_choice_allows_plain_text_after_first_call();
         test_auto_execute_false_returns_call_without_side_effect();
         test_auto_execute_unset_defaults_to_true_and_executes();
         test_validation_failure_short_circuits();

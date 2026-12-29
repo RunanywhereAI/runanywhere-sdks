@@ -45,6 +45,14 @@ struct ToolCallGrammar {
 // Returns an all-empty ToolCallGrammar when tool_options.tools() is empty
 // or tool_choice == NONE (matches today's unconstrained behavior).
 //
+// REQUIRED/SPECIFIC force a call only until one has been made
+// (`a_call_was_made`): REQUIRED and SPECIFIC mean at least one call, not a
+// call on every turn. Once a call has been made, follow-up turns get the
+// optional-call (AUTO) form — `toolcall_opt:` on qhexrt, no GBNF on
+// llama.cpp — so the model can answer in plain text while budget remains.
+// SPECIFIC still narrows the name list to `forced_tool_name`, because the
+// policy check rejects any call to another tool.
+//
 // `parallel` mirrors ToolCallingOptions.parallel_tool_calls: when true, the
 // llama.cpp root rule accepts one-or-more back-to-back envelopes instead of
 // exactly one, so a REQUIRED/SPECIFIC turn can still emit a genuine
@@ -53,7 +61,8 @@ struct ToolCallGrammar {
 ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOptions& tool_options,
                                         bool has_tool_choice,
                                         runanywhere::v1::ToolChoiceMode tool_choice,
-                                        const std::string& forced_tool_name, bool parallel);
+                                        const std::string& forced_tool_name, bool parallel,
+                                        bool a_call_was_made = false);
 
 // Resolves the tool-call wire format when the caller left it UNSPECIFIED: the
 // loaded model id decides the dialect (LiquidAI/LFM2 → LFM2, everything else →

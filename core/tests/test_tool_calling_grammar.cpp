@@ -123,6 +123,26 @@ void test_specific_constrains_to_single_forced_name() {
           "SPECIFIC GBNF excludes the non-forced tool name");
 }
 
+// #1688: REQUIRED/SPECIFIC force a call only until one has been made. The
+// follow-up turns use the optional-call (AUTO) grammar: toolcall_opt: on
+// qhexrt, no GBNF on llama.cpp. SPECIFIC still narrows to the forced tool.
+void test_forced_choice_relaxes_after_first_call() {
+    auto options = two_tool_options();
+    auto required = rac::llm::tool_calling::build_tool_call_grammar(
+        options, /*has_tool_choice=*/true, runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+        /*forced_tool_name=*/"", /*parallel=*/false, /*a_call_was_made=*/true);
+    CHECK(required.qhexrt == "toolcall_opt:get_weather,get_current_time",
+          "REQUIRED after a call -> qhexrt optional dialect with both names");
+    CHECK(required.gbnf.empty(), "REQUIRED after a call -> no GBNF");
+
+    auto specific = rac::llm::tool_calling::build_tool_call_grammar(
+        options, /*has_tool_choice=*/true, runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC,
+        /*forced_tool_name=*/"get_weather", /*parallel=*/false, /*a_call_was_made=*/true);
+    CHECK(specific.qhexrt == "toolcall_opt:get_weather",
+          "SPECIFIC after a call -> qhexrt optional dialect narrowed to the forced tool");
+    CHECK(specific.gbnf.empty(), "SPECIFIC after a call -> no GBNF");
+}
+
 // TC-2: rac_tool_call_parse_proto returns every envelope in one output when
 // parallel_tool_calls is set, and only the first when it is not.
 void test_parallel_parse_returns_all_envelopes() {
@@ -238,6 +258,7 @@ int main() {
     test_required_constrains_both_dialects_over_all_names();
     test_parallel_required_gbnf_allows_repeated_calls();
     test_specific_constrains_to_single_forced_name();
+    test_forced_choice_relaxes_after_first_call();
     test_grammar_scoped_by_tools_live_predicate();
     test_parallel_parse_stops_at_repeated_call();
     test_parallel_parse_returns_all_envelopes();

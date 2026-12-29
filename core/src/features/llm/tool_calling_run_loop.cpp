@@ -629,22 +629,25 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         const bool more_tools_allowed =
             ctx.keep_tools_available &&
             static_cast<uint32_t>(final_result.tool_calls_size()) < ctx.max_tool_calls;
+        const bool a_call_was_made = final_result.tool_calls_size() > 0;
         const bool tools_live_this_turn =
             rac::llm::tool_calling::tool_grammar_constrained_this_turn(
                 ctx.has_tool_choice && ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-                final_result.tool_calls_size() > 0, more_tools_allowed);
+                a_call_was_made, more_tools_allowed);
         if (!tools_live_this_turn) {
             step_generation.grammar_gbnf.clear();
             step_generation.grammar_qhexrt.clear();
-        } else if (ctx.has_tool_choice &&
-                   ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
-                   !ctx.forced_tool_name.empty()) {
+        } else if ((a_call_was_made && tool_choice_requires_call(ctx)) ||
+                   (ctx.has_tool_choice &&
+                    ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
+                    !ctx.forced_tool_name.empty())) {
             // tool_choice=SPECIFIC: rebuild grammars narrowed to the ONE forced
-            // tool so decoding can only emit that call (or free text on
-            // toolcall_opt). Without this the spec still lists every tool.
+            // tool so decoding can only emit that call. Once a call has been
+            // made, REQUIRED/SPECIFIC relax to the optional-call (AUTO) grammar
+            // so the model can answer in plain text while budget remains.
             auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
                 ctx.tool_options, ctx.has_tool_choice, ctx.tool_choice, ctx.forced_tool_name,
-                ctx.parallel_tool_calls);
+                ctx.parallel_tool_calls, a_call_was_made);
             step_generation.grammar_gbnf =
                 ctx.grammar_backend ? std::string() : std::move(grammar.gbnf);
             step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
@@ -652,11 +655,9 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         // Stop over-calling (RUN-80): on the AUTO decision path add the device-proven
         // "only call when genuinely needed" hint to the system prompt so a small model
         // answers general-knowledge asks directly instead of always emitting a call.
-        // Skipped when the caller forces a call (REQUIRED/SPECIFIC).
-        const bool force_a_call =
-            ctx.has_tool_choice &&
-            (ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED ||
-             ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+        // Skipped on a turn that forces a call (REQUIRED/SPECIFIC before the first
+        // call); after one call the choice is met, so follow-ups are AUTO again.
+        const bool force_a_call = !a_call_was_made && tool_choice_requires_call(ctx);
         if (rac::llm::tool_calling::tool_decision_hint_this_turn(tools_live_this_turn,
                                                                  force_a_call)) {
             rac::llm::tool_calling::append_tool_decision_hint(&step_generation.system_prompt);

@@ -48,7 +48,8 @@ constexpr const char* kJsonValueRules =
 ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOptions& tool_options,
                                         bool has_tool_choice,
                                         runanywhere::v1::ToolChoiceMode tool_choice,
-                                        const std::string& forced_tool_name, bool parallel) {
+                                        const std::string& forced_tool_name, bool parallel,
+                                        bool a_call_was_made) {
     ToolCallGrammar result;
     if (tool_options.tools_size() == 0) {
         return result;
@@ -73,9 +74,13 @@ ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOption
         return result;
     }
 
+    // REQUIRED/SPECIFIC mean at least one call, not a call on every turn:
+    // once a call has been made the follow-up turns use the optional-call
+    // (AUTO) form so the model can answer in plain text while budget remains.
     const bool must_call =
-        is_specific ||
-        (has_tool_choice && tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED);
+        !a_call_was_made &&
+        (is_specific ||
+         (has_tool_choice && tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED));
 
     // --- qhexrt dialect: the native toolcall:/toolcall_opt: GrammarKinds
     // already do exactly this at the engine level (qhexrt_llm_ops.cpp), so
@@ -93,11 +98,12 @@ ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOption
     }
 
     // --- llamacpp (GBNF) dialect: only constrain when the model is already
-    // committed to calling a tool (REQUIRED/SPECIFIC). AUTO is left
-    // unconstrained on this engine — GBNF has no clean "structured tool call
-    // OR free natural-language text" root, so forcing one here would corrupt
-    // ordinary chat responses; qhexrt's native toolcall_opt kind covers the
-    // AUTO case on that engine instead.
+    // committed to calling a tool (REQUIRED/SPECIFIC, before the first call).
+    // AUTO and follow-up turns are left unconstrained on this engine — GBNF
+    // has no clean "structured tool call OR free natural-language text" root,
+    // so forcing one here would corrupt ordinary chat responses; qhexrt's
+    // native toolcall_opt kind covers the optional-call case on that engine
+    // instead.
     if (must_call) {
         // `call`: the fixed <tool_call>{"tool":...,"arguments":{...}}</tool_call>
         // envelope with exactly two free choices — which tool name, and what

@@ -750,29 +750,36 @@ void run_generate_loop(ToolCallingSession& session) {
     // grammar gate and the tool-decision system hint below; the shared predicate keeps
     // this in lockstep with the run-loop path.
     const bool more_tools_allowed = can_call_more_tools(session);
+    const bool a_call_was_made = !session.all_tool_calls.empty();
     const bool tools_live_this_turn = rac::llm::tool_calling::tool_grammar_constrained_this_turn(
         session.has_tool_choice && session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-        !session.all_tool_calls.empty(), more_tools_allowed);
+        a_call_was_made, more_tools_allowed);
     if (!tools_live_this_turn) {
         step_generation.grammar_gbnf.clear();
         step_generation.grammar_qhexrt.clear();
-    } else if (session.has_tool_choice &&
-               session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
-               !session.forced_tool_name.empty()) {
+    } else if ((a_call_was_made && tool_choice_requires_call(session)) ||
+               (session.has_tool_choice &&
+                session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
+                !session.forced_tool_name.empty())) {
         // tool_choice=SPECIFIC: rebuild grammars narrowed to the ONE forced tool
-        // so decoding can only emit that call (see the run-loop path).
+        // so decoding can only emit that call. Once a call has been made,
+        // REQUIRED/SPECIFIC relax to the optional-call (AUTO) grammar so the
+        // model can answer in plain text while budget remains (see the run-loop
+        // path).
         auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
             session.tool_options, session.has_tool_choice, session.tool_choice,
-            session.forced_tool_name, session.parallel_tool_calls);
+            session.forced_tool_name, session.parallel_tool_calls, a_call_was_made);
         step_generation.grammar_gbnf =
             session.grammar_backend ? std::string() : std::move(grammar.gbnf);
         step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
     }
     // Stop over-calling (RUN-80): on the AUTO decision path add the device-proven
     // "only call when genuinely needed" hint to the system prompt (see the run-loop path).
-    // Skipped when the caller forces a call (REQUIRED/SPECIFIC).
-    if (rac::llm::tool_calling::tool_decision_hint_this_turn(tools_live_this_turn,
-                                                             tool_choice_requires_call(session))) {
+    // Skipped on a turn that forces a call (REQUIRED/SPECIFIC before the first call);
+    // after one call the choice is met, so follow-ups are AUTO again.
+    if (rac::llm::tool_calling::tool_decision_hint_this_turn(
+            tools_live_this_turn,
+            !a_call_was_made && tool_choice_requires_call(session))) {
         rac::llm::tool_calling::append_tool_decision_hint(&step_generation.system_prompt);
     }
     rac::llm::tool_calling::GenerationCancelBinding cancel_binding{
