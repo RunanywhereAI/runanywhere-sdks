@@ -533,22 +533,41 @@ rac::auth::Session rac::auth::current_session() {
     return current_session_locked();
 }
 
-rac::auth::Session rac::auth::start_session() {
-    std::lock_guard<std::mutex> lock(g_auth_mutex);
-    const std::string backend = current_backend();
+// Caller must hold g_auth_mutex.
+static void use_backend_locked(const std::string& backend) {
     if (g_session_backend != backend) {
         g_session_backend = backend;
         ++g_session;  // also before the first sign-in: its answer may still be on the way
     }
+}
+
+// Caller must hold g_auth_mutex. `account` is empty for a run without a key.
+static void forget_other_accounts_locked(const std::string& account) {
+    if (!is_authenticated_locked() || (!account.empty() && g_account == account)) {
+        return;
+    }
+    reset_auth_state_locked();
+    // A run without a key is anonymous, and leaves the stored tokens to the next one with it.
+    if (!account.empty()) {
+        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+    }
+}
+
+void rac::auth::prepare_start(const std::string& base_url, const std::string& api_key) {
+    const std::string backend = account_id(base_url, api_key);
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    use_backend_locked(backend);
+    forget_other_accounts_locked(api_key.empty() ? "" : backend);
+}
+
+rac::auth::Session rac::auth::start_session() {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    const std::string backend = current_backend();
+    use_backend_locked(backend);
     const std::string account = current_account();
     // Before the state is set there is no account yet, and loaded tokens wait for it.
-    const bool other_account = account.empty() ? rac_state_is_initialized() : g_account != account;
-    if (is_authenticated_locked() && other_account) {
-        reset_auth_state_locked();
-        // A run without a key is anonymous, and leaves the stored tokens to the next one with it.
-        if (!account.empty()) {
-            (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
-        }
+    if (!account.empty() || rac_state_is_initialized()) {
+        forget_other_accounts_locked(account);
     }
     return {g_session, backend};
 }

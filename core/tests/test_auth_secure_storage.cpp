@@ -3,12 +3,16 @@
  * @brief Fail-closed auth persistence and secure-storage status coverage.
  */
 
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
 
 namespace {
@@ -92,6 +96,36 @@ constexpr const char* kAuthResponse =
     R"({"access_token":"access-1","refresh_token":"refresh-1","device_id":"device-1","user_id":"user-1","organization_id":"org-1","token_type":"bearer","expires_in":3600})";
 constexpr const char* kAuthResponseWithoutOptionalIdentity =
     R"({"access_token":"access-2","refresh_token":"refresh-2","token_type":"bearer","expires_in":3600})";
+
+/** While the app starts with one key after another, a thread reads the key and then the token. */
+void run_reads_during_a_switch() {
+    constexpr int kAccounts = 3000;
+    std::atomic<bool> done{false};
+    std::atomic<int> old_tokens{0};
+    std::thread reader([&] {
+        while (!done) {
+            const int key = std::atoi(rac_state_get_api_key());
+            const char* token = rac_auth_get_access_token();
+            if (token != nullptr && std::atoi(token) < key) {
+                ++old_tokens;
+            }
+        }
+    });
+    for (int account = 1; account <= kAccounts; ++account) {
+        const std::string name = std::to_string(account);
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, name.c_str(), "https://api.example.test",
+                             "device");
+        (void)rac_auth_handle_authenticate_response(
+            (R"({"access_token":")" + name + R"(","refresh_token":"refresh","expires_in":3600})")
+                .c_str());
+    }
+    done = true;
+    reader.join();
+    CHECK(rac_auth_is_authenticated(), "the last account is signed in");
+    CHECK(old_tokens == 0, "a token of the last account is never read with the new key");
+    rac_state_shutdown();
+    rac_auth_reset();
+}
 
 }  // namespace
 
@@ -244,6 +278,7 @@ int main() {
     }
 
     rac_auth_clear();
+    run_reads_during_a_switch();
 
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;

@@ -37,6 +37,12 @@ std::string account_id(const std::string& base_url, const std::string& api_key);
 Session current_session();
 
 /**
+ * Called before the SDK takes this URL and key: ends the session of any other account and
+ * forgets its tokens, so that they are never read together with the new URL and key.
+ */
+void prepare_start(const std::string& base_url, const std::string& api_key);
+
+/**
  * The session for a request or a start that begins now. Forgets tokens of another account
  * first, so they are neither returned nor sent. Some platforms restore the stored tokens
  * before the key and URL are known.
