@@ -78,6 +78,7 @@ vi.mock('../../../src/runtime/ProtoWasm', () => ({
 }));
 
 import { SDKCore as RunAnywhere } from '../../../src/Public/SDKCore';
+import { CommonsModule } from '../../../src/runtime/CommonsModule';
 
 function fakeSdkModule() {
   const heap = new ArrayBuffer(256);
@@ -106,6 +107,20 @@ function fakeSdkModule() {
   return mod;
 }
 
+/** A started app whose core module says whether it still has an account. */
+async function startWithAccountState(apiKey: string | undefined, account: { signedIn: boolean }) {
+  vi.spyOn(CommonsModule.shared, 'ensureLoaded').mockResolvedValue(undefined);
+  registrationState.waitForPendingRegistration.mockResolvedValue(undefined);
+  const module = fakeSdkModule();
+  const retry = vi.fn((): number | Promise<number> => 0);
+  module._rac_sdk_retry_http_proto = retry;
+  module._rac_auth_is_authenticated = () => Number(account.signedIn);
+  runtimeState.module = module;
+  await RunAnywhere.initialize({ apiKey, baseURL: 'https://backend.example' });
+  await RunAnywhere.completeServicesInitialization();
+  return retry;
+}
+
 describe('RunAnywhere services lifecycle', () => {
   afterEach(async () => {
     registrationState.waitForPendingRegistration.mockReset();
@@ -113,6 +128,7 @@ describe('RunAnywhere services lifecycle', () => {
     runtimeState.module = null;
     deviceIdentityStorage.clear();
     await RunAnywhere.shutdown();
+    vi.restoreAllMocks();
   });
 
   it('keeps a no-module Phase 2 attempt retryable after a module registers', async () => {
@@ -203,5 +219,50 @@ describe('RunAnywhere services lifecycle', () => {
       },
     });
     expect(legacyAuthProbe).not.toHaveBeenCalled();
+  });
+
+  it('signs in again after the backend refused the key while the app ran', async () => {
+    const account = { signedIn: true };
+    const retry = await startWithAccountState('app-key', account);
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).not.toHaveBeenCalled();
+
+    account.signedIn = false; // The token renewal dropped it.
+    protoState.hasCompletedHttpSetup = false;
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    protoState.hasCompletedHttpSetup = true;
+    retry.mockImplementation(() => {
+      account.signedIn = true;
+      return 0;
+    });
+    await RunAnywhere.ensureServicesReady();
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not wait for an account without a key', async () => {
+    const retry = await startWithAccountState(undefined, { signedIn: false });
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('shares one retry between callers, and a shutdown waits for it', async () => {
+    const account = { signedIn: true };
+    const retry = await startWithAccountState('app-key', account);
+    account.signedIn = false;
+    let answer!: (status: number) => void;
+    retry.mockReturnValue(new Promise<number>((resolve) => { answer = resolve; }));
+
+    const callers = [RunAnywhere.ensureServicesReady(), RunAnywhere.ensureServicesReady()];
+    let hasShutDown = false;
+    const shutdown = RunAnywhere.shutdown().then(() => { hasShutDown = true; });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(retry).toHaveBeenCalledOnce();
+    expect(hasShutDown).toBe(false);
+
+    answer(0);
+    await Promise.all([...callers, shutdown]);
   });
 });

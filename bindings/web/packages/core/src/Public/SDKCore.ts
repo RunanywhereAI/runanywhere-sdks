@@ -119,6 +119,7 @@ let _hasCompletedServicesInit = false;
 // retries HTTP-only on the next API call without re-running Phase 2.
 let _hasCompletedHTTPSetup = false;
 let _servicesInitPromise: Promise<void> | null = null;
+let _httpRetryPromise: Promise<void> | null = null;
 // Invalidates asynchronous work that belongs to an SDK lifetime which has
 // already been shut down. JavaScript fetches can settle after teardown even
 // when their AbortSignal fires, so state commits must also be generation-safe.
@@ -944,12 +945,20 @@ async function pollDownloadWithRetry(
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether the backend can be used. The first sign-in can end while the app runs: the
+ * token renewal drops the account when the backend refuses the key as well.
+ */
+function isHTTPSetupReady(): boolean {
+  const needsAccount = Boolean(_initOptions?.apiKey?.trim());
+  return _hasCompletedHTTPSetup && (!needsAccount || SDKCore.isAuthenticated);
+}
+
+/**
  * Retry HTTP/auth after an offline initialization. Commons owns the retry
  * orchestration (auth, device registration, telemetry flush); Web only
  * ensures the fetch-backed transport was registered with the active WASM.
  */
 async function retryHTTPSetup(): Promise<void> {
-  if (_hasCompletedHTTPSetup) return;
   const module = tryRunanywhereModule() as SdkInitModule | null;
   if (!module) {
     throw SDKException.backendNotAvailable(
@@ -1347,7 +1356,8 @@ export const SDKCore = {
    * Internal-style guard used by extensions that need a fully-initialized SDK.
    * Three-branch mirror of Swift's ensureServicesReady():
    *   1. Fast path: services + HTTP both done → return immediately.
-   *   2. Recovery path: services done, HTTP failed (offline init) → retry HTTP only.
+   *   2. Recovery path: services done, HTTP failed (offline init) or the account was
+   *      dropped later → retry HTTP only.
    *   3. Cold-start path: Phase 2 not yet run → completeServicesInitialization().
    */
   async ensureServicesReady(): Promise<void> {
@@ -1359,14 +1369,11 @@ export const SDKCore = {
         'RunAnywhere.initialize() must complete before services can be used.',
       );
     }
-    if (_hasCompletedServicesInit && _hasCompletedHTTPSetup) {
-      return;
-    }
-    if (_hasCompletedServicesInit && !_hasCompletedHTTPSetup) {
-      await retryHTTPSetup();
-      return;
-    }
-    return SDKCore.completeServicesInitialization();
+    if (!_hasCompletedServicesInit) return SDKCore.completeServicesInitialization();
+    if (isHTTPSetupReady()) return;
+    // Concurrent callers share one retry: a WASM module runs one async call at a time.
+    _httpRetryPromise ??= retryHTTPSetup().finally(() => { _httpRetryPromise = null; });
+    return _httpRetryPromise;
   },
 
   // =========================================================================
@@ -1906,7 +1913,7 @@ export const SDKCore = {
     // until the shared shutdown promise drains them below.
     _isInitialized = false;
     const initializingPromise = _initializingPromise;
-    const servicesInitPromise = _servicesInitPromise;
+    const servicesWork = [_servicesInitPromise, _httpRetryPromise];
     const shutdownPromise = (async () => {
       logger.info('Shutting down RunAnywhere Web SDK...');
       const shutdownFailures: unknown[] = [];
@@ -1933,17 +1940,11 @@ export const SDKCore = {
         }
       }
 
-      // Phase 2 may be awaiting browser fetch/device registration while holding
-      // callbacks borrowed from Commons. Join the invalidated operation before
-      // releasing those callbacks or the WASM module.
-      if (servicesInitPromise) {
-        try {
-          await servicesInitPromise;
-        } catch {
-          // The originating caller owns the Phase-2 error. Generation guards
-          // prevent stale state publication; shutdown only needs quiescence.
-        }
-      }
+      // Phase 2 or an HTTP retry may be awaiting browser fetch/device registration
+      // while holding callbacks borrowed from Commons. Join the invalidated operation
+      // before releasing those callbacks or the WASM module. Its caller owns the error;
+      // shutdown only needs quiescence.
+      await Promise.allSettled(servicesWork);
 
       // Stop admitting destructive storage work and drain every delete accepted
       // by this runtime before destroying its analyzer callbacks or WASM module.
