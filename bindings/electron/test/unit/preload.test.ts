@@ -553,7 +553,7 @@ test('a replacement host that does not start fails the calls until initialize() 
   const waiting = api.initialize('/sec', '/base');
   await tick();
   second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
-  await duringRestore;
+  await assert.rejects(() => duringRestore, /boom/);
   await assert.rejects(() => queued, /boom/);
   await assert.rejects(() => waiting, /boom/);
   await assert.rejects(() => api.ready(), /boom/);
@@ -612,6 +612,32 @@ test('reset() after a replacement host did not start lets the app start with oth
   assert.equal(second.posts[0].method, 'v3.initialize');
   assert.deepEqual(second.posts[0].args, [{ baseDir: '/other', secureDir: '/sec' }]);
 });
+
+for (const connected of [false, true]) {
+  const when = connected ? 'starts' : 'is due';
+  test(`reset() while a replacement host ${when} shuts it down, also when it fails`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const first = connect(state);
+    await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    const early = connected ? null : api.reset();
+    const second = connect(state);
+    await tick();
+    const reset = early ?? api.reset();
+    second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
+    await Promise.all([reset, pump(second, HOST_REPLIES)]);
+    assert.deepEqual(
+      second.posts.map((m) => m.method),
+      ['v3.initialize', 'v3.unload', 'v3.shutdown']
+    );
+
+    second.posts.length = 0;
+    await Promise.all([api.initialize('/sec', '/other'), pump(second, HOST_REPLIES)]);
+    assert.deepEqual(second.posts[0].args, [{ baseDir: '/other', secureDir: '/sec' }]);
+  });
+}
 
 test('a host replaced after reset() is not started again', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();

@@ -71,8 +71,8 @@ function rejectAllPending(err: Error): void {
 // feature failing "not initialized" until the user restarts it.
 let initOptions: InitializeOptions | null = null;
 let sawFirstPort = false;
-/** Where the start of the current replacement host stands; null when none is due. */
-let restore: 'running' | 'failed' | null = null;
+/** Where a replacement host stands that has to be started; null when none is due. */
+let restore: 'waiting' | 'running' | 'failed' | null = null;
 
 ipcRenderer.on('runanywhere-port', (event) => {
   const isReplacement = sawFirstPort;
@@ -120,7 +120,7 @@ ipcRenderer.on('runanywhere-port', (event) => {
 // outstanding calls and re-arm the gate so a subsequent connect() recovers.
 ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   port = null;
-  restore = null;
+  restore = initOptions && v3.isReady ? 'waiting' : null;
   armReady();
   rejectAllPending(
     SDKException.unknown(
@@ -230,16 +230,17 @@ contextBridge.exposeInMainWorld('runanywhere', {
   ragDocument: v3.ragDocument,
 
   capabilities: () => v3.capabilities(),
-  reset: () => {
-    // The host that did not start is still there, so it can be shut down.
+  reset: async (): Promise<void> => {
+    // Wait for a start that is due or running, however it ends.
+    if (restore) await ready.catch(() => {});
+    // A host that did not start is still there, so it can be shut down.
     if (restore === 'failed') {
       armReady();
       markReady();
     }
-    return v3.reset().then(() => {
-      initOptions = null;
-      restore = null;
-    });
+    await v3.reset();
+    initOptions = null;
+    restore = null;
   },
 
   // ---- core members, every one a FUNCTION ----
@@ -289,7 +290,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
   initialize: (secureDir?: string, baseDir?: string, controlPlane?: ControlPlaneOptions) => {
     // `v3` counts as started, so it would not start a replacement host.
     if (restore === 'failed' && initOptions) restoreHost(initOptions);
-    if (restore === 'running') return ready;
+    if (restore) return ready;
     const options: InitializeOptions = {
       secureDir,
       baseDir,
