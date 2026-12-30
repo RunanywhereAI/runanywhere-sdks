@@ -1,0 +1,105 @@
+//
+//  BackendContractTests.swift
+//  RunAnywhere SDK
+//
+//  What the Swift SDK puts on the wire for the backend calls it sends itself
+//  (device registration and telemetry): URL, method and headers. The C++ core
+//  owns the endpoint paths and sends authenticate, refresh and model
+//  assignments; `core/tests/test_backend_contract.cpp` covers those.
+//
+
+import CRACommons
+import Foundation
+import os
+import XCTest
+
+@testable import RunAnywhere
+
+final class BackendContractTests: XCTestCase {
+
+    private static let baseURL = "https://backend.example.test"
+    private static let apiKey = "contract-test-api-key"
+    private static let telemetryPath = "/api/v2/sdk/telemetry/llm"
+    private static let registerPath = "/api/v1/devices/register"
+
+    private let sent = OSAllocatedUnfairLock<[URLRequest]>(initialState: [])
+
+    override func setUp() {
+        super.setUp()
+        rac_auth_reset()
+        let sent = self.sent
+        StubURLProtocol.responder = { request in
+            sent.withLock { $0.append(request) }
+            return StubResponse(statusCode: 200, headers: [:], body: Data("{}".utf8))
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        URLSessionHttpTransport.registerBufferedSessionForTesting(URLSession(configuration: config))
+        URLSessionHttpTransport.register()
+    }
+
+    override func tearDown() async throws {
+        await HTTPClientAdapter.shared.shutdown()
+        rac_auth_reset()
+        StubURLProtocol.reset()
+        URLSessionHttpTransport.unregister()
+        try await super.tearDown()
+    }
+
+    func testKeylessTelemetryIsPostedWithoutCredentials() async throws {
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: "")
+
+        _ = try await HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: false)
+
+        let request = try onlyRequest()
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, Self.baseURL + Self.telemetryPath)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Platform"), SDKConstants.platform)
+        XCTAssertNotNil(request.value(forHTTPHeaderField: "X-SDK-Client"))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-SDK-Version"), SDKConstants.version)
+        XCTAssertNil(request.value(forHTTPHeaderField: "apikey"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    func testDeviceRegistrationSendsTheKeyAndTheAccessTokenSeparately() async throws {
+        let signIn = """
+        {"access_token":"jwt-token","refresh_token":"refresh","device_id":"device",\
+        "organization_id":"org","token_type":"bearer","expires_in":3600}
+        """
+        XCTAssertEqual(rac_auth_handle_authenticate_response(signIn), 0)
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
+
+        _ = try await HTTPClientAdapter.shared.postRaw(Self.registerPath, Data("{}".utf8), requiresAuth: true)
+
+        let request = try onlyRequest()
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, Self.baseURL + Self.registerPath)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apikey"), Self.apiKey)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer jwt-token")
+    }
+
+    func testNoKeyAndNoURLMeansKeylessDevelopment() throws {
+        let params = try RunAnywhere.resolveInitParams(apiKey: nil, baseUrl: nil, environment: .production)
+
+        XCTAssertEqual(params.environment, .development)
+        XCTAssertEqual(params.apiKey, "")
+    }
+
+    func testAnExplicitDevelopmentURLIsKept() throws {
+        let params = try RunAnywhere.resolveInitParams(
+            apiKey: nil,
+            baseUrl: "http://192.168.1.20:8000",
+            environment: .development
+        )
+
+        XCTAssertEqual(params.environment, .development)
+        XCTAssertEqual(params.baseURL.absoluteString, "http://192.168.1.20:8000")
+    }
+
+    private func onlyRequest() throws -> URLRequest {
+        let requests = sent.withLock { $0 }
+        XCTAssertEqual(requests.count, 1)
+        return try XCTUnwrap(requests.first)
+    }
+}

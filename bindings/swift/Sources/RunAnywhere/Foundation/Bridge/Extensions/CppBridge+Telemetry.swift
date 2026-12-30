@@ -280,6 +280,21 @@ extension CppBridge {
         static var environment: SDKEnvironment? {
             activeEnvironment.withLock { $0 }
         }
+
+        /// Report a batch's outcome to C++, which re-sends failed batches with
+        /// backoff. Held under the lock so teardown cannot free the manager
+        /// mid-call; a completion that arrives after teardown is dropped.
+        fileprivate static func complete(error: String?) { // swiftlint:disable:this strict_fileprivate
+            manager.withLock { current in
+                guard let current else { return }
+                rac_telemetry_manager_http_complete(
+                    current.ptr,
+                    error == nil ? RAC_TRUE : RAC_FALSE,
+                    nil,
+                    error
+                )
+            }
+        }
     }
 }
 
@@ -307,22 +322,18 @@ private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool
 
     let hasUsableConfiguration = await CppBridge.HTTP.hasUsableConfiguration
     guard hasUsableConfiguration else {
-        logger.debug("Skipping telemetry/device registration: no usable config")
-        return
-    }
-
-    // Check if HTTP is configured before attempting request
-    let isConfigured = await CppBridge.HTTP.shared.isConfigured
-    guard isConfigured else {
-        logger.debug("Skipping telemetry/device registration: no usable config")
+        logger.debug("Telemetry not sent: no usable config")
+        CppBridge.Telemetry.complete(error: "HTTP not configured")
         return
     }
 
     do {
         _ = try await CppBridge.HTTP.shared.post(path, json: json, requiresAuth: requiresAuth)
         logger.debug("✅ Telemetry sent to \(path)")
+        CppBridge.Telemetry.complete(error: nil)
     } catch {
         logger.warning("Telemetry delivery failed; request details omitted")
+        CppBridge.Telemetry.complete(error: "telemetry POST failed")
     }
 }
 

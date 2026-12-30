@@ -163,7 +163,7 @@ See the iOS/macOS example app in [RunanywhereAI/runanywhere-ios](https://github.
 
 ## Privacy
 
-Inference runs on-device after models are downloaded. Network access is used for SDK authentication, model downloads, and optional analytics — prompts, responses, and audio are not sent to the cloud for inference by default.
+Inference runs on-device after models are downloaded. Network access is used for SDK authentication, model downloads, and usage telemetry (model names, timings, token counts, error messages and device details). Without an API key, telemetry is sent without an account. Prompts, responses, and audio are not sent to the cloud for inference by default.
 
 Compliance with regulations such as HIPAA or GDPR depends on your deployment, data handling practices, and backend configuration. Review your architecture and consult legal counsel for regulated use cases.
 

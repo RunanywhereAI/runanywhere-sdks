@@ -315,7 +315,7 @@ private final class CapturedRequestBox: @unchecked Sendable {
 // MARK: - Stub URLProtocol
 
 /// Fixed response definition handed back by the stub.
-private struct StubResponse {
+struct StubResponse {
     let statusCode: Int
     let headers: [String: String]
     let body: Data
@@ -325,8 +325,8 @@ private struct StubResponse {
 }
 
 /// In-process `URLProtocol` that answers every request from a configurable
-/// closure — no sockets, no network.
-private final class StubURLProtocol: URLProtocol {
+/// closure — no sockets, no network. Shared with `BackendContractTests`.
+final class StubURLProtocol: URLProtocol {
 
     /// Builds the canned response for an intercepted request.
     nonisolated(unsafe) static var responder: ((URLRequest) -> StubResponse)?
