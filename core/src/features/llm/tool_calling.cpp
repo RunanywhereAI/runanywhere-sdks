@@ -1666,14 +1666,35 @@ static ToolParseStatus parse_pythonic_single_call(const std::string& call_str,
     std::string func_name;
     std::string json_args;
     if (paren_pos == std::string::npos) {
-        // No arguments — the whole token is the function name.
-        func_name = call_str;
-        const bool blank = std::all_of(func_name.begin(), func_name.end(), [](char c) {
-            return std::isspace(static_cast<unsigned char>(c)) != 0;
-        });
-        if (blank) {
+        // No arguments — the whole token must be a bare identifier.
+        size_t name_start = 0;
+        size_t name_end = call_str.size();
+        while (name_start < name_end &&
+               std::isspace(static_cast<unsigned char>(call_str[name_start])) != 0) {
+            ++name_start;
+        }
+        while (name_end > name_start &&
+               std::isspace(static_cast<unsigned char>(call_str[name_end - 1])) != 0) {
+            --name_end;
+        }
+        if (name_start >= name_end) {
             return ToolParseStatus::kNoMatch;
         }
+        const auto is_ident_start = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        };
+        const auto is_ident_char = [&](char c) {
+            return is_ident_start(c) || (c >= '0' && c <= '9');
+        };
+        if (!is_ident_start(call_str[name_start])) {
+            return ToolParseStatus::kNoMatch;
+        }
+        for (size_t j = name_start + 1; j < name_end; ++j) {
+            if (!is_ident_char(call_str[j])) {
+                return ToolParseStatus::kNoMatch;
+            }
+        }
+        func_name = call_str.substr(name_start, name_end - name_start);
         json_args = "{}";
     } else {
         func_name = call_str.substr(0, paren_pos);
