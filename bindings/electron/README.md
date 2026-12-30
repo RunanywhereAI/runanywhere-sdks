@@ -184,11 +184,12 @@ All windows of one `RunAnywhereMain` share one utility process, and so one accou
 them with the same options. `auth.clear()` in one window signs all of them out, also one that
 is still starting. `reset()` in a window that has started the SDK shuts it down for all of
 them: a start that still runs in another window then fails, and in every window `isReady()`
-is false until it calls `initialize()` again. An `initialize()` right after `reset()` waits for
-it, and fails when the `reset()` fails. After a crash of that process the first window
-that reconnects starts the next one for all, and signs in again when there is an account. After
-`auth.clear()` it does not: the app stays signed out until it calls `auth.retry()`, or
-`initialize()` in a new window.
+is false until it calls `initialize()` again. A call to `models` or `lora` that still runs
+ends there, and the rest of it does not run in the next start. An `initialize()` right after
+`reset()` waits for it, and fails when the `reset()` fails. After a crash of that process the first
+window that reconnects starts the next one for all, and signs in again when there is an
+account. After `auth.clear()` it does not: the app stays signed out until it calls
+`auth.retry()`, or `initialize()` in a new window.
 
 Renderers that bundle the SDK can import audio helpers:
 

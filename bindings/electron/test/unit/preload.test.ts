@@ -5,12 +5,24 @@
 // and drive a fake MessagePort — no real Electron / renderer needed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
 
+import {
+  DownloadPlanResult,
+  DownloadProgress,
+  DownloadStartResult,
+  DownloadState,
+} from '@runanywhere/proto-ts/download_service';
+import { LoraAdapterCatalogEntry } from '@runanywhere/proto-ts/lora_options';
+import { ModelGetResult, ModelInfo } from '@runanywhere/proto-ts/model_types';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import { isSDKException, ErrorCodes } from '../../dist/errors';
 import { registerCatalog, clearCatalog } from '../../dist/catalog';
 import type { Catalog } from '../../dist/catalog';
+import type { LoraNamespace, ModelsNamespace } from '../../dist/api/assets';
 import type { ControlPlaneRequest } from '../../dist/api/backend';
 import type { AuthNamespace } from '../../dist/api/facade';
 
@@ -1161,6 +1173,136 @@ test('each request names the run of the host that it belongs to', { skip: SKIP }
   void api.version();
   await tick();
   assert.equal(second.last().run, undefined, 'after the shutdown there is none');
+});
+
+const NOTHING = new Uint8Array(); // an answer without a model in it
+
+/** Calls of several requests: the first one, and the last, which changes what is stored. */
+const CALLS_IN_STEPS = [
+  {
+    name: 'models.delete()',
+    call: ({ models }: MainWorldApi) => (models as unknown as ModelsNamespace).delete('model'),
+    first: 'v3.modelRegistryGet',
+    last: 'v3.deleteModel',
+  },
+  {
+    name: 'lora.registerArtifact()',
+    call: ({ lora }: MainWorldApi) =>
+      (lora as LoraNamespace).registerArtifact(
+        LoraAdapterCatalogEntry.fromPartial({ id: 'adapter' }),
+        ModelInfo.fromPartial({})
+      ),
+    first: 'v3.loraRegisterProto',
+    last: 'v3.modelRegistryRegister',
+  },
+];
+for (const { name, call, first, last } of CALLS_IN_STEPS) {
+  test(`${name} does not reach the next start of the SDK`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const port = connect(state);
+    await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(port, HOST_REPLIES)]);
+    const refused = assert.rejects(call(api), /shut down meanwhile/);
+    await pump(port, HOST_REPLIES, first);
+    shutDown(state, 'run-1');
+    const next = api.initialize('/sec', '/other', NEXT_ACCOUNT);
+    const replies = { ...SECOND_HOST, [first]: NOTHING, [last]: NOTHING };
+    await Promise.all([refused, next, pump(port, replies)]);
+    assert.equal(port.posts.some(({ method }) => method === last), false);
+
+    port.posts.length = 0;
+    await Promise.all([call(api), pump(port, replies)]);
+    assert.deepEqual([port.last().method, port.last().run], [last, 'run-2']);
+  });
+}
+
+test('models changes nothing in a window that has not started the SDK', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const models = api.models as unknown as ModelsNamespace;
+  const port = connect(state);
+  const refuseAll = () => {
+    const changes = [
+      models.delete('model'),
+      models.cancel('model'),
+      models.pause('model'),
+      models.unregister('model'),
+      models.unloadAll(),
+      models.resume('model'),
+    ];
+    assert.throws(() => models.download('model'), /not initialized/i);
+    return Promise.all(changes.map((change) => assert.rejects(change, /not initialized/i)));
+  };
+  await refuseAll();
+  await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(port, HOST_REPLIES)]);
+  shutDown(state, 'run-1');
+  port.posts.length = 0;
+  await refuseAll();
+  await assert.rejects(models.list(), /call initialize\(\) again/);
+  assert.equal(port.posts.length, 0);
+});
+
+/** A window that waits for the progress of a download, and the port of its host. */
+async function downloading(t: { after(cleanUp: () => void): void }) {
+  const baseDir = mkdtempSync(path.join(tmpdir(), 'ra-download-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const models = api.models as unknown as ModelsNamespace;
+  const port = connect(state);
+  await Promise.all([api.initialize('/sec', baseDir, FIRST_ACCOUNT), pump(port, HOST_REPLIES)]);
+  const drained = (async () => {
+    for await (const event of models.download('model')) void event;
+  })();
+  const ended = assert.rejects(drained, /shut down meanwhile/);
+  const replies = {
+    'v3.modelRegistryGet': ModelGetResult.encode(
+      ModelGetResult.fromPartial({ found: true, model: { id: 'model' } })
+    ).finish(),
+    'v3.downloadPlan': DownloadPlanResult.encode(
+      DownloadPlanResult.fromPartial({ canStart: true })
+    ).finish(),
+    'v3.downloadStart': DownloadStartResult.encode(
+      DownloadStartResult.fromPartial({ accepted: true, taskId: 'task' })
+    ).finish(),
+  };
+  await pump(port, replies, 'v3.downloadWatch');
+  assert.equal(port.last().method, 'v3.downloadWatch');
+  return { state, port, ended };
+}
+
+test('a download ends with the start that it belongs to', { skip: SKIP }, async (t) => {
+  const { state, ended } = await downloading(t);
+  shutDown(state, 'run-1');
+  await ended;
+});
+
+test('a download that reads its progress when the start ends fails once', { skip: SKIP }, async (t) => {
+  const { state, port, ended } = await downloading(t);
+  const token = DownloadProgress.encode(
+    DownloadProgress.fromPartial({
+      modelId: 'model',
+      state: DownloadState.DOWNLOAD_STATE_DOWNLOADING,
+    })
+  ).finish();
+  port.onmessage!({ data: { id: port.last().id, token } });
+  await tick();
+  assert.equal(port.last().method, 'v3.downloadProgressPercent');
+  shutDown(state, 'run-1');
+  await ended; // the test runner reports a rejection that nothing handles
+});
+
+test('models.refresh() asks the host for nothing after a shutdown', { skip: SKIP }, async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const port = connect(state);
+  await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(port, HOST_REPLIES)]);
+  shutDown(state, 'run-1');
+  port.posts.length = 0;
+  await (api.models as unknown as ModelsNamespace).refresh();
+  assert.equal(port.posts.length, 0);
+  assert.match(String(warn.mock.calls.at(-1)?.arguments), /not initialized/);
 });
 
 test('a host that did not start is shut down without the name of a run', { skip: SKIP }, async () => {

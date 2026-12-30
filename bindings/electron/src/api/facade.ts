@@ -18,7 +18,13 @@ import {
   createModelsNamespace,
   createSegmentationNamespace,
 } from './assets';
-import type { ImagesNamespace, LoraNamespace, ModelsNamespace, SegmentationNamespace } from './assets';
+import type {
+  AssetDeps,
+  ImagesNamespace,
+  LoraNamespace,
+  ModelsNamespace,
+  SegmentationNamespace,
+} from './assets';
 import type { AuthState, HostMark, RaBackend } from './backend';
 import {
   backendsForRegistry,
@@ -659,13 +665,31 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   // baseDir is read through a function because the namespaces are built before
   // `initialize` has been told where the store is.
   const deps = { backend, hub, requireReady, baseDir: () => baseDir };
+
+  /** A namespace whose calls belong to the start in which the app makes them, with every step:
+   * when that start is over a call asks the host for nothing more. */
+  function perStart<T extends object>(create: (startDeps: AssetDeps) => T): T {
+    const createNow = () => {
+      const over = lastStart.signal;
+      return { over, namespace: create({ ...deps, backend: callsUntil(over, backend), over }) };
+    };
+    let made = createNow();
+    const callNow = (name: string, args: unknown[]): unknown => {
+      if (made.over !== lastStart.signal) made = createNow();
+      return (Reflect.get(made.namespace, name) as (...a: unknown[]) => unknown)(...args);
+    };
+    const names = Object.keys(made.namespace);
+    const calls = names.map((name) => [name, (...args: unknown[]) => callNow(name, args)]);
+    return Object.fromEntries(calls) as T;
+  }
+
   // Only for `componentLifecycleSnapshot`, which Swift puts on the facade rather
   // than on `models`; everything else about the registry goes through `models`.
   const modelAbi = new ModelAbi(backend);
   // `models` comes first because the llm namespace loads through it: commons
   // reads the language model out of its lifecycle store, and putting it there is
   // the models namespace's job.
-  const models = createModelsNamespace(deps);
+  const models = perStart(createModelsNamespace);
   const loadModel = async (id: string): Promise<void> => {
     await models.load(id);
   };
@@ -680,7 +704,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   const diarization = createDiarizationNamespace(deps);
   const segmentation = createSegmentationNamespace(deps);
   const rag = createRagNamespace(deps);
-  const lora = createLoraNamespace({ ...deps, models });
+  const lora = perStart((startDeps) => createLoraNamespace({ ...startDeps, models }));
   const storage = createStorageNamespace(deps);
   // Diagnostics are usable before `initialize()`: a level set now is the level
   // the native load itself logs at, which is exactly when a start-up failure
@@ -827,6 +851,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       throw error;
     }
     isShuttingDown = true;
+    lastStart.abort(startUndone()); // before the host begins its next run
     try {
       await backend.shutdown();
     } finally {

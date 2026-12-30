@@ -404,6 +404,135 @@ test('a host that the app shut down is not restored', async () => {
   assert.equal(calls.length, 2, 'until the app starts it');
 });
 
+test('a call asks for nothing more once its own window shuts the SDK down', async () => {
+  const calls: string[] = [];
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  const { backend } = host({
+    others: {
+      ...FACADE_READS,
+      modelRegistryGet: async () => {
+        calls.push('get');
+        await answered;
+        return new Uint8Array();
+      },
+      storageDeleteProto: async () => {
+        calls.push('delete');
+        return new Uint8Array();
+      },
+      shutdown: async () => {
+        answer();
+        for (let i = 0; i < 4; i++) await setImmediate();
+        calls.push('shutdown');
+      },
+    },
+  });
+  const window = createRunAnywhere(backend);
+  await window.initialize(NO_BACKEND);
+  const refused = assert.rejects(window.models.delete('model'), /shut down meanwhile/);
+  await window.reset();
+  await refused;
+  assert.deepEqual(calls, ['get', 'shutdown']);
+});
+
+/** What a window opens in the host, and the calls of the addon that open and release it. */
+const OPENED = [
+  {
+    name: 'a model',
+    open: (backend: NativeBackend, id: string) => backend.ensure('rerank', id),
+    opens: 'loadRerankModel',
+    releases: 'unloadRerankModel',
+  },
+  {
+    name: 'a VAD',
+    open: (backend: NativeBackend) => backend.vadOpen({}),
+    opens: 'createVad',
+    releases: 'unloadVad',
+  },
+  {
+    name: 'a voice session',
+    open: (backend: NativeBackend) => backend.voiceOpen(new Uint8Array()),
+    opens: 'voiceCreateProto',
+    releases: 'voiceDestroyProto',
+  },
+  {
+    name: 'a RAG session',
+    open: (backend: NativeBackend) => backend.ragOpen(new Uint8Array()),
+    opens: 'ragCreateSession',
+    releases: 'ragDestroySession',
+  },
+] as const;
+const SHUT_DOWN = /was shut down: call initialize\(\) again/;
+
+for (const { name, open, opens, releases } of OPENED) {
+  test(`${name} that opens during a shutdown is released`, async () => {
+    const released: number[] = [];
+    const { backend } = host({
+      others: {
+        [opens]: async () => {
+          await backend.shutdown();
+          return 7;
+        },
+        [releases]: async (handle: number) => void released.push(handle),
+      },
+    });
+    await assert.rejects(open(backend, '/model'), SHUT_DOWN);
+    assert.deepEqual(released, [7]);
+  });
+}
+
+for (const { name, open, opens, releases } of OPENED.slice(0, 2)) {
+  test(`${name} that replaces another one does not open after a shutdown`, async () => {
+    const opened: unknown[] = [];
+    const { backend } = host({
+      others: {
+        [opens]: async (what: unknown) => opened.push(what),
+        [releases]: () => backend.shutdown(),
+      },
+    });
+    await open(backend, '/model');
+    await assert.rejects(open(backend, '/other'), SHUT_DOWN);
+    assert.equal(opened.length, 1);
+  });
+}
+
+test('a model whose files come after a shutdown leaves the next start alone', async () => {
+  const calls: string[] = [];
+  const { backend } = host({
+    others: {
+      loadRerankModel: async (file: string) => calls.push(`load ${file}`),
+      unloadRerankModel: async () => void calls.push('unload'),
+    },
+  });
+  await backend.ensure('rerank', '/first');
+  const late = assert.rejects(backend.ensure('rerank', '/late'), SHUT_DOWN);
+  const shutdown = backend.shutdown();
+  await Promise.all([late, shutdown]);
+  assert.deepEqual(calls, ['load /first']);
+});
+
+test('a shutdown waits for a model that the core is loading', async () => {
+  let finish = () => {};
+  const loaded = new Promise<void>((resolve) => (finish = resolve));
+  const { backend, calls } = host({
+    others: { modelLoad: () => loaded.then(() => new Uint8Array()) },
+  });
+  const load = backend.modelLoad(new Uint8Array());
+  const shutdown = backend.shutdown();
+  for (let i = 0; i < 4; i++) await setImmediate();
+  assert.deepEqual(calls, []);
+  finish();
+  await Promise.all([load, shutdown]);
+  assert.deepEqual(calls, ['shutdown begins', 'shutdown ends']);
+});
+
+test('a shutdown ends the stream of download progress', async () => {
+  const { backend } = host({ others: { downloadSubscribeProgress: () => {} } });
+  const watched = backend.downloadWatch(() => {});
+  await backend.shutdown();
+  await watched;
+});
+
 for (const works of [true, false]) {
   test(`a shutdown that ${works ? 'works' : 'fails'} begins when every window knows`, async () => {
     let confirm = () => {};

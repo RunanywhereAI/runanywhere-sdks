@@ -153,6 +153,8 @@ export class NativeBackend implements RaBackend {
   private voiceCounter = 0;
   private readonly storageAbi = new StorageAbi(this);
   private downloadWatchDone: (() => void) | null = null;
+  /** Models that the core is loading. Its shutdown does not wait for them. */
+  private readonly modelLoads = new Set<Promise<Uint8Array>>();
   private loggingWatchDone: (() => void) | null = null;
   /** Changes when a shutdown is asked for: a start that is older is undone. */
   private run: string = randomUUID();
@@ -195,6 +197,25 @@ export class NativeBackend implements RaBackend {
     return run === this.run ? undefined : this.ending;
   }
 
+  /** For the steps of a call: none of them may reach the run after the one it began in. */
+  private requireRun(run: string): void {
+    if (run !== this.run) {
+      throw SDKException.invalidState('the SDK was shut down: call initialize() again');
+    }
+  }
+
+  /** The handle that is being opened, or an error when `run` ended first: then it is released. */
+  private async keep(
+    run: string,
+    opening: Promise<number>,
+    release: (handle: number) => Promise<void> | void
+  ): Promise<number> {
+    const handle = await opening;
+    if (run !== this.run) await release(handle);
+    this.requireRun(run);
+    return handle;
+  }
+
   shutdown(): Promise<void> {
     const ended = this.run;
     this.run = randomUUID();
@@ -215,6 +236,9 @@ export class NativeBackend implements RaBackend {
     for (const session of [...this.voiceSessions.keys()]) {
       await this.voiceClose(session).catch(() => undefined);
     }
+    this.downloadWatchDone?.(); // the addon drops the callback itself
+    this.downloadWatchDone = null;
+    await Promise.allSettled(this.modelLoads); // else the model stays loaded in the next run
     await this.addon.shutdown();
   }
 
@@ -255,9 +279,7 @@ export class NativeBackend implements RaBackend {
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
     const { begun, restoring } = req;
-    if (begun && this.endOf(begun.run)) {
-      throw SDKException.invalidState('the SDK was shut down after this start began');
-    }
+    if (begun) this.requireRun(begun.run);
     // Without a key there is no account, and phase 2 sends the telemetry.
     const hasAccount = Boolean(req.apiKey);
     // An app that signed out stays signed out: only a start that began after that signs in. An
@@ -499,11 +521,16 @@ export class NativeBackend implements RaBackend {
     if (current && current.model.id === source) return current.model;
     const kind = SLOT_KIND[slot];
     if (kind) assertRemoteSupported(source, kind);
+    const { run } = this;
     const resolved = await resolveModel(source);
+    this.requireRun(run);
     // Every slot holds one artifact: release the previous occupant before the new
     // load so two multi-GB models are never resident at once.
     if (current) await this.unload(slot);
-    const handle = await this.load(slot, source, resolved, options);
+    this.requireRun(run);
+    const handle = await this.keep(run, this.load(slot, source, resolved, options), (late) =>
+      this.unloadHandle(slot, late)
+    );
     const model: LoadedModel = { id: source, path: resolved.primary };
     this.slots.set(slot, { handle, model });
     return model;
@@ -691,7 +718,10 @@ export class NativeBackend implements RaBackend {
   // the session id is what crosses a process boundary.
 
   async voiceOpen(configBytes: Uint8Array): Promise<string> {
-    const handle = await this.addon.voiceCreateProto(configBytes);
+    const { run } = this;
+    const handle = await this.keep(run, this.addon.voiceCreateProto(configBytes), (late) =>
+      this.addon.voiceDestroyProto(late)
+    );
     this.voiceCounter += 1;
     const id = `voice_${this.voiceCounter}`;
     this.voiceSessions.set(id, handle);
@@ -787,8 +817,12 @@ export class NativeBackend implements RaBackend {
   // ---- vad ----
 
   async vadOpen(config: NativeVadConfig): Promise<void> {
+    const { run } = this;
     if (this.vadHandle != null) await this.addon.unloadVad(this.vadHandle);
-    this.vadHandle = await this.addon.createVad(config);
+    this.requireRun(run);
+    this.vadHandle = await this.keep(run, this.addon.createVad(config), (late) =>
+      this.addon.unloadVad(late)
+    );
   }
 
   async vadProcess(samples: Float32Array): Promise<boolean> {
@@ -930,8 +964,14 @@ export class NativeBackend implements RaBackend {
 
   // ---- model lifecycle and registry ----
 
-  modelLoad(requestBytes: Uint8Array): Promise<Uint8Array> {
-    return this.addon.modelLoad(requestBytes);
+  async modelLoad(requestBytes: Uint8Array): Promise<Uint8Array> {
+    const load = this.addon.modelLoad(requestBytes);
+    this.modelLoads.add(load);
+    try {
+      return await load;
+    } finally {
+      this.modelLoads.delete(load);
+    }
   }
 
   modelResolvePaths(requestBytes: Uint8Array): Promise<Uint8Array> {
@@ -1039,7 +1079,10 @@ export class NativeBackend implements RaBackend {
   // ---- rag ----
 
   async ragOpen(configBytes: Uint8Array): Promise<string> {
-    const handle = await this.addon.ragCreateSession(configBytes);
+    const { run } = this;
+    const handle = await this.keep(run, this.addon.ragCreateSession(configBytes), (late) =>
+      this.addon.ragDestroySession(late)
+    );
     this.ragCounter += 1;
     const id = `rag_${this.ragCounter}`;
     this.ragSessions.set(id, handle);
