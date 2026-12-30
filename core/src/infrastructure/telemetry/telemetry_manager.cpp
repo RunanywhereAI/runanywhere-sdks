@@ -5,6 +5,7 @@
  * Handles event queuing, batching by modality, and HTTP callbacks.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -57,6 +58,7 @@ struct rac_telemetry_manager {
     // enqueues each request here and signals http_wakeup instead of invoking
     // http_callback directly — see rac_telemetry_manager_poll_http_request.
     struct PendingHttpRequest {
+        uint32_t batch_id;
         std::string endpoint;
         std::string json;
         bool requires_auth;
@@ -94,6 +96,7 @@ struct rac_telemetry_manager {
     // flush. Safe at-least-once: the backend dedupes on the per-event unique
     // id, so a batch retried after an ambiguous failure never double-counts.
     struct PendingBatch {
+        uint32_t id = 0;
         std::string endpoint;
         std::string json;
         int attempts = 0;
@@ -113,6 +116,21 @@ struct rac_telemetry_manager {
 // =============================================================================
 
 namespace {
+
+// The batch most recently handed to this thread; 0 when there is none. Platforms
+// read it through rac_telemetry_current_batch_id().
+thread_local uint32_t t_current_batch_id = 0;
+
+// Ids are unique across managers: a late outcome from a destroyed manager must
+// not match a batch of the one that replaced it. 0 means "no batch".
+uint32_t next_batch_id() {
+    static std::atomic<uint32_t> last{0};
+    uint32_t id = 0;
+    while (id == 0) {
+        id = ++last;
+    }
+    return id;
+}
 
 // Get current timestamp in milliseconds
 int64_t get_current_timestamp_ms() {
@@ -365,6 +383,7 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
         req = std::move(manager->http_queue.front());
         manager->http_queue.pop_front();
     }
+    t_current_batch_id = req.batch_id;
 
     // Framing: [u8 requires_auth][u32 LE endpoint_len][endpoint utf8][json utf8].
     const uint32_t endpoint_len = static_cast<uint32_t>(req.endpoint.size());
@@ -1614,20 +1633,18 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
 
 namespace {
 
-// Deliver one serialized batch and record it in the in-flight window so
-// rac_telemetry_manager_http_complete can retry it on failure. Delivery is
-// FIFO per manager (URLSession/OkHttp callbacks preserve submission order for
-// these sequential posts), so completions are matched front-of-queue; a
-// mismatch only re-sends a real batch, which the backend dedupes by event id.
+// Deliver one serialized batch and record it in the in-flight window so its
+// completion can retry it on failure.
 void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoint,
                      const char* json, size_t json_len, int attempts) {
+    const uint32_t batch_id = next_batch_id();
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
         while (manager->inflight.size() >= rac_telemetry_manager::MAX_INFLIGHT) {
             // Platform never reported these completions — age them out.
             manager->inflight.pop_front();
         }
-        manager->inflight.push_back({endpoint, std::string(json, json_len), attempts, 0});
+        manager->inflight.push_back({batch_id, endpoint, std::string(json, json_len), attempts, 0});
     }
 
     if (manager->http_wakeup) {
@@ -1642,11 +1659,14 @@ void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoi
                                 manager->http_queue.size());
                 manager->http_queue.pop_front();
             }
-            manager->http_queue.push_back({endpoint, std::string(json, json_len), true});
+            manager->http_queue.push_back({batch_id, endpoint, std::string(json, json_len), true});
         }
         manager->http_wakeup(manager->http_wakeup_user_data);
     } else if (manager->http_callback) {
+        const uint32_t outer_batch_id = t_current_batch_id;
+        t_current_batch_id = batch_id;
         manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len, RAC_TRUE);
+        t_current_batch_id = outer_batch_id;
     }
 }
 
@@ -1787,8 +1807,17 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     return RAC_SUCCESS;
 }
 
+uint32_t rac_telemetry_current_batch_id(void) {
+    return t_current_batch_id;
+}
+
 void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
                                          const char* /*response_json*/, const char* error_message) {
+    rac_telemetry_manager_http_complete_batch(manager, t_current_batch_id, success, error_message);
+}
+
+void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager, uint32_t batch_id,
+                                               rac_bool_t success, const char* error_message) {
     if (!manager)
         return;
 
@@ -1796,9 +1825,14 @@ void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_b
     bool have_batch = false;
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
-        if (!manager->inflight.empty()) {
-            batch = std::move(manager->inflight.front());
-            manager->inflight.pop_front();
+        auto& inflight = manager->inflight;
+        const auto it = batch_id == 0
+                            ? inflight.begin()
+                            : std::find_if(inflight.begin(), inflight.end(),
+                                           [&](const auto& sent) { return sent.id == batch_id; });
+        if (it != inflight.end()) {
+            batch = std::move(*it);
+            inflight.erase(it);
             have_batch = true;
         }
     }

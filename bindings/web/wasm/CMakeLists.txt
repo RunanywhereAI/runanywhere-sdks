@@ -970,13 +970,14 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_device_manager_register_if_needed"
 
     # Telemetry
+    "_rac_telemetry_current_batch_id"
     "_rac_telemetry_manager_create"
     "_rac_telemetry_manager_destroy"
     "_rac_telemetry_manager_set_device_info"
     "_rac_telemetry_manager_set_http_callback"
     "_rac_telemetry_manager_track"
     "_rac_telemetry_manager_track_proto"
-    "_rac_telemetry_manager_http_complete"
+    "_rac_telemetry_manager_http_complete_batch"
     "_rac_telemetry_manager_flush"
     "_rac_telemetry_payload_default"
     "_rac_telemetry_payload_free"

@@ -882,7 +882,7 @@ object RunAnywhereBridge {
     /**
      * Set HTTP callback for telemetry.
      * The callback object must implement:
-     * - onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean)
+     * - onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean, batchId: Int)
      */
     @JvmStatic
     external fun racTelemetryManagerSetHttpCallback(handle: Long, callback: Any)
@@ -896,10 +896,11 @@ object RunAnywhereBridge {
     /**
      * Report the outcome of one telemetry POST. The core re-sends a failed
      * batch with backoff. Ignored when [handle] is no longer the live manager.
+     * @param batchId The id that came with the request.
      * @param error Reason for the failure, or null when the POST succeeded.
      */
     @JvmStatic
-    external fun racTelemetryManagerHttpComplete(handle: Long, error: String?)
+    external fun racTelemetryManagerHttpComplete(handle: Long, batchId: Int, error: String?)
 
     // EVENT TELEMETRY SINK (rac_events_set_telemetry_sink)
 

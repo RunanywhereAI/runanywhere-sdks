@@ -281,16 +281,16 @@ extension CppBridge {
             activeEnvironment.withLock { $0 }
         }
 
-        /// Report a batch's outcome to C++, which re-sends failed batches with
-        /// backoff. Held under the lock so teardown cannot free the manager
+        /// Report the outcome of one batch to C++, which re-sends it with backoff
+        /// when it failed. Held under the lock so teardown cannot free the manager
         /// mid-call; a completion that arrives after teardown is dropped.
-        fileprivate static func complete(error: String?) { // swiftlint:disable:this strict_fileprivate
+        fileprivate static func complete(batch: UInt32, error: String?) { // swiftlint:disable:this strict_fileprivate
             manager.withLock { current in
                 guard let current else { return }
-                rac_telemetry_manager_http_complete(
+                rac_telemetry_manager_http_complete_batch(
                     current.ptr,
+                    batch,
                     error == nil ? RAC_TRUE : RAC_FALSE,
-                    nil,
                     error
                 )
             }
@@ -311,29 +311,32 @@ private func telemetryHttpCallback(
     let path = String(cString: endpoint)
     let json = String(cString: jsonBody)
     let needsAuth = requiresAuth == RAC_TRUE
+    // Posts run side by side and can finish in any order.
+    let batch = rac_telemetry_current_batch_id()
 
     telemetryHTTPTasks.submit {
-        await performTelemetryHTTP(path: path, json: json, requiresAuth: needsAuth)
+        let error = await performTelemetryHTTP(path: path, json: json, requiresAuth: needsAuth)
+        CppBridge.Telemetry.complete(batch: batch, error: error)
     }
 }
 
-private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool) async {
+/// Post one batch. Returns nil once the backend accepted it, otherwise why not.
+private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool) async -> String? {
     let logger = SDKLogger(category: "CppBridge.Telemetry")
 
     let hasUsableConfiguration = await CppBridge.HTTP.hasUsableConfiguration
     guard hasUsableConfiguration else {
         logger.debug("Telemetry not sent: no usable config")
-        CppBridge.Telemetry.complete(error: "HTTP not configured")
-        return
+        return "HTTP not configured"
     }
 
     do {
         _ = try await CppBridge.HTTP.shared.post(path, json: json, requiresAuth: requiresAuth)
         logger.debug("✅ Telemetry sent to \(path)")
-        CppBridge.Telemetry.complete(error: nil)
+        return nil
     } catch {
         logger.warning("Telemetry delivery failed; request details omitted")
-        CppBridge.Telemetry.complete(error: "telemetry POST failed")
+        return "telemetry POST failed"
     }
 }
 

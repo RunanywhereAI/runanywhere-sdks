@@ -6,7 +6,7 @@
  * (electron_telemetry_http_callback / py_telemetry_http_callback): it creates a
  * commons telemetry manager, installs it as the SDK event sink, hands every
  * queued batch to a `TelemetryDelivery` and reports the outcome through
- * rac_telemetry_manager_http_complete.
+ * rac_telemetry_manager_http_complete_batch.
  *
  * Each module carries its own copy of commons, so each one that produces events
  * needs its own adapter: the core module and every backend worker.
@@ -40,10 +40,11 @@ export interface TelemetryModule {
     sdkVersionPtr: number,
   ): number;
   _rac_telemetry_manager_set_http_callback(managerPtr: number, callbackPtr: number, userData: number): void;
-  _rac_telemetry_manager_http_complete(
+  _rac_telemetry_current_batch_id(): number;
+  _rac_telemetry_manager_http_complete_batch(
     managerPtr: number,
+    batchId: number,
     success: number,
-    responsePtr: number,
     errorPtr: number,
   ): void;
   _rac_telemetry_manager_flush(managerPtr: number): number;
@@ -54,7 +55,8 @@ export interface TelemetryModule {
 const REQUIRED_EXPORTS: ReadonlyArray<keyof TelemetryModule> = [
   '_rac_telemetry_manager_create',
   '_rac_telemetry_manager_set_http_callback',
-  '_rac_telemetry_manager_http_complete',
+  '_rac_telemetry_current_batch_id',
+  '_rac_telemetry_manager_http_complete_batch',
   '_rac_telemetry_manager_flush',
   '_rac_telemetry_manager_destroy',
   '_rac_events_set_telemetry_sink',
@@ -145,8 +147,10 @@ export class TelemetryAdapter {
   }
 
   private onBatch(endpointPtr: number, jsonBodyPtr: number, jsonLength: number, requiresAuth: number): void {
+    // Posts run side by side and can finish in any order.
+    const batchId = this.module._rac_telemetry_current_batch_id();
     if (!endpointPtr || !jsonBodyPtr) {
-      this.complete('telemetry request had no payload');
+      this.complete(batchId, 'telemetry request had no payload');
       return;
     }
     this.deliver({
@@ -154,17 +158,22 @@ export class TelemetryAdapter {
       body: this.module.UTF8ToString(jsonBodyPtr, jsonLength > 0 ? jsonLength : undefined),
       requiresAuth: requiresAuth !== 0,
     }).then(
-      () => this.complete(null),
-      (error: unknown) => this.complete(error instanceof Error ? error.message : String(error)),
+      () => this.complete(batchId, null),
+      (error: unknown) => this.complete(batchId, error instanceof Error ? error.message : String(error)),
     );
   }
 
   /** A batch that settles after `uninstall` has no manager left to report to. */
-  private complete(error: string | null): void {
+  private complete(batchId: number, error: string | null): void {
     if (!this.managerPtr) return;
     const errorPtr = error ? this.allocString(error) : 0;
     try {
-      this.module._rac_telemetry_manager_http_complete(this.managerPtr, error === null ? 1 : 0, 0, errorPtr);
+      this.module._rac_telemetry_manager_http_complete_batch(
+        this.managerPtr,
+        batchId,
+        error === null ? 1 : 0,
+        errorPtr,
+      );
     } finally {
       if (errorPtr) this.module._free(errorPtr);
     }

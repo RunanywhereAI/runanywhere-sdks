@@ -54,8 +54,10 @@ describe('TelemetryAdapter backend contract', () => {
     // The core learns the URL after the adapter is installed, and asks for
     // authentication on every batch.
     fake.state.baseURL = 'https://baked.test/';
+    // Left over from an earlier run with an account: not this run's to use.
+    fake.state.accessToken = 'stale-jwt';
     fake.send(true);
-    await vi.waitFor(() => expect(fake.completions).toEqual([{ success: true, error: '' }]));
+    await vi.waitFor(() => expect(fake.completions).toEqual([{ batchId: 1, success: true, error: '' }]));
 
     const request = sentRequest();
     expect(request.url).toBe(`https://baked.test${ENDPOINT}`);
@@ -101,13 +103,52 @@ describe('TelemetryAdapter backend contract', () => {
 
     fake.send(true);
     await vi.waitFor(() => expect(fake.completions).toEqual([
-      { success: false, error: 'not signed in yet' },
+      { batchId: 1, success: false, error: 'not signed in yet' },
     ]));
     expect(fetchStub).not.toHaveBeenCalled();
 
     fake.state.accessToken = 'jwt';
     fake.send(true);
     expect(sentRequest().headers.get('authorization')).toBe('Bearer jwt');
+  });
+
+  it('production without a key sends nothing', async () => {
+    const fake = createFakeTelemetryModule();
+    fake.state.baseURL = 'https://backend.test';
+    adapter = install(fake.module, {
+      deviceId: 'web-device-id',
+      environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
+      sdkVersion: '1.2.3',
+    });
+
+    fake.send(true);
+    await vi.waitFor(() => expect(fake.completions).toEqual([
+      { batchId: 1, success: false, error: 'not signed in yet' },
+    ]));
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('reports each outcome for its own batch when the posts finish out of order', async () => {
+    const fake = createFakeTelemetryModule();
+    fake.state.baseURL = 'https://baked.test';
+    adapter = install(fake.module, {
+      deviceId: 'web-device-id',
+      environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
+      sdkVersion: '1.2.3',
+    });
+    let answerFirst: (response: Response) => void = () => undefined;
+    fetchStub.mockReturnValueOnce(new Promise<Response>((resolve) => { answerFirst = resolve; }));
+
+    const first = fake.send(false);
+    const second = fake.send(false);
+    await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
+    answerFirst(new Response('no', { status: 503 }));
+    await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
+
+    expect(fake.completions).toEqual([
+      { batchId: second, success: true, error: '' },
+      { batchId: first, success: false, error: 'HTTP 503' },
+    ]);
   });
 
   it('reports a refused batch and a missing backend URL so the core can retry', async () => {
@@ -120,7 +161,7 @@ describe('TelemetryAdapter backend contract', () => {
 
     fake.send(false);
     await vi.waitFor(() => expect(fake.completions).toEqual([
-      { success: false, error: 'telemetry base URL unavailable' },
+      { batchId: 1, success: false, error: 'telemetry base URL unavailable' },
     ]));
     expect(fetchStub).not.toHaveBeenCalled();
 
@@ -128,7 +169,7 @@ describe('TelemetryAdapter backend contract', () => {
     fetchStub.mockResolvedValueOnce(new Response('no', { status: 503 }));
     fake.send(false);
     await vi.waitFor(() => {
-      expect(fake.completions[1]).toEqual({ success: false, error: 'HTTP 503' });
+      expect(fake.completions[1]).toEqual({ batchId: 2, success: false, error: 'HTTP 503' });
     });
   });
 

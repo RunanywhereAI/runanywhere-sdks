@@ -20,7 +20,9 @@ export function createFakeTelemetryModule() {
   // Empty until phase 1 has run, like the real module.
   const state = { baseURL: '', accessToken: '' };
   const createdWith: string[] = [];
-  const completions: Array<{ success: boolean; error: string }> = [];
+  const completions: Array<{ batchId: number; success: boolean; error: string }> = [];
+  let batchId = 0;
+  let nextBatchId = 1;
 
   const intern = (value: string): number => {
     const ptr = nextPtr++;
@@ -36,14 +38,15 @@ export function createFakeTelemetryModule() {
     lengthBytesUTF8: (value) => value.length,
     stringToUTF8: (value, ptr) => { strings.set(ptr, value); },
     addFunction: (fn) => { callback = fn as HttpCallback; return 99; },
-    removeFunction: () => undefined,
+    removeFunction: () => { callback = null; },
     _rac_telemetry_manager_create: (env, deviceId, platform, sdkVersion) => {
       createdWith.push(String(env), read(deviceId), read(platform), read(sdkVersion));
       return 7;
     },
     _rac_telemetry_manager_set_http_callback: () => undefined,
-    _rac_telemetry_manager_http_complete: (_manager, success, _response, error) => {
-      completions.push({ success: success !== 0, error: read(error) });
+    _rac_telemetry_current_batch_id: () => batchId,
+    _rac_telemetry_manager_http_complete_batch: (_manager, id, success, error) => {
+      completions.push({ batchId: id, success: success !== 0, error: read(error) });
     },
     _rac_telemetry_manager_flush: () => { fake.onFlush(); return 0; },
     _rac_telemetry_manager_destroy: () => undefined,
@@ -57,8 +60,13 @@ export function createFakeTelemetryModule() {
     state,
     createdWith,
     completions,
-    send(requiresAuth: boolean): void {
+    /** Hand one batch over, as a flush does: its id is current only during the call. */
+    send(requiresAuth: boolean): number {
+      const id = nextBatchId++;
+      batchId = id;
       callback?.(0, intern(ENDPOINT), intern(BODY), BODY.length, requiresAuth ? 1 : 0);
+      batchId = 0;
+      return id;
     },
     onFlush: (): void => undefined,
   };

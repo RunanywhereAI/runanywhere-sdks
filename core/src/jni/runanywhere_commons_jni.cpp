@@ -3476,7 +3476,8 @@ static void jni_telemetry_http_callback(void* user_data, const char* endpoint,
     env->CallVoidMethod(g_telemetry_jni_state.http_callback_obj,
                         g_telemetry_jni_state.http_callback_method, jEndpoint, jBody,
                         static_cast<jint>(json_length),
-                        requires_auth == RAC_TRUE ? JNI_TRUE : JNI_FALSE);
+                        requires_auth == RAC_TRUE ? JNI_TRUE : JNI_FALSE,
+                        static_cast<jint>(rac_telemetry_current_batch_id()));
 
     // Check for Java exception after CallVoidMethod
     if (env->ExceptionCheck()) {
@@ -3589,7 +3590,7 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerSetH
     }
 
     jmethodID method =
-        env->GetMethodID(cls, "onHttpRequest", "(Ljava/lang/String;Ljava/lang/String;IZ)V");
+        env->GetMethodID(cls, "onHttpRequest", "(Ljava/lang/String;Ljava/lang/String;IZI)V");
     if (env->ExceptionCheck() == JNI_TRUE) {
         env->ExceptionClear();
     }
@@ -3636,7 +3637,7 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerFlus
 
 JNIEXPORT void JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerHttpComplete(
-    JNIEnv* env, jclass clazz, jlong handle, jstring error) {
+    JNIEnv* env, jclass clazz, jlong handle, jint batchId, jstring error) {
     std::string errorStorage;
     const char* errorMessage = getNullableCString(env, error, errorStorage);
 
@@ -3647,9 +3648,9 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerHttp
         reinterpret_cast<rac_telemetry_manager_t*>(handle) != g_telemetry_jni_state.manager) {
         return;
     }
-    rac_telemetry_manager_http_complete(g_telemetry_jni_state.manager,
-                                        error == nullptr ? RAC_TRUE : RAC_FALSE, nullptr,
-                                        errorMessage);
+    rac_telemetry_manager_http_complete_batch(
+        g_telemetry_jni_state.manager, static_cast<uint32_t>(batchId),
+        error == nullptr ? RAC_TRUE : RAC_FALSE, errorMessage);
 }
 
 // =============================================================================

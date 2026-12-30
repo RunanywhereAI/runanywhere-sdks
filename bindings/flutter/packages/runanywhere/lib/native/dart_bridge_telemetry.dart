@@ -380,6 +380,10 @@ class DartBridgeTelemetry {
             Int32 Function(Pointer<Void>, Pointer<RacProtoBuffer>),
             int Function(Pointer<Void>, Pointer<RacProtoBuffer>)
           >('rac_telemetry_manager_poll_http_request');
+      final currentBatchId = lib
+          .lookupFunction<Uint32 Function(), int Function()>(
+            'rac_telemetry_current_batch_id',
+          );
       final bindings = RacNative.bindings;
 
       // Bounded so a misbehaving producer can't spin forever; the loop also
@@ -393,6 +397,7 @@ class DartBridgeTelemetry {
           if (code != 0 || out.ref.data == nullptr || out.ref.size < 5) {
             return;
           }
+          final batchId = currentBatchId();
           final bytes = out.ref.data
               .asTypedList(out.ref.size)
               .toList(growable: false);
@@ -403,6 +408,7 @@ class DartBridgeTelemetry {
           final body = utf8.decode(bytes.sublist(5 + endpointLen));
           late final Future<void> request;
           request = _sendTelemetryHttp(
+            batchId,
             endpoint,
             body,
             requiresAuth,
@@ -461,6 +467,7 @@ void _telemetryHttpWakeup(Pointer<Void> userData) {
 /// telemetry POST was unauthenticated. Kotlin parity: telemetry goes through
 /// the token-managed adapter, not a hand-built request.
 Future<void> _sendTelemetryHttp(
+  int batchId,
   String endpoint,
   String body,
   bool requiresAuth,
@@ -484,39 +491,37 @@ Future<void> _sendTelemetryHttp(
     }
 
     _notifyHttpComplete(
-      response.isSuccess,
-      response.body,
+      batchId,
       response.isSuccess ? null : 'HTTP ${response.statusCode}',
     );
   } catch (_) {
-    _notifyHttpComplete(false, null, 'Telemetry transport failed');
+    _notifyHttpComplete(batchId, 'Telemetry transport failed');
   }
 }
 
-/// Notify C++ of HTTP completion
-void _notifyHttpComplete(bool success, String? responseJson, String? error) {
+/// Tell C++ how the POST of one batch ended; [error] is null when it was
+/// accepted. POSTs run side by side, so the id says which one this was.
+void _notifyHttpComplete(int batchId, String? error) {
   if (DartBridgeTelemetry._managerPtr == null) return;
 
   try {
     final lib = PlatformLoader.loadCommons();
     final httpComplete = lib
         .lookupFunction<
-          Void Function(Pointer<Void>, Int32, Pointer<Utf8>, Pointer<Utf8>),
-          void Function(Pointer<Void>, int, Pointer<Utf8>, Pointer<Utf8>)
-        >('rac_telemetry_manager_http_complete');
+          Void Function(Pointer<Void>, Uint32, Int32, Pointer<Utf8>),
+          void Function(Pointer<Void>, int, int, Pointer<Utf8>)
+        >('rac_telemetry_manager_http_complete_batch');
 
-    final responsePtr = responseJson?.toNativeUtf8() ?? nullptr;
     final errorPtr = error?.toNativeUtf8() ?? nullptr;
 
     try {
       httpComplete(
         DartBridgeTelemetry._managerPtr!,
-        success ? 1 : 0,
-        responsePtr.cast<Utf8>(),
+        batchId,
+        error == null ? 1 : 0,
         errorPtr.cast<Utf8>(),
       );
     } finally {
-      if (responsePtr != nullptr) calloc.free(responsePtr);
       if (errorPtr != nullptr) calloc.free(errorPtr);
     }
   } catch (e) {

@@ -55,7 +55,10 @@ typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpo
 /**
  * @brief HTTP response callback from platform SDK to C++
  *
- * Platform SDK calls this after HTTP completes.
+ * For a platform that makes the HTTP call inside the callback. The outcome goes
+ * to the batch this thread was handed, or to the oldest one still open. A
+ * platform that sends in the background has several batches open at once and
+ * must use rac_telemetry_manager_http_complete_batch().
  *
  * @param manager The telemetry manager
  * @param success Whether HTTP call succeeded
@@ -65,6 +68,32 @@ typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpo
 RAC_API void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager,
                                                  rac_bool_t success, const char* response_json,
                                                  const char* error_message);
+
+/**
+ * @brief Id of the batch the core just handed to the calling thread.
+ *
+ * Read it inside rac_telemetry_http_callback_t, or right after
+ * rac_telemetry_manager_poll_http_request() returned a request, and pass it to
+ * rac_telemetry_manager_http_complete_batch().
+ *
+ * @return The batch id, or 0 when this thread was not handed a batch
+ */
+RAC_API uint32_t rac_telemetry_current_batch_id(void);
+
+/**
+ * @brief Report the outcome of one batch, in any order and from any thread
+ *
+ * The core sends a failed batch again with backoff. An id that is no longer
+ * open is ignored.
+ *
+ * @param manager The telemetry manager
+ * @param batch_id Id from rac_telemetry_current_batch_id()
+ * @param success Whether HTTP call succeeded
+ * @param error_message Error message if failed (can be NULL)
+ */
+RAC_API void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager,
+                                                       uint32_t batch_id, rac_bool_t success,
+                                                       const char* error_message);
 
 // =============================================================================
 // LIFECYCLE

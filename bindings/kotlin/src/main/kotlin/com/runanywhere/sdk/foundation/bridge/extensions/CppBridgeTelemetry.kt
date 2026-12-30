@@ -124,7 +124,7 @@ internal object CppBridgeTelemetry {
             )
 
             // HTTP callback shape (matched by JNI lookup):
-            //   onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean)
+            //   onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean, batchId: Int)
             val httpCallback =
                 object {
                     @Suppress("unused")
@@ -133,6 +133,7 @@ internal object CppBridgeTelemetry {
                         body: String,
                         bodyLength: Int,
                         requiresAuth: Boolean,
+                        batchId: Int,
                     ) {
                         synchronized(lock) {
                             if (callbackLifetime !== lifetime) return
@@ -144,7 +145,7 @@ internal object CppBridgeTelemetry {
                                         json = body,
                                         requiresAuth = requiresAuth,
                                     )
-                                RunAnywhereBridge.racTelemetryManagerHttpComplete(managerHandle, error)
+                                RunAnywhereBridge.racTelemetryManagerHttpComplete(managerHandle, batchId, error)
                             }
                         }
                     }

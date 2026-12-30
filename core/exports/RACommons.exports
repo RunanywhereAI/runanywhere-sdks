@@ -733,10 +733,12 @@ _rac_solution_start
 _rac_solution_stop
 
 # Telemetry manager — flush + HTTP callback bridge for analytics.
+_rac_telemetry_current_batch_id
 _rac_telemetry_manager_create
 _rac_telemetry_manager_destroy
 _rac_telemetry_manager_flush
 _rac_telemetry_manager_http_complete
+_rac_telemetry_manager_http_complete_batch
 _rac_telemetry_manager_poll_http_request
 _rac_telemetry_manager_set_device_info
 _rac_telemetry_manager_set_http_callback
