@@ -139,6 +139,12 @@ target_compile_features(test_jni_request_cancellation_relay PRIVATE cxx_std_20)
 target_link_libraries(test_jni_request_cancellation_relay PRIVATE Threads::Threads)
 add_test(NAME jni_request_cancellation_relay_tests COMMAND test_jni_request_cancellation_relay)
 
+# --- Kotlin JNI telemetry callback ----------------------------------
+# Header-only lookup of onHttpRequest(), with and without the batch id.
+add_executable(test_jni_telemetry_http_method test_jni_telemetry_http_method.cpp)
+target_compile_features(test_jni_telemetry_http_method PRIVATE cxx_std_20)
+add_test(NAME jni_telemetry_http_method_tests COMMAND test_jni_telemetry_http_method)
+
 # --- DAG graph primitives unit tests --------------------------
 # CancelToken + RingBuffer + StreamEdge. Header-only
 # primitives; no backend dependency. Always built.

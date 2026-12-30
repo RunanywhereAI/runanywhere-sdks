@@ -883,6 +883,8 @@ object RunAnywhereBridge {
      * Set HTTP callback for telemetry.
      * The callback object must implement:
      * - onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean, batchId: Int)
+     *
+     * One without `batchId` still works, but cannot report its result, so a failed batch is not sent again.
      */
     @JvmStatic
     external fun racTelemetryManagerSetHttpCallback(handle: Long, callback: Any)

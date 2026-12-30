@@ -60,6 +60,7 @@
 
 // Include runanywhere-commons C API headers
 #include "request_cancellation_relay.h"
+#include "telemetry_http_method.h"
 
 #include "../features/vlm/rac_vlm_lifecycle_bridge.h"
 #include "../infrastructure/device/rac_device_live_state_internal.h"
@@ -3589,11 +3590,7 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerSetH
         return;
     }
 
-    jmethodID method =
-        env->GetMethodID(cls, "onHttpRequest", "(Ljava/lang/String;Ljava/lang/String;IZI)V");
-    if (env->ExceptionCheck() == JNI_TRUE) {
-        env->ExceptionClear();
-    }
+    jmethodID method = rac::jni::find_telemetry_http_method(env, cls);
     env->DeleteLocalRef(cls);
 
     if (method == nullptr) {
