@@ -67,12 +67,16 @@ class SDKState {
             rac::events::drop_unsent_telemetry();
         }
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        environment_ = environment;
-        api_key_ = key;
-        base_url_ = url;
-        device_id_ = device_id ? device_id : "";
-        is_initialized_ = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            environment_ = environment;
+            api_key_ = key;
+            base_url_ = url;
+            device_id_ = device_id ? device_id : "";
+            is_initialized_ = true;
+        }
+        // Before anything reads the token of an earlier account.
+        (void)rac::auth::start_session();
         return RAC_SUCCESS;
     }
 

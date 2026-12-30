@@ -13,6 +13,7 @@
  *   POST /api/v2/sdk/telemetry/{modality}    bearer with a key, open without
  */
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +27,6 @@
 #include <vector>
 
 #include "infrastructure/device/rac_device_live_state_internal.h"
-
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_sdk_state.h"
@@ -881,6 +881,47 @@ void run_shutdown_with_a_slow_backend() {
     CHECK(sent == 1, "it does not wait for every batch that failed before");
 }
 
+/** A platform's timer flushes while events come from another thread. */
+void run_flush_on_another_thread() {
+    std::fprintf(stdout, "-- a flush on another thread --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    static std::atomic<int> sent{0};
+    sent = 0;
+    rac_telemetry_manager_t* manager =
+        rac_telemetry_manager_create(RAC_ENV_PRODUCTION, "contract-device", "ios", "0.0.0");
+    rac_telemetry_manager_set_http_callback(
+        manager,
+        [](void* self, const char*, const char* json, size_t length, rac_bool_t) {
+            const std::string body(json, length);
+            for (size_t at = 0; (at = body.find("contract.event", at)) != std::string::npos; ++at)
+                ++sent;
+            rac_telemetry_manager_http_complete_batch(static_cast<rac_telemetry_manager_t*>(self),
+                                                      rac_telemetry_current_batch_id(), RAC_TRUE,
+                                                      nullptr);
+        },
+        manager);
+
+    constexpr int kEvents = 500;
+    std::atomic<bool> done{false};
+    std::thread timer([&] {
+        while (!done)
+            rac_telemetry_manager_flush(manager);
+    });
+    rac_telemetry_payload_t event = rac_telemetry_payload_default();
+    event.id = "contract-event";
+    event.event_type = "contract.event";
+    event.modality = "system";
+    for (int i = 0; i < kEvents; ++i)
+        rac_telemetry_manager_track(manager, &event);
+    done = true;
+    timer.join();
+    rac_telemetry_manager_flush(manager);
+    CHECK(sent == kEvents, "every event is sent once");
+    rac_telemetry_manager_destroy(manager);
+}
+
 /** The app signs out while a renewal waits for its answer. */
 void run_sign_out_during_renewal(const char* label, Answer refresh, const char* during,
                                  size_t expected_sign_ins) {
@@ -1063,6 +1104,27 @@ void run_switch_before_phase_1(const char* next_key, int token_lifetime_seconds)
     CHECK(g_secure_storage.empty() == (next_key[0] != '\0'), "only a run without a key keeps it");
 }
 
+/** The app sets another key or backend, or no key, and signs in again before phase 1 has run. */
+void run_retry_before_phase_1(const char* label, const char* next_key, const char* next_url) {
+    std::fprintf(stdout, "-- a retry before phase 1, %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_http.clear();
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, next_key, next_url, "contract-device");
+    CHECK(rac_auth_get_access_token() == nullptr, "the old account's token is gone at once");
+
+    CHECK(retry_http().has_completed_http_setup(), "the retry succeeds");
+    const bool has_key = next_key[0] != '\0';
+    CHECK(g_http.size() == (has_key ? 1u : 0u), "only a run with a key signs in");
+    CHECK(rac_auth_is_authenticated() == has_key, "and has an account then");
+    if (has_key) {
+        CHECK(g_http.back().url.rfind(next_url, 0) == 0 &&
+                  g_http.back().header("apikey") == next_key,
+              "at its backend, with its key");
+    }
+}
+
 /** The app sets another key, or none, and stops before phase 1. */
 void run_shutdown_after_a_switch(const char* next_key, int token_lifetime_seconds) {
     std::fprintf(stdout, "-- shutdown after key \"%s\", token of %d seconds --\n", next_key,
@@ -1073,13 +1135,8 @@ void run_shutdown_after_a_switch(const char* next_key, int token_lifetime_second
     rac_state_initialize(RAC_ENV_DEVELOPMENT, next_key, kBaseUrl, "contract-device");
     g_http.clear();
     g_telemetry.clear();
-    g_callback_reads_token = true;
     rac_state_shutdown();
-    g_callback_reads_token = false;
-    CHECK(g_telemetry.empty() == (next_key[0] == '\0'), "a batch with a known account is sent");
-    for (const auto& batch : g_telemetry) {
-        CHECK(batch.token.empty(), "without the old account's token");
-    }
+    CHECK(g_telemetry.empty(), "no batch is sent for an account that never signed in");
     CHECK(rac_sdk_get_fresh_access_token() == nullptr, "a request after it gets none either");
     CHECK(g_http.empty(), "and the old account is not renewed");
 }
@@ -1153,6 +1210,7 @@ int main() {
     run_restart_during_the_shutdown("a start without a key", kApiKey, "");
     run_restart_during_the_shutdown("a start with a key", "", kApiKey);
     run_shutdown_with_a_slow_backend();
+    run_flush_on_another_thread();
     run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("while signing in with the key", Answer::kRefused,
@@ -1189,6 +1247,9 @@ int main() {
         run_shutdown_after_a_switch(next_key, 3600);
         run_shutdown_after_a_switch(next_key, 1);
     }
+    run_retry_before_phase_1("another key", "another-key", kBaseUrl);
+    run_retry_before_phase_1("another backend", kApiKey, "https://other.contract.test");
+    run_retry_before_phase_1("no key", "", kBaseUrl);
     run_switch_during_a_renewal();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;

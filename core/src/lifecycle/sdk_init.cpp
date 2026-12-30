@@ -615,8 +615,6 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     if (state_rc != RAC_SUCCESS) {
         return refuse(state_rc, "rac_state_initialize failed");
     }
-    // Before anything reads the token of an earlier account.
-    (void)rac::auth::start_session();
     rac::events::publish_initialization_started();
 
     rac_sdk_config_t sdk_config = {};
@@ -771,6 +769,7 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
         return serialize_result(result, out_RASdkInitResult);
     }
     result.set_http_applicable(http_setup_applicable_for_state());
+    const rac::auth::Session session = rac::auth::start_session();
 
     // Idempotent fast path: authenticated and token is still valid.
     if (rac_auth_is_authenticated() && !rac_auth_needs_refresh()) {
@@ -782,7 +781,7 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
     // perform_authentication() handles the refreshed/stale/unauthenticated
     // cases itself, including the rejected-refresh → clear + full re-auth
     // fallback — so the retry path must not short-circuit into a bare refresh.
-    const rac_result_t auth_rc = perform_authentication(&result, rac::auth::start_session());
+    const rac_result_t auth_rc = perform_authentication(&result, session);
     if (auth_rc != RAC_SUCCESS) {
         append_warning(&result, warning_from_code("auth retry deferred", auth_rc));
     } else if (!result.has_completed_http_setup() && result.warning().empty()) {

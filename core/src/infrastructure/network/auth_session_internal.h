@@ -39,7 +39,7 @@ Session current_session();
 /**
  * The session for a request or a start that begins now. Forgets tokens of another account
  * first, so they are neither returned nor sent. Some platforms restore the stored tokens
- * before the key and URL are known, and some set those before phase 1.
+ * before the key and URL are known.
  *
  * Tokens stored by a version that did not note their account count as another one. A run
  * without a key has no account, and keeps what is stored.
