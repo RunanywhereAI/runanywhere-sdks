@@ -1860,7 +1860,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         if (batch != due.end()) {
             std::lock_guard<std::mutex> lock(manager->retry_mutex);
             if (run == g_run) {
-                // The rest waited longest, so it is first again, and first to go.
+                // Back in front: sent first the next time, and first to go when there are too many.
                 auto& waiting = manager->retry_queue;
                 waiting.insert(waiting.begin(), std::make_move_iterator(batch),
                                std::make_move_iterator(due.end()));

@@ -1557,9 +1557,11 @@ void run_start_during_the_whole_shutdown(const char* label, bool is_on_another_t
     SdkInitResult result;
     rac_result_t core_result = RAC_SUCCESS;
     const auto start = [&] {
-        // On another thread it waits for the shutdown.
-        if (!is_on_another_thread)
+        // On another thread these wait for the shutdown.
+        if (!is_on_another_thread) {
             core_result = rac_init(nullptr);
+            rac_shutdown();
+        }
         rac_proto_buffer_t out =
             session.run_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
         result.ParseFromArray(out.data, static_cast<int>(out.size));

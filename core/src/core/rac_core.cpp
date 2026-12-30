@@ -261,6 +261,9 @@ rac_result_t rac_init(const rac_config_t* config) {
 }
 
 void rac_shutdown(void) {
+    if (t_is_shutting_down) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(s_init_mutex);
     // An app can start again when it hears of the shutdown, but not before all of it is done.
     const rac::state::RefuseStarts refuse_starts;
