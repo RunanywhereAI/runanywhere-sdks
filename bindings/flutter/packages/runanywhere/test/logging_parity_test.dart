@@ -4,7 +4,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/logging.pb.dart';
 import 'package:runanywhere/native/dart_bridge.dart';
+import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
+import 'package:runanywhere/public/configuration/sdk_environment.dart';
 import 'package:runanywhere/public/extensions/runanywhere_logging.dart';
 
 void main() {
@@ -39,6 +41,16 @@ void main() {
       expect(racLogLevelToProto(RacLogLevel.error), equals(LogLevel.LOG_LEVEL_ERROR));
       expect(racLogLevelToProto(RacLogLevel.fatal), equals(LogLevel.LOG_LEVEL_FATAL));
       expect(racLogLevelToProto(999), equals(LogLevel.LOG_LEVEL_INFO));
+    });
+
+    // rac_configure_logging takes these values: RAC_ENV_DEVELOPMENT = 0 and
+    // RAC_ENV_PRODUCTION = 2. Any other value selects production logging.
+    test('SDKEnvironment to rac_environment_t mapping', () {
+      int map(SDKEnvironment env) =>
+          DartBridgeEnvironment.instance.toRacEnvironment(env);
+      expect(map(SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT), equals(0));
+      expect(map(SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION), equals(2));
+      expect(map(SDKEnvironment.SDK_ENVIRONMENT_UNSPECIFIED), equals(0));
     });
 
     test('SDKLoggerConfig setMinLogLevel updates configuration', () {

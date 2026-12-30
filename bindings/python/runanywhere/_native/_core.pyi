@@ -88,9 +88,17 @@ def unload_vlm_model(handle: int) -> None: ...
 
 # ---- Embeddings (ONNX) -----------------------------------------------------------------
 def load_embedding_model(path: str) -> int: ...
-def embed(handle: int, text: str, normalize: bool = True) -> npt.NDArray[np.float32]: ...
+def embed(
+    handle: int,
+    text: str,
+    normalize: bool | None = ...,
+    pooling: int | None = ...,
+) -> npt.NDArray[np.float32]: ...
 def embed_batch(
-    handle: int, texts: list[str], normalize: bool = True
+    handle: int,
+    texts: list[str],
+    normalize: bool | None = ...,
+    pooling: int | None = ...,
 ) -> list[npt.NDArray[np.float32]]: ...
 def unload_embedding_model(handle: int) -> None: ...
 

@@ -33,6 +33,8 @@
 
 import {
   RAC_ERROR_MODULE_ALREADY_REGISTERED,
+  RAC_ERROR_MODULE_NOT_FOUND,
+  RAC_ERROR_PLUGIN_BUSY,
   PlatformAdapter,
   SDKException,
   SDKLogger,
@@ -144,22 +146,35 @@ export class SherpaONNXBridge {
     return this._loaded;
   }
 
+  /**
+   * `true` while at least one of the native vtables this bridge installed is
+   * still registered. A teardown refused with `RAC_ERROR_PLUGIN_BUSY` can
+   * release one backend while the leased one stays registered, so this is an
+   * OR, not an AND: the bridge must not report itself fully gone.
+   */
   get isBackendRegistered(): boolean {
-    return this._onnxBackendRegistered && this._sherpaBackendRegistered;
+    return this._onnxBackendRegistered || this._sherpaBackendRegistered;
   }
 
-  /** Acquire/load the commons module and register the ONNX backend vtable. */
+  /**
+   * Acquire/load the commons module and register the ONNX backend vtable.
+   * On a module kept alive by a refused teardown, only re-register its vtables.
+   */
   async ensureLoaded(options?: SherpaONNXBridgeLoadOptions): Promise<void> {
-    if (this._loaded) return;
+    if (this._loaded && this._onnxBackendRegistered && this._sherpaBackendRegistered) return;
     if (this._loading) {
       await this._loading;
       return;
     }
-    this._loading = this._doLoad(options);
+    const loading = this._loaded && this._module
+      ? this._registerBackends(this._module)
+      : this._doLoad(options);
+    this._loading = loading;
     try {
-      await this._loading;
+      await loading;
     } finally {
-      this._loading = null;
+      // An unregister() may have let a newer load start meanwhile; leave that one alone.
+      if (this._loading === loading) this._loading = null;
     }
   }
 
@@ -171,41 +186,44 @@ export class SherpaONNXBridge {
    * STT/TTS/VAD/voice-agent), leaving siblings (commons, llamacpp) intact.
    * If this bridge held the module install, calls `_rac_shutdown` to
    * unwind C++ state too.
+   *
+   * @returns `true` when every backend this bridge owned is now unregistered.
+   *          `false` when the native registry kept one registered because a
+   *          loaded model still leases the plugin (`RAC_ERROR_PLUGIN_BUSY`).
+   *          That case is retryable: nothing is torn down, so calling
+   *          `unregister()` again after the model is unloaded completes it.
    */
-  unregister(): void {
-    this._teardown();
+  unregister(): boolean {
+    return this._teardown();
   }
 
-  /** Release backend registrations, native state, and JS callbacks in order. */
-  private _teardown(): void {
+  /**
+   * Release backend registrations, native state, and JS callbacks in order.
+   *
+   * Every local resource is cleared only after the native unregister reports
+   * success (or the backend was never registered natively). A
+   * `RAC_ERROR_PLUGIN_BUSY` leaves the module, platform adapter, capability
+   * slots and local flags intact so a later retry can finish the teardown.
+   */
+  private _teardown(): boolean {
     const module = this._module;
 
-    if (module && this._sherpaBackendRegistered) {
-      try {
-        const rc = module._rac_backend_sherpa_unregister?.() ?? 0;
-        if (rc !== 0) {
-          logger.warning(`rac_backend_sherpa_unregister returned ${rc}`);
-        }
-      } catch (err) {
-        logger.warning(
-          `rac_backend_sherpa_unregister threw: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    const sherpaReleased =
+      !module || !this._sherpaBackendRegistered
+        ? true
+        : this._unregisterBackend(module, 'sherpa');
+    const onnxReleased =
+      !module || !this._onnxBackendRegistered
+        ? true
+        : this._unregisterBackend(module, 'onnx');
+
+    if (!sherpaReleased || !onnxReleased) {
+      logger.warning(
+        'ONNX/Sherpa backend is still registered; unload the leased model and retry unregister()',
+      );
+      return false;
     }
-    if (module && this._onnxBackendRegistered) {
-      try {
-        const rc = module._rac_backend_onnx_unregister?.() ?? 0;
-        if (rc !== 0) {
-          logger.warning(`rac_backend_onnx_unregister returned ${rc}`);
-        }
-      } catch (err) {
-        logger.warning(
-          `rac_backend_onnx_unregister threw: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    this._sherpaBackendRegistered = false;
-    this._onnxBackendRegistered = false;
+
     if (module && this._bridgeOwnedInit) {
       try {
         module._rac_shutdown?.();
@@ -229,7 +247,15 @@ export class SherpaONNXBridge {
       this._platformAdapter = null;
     }
 
-    if (module) unregisterWasmModule(module);
+    if (module) {
+      try {
+        unregisterWasmModule(module);
+      } catch (err) {
+        logger.warning(
+          `unregisterWasmModule threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     this._module = null;
     this._onnxBackendRegistered = false;
@@ -237,6 +263,56 @@ export class SherpaONNXBridge {
     this._bridgeOwnedInit = false;
     this._loaded = false;
     this._loading = null;
+    return true;
+  }
+
+  /**
+   * Unregister one native backend and update its local flag only on a
+   * definitive result. `MODULE_NOT_FOUND` means the backend was already gone,
+   * so local state is clearable; `PLUGIN_BUSY` means it is still registered
+   * and owned by a leased model, so the flag must stay `true`.
+   */
+  private _unregisterBackend(
+    module: CommonsModule,
+    backend: 'onnx' | 'sherpa',
+  ): boolean {
+    const fn =
+      backend === 'onnx'
+        ? module._rac_backend_onnx_unregister
+        : module._rac_backend_sherpa_unregister;
+    if (typeof fn !== 'function') {
+      logger.warning(
+        `racommons-onnx-sherpa WASM module is missing _rac_backend_${backend}_unregister`,
+      );
+      return false;
+    }
+
+    let rc: number;
+    try {
+      rc = fn();
+    } catch (err) {
+      logger.warning(
+        `rac_backend_${backend}_unregister threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+
+    if (rc === 0 || rc === RAC_ERROR_MODULE_NOT_FOUND) {
+      if (backend === 'onnx') {
+        this._onnxBackendRegistered = false;
+      } else {
+        this._sherpaBackendRegistered = false;
+      }
+      return true;
+    }
+    if (rc === RAC_ERROR_PLUGIN_BUSY) {
+      logger.warning(
+        `rac_backend_${backend}_unregister reported PLUGIN_BUSY: a loaded model still leases the plugin; unload it and retry`,
+      );
+    } else {
+      logger.warning(`rac_backend_${backend}_unregister returned ${rc}`);
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -251,7 +327,8 @@ export class SherpaONNXBridge {
     // (potentially already installed by a sibling LlamaCPP.register()) does
     // not export `_rac_backend_onnx_register` or `_rac_backend_sherpa_register`,
     // so we cannot reuse a sibling module. Each bridge owns its own module.
-    this._module = await this._loadCommonsModule(options);
+    const module = await this._loadCommonsModule(options);
+    this._module = module;
 
     try {
       // Use the same fully-populated browser adapter as LlamaCppBridge. The
@@ -311,35 +388,49 @@ export class SherpaONNXBridge {
         );
       }
 
-      const onnxRegistrationStartedAt = Date.now();
-      const rc = await this._callMaybeAsync(this._module, 'rac_backend_onnx_register');
-      logTimedStep('rac_backend_onnx_register', onnxRegistrationStartedAt);
-      if (!this._isRegistrationSuccess(rc)) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          `rac_backend_onnx_register returned ${rc}.`,
-        );
-      }
-      this._onnxBackendRegistered = true;
-
-      const sherpaRegistrationStartedAt = Date.now();
-      const sherpaRc = await this._callMaybeAsync(this._module, 'rac_backend_sherpa_register');
-      logTimedStep('rac_backend_sherpa_register', sherpaRegistrationStartedAt);
-      if (!this._isRegistrationSuccess(sherpaRc)) {
-        throw SDKException.backendNotAvailable(
-          'ONNX.register',
-          `rac_backend_sherpa_register returned ${sherpaRc}.`,
-        );
-      }
-      this._sherpaBackendRegistered = true;
+      await this._registerBackends(this._module);
       this._loaded = true;
-      logger.info('ONNX + Sherpa backends registered (STT/TTS/VAD vtables installed)');
     } catch (err) {
       // Covers adapter registration, rac_init, capability registration, and
       // either backend registration. Teardown keeps
-      // the adapter alive until native shutdown has finished.
-      this._teardown();
+      // the adapter alive until native shutdown has finished. When unregister()
+      // already released this module, the bridge may hold a newer load's module.
+      if (this._module === module) this._teardown();
       throw err;
+    }
+  }
+
+  /**
+   * Register both backend vtables on `module`. Safe to repeat: a vtable that is
+   * still installed reports `MODULE_ALREADY_REGISTERED`, which is success.
+   */
+  private async _registerBackends(module: CommonsModule): Promise<void> {
+    await this._registerBackend(module, 'rac_backend_onnx_register');
+    this._onnxBackendRegistered = true;
+    await this._registerBackend(module, 'rac_backend_sherpa_register');
+    this._sherpaBackendRegistered = true;
+    logger.info('ONNX + Sherpa backends registered (STT/TTS/VAD vtables installed)');
+  }
+
+  /**
+   * Register one native backend. Throws when `unregister()` released `module`
+   * while the call was pending, so a finished teardown is never undone.
+   */
+  private async _registerBackend(
+    module: CommonsModule,
+    name: 'rac_backend_onnx_register' | 'rac_backend_sherpa_register',
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const rc = await this._callMaybeAsync(module, name);
+    logTimedStep(name, startedAt);
+    if (this._module !== module) {
+      throw SDKException.backendNotAvailable(
+        'ONNX.register',
+        'the ONNX backend was unregistered while it was registering.',
+      );
+    }
+    if (!this._isRegistrationSuccess(rc)) {
+      throw SDKException.backendNotAvailable('ONNX.register', `${name} returned ${rc}.`);
     }
   }
 

@@ -58,6 +58,8 @@ std::vector<std::string> g_prompts;
 std::vector<std::string> g_grammars;
 // rac_llm_options_t.system_prompt as each generate saw it (RUN-80 decision-hint path).
 std::vector<std::string> g_system_prompts;
+std::vector<int32_t> g_max_tokens;
+std::vector<std::vector<std::string>> g_stop_sequences;
 int g_generate_calls = 0;
 
 char* dup_cstr(const char* value) {
@@ -94,11 +96,32 @@ rac_result_t mock_generate(void*, const char* prompt, const rac_llm_options_t* o
         g_grammars.emplace_back(options && options->grammar ? options->grammar : "");
         g_system_prompts.emplace_back(
             options && options->system_prompt ? options->system_prompt : "");
+        g_max_tokens.push_back(options ? options->max_tokens : 0);
+        std::vector<std::string> stops;
+        if (options && options->stop_sequences) {
+            for (size_t i = 0; i < options->num_stop_sequences; ++i) {
+                const char* stop = options->stop_sequences[i];
+                if (stop && *stop)
+                    stops.emplace_back(stop);
+            }
+        }
+        g_stop_sequences.push_back(std::move(stops));
         if (g_responses.empty()) {
             response = "empty-response";
         } else {
             response = g_responses.front();
             g_responses.erase(g_responses.begin());
+        }
+    }
+    // The non-streaming llama.cpp backend cuts the reply at the first caller stop.
+    if (options && options->stop_sequences) {
+        for (size_t i = 0; i < options->num_stop_sequences; ++i) {
+            const char* stop = options->stop_sequences[i];
+            if (stop && *stop) {
+                const auto cut = response.find(stop);
+                if (cut != std::string::npos)
+                    response.resize(cut);
+            }
         }
     }
     out_result->text = dup_cstr(response.c_str());
@@ -190,11 +213,23 @@ void set_responses(std::vector<std::string> responses) {
     g_prompts.clear();
     g_grammars.clear();
     g_system_prompts.clear();
+    g_max_tokens.clear();
+    g_stop_sequences.clear();
 }
 
 std::vector<std::string> generated_grammars() {
     std::lock_guard<std::mutex> lg(g_responses_mutex);
     return g_grammars;
+}
+
+std::vector<int32_t> generated_max_tokens() {
+    std::lock_guard<std::mutex> lg(g_responses_mutex);
+    return g_max_tokens;
+}
+
+std::vector<std::vector<std::string>> generated_stop_sequences() {
+    std::lock_guard<std::mutex> lg(g_responses_mutex);
+    return g_stop_sequences;
 }
 
 std::vector<std::string> generated_system_prompts() {
@@ -223,7 +258,8 @@ runanywhere::v1::ModelInfo build_llm_model(runanywhere::v1::InferenceFramework f
     // primitive fallback to the mock GENERATE_TEXT vtable, so the session grammar
     // path can be exercised with the mock ops (supports_grammar=true).
     model.set_framework(framework);
-    model.set_local_path("/tmp/toolsession-test.gguf");
+    // Its own folder: for QHexRT the resolver scans the parent directory, which must not be /tmp.
+    model.set_local_path("/tmp/runanywhere-toolsession-test/model.gguf");
     // ModelInfo.is_downloaded (tag 32) was deleted outright: registry_status
     // is now the single downloaded-ness signal (idl/model_types.proto).
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
@@ -778,6 +814,84 @@ int test_max_tool_calls_allows_final_synthesis() {
     return 0;
 }
 
+int test_forced_choice_grammar_drops_at_budget() {
+    for (const auto mode : {runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+                            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC}) {
+        if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+            return 1;
+        set_responses({
+            R"([get_weather(location="Tokyo")])",
+            R"([get_weather(location="Osaka")])",
+            "The weather is sunny in both cities.",
+        });
+
+        EventSink sink;
+        auto request = make_request("Weather in Tokyo and Osaka?", /*max_tool_calls=*/2);
+        request.mutable_options()->set_keep_tools_available(true);
+        request.mutable_options()->set_tool_choice(mode);
+        if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+            request.mutable_options()->set_forced_tool_name("get_weather");
+        }
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        rac_result_t rc = rac_tool_calling_session_create_proto(
+            bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+        CHECK(rc == RAC_SUCCESS, "forced budget session_create RAC_SUCCESS");
+
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        const auto* first_ev = sink.find_first(EvCase::kToolCall);
+        CHECK(first_ev != nullptr, "forced budget session pauses on first call");
+        std::string first_id = first_ev ? first_ev->tool_call().id() : std::string();
+
+        runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+        step.set_session_handle(handle);
+        step.set_tool_call_id(first_id);
+        step.set_result_json(R"({"temp":25})");
+        std::vector<uint8_t> step_bytes;
+        serialize(step, &step_bytes);
+        rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+        CHECK(rc == RAC_SUCCESS, "forced budget first step resumes");
+
+        const auto* second_ev = sink.find_last(EvCase::kToolCall);
+        CHECK(second_ev != nullptr, "forced budget session pauses on second call");
+        std::string second_id = second_ev ? second_ev->tool_call().id() : std::string();
+
+        step.Clear();
+        step.set_session_handle(handle);
+        step.set_tool_call_id(second_id);
+        step.set_result_json(R"({"temp":20})");
+        serialize(step, &step_bytes);
+        rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+        CHECK(rc == RAC_SUCCESS, "forced budget second step resumes");
+
+        CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+              "forced budget session finishes with a final result");
+        const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+        if (final_ev) {
+            CHECK(final_ev->final_result().is_complete(),
+                  "forced budget final result is complete");
+            CHECK(final_ev->final_result().tool_calls_size() == 2,
+                  "forced budget session records two calls");
+            CHECK(final_ev->final_result().text() == "The weather is sunny in both cities.",
+                  "forced budget session preserves the final answer");
+        }
+        const auto grammars = generated_grammars();
+        CHECK(grammars.size() == 3, "forced budget session runs three generations");
+        if (grammars.size() == 3) {
+            CHECK(grammars[0] == "toolcall:get_weather",
+                  "forced budget session constrains the initial turn");
+            CHECK(grammars[1] == "toolcall:get_weather",
+                  "forced budget session keeps the grammar while budget remains");
+            CHECK(grammars[2].empty(),
+                  "forced budget session drops the grammar at the budget");
+        }
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+    cleanup_environment();
+    return 0;
+}
+
 int test_forced_tool_name_only_promotes_session_to_specific() {
     if (!load_mock_llm())
         return 1;
@@ -811,6 +925,12 @@ int test_forced_tool_name_only_promotes_session_to_specific() {
         CHECK(prompts[0].find("calculate") == std::string::npos,
               "forced-name-only session narrows away unrelated tools");
     }
+    const auto max_tokens = generated_max_tokens();
+    const auto stops = generated_stop_sequences();
+    CHECK(max_tokens.size() == 1 && max_tokens[0] == 192,
+          "single-call forced decision keeps the 192-token cap");
+    CHECK(stops.size() == 1 && stops[0] == std::vector<std::string>{"</tool_call>"},
+          "single-call forced decision keeps the closing-tag stop");
 
     rac_tool_calling_session_destroy_proto(handle);
     cleanup_environment();
@@ -1486,6 +1606,436 @@ int test_session_grammar_keep_tools_bare_pythonic() {
     return 0;
 }
 
+// #1415: with parallel_tool_calls a single generation can yield several calls.
+// The session issues them one at a time, keeps every result, and builds the
+// follow-up prompt from the whole batch.
+int test_session_parallel_tool_calls_runs_batch_in_order() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool_calls":[)"
+        R"({"name":"get_weather","arguments":{"location":"Tokyo"}},)"
+        R"({"name":"calculate","arguments":{"expression":"6*7"}}]}</tool_call>)",
+        "Tokyo is sunny and 6*7 is 42.",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo and 6*7?");
+    *request.mutable_options()->add_tools() = make_calculate_tool();
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "parallel session_create RAC_SUCCESS");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1,
+          "only the first call of the batch is issued before its result");
+    const auto* first_ev = sink.find_first(EvCase::kToolCall);
+    CHECK(first_ev != nullptr && first_ev->tool_call().name() == "get_weather",
+          "first batch call is get_weather");
+    CHECK(first_ev != nullptr &&
+              first_ev->tool_call().arguments_json().find("Tokyo") != std::string::npos,
+          "first batch call carries its arguments");
+    const std::string first_id = first_ev ? first_ev->tool_call().id() : std::string();
+
+    runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+    step.set_session_handle(handle);
+    step.set_tool_call_id(first_id);
+    step.set_result_json(R"({"temp":25})");
+    std::vector<uint8_t> step_bytes;
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "first batch step accepted");
+
+    CHECK(sink.count_kind(EvCase::kToolCall) == 2,
+          "second call of the batch is issued after the first result");
+    CHECK(generate_calls() == 1, "no follow-up generation while the batch is in flight");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 0, "batch is not complete after one result");
+
+    const auto* second_ev = sink.find_last(EvCase::kToolCall);
+    CHECK(second_ev != nullptr && second_ev->tool_call().name() == "calculate",
+          "second batch call is calculate");
+    CHECK(second_ev != nullptr &&
+              second_ev->tool_call().arguments_json().find("6*7") != std::string::npos,
+          "second batch call carries its arguments");
+    const std::string second_id = second_ev ? second_ev->tool_call().id() : std::string();
+    CHECK(!first_id.empty() && !second_id.empty() && first_id != second_id,
+          "batch calls have distinct ids");
+
+    step.Clear();
+    step.set_session_handle(handle);
+    step.set_tool_call_id(second_id);
+    step.set_result_json(R"({"value":42})");
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "second batch step accepted");
+
+    CHECK(generate_calls() == 2, "one follow-up generation after the whole batch");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 1, "one final_result after the batch");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 0, "no error for a valid batch");
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    if (final_ev) {
+        const auto& result = final_ev->final_result();
+        CHECK(result.is_complete() == true, "parallel batch completes");
+        CHECK(result.tool_calls_size() == 2, "final carries both tool calls");
+        if (result.tool_calls_size() == 2) {
+            CHECK(result.tool_calls(0).name() == "get_weather", "call order preserved (1)");
+            CHECK(result.tool_calls(1).name() == "calculate", "call order preserved (2)");
+        }
+        CHECK(result.tool_results_size() == 2, "final carries both tool results");
+        if (result.tool_results_size() == 2) {
+            CHECK(result.tool_results(0).name() == "get_weather", "result order preserved (1)");
+            CHECK(result.tool_results(1).name() == "calculate", "result order preserved (2)");
+            CHECK(result.tool_results(0).tool_call_id() == first_id,
+                  "first result keeps its call id");
+            CHECK(result.tool_results(1).tool_call_id() == second_id,
+                  "second result keeps its call id");
+        }
+        CHECK(result.iterations_used() == 2, "batch turn plus synthesis turn");
+        CHECK(result.text().find("42") != std::string::npos, "synthesis text preserved");
+    }
+
+    const auto prompts = generated_prompts();
+    CHECK(prompts.size() == 2, "decision + one follow-up generation");
+    if (prompts.size() == 2) {
+        CHECK(prompts[1].find("get_weather") != std::string::npos &&
+                  prompts[1].find("\"temp\":25") != std::string::npos,
+              "follow-up prompt includes the first result");
+        CHECK(prompts[1].find("calculate") != std::string::npos &&
+                  prompts[1].find("\"value\":42") != std::string::npos,
+              "follow-up prompt includes the second result");
+    }
+
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
+// #1415: schema validation runs for every call in the batch, not only the first.
+int test_session_parallel_tool_calls_validates_each_queued_call() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool_calls":[)"
+        R"({"name":"get_weather","arguments":{"location":"Tokyo"}},)"
+        R"({"name":"get_weather","arguments":{}}]}</tool_call>)",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo?");
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "parallel validation session_create RAC_SUCCESS");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1, "first call passes validation and is issued");
+
+    runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+    step.set_session_handle(handle);
+    if (const auto* first_ev = sink.find_first(EvCase::kToolCall)) {
+        step.set_tool_call_id(first_ev->tool_call().id());
+    }
+    step.set_result_json(R"({"temp":25})");
+    std::vector<uint8_t> step_bytes;
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "step reports the queued validation failure via events");
+
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1,
+          "invalid queued call is never published to the host");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 0, "failed batch emits no final_result");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 1, "invalid queued call emits one error");
+    runanywhere::v1::SDKError error;
+    CHECK(parse_first_error(sink, &error), "queued validation error decodes");
+    CHECK(error.c_abi_code() == RAC_ERROR_VALIDATION_FAILED,
+          "queued validation error carries validation failure");
+    CHECK(error.message().find("location") != std::string::npos,
+          "queued validation error names the missing argument");
+    CHECK(generate_calls() == 1, "invalid queued call does not start another generation");
+
+    step.Clear();
+    step.set_session_handle(handle);
+    step.set_result_json("{}");
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_ERROR_INVALID_STATE, "failed batch rejects further steps");
+
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
+// #1415: the max_tool_calls budget applies to every call in the batch, including
+// when the batch is parsed in a later turn with only one slot left.
+int test_session_parallel_tool_calls_respects_max_tool_calls() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)",
+        R"(<tool_call>{"tool_calls":[)"
+        R"({"name":"get_weather","arguments":{"location":"Osaka"}},)"
+        R"({"name":"calculate","arguments":{"expression":"6*7"}}]}</tool_call>)",
+        "should not be generated",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo then Osaka and 6*7?", 2);
+    *request.mutable_options()->add_tools() = make_calculate_tool();
+    request.mutable_options()->set_keep_tools_available(true);
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "budget session_create RAC_SUCCESS");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1, "first turn issues one call");
+
+    runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+    step.set_session_handle(handle);
+    if (const auto* first_ev = sink.find_first(EvCase::kToolCall)) {
+        step.set_tool_call_id(first_ev->tool_call().id());
+    }
+    step.set_result_json(R"({"temp":25})");
+    std::vector<uint8_t> step_bytes;
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "first turn result accepted");
+
+    CHECK(generate_calls() == 2, "second turn generated");
+    CHECK(sink.count_kind(EvCase::kToolCall) == 2,
+          "only the batch call within the remaining budget is issued");
+
+    const auto* second_ev = sink.find_last(EvCase::kToolCall);
+    CHECK(second_ev != nullptr && second_ev->tool_call().name() == "get_weather" &&
+              second_ev->tool_call().arguments_json().find("Osaka") != std::string::npos,
+          "second turn issues the first batch call");
+
+    step.Clear();
+    step.set_session_handle(handle);
+    if (second_ev) {
+        step.set_tool_call_id(second_ev->tool_call().id());
+    }
+    step.set_result_json(R"({"temp":26})");
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "second turn result accepted");
+
+    CHECK(sink.count_kind(EvCase::kToolCall) == 2, "over-budget batch call is never issued");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 0, "over-budget batch emits no final_result");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 1, "over-budget batch emits one error");
+    runanywhere::v1::SDKError error;
+    CHECK(parse_first_error(sink, &error), "budget error decodes");
+    CHECK(error.c_abi_code() == RAC_ERROR_VALIDATION_FAILED,
+          "budget error carries validation failure");
+    CHECK(error.message() == "model requested another tool after max_tool_calls was reached",
+          "budget error carries the max_tool_calls message");
+    CHECK(generate_calls() == 2, "over-budget batch does not start another generation");
+
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
+// #1415: both session grammar builds receive parallel_tool_calls, so a
+// REQUIRED/SPECIFIC llama.cpp grammar admits one-or-more back-to-back calls.
+int test_session_parallel_tool_calls_grammar_allows_batches() {
+    if (!load_mock_llm())
+        return 1;
+    const auto grammar_for = [](runanywhere::v1::ToolChoiceMode mode) -> std::string {
+        set_responses({
+            R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)"
+            R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Osaka"}}</tool_call>)",
+        });
+        EventSink sink;
+        auto request = make_request("Weather in Tokyo and Osaka?");
+        request.mutable_options()->set_auto_execute(false);
+        request.mutable_options()->set_tool_choice(mode);
+        if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+            request.mutable_options()->set_forced_tool_name("get_weather");
+        }
+        request.mutable_options()->set_parallel_tool_calls(true);
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        const rac_result_t rc = rac_tool_calling_session_create_proto(
+            bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+        CHECK(rc == RAC_SUCCESS, "grammar session_create RAC_SUCCESS");
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        const auto* final = sink.find_first(EvCase::kFinalResult);
+        CHECK(final && final->final_result().tool_calls_size() == 2 &&
+                  final->final_result().tool_calls(1).arguments_json().find("Osaka") !=
+                      std::string::npos,
+              "both envelopes survive the backend stop sequences");
+        const auto grammars = generated_grammars();
+        CHECK(grammars.size() == 1, "one decision generate");
+        const auto max_tokens = generated_max_tokens();
+        const auto stops = generated_stop_sequences();
+        CHECK(max_tokens.size() == 1 && max_tokens[0] == 512,
+              "parallel decision is not capped at the single-call token budget");
+        CHECK(stops.size() == 1 && stops[0].empty(),
+              "parallel decision does not stop at the first closing tag");
+        rac_tool_calling_session_destroy_proto(handle);
+        return grammars.empty() ? std::string() : grammars[0];
+    };
+
+    const std::string required_grammar = grammar_for(runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED);
+    CHECK(required_grammar.find("root ::= call+\n") != std::string::npos,
+          "REQUIRED with parallel_tool_calls builds a one-or-more call grammar");
+    const std::string specific_grammar = grammar_for(runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+    CHECK(specific_grammar.find("root ::= call+\n") != std::string::npos,
+          "SPECIFIC with parallel_tool_calls rebuilds a one-or-more call grammar");
+    CHECK(specific_grammar.find(R"("\"get_weather\"")") != std::string::npos,
+          "SPECIFIC parallel grammar still narrows to the forced tool");
+
+    cleanup_environment();
+    return 0;
+}
+
+// #1415: a forced parallel decision can emit two calls to the forced tool back
+// to back; neither the closing-tag stop nor the single-call token cap may drop
+// the second call.
+int test_session_parallel_specific_runs_consecutive_calls() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)"
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Osaka"}}</tool_call>)",
+        "Tokyo and Osaka are both sunny.",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo and Osaka?");
+    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+    request.mutable_options()->set_forced_tool_name("get_weather");
+    request.mutable_options()->set_parallel_tool_calls(true);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "parallel SPECIFIC session_create RAC_SUCCESS");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 1,
+          "parallel SPECIFIC issues only the first call");
+    const auto* first_ev = sink.find_first(EvCase::kToolCall);
+    CHECK(first_ev != nullptr && first_ev->tool_call().name() == "get_weather" &&
+              first_ev->tool_call().arguments_json().find("Tokyo") != std::string::npos,
+          "first forced call reaches the host");
+    const std::string first_id = first_ev ? first_ev->tool_call().id() : std::string();
+
+    runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+    step.set_session_handle(handle);
+    step.set_tool_call_id(first_id);
+    step.set_result_json(R"({"temp":25})");
+    std::vector<uint8_t> step_bytes;
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "first forced call result accepted");
+
+    CHECK(sink.count_kind(EvCase::kToolCall) == 2,
+          "second forced call survives the first closing tag");
+    const auto* second_ev = sink.find_last(EvCase::kToolCall);
+    CHECK(second_ev != nullptr && second_ev->tool_call().name() == "get_weather" &&
+              second_ev->tool_call().arguments_json().find("Osaka") != std::string::npos,
+          "second forced call reaches the host");
+    const std::string second_id = second_ev ? second_ev->tool_call().id() : std::string();
+    CHECK(generate_calls() == 1, "no follow-up generation while the forced batch is in flight");
+
+    step.Clear();
+    step.set_session_handle(handle);
+    step.set_tool_call_id(second_id);
+    step.set_result_json(R"({"temp":27})");
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "second forced call result accepted");
+
+    CHECK(generate_calls() == 2, "one follow-up generation after the forced batch");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 0, "forced batch emits no error");
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    CHECK(final_ev != nullptr, "forced batch emits final_result");
+    if (final_ev) {
+        const auto& result = final_ev->final_result();
+        CHECK(result.is_complete() == true, "forced batch completes");
+        CHECK(result.tool_calls_size() == 2, "final carries both forced calls");
+        CHECK(result.tool_results_size() == 2, "final carries both forced results");
+        CHECK(result.text().find("sunny") != std::string::npos, "forced batch synthesis preserved");
+    }
+
+    const auto max_tokens = generated_max_tokens();
+    const auto stops = generated_stop_sequences();
+    CHECK(max_tokens.size() == 2 && max_tokens[0] == 512,
+          "forced parallel decision skips the 192-token cap");
+    CHECK(stops.size() == 2 && stops[0].empty(),
+          "forced parallel decision has no closing-tag stop");
+
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
+// #1415: with auto_execute=false every call in a parallel batch is handed back
+// in final_result and none is issued to the host.
+int test_session_parallel_tool_calls_auto_execute_false_returns_batch() {
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool_calls":[)"
+        R"({"name":"get_weather","arguments":{"location":"Tokyo"}},)"
+        R"({"name":"calculate","arguments":{"expression":"6*7"}}]}</tool_call>)",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo and 6*7?");
+    *request.mutable_options()->add_tools() = make_calculate_tool();
+    request.mutable_options()->set_parallel_tool_calls(true);
+    request.mutable_options()->set_auto_execute(false);
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "auto_execute=false parallel session_create RAC_SUCCESS");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    CHECK(sink.count_kind(EvCase::kToolCall) == 0, "no tool_call event when auto_execute=false");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 1, "emits final_result immediately");
+    CHECK(sink.count_kind(EvCase::kErrorBytes) == 0, "valid batch emits no error");
+    CHECK(generate_calls() == 1, "batch is not followed by a synthesis generation");
+
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    CHECK(final_ev != nullptr, "final captured");
+    if (final_ev) {
+        const auto& result = final_ev->final_result();
+        CHECK(result.is_complete() == false, "is_complete is false when auto_execute=false");
+        CHECK(result.tool_calls_size() == 2, "final carries both parsed calls");
+        if (result.tool_calls_size() == 2) {
+            CHECK(result.tool_calls(0).name() == "get_weather", "batch call order preserved (1)");
+            CHECK(result.tool_calls(1).name() == "calculate", "batch call order preserved (2)");
+        }
+        CHECK(result.tool_results_size() == 0, "has no tool_results");
+    }
+
+    rac_tool_calling_session_destroy_proto(handle);
+    cleanup_environment();
+    return 0;
+}
+
 #endif
 
 }  // namespace
@@ -1504,12 +2054,19 @@ int main() {
         test_auto_execute_unset_defaults_to_true_and_pauses_for_tool_execution();
         test_auto_execute_false_in_session_completes_without_pausing();
         test_max_tool_calls_allows_final_synthesis();
+        fail_count += test_forced_choice_grammar_drops_at_budget();
         test_forced_tool_name_only_promotes_session_to_specific();
         test_none_vetoes_forced_name_in_session();
         test_none_blocks_session_call_when_validation_disabled();
         test_session_grammar_gated_on_framework();
         test_session_decision_hint_on_auto_path();
         test_session_grammar_keep_tools_bare_pythonic();
+        fail_count += test_session_parallel_tool_calls_runs_batch_in_order();
+        fail_count += test_session_parallel_tool_calls_validates_each_queued_call();
+        fail_count += test_session_parallel_tool_calls_respects_max_tool_calls();
+        fail_count += test_session_parallel_tool_calls_grammar_allows_batches();
+        fail_count += test_session_parallel_specific_runs_consecutive_calls();
+        fail_count += test_session_parallel_tool_calls_auto_execute_false_returns_batch();
         test_forced_target_blocks_wrong_session_call_when_validation_disabled();
         test_specific_session_target_must_be_nonempty_and_present();
         test_specific_and_required_sessions_reject_initial_no_call();

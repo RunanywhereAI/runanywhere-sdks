@@ -11,6 +11,7 @@ import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
+import 'package:runanywhere/native/native_functions.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
 import 'package:runanywhere/native/types/memory_platform_types.dart';
@@ -727,16 +728,55 @@ int _platformGetMemoryInfoCallback(
 // DIRECTORY ENUMERATION (Platform Adapter)
 // =============================================================================
 
+/// Classify a directory path after Dart's `existsSync()` probe returned false
+/// (dart:io hides permission and other stat failures behind false). Delegates
+/// to commons's error-preserving probe so only confirmed absence/non-directory
+/// maps to `RAC_ERROR_FILE_NOT_FOUND`; inconclusive or unavailable probes stay
+/// `RAC_ERROR_FILE_READ_FAILED` so orphan pruning preserves registry state.
+int _classifyNullDirectoryListing(Pointer<Utf8> path) {
+  try {
+    final result = NativeFunctions.classifyNullDirectoryListing(path);
+    return result == RacResultCodes.errorFileNotFound
+        ? RacResultCodes.errorFileNotFound
+        : RacResultCodes.errorFileReadFailed;
+  } catch (_) {
+    return RacResultCodes.errorFileReadFailed;
+  }
+}
+
+/// Strictly UTF-8 encodes a directory entry basename. Returns null when [name]
+/// contains an unpaired UTF-16 surrogate, which `utf8.encode` would silently
+/// replace with U+FFFD instead of preserving the on-disk name.
+List<int>? _encodeDirectoryEntryName(String name) {
+  for (var i = 0; i < name.length; i++) {
+    final unit = name.codeUnitAt(i);
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (i + 1 >= name.length) {
+        return null;
+      }
+      final next = name.codeUnitAt(i + 1);
+      if (next < 0xDC00 || next > 0xDFFF) {
+        return null;
+      }
+      i++;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return null;
+    }
+  }
+  return utf8.encode(name);
+}
+
 /// `rac_file_list_directory_fn` — enumerate directory entries into the
 /// caller-provided array. Implements the two-call semantics documented on
 /// the C typedef: pass `outEntries == NULL` to query capacity, then call
 /// again with an allocated array.
 ///
-/// Truncation contract (per `rac_directory_entry_t::name`): entries whose
-/// UTF-8 byte length (+ NUL) exceeds [RAC_DIRECTORY_ENTRY_NAME_MAX] MUST be
-/// skipped, not truncated, to avoid producing half-names that alias other
-/// artifacts. We emit a RAC_LOG_WARN-equivalent log line via SDKLogger so
-/// operators can detect skips.
+/// Completeness/truncation contract (per `rac_directory_entry_t::name`): every
+/// child, including dotfiles, is returned; only `.` and `..` may be omitted.
+/// If any entry name cannot be represented (unencodable UTF-8 or byte length
+/// plus NUL exceeds [RAC_DIRECTORY_ENTRY_NAME_MAX]) or a child's metadata
+/// probe fails, the entire listing fails with `RAC_ERROR_FILE_READ_FAILED`
+/// instead of returning a partial success.
 int _platformFileListDirectoryCallback(
   Pointer<Utf8> dirPath,
   Pointer<Void> outEntries,
@@ -751,24 +791,36 @@ int _platformFileListDirectoryCallback(
     final pathString = dirPath.toDartString();
     final dir = Directory(pathString);
     if (!dir.existsSync()) {
-      return RacResultCodes.errorFileNotFound;
+      return _classifyNullDirectoryListing(dirPath);
     }
 
     // Collect entries up front so capacity and fill calls observe the same
-    // snapshot. `listSync` is synchronous, hidden entries (.* / .. / .) are
-    // already filtered by dart:io for FileSystemEntity.
+    // snapshot. `listSync` is synchronous and includes dotfiles; dart:io
+    // filters "." and "..", which are guarded below if ever returned.
     final entries = dir.listSync(followLinks: false);
 
-    // Filter out oversized names per the truncation contract; track skips.
+    final logger = SDKLogger('PlatformAdapter');
     final retained = <_DartDirectoryEntry>[];
-    var skipped = 0;
     for (final entity in entries) {
       final basename = entity.path.split(Platform.pathSeparator).last;
-      final encoded = utf8.encode(basename);
+      if (basename == '.' || basename == '..') {
+        continue;
+      }
+      final encoded = _encodeDirectoryEntryName(basename);
+      if (encoded == null) {
+        logger.warning(
+          'Unrepresentable directory entry name; failing listing '
+          '(truncation contract).',
+        );
+        return RacResultCodes.errorFileReadFailed;
+      }
       // +1 for NUL terminator must fit in the inline name buffer.
       if (encoded.length + 1 > RAC_DIRECTORY_ENTRY_NAME_MAX) {
-        skipped++;
-        continue;
+        logger.warning(
+          'Directory entry name exceeds $RAC_DIRECTORY_ENTRY_NAME_MAX bytes; '
+          'failing listing (truncation contract).',
+        );
+        return RacResultCodes.errorFileReadFailed;
       }
       final isDir = entity is Directory;
       var sizeBytes = 0;
@@ -776,17 +828,11 @@ int _platformFileListDirectoryCallback(
         try {
           sizeBytes = entity.lengthSync();
         } catch (_) {
-          sizeBytes = 0;
+          logger.warning('Failed to probe directory entry; failing listing.');
+          return RacResultCodes.errorFileReadFailed;
         }
       }
       retained.add(_DartDirectoryEntry(encoded, isDir, sizeBytes));
-    }
-
-    if (skipped > 0) {
-      SDKLogger('PlatformAdapter').warning(
-        'Skipped $skipped directory entries: name longer '
-        'than $RAC_DIRECTORY_ENTRY_NAME_MAX bytes (truncation contract).',
-      );
     }
 
     if (outEntries == nullptr) {

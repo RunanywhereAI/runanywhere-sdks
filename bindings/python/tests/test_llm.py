@@ -24,6 +24,7 @@ from runanywhere import (  # noqa: E402
     ReasoningOptions,
     Role,
     SDKException,
+    StructuredOutputMode,
     TokenKind,
     ToolChoice,
     ToolChoiceMode,
@@ -207,8 +208,44 @@ def test_generate_structured_constrains_and_parses(sdk, gguf) -> None:
     result = ra.llm.generate_structured("Where?", schema, _opts(gguf))
     assert result.valid is True
     assert result.value == {"city": "Paris"}
+    assert result.mode == StructuredOutputMode.CONSTRAINED
     assert "structured_schema" in sdk.last_kwargs
     assert '"type":"object"' in sdk.last_kwargs["structured_schema"]
+
+
+@pytest.mark.parametrize(
+    "mode", [StructuredOutputMode.VALIDATION_ONLY, StructuredOutputMode.REPAIR]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_rejects_unsupported_mode(sdk, gguf, mode, asynchronous) -> None:
+    with pytest.raises(SDKException, match=mode.name) as error:
+        if asynchronous:
+            asyncio.run(
+                ra.llm.agenerate_structured("x", {"type": "object"}, _opts(gguf), mode=mode)
+            )
+        else:
+            ra.llm.generate_structured("x", {"type": "object"}, _opts(gguf), mode=mode)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
+
+
+@pytest.mark.parametrize(
+    "mode", [StructuredOutputMode.VALIDATION_ONLY, StructuredOutputMode.REPAIR]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_rejects_unsupported_mode_in_options(
+    sdk, gguf, mode, asynchronous
+) -> None:
+    from runanywhere import StructuredOutput
+
+    options = _opts(gguf, structured_output=StructuredOutput(schema={"type": "object"}, mode=mode))
+    with pytest.raises(SDKException, match=mode.name) as error:
+        if asynchronous:
+            asyncio.run(ra.llm.agenerate_structured("x", {"type": "object"}, options))
+        else:
+            ra.llm.generate_structured("x", {"type": "object"}, options)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
 
 
 def test_generate_structured_reports_invalid_output(sdk, gguf) -> None:
@@ -224,6 +261,21 @@ def test_structured_output_relaxation_is_refused(sdk, gguf) -> None:
     with pytest.raises(SDKException) as error:
         ra.llm.generate("hi", options)
     assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_refuses_relaxation(sdk, gguf, asynchronous) -> None:
+    from runanywhere import StructuredOutput
+
+    schema = {"type": "object"}
+    options = _opts(gguf, structured_output=StructuredOutput(schema=schema, strict=False))
+    with pytest.raises(SDKException) as error:
+        if asynchronous:
+            asyncio.run(ra.llm.agenerate_structured("hi", schema, options))
+        else:
+            ra.llm.generate_structured("hi", schema, options)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
 
 
 # --------------------------------------------------------------------------- tools
@@ -333,5 +385,10 @@ def test_async_early_stop_joins_the_worker_and_frees_the_guard(sdk, gguf) -> Non
 
 def test_agenerate_structured(sdk, gguf) -> None:
     sdk.tokens = ['{"ok": true}']
-    result = asyncio.run(ra.llm.agenerate_structured("x", {"type": "object"}, _opts(gguf)))
+    result = asyncio.run(
+        ra.llm.agenerate_structured(
+            "x", {"type": "object"}, _opts(gguf), mode=StructuredOutputMode.CONSTRAINED
+        )
+    )
     assert result.value == {"ok": True}
+    assert result.mode == StructuredOutputMode.CONSTRAINED

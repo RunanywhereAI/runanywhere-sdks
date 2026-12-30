@@ -310,7 +310,17 @@ gh pr list --repo RunanywhereAI/runanywhere-sdks --label release:patch --label r
 guaranteed across all gh versions — if unsure, run the two label queries separately:
 `--label release:patch` then `--label release:minor`, plus `--label release:major`.)
 
-Pick a patch/minor/major bump based on the changes since the last tag. Then:
+Pick a patch/minor/major bump based on the changes since the last tag.
+
+**Check the root README marker before you bump:** `grep -n "TEMP: install pins" README.md`.
+With no marker, the bump moves the README install commands to a version the registries don't
+have yet. If it's missing, add this line back in the "SDKs" section, below the "All SDKs ship on
+one version line" paragraph, with the current (pre-bump) `core/VERSION` in both places:
+`<!-- TEMP: install pins stay on X until vX is on the package registries. -->`. The bump then
+changes only the second version. Removing the marker is the last step of `sdk-publish` (§8),
+once the registries have the release.
+
+Then:
 
 ```bash
 git checkout -b release/v<version>
