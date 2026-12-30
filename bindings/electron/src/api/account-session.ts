@@ -56,6 +56,13 @@ export class AccountSession {
     });
   }
 
+  /** Any other request that a shutdown must not overlap. */
+  inTurn<T>(run: () => Promise<T>): Promise<T> {
+    const turn = this.last.then(run, run);
+    this.last = turn;
+    return turn;
+  }
+
   /** A start that failed, or that the core refused, is no answer for the next window. */
   private async remember(run: () => Promise<Uint8Array>): Promise<Uint8Array> {
     this.answer = null;
@@ -69,11 +76,5 @@ export class AccountSession {
     if (this.signedOut === signedOut) return;
     this.signedOut = signedOut;
     this.onChange(signedOut);
-  }
-
-  private inTurn<T>(run: () => Promise<T>): Promise<T> {
-    const turn = this.last.then(run, run);
-    this.last = turn;
-    return turn;
   }
 }

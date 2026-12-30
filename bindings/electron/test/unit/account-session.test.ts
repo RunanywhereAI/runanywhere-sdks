@@ -37,6 +37,9 @@ function host({ signedOut = false, started = SIGNED_IN } = {}) {
       run(args[12] ? 'sign-in' : 'start without a sign-in', started),
     retryControlPlane: () => run('retry', SIGNED_IN),
     clearAuth: () => run('sign-out', undefined),
+    initialize: () => run('native start', undefined),
+    voiceCreateProto: async () => 1,
+    voiceDestroyProto: () => run('voice close', undefined),
     shutdown: () => run('shutdown', undefined),
   } as unknown as NativeAddon;
   const account = new AccountSession(signedOut, (now) => reports.push(now));
@@ -104,6 +107,19 @@ for (const [name, failure, check] of [
     assert.equal(answers.length, 0);
   });
 }
+
+test('a window that starts during a shutdown waits for all of it', async () => {
+  const { backend, calls } = host();
+  await backend.voiceOpen(new Uint8Array());
+  const shutdown = backend.shutdown();
+  await backend.initialize();
+  await backend.configureControlPlane(START);
+  await shutdown;
+  assert.deepEqual(
+    calls.filter((call) => call.endsWith('begins')),
+    ['voice close begins', 'shutdown begins', 'native start begins', 'sign-in begins']
+  );
+});
 
 test('a host that was shut down is started again', async () => {
   const { backend, calls } = host();

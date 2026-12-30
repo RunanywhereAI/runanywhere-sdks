@@ -167,7 +167,7 @@ export class NativeBackend implements RaBackend {
   async initialize(opts: { secureDir?: string; baseDir?: string } = {}): Promise<void> {
     const base = opts.baseDir ?? path.join(os.homedir(), '.runanywhere');
     const secure = opts.secureDir ?? path.join(base, 'secure');
-    await this.addon.initialize(secure, base);
+    await this.account.inTurn(() => this.addon.initialize(secure, base));
   }
 
   async shutdown(): Promise<void> {
