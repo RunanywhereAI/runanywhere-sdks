@@ -896,16 +896,11 @@ static std::tuple<bool, int, std::string, std::string> postJsonViaRacHttpClient(
 // =============================================================================
 
 struct SdkInitResultSummary {
-    bool hasSuccess = false;
-    bool success = false;
-    bool httpConfigured = false;
-    bool hasCompletedHttpSetup = false;
-    // Default true mirrors Swift SDKState.httpSetupApplicable: only an
-    // explicit http_applicable=false from commons disables HTTP retries.
-    bool httpApplicable = true;
-    bool deviceRegistered = false;
+    rac_result_t error = RAC_SUCCESS;
     uint32_t linkedModelsCount = 0;
     std::string warning;
+    bool hasCompletedHttpSetup = false;
+    bool httpApplicable = false;
 };
 
 using SdkInitProtoFn = rac_result_t (*)(const uint8_t*, size_t, rac_proto_buffer_t*);
@@ -1135,6 +1130,27 @@ static bool skipProtoField(uint32_t wireType,
     }
 }
 
+// The error code of an SDKError.
+static rac_result_t parseSdkErrorCode(const uint8_t* cursor, const uint8_t* end) {
+    while (cursor < end) {
+        uint64_t tag = 0;
+        if (!readVarint(cursor, end, tag)) {
+            break;
+        }
+        if (tag == ((4U << 3) | 0U)) {  // c_abi_code
+            uint64_t value = 0;
+            if (readVarint(cursor, end, value) && value != 0) {
+                return static_cast<rac_result_t>(value);
+            }
+            break;
+        }
+        if (!skipProtoField(static_cast<uint32_t>(tag & 0x07), cursor, end)) {
+            break;
+        }
+    }
+    return RAC_ERROR_INITIALIZATION_FAILED;
+}
+
 static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer) {
     SdkInitResultSummary summary;
     if (!buffer.data || buffer.size == 0) {
@@ -1145,35 +1161,32 @@ static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer)
     const uint8_t* end = buffer.data + buffer.size;
     while (cursor < end) {
         uint64_t tag = 0;
+        // The value of a scalar field, the length of the others.
+        uint64_t value = 0;
         if (!readVarint(cursor, end, tag)) {
             break;
         }
         const uint32_t fieldNumber = static_cast<uint32_t>(tag >> 3);
         const uint32_t wireType = static_cast<uint32_t>(tag & 0x07);
-
-        if (wireType == 0) {
-            uint64_t value = 0;
-            if (!readVarint(cursor, end, value)) {
+        if (wireType != 0 && wireType != 2) {
+            if (!skipProtoField(wireType, cursor, end)) {
                 break;
             }
+            continue;
+        }
+        if (!readVarint(cursor, end, value)) {
+            break;
+        }
+
+        if (wireType == 0) {
             switch (fieldNumber) {
                 case 2:
-                    summary.hasSuccess = true;
-                    summary.success = value != 0;
-                    break;
-                case 4:
-                    summary.httpConfigured = value != 0;
-                    break;
-                case 5:
-                    summary.deviceRegistered = value != 0;
-                    break;
-                case 6:
                     summary.linkedModelsCount = static_cast<uint32_t>(value);
                     break;
-                case 10:
+                case 4:
                     summary.hasCompletedHttpSetup = value != 0;
                     break;
-                case 11:
+                case 5:
                     summary.httpApplicable = value != 0;
                     break;
                 default:
@@ -1182,20 +1195,15 @@ static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer)
             continue;
         }
 
-        if (fieldNumber == 8 && wireType == 2) {
-            uint64_t length = 0;
-            if (!readVarint(cursor, end, length) ||
-                static_cast<uint64_t>(end - cursor) < length) {
-                break;
-            }
-            summary.warning.assign(reinterpret_cast<const char*>(cursor), length);
-            cursor += length;
-            continue;
-        }
-
-        if (!skipProtoField(wireType, cursor, end)) {
+        if (static_cast<uint64_t>(end - cursor) < value) {
             break;
         }
+        if (fieldNumber == 1) {
+            summary.error = parseSdkErrorCode(cursor, cursor + value);
+        } else if (fieldNumber == 3) {
+            summary.warning.assign(reinterpret_cast<const char*>(cursor), value);
+        }
+        cursor += value;
     }
     return summary;
 }
@@ -1231,11 +1239,10 @@ static rac_result_t callSdkInitProto(SdkInitProtoFn fn,
         outResultBytes->assign(out.data, out.data + out.size);
     }
     freeProtoBuffer(&out);
-    if (summary.hasSuccess && !summary.success) {
-        LOGE("%s completed with success=false", symbolName);
-        return RAC_ERROR_INITIALIZATION_FAILED;
+    if (summary.error != RAC_SUCCESS) {
+        LOGE("%s refused: %d", symbolName, summary.error);
     }
-    return RAC_SUCCESS;
+    return summary.error;
 }
 
 // rac_sdk_retry_http_proto takes no request bytes (output buffer only), so it
@@ -1247,8 +1254,9 @@ static rac_result_t callSdkRetryHttpProto(SdkInitResultSummary* outSummary,
     rac_proto_buffer_t out;
     initProtoBuffer(&out);
     rac_result_t rc = fn(&out);
+    const SdkInitResultSummary summary = parseSdkInitResult(out);
     if (outSummary) {
-        *outSummary = parseSdkInitResult(out);
+        *outSummary = summary;
     }
 
     if (rc != RAC_SUCCESS) {
@@ -1262,7 +1270,7 @@ static rac_result_t callSdkRetryHttpProto(SdkInitResultSummary* outSummary,
         outResultBytes->assign(out.data, out.data + out.size);
     }
     freeProtoBuffer(&out);
-    return status;
+    return status != RAC_SUCCESS ? status : summary.error;
 }
 
 // =============================================================================
@@ -1985,12 +1993,9 @@ rac_result_t InitBridge::completeServicesInitialization(std::vector<uint8_t>& ou
     if (!phase2Summary.warning.empty()) {
       LOGI("SDK Phase 2 completed with a warning");
     }
-    const bool httpConfigured =
-        phase2Summary.hasCompletedHttpSetup || phase2Summary.httpConfigured;
-    LOGI("SDK Phase 2 complete (http=%d, applicable=%d, device=%d, linked=%u)",
-         httpConfigured ? 1 : 0,
+    LOGI("SDK Phase 2 complete (http=%d, applicable=%d, linked=%u)",
+         phase2Summary.hasCompletedHttpSetup ? 1 : 0,
          phase2Summary.httpApplicable ? 1 : 0,
-         phase2Summary.deviceRegistered ? 1 : 0,
          phase2Summary.linkedModelsCount);
     return RAC_SUCCESS;
 }
@@ -2008,12 +2013,11 @@ rac_result_t InitBridge::retryHTTPSetup(std::vector<uint8_t>& outResultBytes) {
         return result;
     }
 
-    const bool httpConfigured = summary.hasCompletedHttpSetup || summary.httpConfigured;
     if (!summary.warning.empty()) {
       LOGI("HTTP retry completed with a warning");
     }
     LOGI("HTTP retry complete (http=%d, applicable=%d)",
-         httpConfigured ? 1 : 0,
+         summary.hasCompletedHttpSetup ? 1 : 0,
          summary.httpApplicable ? 1 : 0);
     return RAC_SUCCESS;
 }

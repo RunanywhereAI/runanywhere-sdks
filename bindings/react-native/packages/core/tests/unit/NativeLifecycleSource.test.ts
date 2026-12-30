@@ -63,6 +63,54 @@ describe('native lifecycle source invariants', () => {
     expect(source).not.toContain('static std::string s_deviceId');
   });
 
+  test('a refused start is read with the field numbers of its schema', () => {
+    const schema = (file: string, message: string): string =>
+      functionBody(
+        readFileSync(resolve(__dirname, '../../../../../../idl', file), 'utf8'),
+        `message ${message} {`,
+        '\n}'
+      );
+    const fieldNumber = (body: string, field: string): string =>
+      new RegExp(`\\b${field}\\s*=\\s*(\\d+)`).exec(body)?.[1] ?? 'missing';
+    const result = schema('sdk_init.proto', 'SdkInitResult');
+    const source = readBridgeSource('InitBridge.cpp');
+    const parse = functionBody(
+      source,
+      'static SdkInitResultSummary parseSdkInitResult(',
+      'static rac_result_t callSdkInitProto('
+    );
+    for (const [field, target] of [
+      ['linked_models_count', 'linkedModelsCount'],
+      ['has_completed_http_setup', 'hasCompletedHttpSetup'],
+      ['http_applicable', 'httpApplicable'],
+    ] as const) {
+      expect(parse).toMatch(
+        new RegExp(`case ${fieldNumber(result, field)}:\\s*summary\\.${target} = `)
+      );
+    }
+    for (const [field, target] of [
+      ['error', 'error = parseSdkErrorCode\\('],
+      ['warning', 'warning\\.assign\\('],
+    ] as const) {
+      expect(parse).toMatch(
+        new RegExp(
+          `fieldNumber == ${fieldNumber(result, field)}\\) \\{\\s*summary\\.${target}`
+        )
+      );
+    }
+    const errorCode = fieldNumber(schema('errors.proto', 'SDKError'), 'c_abi_code');
+    expect(source).toContain(`if (tag == ((${errorCode}U << 3) | 0U)) {`);
+
+    // The error decides the outcome, so `initialize` resets instead of going on.
+    expect(
+      functionBody(
+        source,
+        'static rac_result_t callSdkInitProto(',
+        'static rac_result_t callSdkRetryHttpProto('
+      )
+    ).toContain('return summary.error;');
+  });
+
   test('normal destroy flushes terminal telemetry before local release', () => {
     const source = readCppSource('HybridRunAnywhereCore.cpp');
     const destroy = functionBody(
