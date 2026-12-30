@@ -418,8 +418,9 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
         // The freshly minted token is now available: run the forced
         // registration immediately so the server's placeholder row upgrades
         // this session instead of on the next launch.
+        // A registration that is running already sends with this token.
         if (server_unregistered) {
-            (void)rac_device_manager_register_if_needed(rac_state_get_environment(), nullptr);
+            (void)rac_device_manager_register_unless_busy(rac_state_get_environment());
         }
     } else {
         if (result == RAC_ERROR_SECURE_STORAGE_FAILED) {
@@ -490,13 +491,12 @@ uint64_t rac::auth::current_session() {
     return g_session;
 }
 
-rac_result_t rac::auth::drop_tokens(uint64_t& session) {
+rac_result_t rac::auth::drop_tokens(uint64_t session) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
     if (session != g_session) {
         return RAC_ERROR_CANCELLED;
     }
     reset_auth_state_locked();
-    session = g_session;
     return delete_stored_auth_locked();
 }
 

@@ -26,11 +26,11 @@ uint64_t current_session();
 rac_result_t handle_token_response(const char* json, bool refresh, uint64_t session);
 
 /**
- * Forgets tokens the backend no longer accepts. `session` becomes the one that follows.
+ * Forgets tokens the backend no longer accepts.
  *
  * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
  */
-rac_result_t drop_tokens(uint64_t& session);
+rac_result_t drop_tokens(uint64_t session);
 
 }  // namespace rac::auth
 

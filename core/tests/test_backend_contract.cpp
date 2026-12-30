@@ -86,12 +86,13 @@ std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry call
 bool g_callback_shuts_down = false;    // a second shutdown while the first one sends
 int g_token_lifetime_seconds = 3600;
 
-enum class Answer { kTokens, kRefused, kMalformed, kUnreachable };
+enum class Answer { kTokens, kRefused, kBusy, kMalformed, kUnreachable };
 Answer g_authenticate_answer = Answer::kTokens;
 Answer g_refresh_answer = Answer::kTokens;
-// The bindings that send inside the telemetry callback read the token there.
+// The bindings that send inside the telemetry or device callback read the token there.
 bool g_callback_reads_token = false;
 const char* g_sign_out_during = nullptr;  // the app signs out before this path is answered
+bool g_backend_knows_device = true;
 
 const SentRequest* find_http(const std::string& path) {
     for (const auto& request : g_http) {
@@ -114,7 +115,8 @@ std::string token_response(const char* access_token) {
     return std::string("{\"access_token\":\"") + access_token +
            "\",\"refresh_token\":\"refresh-token\",\"device_id\":\"backend-device\","
            "\"organization_id\":\"org\",\"token_type\":\"bearer\",\"expires_in\":" +
-           std::to_string(g_token_lifetime_seconds) + "}";
+           std::to_string(g_token_lifetime_seconds) +
+           ",\"device_registered\":" + (g_backend_knows_device ? "true" : "false") + "}";
 }
 
 rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_response_t* response) {
@@ -145,7 +147,7 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         return RAC_ERROR_NETWORK_ERROR;
     if (answer == Answer::kMalformed)
         body = "not json";
-    response->status = answer == Answer::kRefused ? 401 : 200;
+    response->status = answer == Answer::kRefused ? 401 : answer == Answer::kBusy ? 503 : 200;
     response->body_len = body.size();
     response->body_bytes = static_cast<uint8_t*>(std::malloc(body.size()));
     if (!response->body_bytes)
@@ -178,6 +180,10 @@ rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t
     sent.url = endpoint;
     sent.body = json;
     sent.requires_auth = requires_auth == RAC_TRUE;
+    if (g_callback_reads_token) {
+        const char* token = rac_sdk_get_fresh_access_token();
+        sent.token = token ? token : "";
+    }
     g_device.push_back(sent);
     response->result = RAC_SUCCESS;
     response->status_code = 200;
@@ -237,6 +243,7 @@ class SdkSession {
         g_authenticate_answer = Answer::kTokens;
         g_refresh_answer = Answer::kTokens;
         g_callback_reads_token = false;
+        g_backend_knows_device = true;
         rac_state_shutdown();
         rac_model_assignment_clear_cache();
 
@@ -300,8 +307,10 @@ class SdkSession {
         event.event_type = "contract.event";
         event.modality = "system";
         rac_telemetry_manager_track(telemetry_, &event);
-        rac_telemetry_manager_flush(telemetry_);
+        flush_telemetry();
     }
+
+    void flush_telemetry() { rac_telemetry_manager_flush(telemetry_); }
 
     SdkSession(const SdkSession&) = delete;
     SdkSession& operator=(const SdkSession&) = delete;
@@ -446,6 +455,58 @@ void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
     }
 }
 
+/** The backend cannot answer for a while. The account must survive that. */
+void run_renewal_while_the_backend_is_down(const char* label, Answer refresh, Answer authenticate) {
+    std::fprintf(stdout, "-- renewal while the backend is down: %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_refresh_answer = refresh;
+    g_authenticate_answer = authenticate;
+    g_callback_reads_token = true;
+
+    session.send_telemetry();
+    CHECK(rac_auth_is_authenticated() && !g_secure_storage.empty(), "the account is kept");
+
+    g_refresh_answer = Answer::kTokens;
+    session.send_telemetry();
+    CHECK(!g_telemetry.empty() && g_telemetry.back().token == "refreshed-token",
+          "and the next batch renews the token");
+}
+
+/** Registering asks for a token, and the sign-in for it asks for a registration. */
+void run_renewal_inside_a_registration() {
+    std::fprintf(stdout, "-- renewal inside a device registration --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_device.clear();
+    g_token_lifetime_seconds = 3600;
+    g_refresh_answer = Answer::kRefused;
+    g_backend_knows_device = false;
+    g_callback_reads_token = true;
+
+    CHECK(rac_device_manager_register_if_needed(RAC_ENV_PRODUCTION, nullptr) == RAC_SUCCESS,
+          "the registration ends");
+    CHECK(g_device.size() == 1, "one registration is sent");
+    CHECK(!g_device.empty() && g_device[0].token == "access-token", "with the new token");
+}
+
+/** Events that waited for the account when the SDK stopped. */
+void run_unsent_events_after_shutdown() {
+    std::fprintf(stdout, "-- development with a key: unsent events after shutdown --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_auth_clear();
+    session.send_telemetry();
+    CHECK(g_telemetry.empty(), "they wait for a sign-in");
+
+    rac_state_shutdown();
+    session.flush_telemetry();
+    CHECK(g_telemetry.empty(), "and do not go out without the account");
+}
+
 /** The app signs out while a renewal waits for its answer. */
 void run_sign_out_during_renewal(const char* label, Answer refresh, const char* during,
                                  size_t expected_sign_ins) {
@@ -552,6 +613,15 @@ int main() {
     run_token_renewal("refresh refused", Answer::kRefused, Answer::kTokens, "access-token", 1);
     run_token_renewal("no usable answer", Answer::kMalformed, Answer::kRefused, "", 1);
     run_token_renewal("offline", Answer::kUnreachable, Answer::kTokens, "access-token", 0);
+    run_token_renewal("backend busy", Answer::kBusy, Answer::kTokens, "access-token", 0);
+    run_renewal_while_the_backend_is_down("503 on the refresh", Answer::kBusy, Answer::kTokens);
+    run_renewal_while_the_backend_is_down("503 on the sign-in", Answer::kRefused, Answer::kBusy);
+    run_renewal_while_the_backend_is_down("no usable answer", Answer::kMalformed,
+                                          Answer::kMalformed);
+    run_renewal_while_the_backend_is_down("offline for the sign-in", Answer::kRefused,
+                                          Answer::kUnreachable);
+    run_renewal_inside_a_registration();
+    run_unsent_events_after_shutdown();
     run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("while signing in with the key", Answer::kRefused,

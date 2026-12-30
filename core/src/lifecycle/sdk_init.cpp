@@ -183,7 +183,17 @@ std::vector<rac_http_header_kv_t> control_plane_headers(const rac_sdk_config_t& 
     return headers;
 }
 
-/** Posts to the refresh or the authenticate endpoint and applies the answer for `session`. */
+/** The backend is busy or down. That says nothing about the credentials that were sent. */
+bool is_temporary_failure(int32_t status) {
+    return status == 408 || status == 429 || status >= 500;
+}
+
+/**
+ * Posts to the refresh or the authenticate endpoint and applies the answer for `session`.
+ *
+ * @return RAC_ERROR_HTTP_ERROR when the backend refuses the credentials,
+ *         RAC_ERROR_SERVER_ERROR when it cannot answer now.
+ */
 rac_result_t request_tokens(rac_environment_t env, const char* request_json, bool refresh,
                             uint64_t session) {
     if (!has_nonempty_string(request_json)) {
@@ -241,8 +251,9 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
     }
 
     if (response.status < 200 || response.status >= 300) {
+        const bool temporary = is_temporary_failure(response.status);
         rac_http_response_free(&response);
-        return RAC_ERROR_HTTP_ERROR;
+        return temporary ? RAC_ERROR_SERVER_ERROR : RAC_ERROR_HTTP_ERROR;
     }
 
     if (response.body_bytes == nullptr || response.body_len == 0) {
@@ -289,31 +300,21 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
         result->set_has_completed_http_setup(true);
         return RAC_SUCCESS;
     }
-    if (rac_auth_is_authenticated()) {
+    const bool renewing = rac_auth_is_authenticated();
+    if (renewing) {
         const rac_result_t refresh_rc = perform_token_refresh(result, session);
         if (refresh_rc == RAC_SUCCESS) {
             return RAC_SUCCESS;
         }
         if (refresh_rc != RAC_ERROR_HTTP_ERROR && refresh_rc != RAC_ERROR_INVALID_RESPONSE &&
             refresh_rc != RAC_ERROR_INVALID_CONFIGURATION) {
-            // Transport-level failure (offline/timeout) — keep the persisted
-            // tokens so a later retry can still refresh.
+            // Offline, timeout or a backend that cannot answer now — keep the
+            // persisted tokens so a later retry can still refresh.
             return refresh_rc;
         }
         // The backend rejected the refresh token (expired/rotated) or the
-        // persisted state is unusable. Without this fallback the stale tokens
-        // keep rac_auth_is_authenticated() true forever and every
-        // token-requiring request 401s. Drop the state and re-authenticate
-        // with the API key.
-        RAC_LOG_WARNING("SDKInit",
-                        "Token refresh rejected (rc=%d), clearing auth state and "
-                        "re-authenticating",
-                        refresh_rc);
-        const rac_result_t drop_rc = rac::auth::drop_tokens(session);
-        if (drop_rc != RAC_SUCCESS) {
-            result->set_has_completed_http_setup(false);
-            return drop_rc;
-        }
+        // persisted state is unusable: sign in with the API key instead.
+        RAC_LOG_WARNING("SDKInit", "Token refresh rejected (rc=%d), re-authenticating", refresh_rc);
     }
 
     const char* base_url = rac_state_get_base_url();
@@ -336,6 +337,11 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     const rac_result_t rc = request_tokens(env, request_json, /*refresh=*/false, session);
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
+        // Only a refused key ends the account. After any other failure the old
+        // tokens stay, so the next request tries to renew them again.
+        if (renewing && rc == RAC_ERROR_HTTP_ERROR) {
+            (void)rac::auth::drop_tokens(session);
+        }
         result->set_has_completed_http_setup(false);
         return rc;
     }

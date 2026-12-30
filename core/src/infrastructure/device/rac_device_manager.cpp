@@ -10,6 +10,7 @@
 
 #include "rac_device_live_state_internal.h"
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -33,8 +34,9 @@ struct DeviceManagerState {
     bool callbacks_set = false;
     // Set when the authenticate response reported device_registered=false —
     // the server holds only a placeholder row, so the platform-persisted
-    // is_registered flag is stale and must not skip registration.
-    bool server_unregistered = false;
+    // is_registered flag is stale and must not skip registration. Atomic,
+    // because that response can arrive inside a registration's own callback.
+    std::atomic<bool> server_unregistered{false};
     std::mutex mutex;
 };
 
@@ -96,9 +98,7 @@ void rac_device_manager_clear_callbacks(void) {
 }
 
 void rac_device_manager_notify_server_unregistered(void) {
-    auto& state = get_state();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.server_unregistered = true;
+    get_state().server_unregistered = true;
     RAC_LOG_INFO(LOG_CAT,
                  "Server reports device not registered (placeholder row) — next "
                  "registration attempt will run regardless of the persisted flag");
@@ -140,10 +140,9 @@ rac_result_t rac_device_manager_sample_live_state(rac_device_live_state_t* out) 
     return RAC_SUCCESS;
 }
 
-rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const char* build_token) {
-    auto& state = get_state();
-    std::lock_guard<std::mutex> lock(state.mutex);
-
+// Caller must hold state.mutex.
+static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_environment_t env,
+                                              const char* build_token) {
     if (!state.callbacks_set) {
         // Benign during early init: the platform adapter may bind callbacks
         // after the first register-attempt (Web SDK ordering). Caller surfaces
@@ -276,6 +275,21 @@ rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const 
 
     RAC_LOG_INFO(LOG_CAT, "Device registration successful");
     return RAC_SUCCESS;
+}
+
+rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const char* build_token) {
+    auto& state = get_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return register_if_needed_locked(state, env, build_token);
+}
+
+rac_result_t rac_device_manager_register_unless_busy(rac_environment_t env) {
+    auto& state = get_state();
+    std::unique_lock<std::mutex> lock(state.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return RAC_ERROR_SERVICE_BUSY;
+    }
+    return register_if_needed_locked(state, env, nullptr);
 }
 
 rac_bool_t rac_device_manager_is_registered(void) {

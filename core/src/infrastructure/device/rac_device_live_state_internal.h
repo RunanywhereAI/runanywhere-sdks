@@ -13,6 +13,7 @@
 
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_types.h"
+#include "rac/infrastructure/network/rac_environment.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,14 @@ int32_t rac_cpu_online_core_count(void);
  * platform-persisted flag; a successful registration clears it.
  */
 void rac_device_manager_notify_server_unregistered(void);
+
+/**
+ * Registers like rac_device_manager_register_if_needed(), but returns
+ * RAC_ERROR_SERVICE_BUSY instead of waiting for a registration that is already
+ * running. For the answer to a token request: the platform's registration
+ * callback can ask for a token, so waiting here could wait for itself.
+ */
+rac_result_t rac_device_manager_register_unless_busy(rac_environment_t env);
 
 /**
  * Opt-in for live platform sampling (battery/RAM via platform callbacks) on
