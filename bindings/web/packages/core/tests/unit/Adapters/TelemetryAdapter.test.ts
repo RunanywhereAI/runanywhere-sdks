@@ -409,6 +409,25 @@ describe('TelemetryAdapter backend contract', () => {
     });
 
     it.each([
+      ['accepted', tokens('late-jwt', 'refresh-2')],
+      ['refused', () => new Response('no', { status: 401 })],
+    ])('keeps newer tokens of the same session when the refresh is %s after them', async (_name, refreshAnswer) => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => {
+          Object.assign(fake.state, { accessToken: 'newer-jwt', refreshToken: 'newer-refresh', expiring: false });
+          return refreshAnswer();
+        },
+        [AUTHENTICATE]: () => new Response('no', { status: 401 }),
+      });
+
+      fake.send();
+      await vi.waitFor(() => expect(bearers()).toEqual(['Bearer newer-jwt']));
+      expect(fake.state).toMatchObject({ accessToken: 'newer-jwt', refreshToken: 'newer-refresh' });
+      expect(sent(AUTHENTICATE)).toHaveLength(0);
+    });
+
+    it.each([
       ['accepted', tokens('new-jwt', 'refresh-2')],
       ['refused', () => new Response('no', { status: 401 })],
     ])('stays signed out when the app signs out before the refresh is %s', async (_name, refreshAnswer) => {

@@ -73,7 +73,11 @@ export function createTokenRenewal(
     module._free(ptr);
     return value;
   };
-  const currentSession = (): bigint => module._rac_auth_get_session_id?.() ?? BigInt(0);
+  /** The core's token, which it keeps owning. */
+  const accessToken = (): string => {
+    const ptr = module._rac_auth_get_access_token?.() ?? 0;
+    return ptr ? module.UTF8ToString(ptr) : '';
+  };
   /** Whether the core took the tokens out of a backend answer. */
   const accepts = (session: bigint, answer: string, isRefresh: boolean): boolean => {
     pausedUntil = Date.now() + PAUSE_AFTER_ANSWER_MS;
@@ -92,12 +96,12 @@ export function createTokenRenewal(
   };
 
   /** Resolves to false when there is no refresh token the backend still takes. */
-  const refresh = async (session: bigint): Promise<boolean> => {
+  const refresh = async (session: bigint, isCurrent: () => boolean): Promise<boolean> => {
     const request = takeString(module._rac_auth_build_refresh_request?.());
     if (!request) return false;
     try {
       const answer = await send(REFRESH_ENDPOINT, request);
-      return session !== currentSession() || accepts(session, answer, true);
+      return !isCurrent() || accepts(session, answer, true);
     } catch (error) {
       if (error instanceof BackendRefusal) return false;
       throw error;
@@ -105,11 +109,12 @@ export function createTokenRenewal(
   };
 
   const renew = async (): Promise<void> => {
+    const session = module._rac_auth_get_session_id?.() ?? BigInt(0);
+    const expiring = accessToken();
     // While a request is under way the app may sign out or switch to another
-    // account. An answer for the old one is dropped then.
-    const session = currentSession();
-    const isCurrent = (): boolean => currentSession() === session;
-    if (!module._rac_auth_get_access_token?.() || await refresh(session) || !isCurrent()) return;
+    // account, or the core may sign in again. The answer is dropped then.
+    const isCurrent = (): boolean => accessToken() === expiring;
+    if (!expiring || await refresh(session, isCurrent) || !isCurrent()) return;
 
     // Sign in with the key instead, as the core does.
     const request = takeString(module._rac_auth_build_authenticate_request?.(
