@@ -1681,15 +1681,15 @@ void run_shutdown_with_a_slow_backend() {
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
     g_telemetry_fails = true;
     for (int i = 0; i < 3; ++i)
-        session.track_event("system", "contract.event.old");
+        session.track_event();
 
     constexpr int kQueueSize = 64;
     int sent = 0;
     const std::function<void()> time_out = [&] {
         ++sent;
-        for (int i = 0; i < kQueueSize; ++i)
-            session.track_event();  // these fail as well
         g_on_contract_event = time_out;
+        for (int i = 0; i < kQueueSize; ++i)
+            session.track_event("system", "new.event");  // sent at once, and these fail as well
         std::this_thread::sleep_for(std::chrono::milliseconds(5100));
     };
     g_on_contract_event = time_out;
@@ -1701,7 +1701,7 @@ void run_shutdown_with_a_slow_backend() {
     g_telemetry.clear();
     rac::events::flush_telemetry_with_failed_batches();
     CHECK(g_telemetry.size() == kQueueSize, "and keeps no more of them than fit");
-    CHECK(count_telemetry("contract.event.old") == 1, "those that waited longest had to go");
+    CHECK(count_telemetry("contract.event") == 1, "those that waited longest had to go");
 }
 
 /** A platform's timer flushes while events come from another thread. */

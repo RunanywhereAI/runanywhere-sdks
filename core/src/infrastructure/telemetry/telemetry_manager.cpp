@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <random>
@@ -1828,30 +1829,46 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     }
 
     // Re-send batches whose earlier delivery failed once their backoff has
-    // elapsed — runs even when no new events are queued. One that fails again is
-    // due after `started_at`, so each is sent once.
-    const int64_t started_at = get_current_timestamp_ms();
-    while (get_current_timestamp_ms() < started_at + rac_telemetry_manager::RESEND_BUDGET_MS) {
-        rac_telemetry_manager::PendingBatch batch;
+    // elapsed — runs even when no new events are queued.
+    {
+        std::vector<rac_telemetry_manager::PendingBatch> due;
         {
             std::lock_guard<std::mutex> lock(manager->retry_mutex);
             if (run != g_run) {
                 return RAC_SUCCESS;  // the SDK started with another account: these are for that one
             }
-            auto& waiting = manager->retry_queue;
-            const auto due = std::find_if(waiting.begin(), waiting.end(), [&](const auto& failed) {
-                return failed.next_attempt_ms <= started_at;
-            });
-            if (due == waiting.end()) {
-                break;
+            const int64_t now = get_current_timestamp_ms();
+            auto it = manager->retry_queue.begin();
+            while (it != manager->retry_queue.end()) {
+                if (it->next_attempt_ms <= now) {
+                    due.push_back(std::move(*it));
+                    it = manager->retry_queue.erase(it);
+                } else {
+                    ++it;
+                }
             }
-            batch = std::move(*due);
-            waiting.erase(due);
         }
-        RAC_LOG_DEBUG("Telemetry", "Retrying telemetry batch (attempt %d): %s", batch.attempts + 1,
-                      batch.endpoint.c_str());
-        send_batch_json(manager, run, batch.endpoint, batch.json.c_str(), batch.json.size(),
-                        batch.attempts, requires_auth);
+        const int64_t resend_until =
+            get_current_timestamp_ms() + rac_telemetry_manager::RESEND_BUDGET_MS;
+        auto batch = due.begin();
+        for (; batch != due.end() && get_current_timestamp_ms() < resend_until; ++batch) {
+            RAC_LOG_DEBUG("Telemetry", "Retrying telemetry batch (attempt %d): %s",
+                          batch->attempts + 1, batch->endpoint.c_str());
+            send_batch_json(manager, run, batch->endpoint, batch->json.c_str(), batch->json.size(),
+                            batch->attempts, requires_auth);
+        }
+        if (batch != due.end()) {
+            std::lock_guard<std::mutex> lock(manager->retry_mutex);
+            if (run == g_run) {
+                // The rest waited longest, so it is first again, and first to go.
+                auto& waiting = manager->retry_queue;
+                waiting.insert(waiting.begin(), std::make_move_iterator(batch),
+                               std::make_move_iterator(due.end()));
+                while (waiting.size() > rac_telemetry_manager::MAX_RETRY_QUEUE) {
+                    waiting.pop_front();
+                }
+            }
+        }
     }
 
     // Get events from queue
