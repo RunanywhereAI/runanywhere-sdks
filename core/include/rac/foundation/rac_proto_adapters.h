@@ -10,7 +10,10 @@
  * Compilation contract:
  *   - The adapter implementations are compiled only when Protobuf is
  *     available (RAC_HAVE_PROTOBUF defined by the root CMake when `protoc`'s
- *     C++ output under `src/generated/proto/` is linked).
+ *     C++ output under `src/generated/proto/` is linked). rac_commons defines
+ *     it privately, so dependent targets do not inherit it; targets that call
+ *     adapters must define RAC_HAVE_PROTOBUF from RAC_PROTOBUF_RUNTIME_ENABLED
+ *     themselves, as core/tests/CMakeLists.txt does.
  *   - Without Protobuf these declarations are still visible (so headers
  *     compile) but have no definitions — there are no stubs — so an unguarded
  *     call fails to link. Callers MUST guard usage with `#ifdef
@@ -20,8 +23,9 @@
  *   - Return conventions: the field-by-field adapters return `bool` — true on
  *     success, false on failure (NULL pointer or otherwise unmappable input).
  *     The options adapters (`*_options_from_proto`) and
- *     `rac_vlm_image_from_proto` return `rac_result_t` so they can tell a NULL
- *     destination, an allocation failure and malformed input apart. The
+ *     `rac_vlm_image_from_proto` return `rac_result_t` so they can report a
+ *     NULL destination or an allocation failure; whether malformed input is
+ *     rejected or defaulted/copied is adapter-specific. The
  *     error-enum mappers return their enum directly and `populate_sdk_error`
  *     returns void. Callers MUST check every result.
  *   - Adapters NEVER own memory in the destination object beyond what proto's
@@ -49,11 +53,12 @@
  *   - VLM image          : C struct carries pointer + format enum; proto
  *                          `VLMImage` uses a source oneof. Adapter maps
  *                          file_path / raw_rgb / raw_rgba / base64 into
- *                          rac_vlm_image_t, downsamples raw_rgba to RGB, and
+ *                          rac_vlm_image_t, drops the alpha channel from
+ *                          raw_rgba to produce RGB at the same resolution, and
  *                          refuses `data` (containers must be decoded before
  *                          native dispatch).
- *   - Diffusion scheduler: proto enum maps to the C enum. The C
- *                          DPM_PP_2M_SDE (=2) has no proto counterpart, and
+ *   - Diffusion scheduler: proto enum maps to the C enum. C DPM_PP_2M_SDE
+ *                          (=2) and proto DPMPP_2M_SDE are currently unmapped:
  *                          proto DPMPP_2M_SDE falls through to the default
  *                          DPMPP_2M_KARRAS, same as UNSPECIFIED.
  *   - Errors             : C `rac_result_t` is a signed negative int (e.g.
@@ -145,8 +150,10 @@ namespace rac::foundation {
 
 bool rac_lora_entry_to_proto(const rac_lora_entry_t* in,
                              ::runanywhere::v1::LoraAdapterCatalogEntry* out);
-// Zeroes `out` on failure (releasing any partial allocations), so
-// rac_lora_entry_free() is safe to call after a false return.
+// Zeroes `out` on failure (releasing any partial allocations). Its fields are
+// left safe to free, but rac_lora_entry_free() also frees the entry struct
+// itself, so it is safe only when the entry was heap-allocated compatibly with
+// free() (stack outputs are supported).
 bool rac_lora_entry_from_proto(const ::runanywhere::v1::LoraAdapterCatalogEntry& in,
                                rac_lora_entry_t* out);
 

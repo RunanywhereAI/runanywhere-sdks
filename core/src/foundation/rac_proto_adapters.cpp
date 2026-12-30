@@ -17,8 +17,9 @@
  *     matching `_free` helper (or rac_free + rac_free per element).
  *   - A NULL pointer for a required input or destination fails the call. On
  *     failure, partial allocations are released and owned pointers in a
- *     non-NULL destination are left NULL, so calling the matching free helper
- *     is still safe.
+ *     non-NULL destination are left NULL, so field cleanup is safe. Helpers
+ *     that also free the destination struct itself (e.g. rac_lora_entry_free)
+ *     are safe only when that struct was heap-allocated compatibly with free().
  */
 
 // Pull in <cstddef> (and friends) BEFORE the protobuf-bearing header so newer
@@ -753,7 +754,7 @@ rac_diffusion_scheduler_t diffusion_scheduler_from_proto(::runanywhere::v1::Diff
         case ::runanywhere::v1::DIFFUSION_SCHEDULER_LMS:
             return RAC_DIFFUSION_SCHEDULER_LMS;
         // DDPM and LCM were deleted from the proto enum outright (no C
-        // carrier existed for either); DPMPP_2M_SDE has no C carrier either
+        // carrier existed for either); DPMPP_2M_SDE is currently unmapped
         // and falls through to the default below, same as UNSPECIFIED.
         default:
             return RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_KARRAS;
