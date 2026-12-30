@@ -11,6 +11,9 @@ abstract interface class AuthAccount {
   /// one.
   int get sessionId;
 
+  /// The backend that the account belongs to.
+  String? get baseURL;
+
   /// Null when nobody is signed in.
   String? get accessToken;
 
@@ -118,7 +121,13 @@ class TokenRenewal {
     }
   }
 
+  /// [body] is built before the check, so the credentials in it never go to the
+  /// backend of another account. Commons is shared by the whole process, the HTTP
+  /// client only by this isolate.
   Future<HttpClientResponse> _post(String path, String body) async {
+    if (_account.baseURL != HTTPClientAdapter.shared.baseURL) {
+      throw StateError('The SDK was started with another backend');
+    }
     // The credentials must never be replayed to a redirect target.
     final response = await HTTPClientAdapter.shared.send(
       method: 'POST',

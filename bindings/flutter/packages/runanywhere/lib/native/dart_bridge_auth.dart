@@ -9,6 +9,7 @@ import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
+import 'package:runanywhere/native/dart_bridge_state.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/token_renewal.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
@@ -267,6 +268,9 @@ class _CommonsAccount implements AuthAccount {
   int get sessionId => _lib.lookupFunction<Uint64 Function(), int Function()>(
     'rac_auth_get_session_id',
   )();
+
+  @override
+  String? get baseURL => DartBridgeState.instance.baseURL;
 
   @override
   String? get accessToken => DartBridgeAuth.instance.getAccessToken();

@@ -22,6 +22,8 @@ class _FakeAccount implements AuthAccount {
   @override
   int sessionId = 1;
   @override
+  String? baseURL = 'https://backend.test';
+  @override
   String? accessToken = 'old';
   @override
   bool needsRefresh = true;
@@ -160,6 +162,22 @@ void main() {
     await pumpEventQueue();
     expect(tokens, <String>['new', 'new', 'new']);
     expect(held, hasLength(1));
+  });
+
+  test('nothing goes to the backend of another account', () async {
+    account.baseURL = 'https://other.test';
+    await renewal.freshToken();
+    expect(requests, isEmpty);
+
+    // The SDK starts with another backend before the key signs in.
+    account.baseURL = 'https://backend.test';
+    final held = holdRequests();
+    unawaited(renewal.freshToken());
+    await pumpEventQueue();
+    account.baseURL = 'https://other.test';
+    held.single.complete(_response(401));
+    await pumpEventQueue();
+    expect(urls(), <String>[_refreshUrl]);
   });
 
   test('each token that runs out is renewed', () async {
