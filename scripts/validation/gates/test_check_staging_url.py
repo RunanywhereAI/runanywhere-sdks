@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import struct
 import tarfile
 import tempfile
 import unittest
@@ -12,13 +13,23 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from check_staging_url import CORE_MARKER, main
+from check_staging_url import CORE_MARKER, architectures, main
 
 URL = "https://backend.example.test"
 
 
 def core(baked: str) -> bytes:
     return b"\x7fELF\0" + CORE_MARKER + b"\0" + baked.encode() + b"\0"
+
+
+def universal(*builds: bytes) -> bytes:
+    """A universal Mach-O file: a header that points to one build per architecture."""
+    offset = 8 + 20 * len(builds)
+    header = b"\xca\xfe\xba\xbe" + struct.pack(">I", len(builds))
+    for build in builds:
+        header += struct.pack(">5I", 0, 0, offset, len(build), 0)
+        offset += len(build)
+    return header + b"".join(builds)
 
 
 GOOD = core(URL)
@@ -58,6 +69,10 @@ class CheckStagingUrlTest(unittest.TestCase):
     def test_accepts_a_core_with_a_url(self) -> None:
         self.assertEqual(self.check("RACommons-ios.zip", zipped(libRACommons__a=GOOD)), 0)
 
+    def test_accepts_the_url_it_is_given(self) -> None:
+        other = "https://other.example.test/base"
+        self.assertEqual(self.check("librac_commons.so", core(other), url=other), 0)
+
     def test_refuses_the_placeholder_in_every_archive_type(self) -> None:
         self.assertEqual(self.check("RACommons-ios.zip", zipped(libRACommons__a=BAD)), 1)
         self.assertEqual(self.check("kit.tar.gz", tarred("lib/librac_commons.a", BAD)), 1)
@@ -69,7 +84,15 @@ class CheckStagingUrlTest(unittest.TestCase):
                 self.assertEqual(self.check("librac_commons.so", core(baked)), 1)
 
     def test_needs_a_usable_url_to_compare_with(self) -> None:
-        for url in ("", "YOUR_STAGING_BASE_URL", "http://backend.example.test", "https://", "https://a b.test"):
+        for url in (
+            "",
+            "YOUR_STAGING_BASE_URL",
+            "http://backend.example.test",
+            "https://",
+            "https://a b.test",
+            "https://backend.example.test/base?key=1",
+            "https://backend.example.test/base#part",
+        ):
             with self.subTest(url=url):
                 self.assertEqual(self.check("librac_commons.so", core(url), url=url), 2)
 
@@ -93,8 +116,19 @@ class CheckStagingUrlTest(unittest.TestCase):
         files = zipped(libother__a=b"\0YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
         self.assertEqual(self.check("RACommons-ios.zip", files), 0)
 
-    def test_a_universal_binary_with_one_bad_slice_fails(self) -> None:
-        self.assertEqual(self.check("librac_commons.dylib", GOOD + BAD), 1)
+    def test_checks_every_architecture_of_a_universal_binary(self) -> None:
+        self.assertEqual(self.check("librac_commons.dylib", universal(GOOD, GOOD)), 0)
+        for bad in (BAD, core("https://other.example.test"), core("")):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.check("librac_commons.dylib", universal(GOOD, bad)), 1)
+                self.assertEqual(self.check("librac_commons.dylib", universal(bad, GOOD)), 1)
+
+    def test_a_java_class_is_not_a_universal_binary(self) -> None:
+        java_class = b"\xca\xfe\xba\xbe\0\0\0\x41 constants and code"
+        self.assertEqual(architectures(java_class), [java_class])
+
+    def test_a_placeholder_next_to_the_url_fails(self) -> None:
+        self.assertEqual(self.check("librac_commons.a", GOOD + BAD), 1)
 
     def test_refuses_to_pass_when_there_is_no_core(self) -> None:
         self.assertEqual(self.check("RABackendONNX-ios.zip", zipped(libonnx__a=b"\0onnx")), 1)

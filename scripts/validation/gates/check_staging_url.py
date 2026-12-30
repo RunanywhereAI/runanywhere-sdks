@@ -22,6 +22,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import struct
 import sys
 import tarfile
 import zipfile
@@ -33,12 +34,23 @@ from check_plugin_natives import PLACEHOLDER_STAGING_URL
 # An endpoint the core calls: a string in every build of it, WASM included, and in
 # nothing that merely links to it.
 CORE_MARKER = b"/api/v1/auth/sdk/authenticate"
-USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/\S*)?")
+USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/[^\s?#]*)?")
+UNIVERSAL_MAGIC = b"\xca\xfe\xba\xbe"
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
 
 
+def architectures(data: bytes) -> list[bytes]:
+    """The builds inside a universal Mach-O file; any other file as it is."""
+    count = int.from_bytes(data[4:8], "big")
+    # A Java class file starts with the same four bytes, then its version: 45 or more.
+    if not data.startswith(UNIVERSAL_MAGIC) or count >= 45:
+        return [data]
+    headers = struct.iter_unpack(">5I", data[8 : 8 + 20 * count])
+    return [data[offset : offset + size] for _cpu, _subtype, offset, size, _align in headers]
+
+
 def leaves(name: str, data: bytes) -> Iterator[tuple[str, bytes]]:
-    """Every file in `data`, with archives unpacked all the way down."""
+    """Every file in `data`, with archives and universal binaries unpacked all the way down."""
     if zipfile.is_zipfile(io.BytesIO(data)) and data.startswith(b"PK"):
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             for member in archive.infolist():
@@ -51,7 +63,8 @@ def leaves(name: str, data: bytes) -> Iterator[tuple[str, bytes]]:
                 if content is not None:
                     yield from leaves(f"{name}!{member.name}", content.read())
     else:
-        yield name, data
+        for build in architectures(data):
+            yield name, build
 
 
 def is_native(name: str, data: bytes) -> bool:
@@ -73,7 +86,6 @@ def main(paths: list[str]) -> int:
         for name, data in leaves(path.name, path.read_bytes()):
             if CORE_MARKER not in data or not is_native(name, data):
                 continue
-            # A universal binary can hold one good build and one with the placeholder.
             if PLACEHOLDER_STAGING_URL in data or url.encode() not in data:
                 bad.append(name)
             else:
