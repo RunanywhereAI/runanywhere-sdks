@@ -190,17 +190,6 @@ rac_result_t publish_with_session(
     const std::map<std::string, std::string>* extra_properties = nullptr);
 
 // ---------------------------------------------------------------------------
-// Destination router. Called by publish() after the PUBLIC proto stream has
-// been fed: routes the event to TELEMETRY (telemetry_manager_track_proto) and
-// LOG (structured log) sinks based on the envelope `destination` bitmask. The
-// PUBLIC bit is already satisfied by rac_sdk_event_publish_proto inside
-// publish(); this only handles the non-public sinks. `serialized_bytes` is the
-// already-serialized SDKEvent (so the router does not re-serialize).
-// ---------------------------------------------------------------------------
-void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_bytes,
-           size_t serialized_size);
-
-// ---------------------------------------------------------------------------
 // STARTED and FAILED of a start whose configuration was refused, for the app
 // only. Such a start has no account, so telemetry could send them only for the
 // last one or the next one.

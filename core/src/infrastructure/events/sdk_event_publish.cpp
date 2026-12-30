@@ -112,6 +112,29 @@ std::string generate_event_id() {
     return buffer;
 }
 
+// Feeds the TELEMETRY and LOG sinks, by the destination bitmask of the envelope. `run` is the
+// telemetry run in which the event happened.
+void route(const runanywhere::v1::SDKEvent& event, uint32_t run, const uint8_t* serialized_bytes,
+           size_t serialized_size) {
+    const int32_t dest = static_cast<int32_t>(event.destination());
+
+    // TELEMETRY sink: feed the registered telemetry manager directly from the
+    // serialized proto. The manager extracts every metric per oneof case.
+    if (dest & static_cast<int32_t>(runanywhere::v1::EVENT_DESTINATION_TELEMETRY)) {
+        auto sink = acquire_telemetry_sink();
+        if (sink && serialized_bytes != nullptr) {
+            rac::telemetry::track(sink.get(), run, serialized_bytes, serialized_size);
+        }
+    }
+
+    // LOG sink: opt-in structured local log breadcrumb.
+    if (dest & static_cast<int32_t>(runanywhere::v1::EVENT_DESTINATION_LOG)) {
+        RAC_LOG_DEBUG("Events", "[log-sink] component=%d category=%d id=%s",
+                      static_cast<int>(event.component()), static_cast<int>(event.category()),
+                      event.id().c_str());
+    }
+}
+
 }  // namespace
 
 rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
@@ -139,6 +162,8 @@ rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKCompo
 }
 
 rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event) {
+    // Before the app is told: its handler can start the SDK with another account.
+    const uint32_t run = rac::telemetry::current_run();
     const size_t size = event.ByteSizeLong();
     std::vector<uint8_t> bytes(size);
     if (size > 0 && !event.SerializeToArray(bytes.data(), static_cast<int>(bytes.size()))) {
@@ -155,30 +180,9 @@ rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event) {
     }
 
     // TELEMETRY + LOG sinks.
-    route(event, bytes.empty() ? nullptr : bytes.data(), bytes.size());
+    route(event, run, bytes.empty() ? nullptr : bytes.data(), bytes.size());
 
     return result;
-}
-
-void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_bytes,
-           size_t serialized_size) {
-    const int32_t dest = static_cast<int32_t>(event.destination());
-
-    // TELEMETRY sink: feed the registered telemetry manager directly from the
-    // serialized proto. The manager extracts every metric per oneof case.
-    if (dest & static_cast<int32_t>(runanywhere::v1::EVENT_DESTINATION_TELEMETRY)) {
-        auto sink = acquire_telemetry_sink();
-        if (sink && serialized_bytes != nullptr) {
-            rac_telemetry_manager_track_proto(sink.get(), serialized_bytes, serialized_size);
-        }
-    }
-
-    // LOG sink: opt-in structured local log breadcrumb.
-    if (dest & static_cast<int32_t>(runanywhere::v1::EVENT_DESTINATION_LOG)) {
-        RAC_LOG_DEBUG("Events", "[log-sink] component=%d category=%d id=%s",
-                      static_cast<int>(event.component()), static_cast<int>(event.category()),
-                      event.id().c_str());
-    }
 }
 
 // Each typed overload moves its payload into the matching SDKEvent oneof arm,
@@ -258,9 +262,7 @@ void hold_telemetry_until_started() {
 
 void drop_unsent_telemetry() {
     auto sink = acquire_telemetry_sink();
-    if (sink) {
-        rac::telemetry::drop_unsent(sink.get());
-    }
+    rac::telemetry::start_run_of_another_account(sink.get());
 }
 
 rac_result_t flush_telemetry_with_failed_batches() {
@@ -305,7 +307,9 @@ extern "C" rac_result_t rac_events_flush_telemetry_sink(void) {
 
 void rac::events::hold_telemetry_until_started() {}
 
-void rac::events::drop_unsent_telemetry() {}
+void rac::events::drop_unsent_telemetry() {
+    rac::telemetry::start_run_of_another_account(nullptr);
+}
 
 rac_result_t rac::events::flush_telemetry_with_failed_batches() {
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;

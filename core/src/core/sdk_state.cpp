@@ -13,17 +13,18 @@
  */
 
 #include <mutex>
+#include <optional>
 #include <string>
 
+#include "core/internal/sdk_state_internal.h"
+#include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/network/auth_session_internal.h"
+#include "infrastructure/network/base_url.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/network/rac_environment.h"
-
-#include "infrastructure/events/sdk_event_publish.h"
-#include "infrastructure/network/auth_session_internal.h"
-#include "infrastructure/network/base_url.h"
 
 // =============================================================================
 // Internal C++ State Class
@@ -160,6 +161,15 @@ class SDKState {
         return tl_device_id.c_str();
     }
 
+    // See rac::state::needs_account().
+    std::optional<bool> needsAccount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!is_initialized_ && api_key_.empty()) {
+            return std::nullopt;
+        }
+        return rac_env_auth_expected(environment_, api_key_.c_str());
+    }
+
     // ==========================================================================
     // Device State
     // ==========================================================================
@@ -198,6 +208,10 @@ class SDKState {
     // Device
     bool is_device_registered_ = false;
 };
+
+std::optional<bool> rac::state::needs_account() {
+    return SDKState::instance().needsAccount();
+}
 
 // =============================================================================
 // C API Implementation

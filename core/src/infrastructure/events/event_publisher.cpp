@@ -211,21 +211,6 @@ runanywhere::v1::SDKEvent initialization_failed_event(rac_result_t error_code,
     return event;
 }
 
-rac_result_t publish_message(const runanywhere::v1::SDKEvent& event) {
-    const size_t size = event.ByteSizeLong();
-    std::vector<uint8_t> bytes(size);
-    if (size > 0 && !event.SerializeToArray(bytes.data(), static_cast<int>(bytes.size()))) {
-        return RAC_ERROR_EVENT_PUBLISH_FAILED;
-    }
-    rac_result_t result = rac_sdk_event_publish_proto(bytes.data(), bytes.size());
-    // Feed the non-public sinks (TELEMETRY/LOG) through the canonical destination
-    // router so events emitted via this helper reach telemetry exactly like those
-    // emitted via rac::events::publish (sdk_event_publish.cpp). publish_message
-    // is only used for PUBLIC-bit events, so this never double-publishes PUBLIC.
-    rac::events::route(event, bytes.data(), bytes.size());
-    return result;
-}
-
 #endif
 
 }  // namespace
@@ -368,7 +353,7 @@ rac_result_t rac_sdk_event_publish_failure(rac_result_t error_code, const char* 
     // set. component/operation/error/retryable already live on the envelope
     // (component above, operation_id above, error above, error.retryable);
     // there is no separate payload to populate.
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)error_code;
     (void)message;
@@ -390,7 +375,7 @@ namespace rac::events {
 
 rac_result_t publish_initialization_started() {
 #if defined(RAC_HAVE_PROTOBUF)
-    return publish_message(initialization_started_event());
+    return rac::events::publish_prebuilt(initialization_started_event());
 #else
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 #endif
@@ -405,7 +390,7 @@ rac_result_t publish_initialization_completed(int64_t duration_ms) {
     if (duration_ms >= 0) {
         (*event.mutable_properties())["duration_ms"] = std::to_string(duration_ms);
     }
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)duration_ms;
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
@@ -414,7 +399,7 @@ rac_result_t publish_initialization_completed(int64_t duration_ms) {
 
 rac_result_t publish_initialization_failed(rac_result_t error_code, const char* message) {
 #if defined(RAC_HAVE_PROTOBUF)
-    return publish_message(initialization_failed_event(error_code, message));
+    return rac::events::publish_prebuilt(initialization_failed_event(error_code, message));
 #else
     (void)error_code;
     (void)message;
@@ -426,10 +411,10 @@ rac_result_t publish_initialization_failed(rac_result_t error_code, const char* 
 rac_result_t publish_initialization_refused(rac_result_t error_code, const char* message) {
     runanywhere::v1::SDKEvent started = initialization_started_event();
     started.set_destination(runanywhere::v1::EVENT_DESTINATION_PUBLIC);
-    (void)publish_message(started);
+    (void)rac::events::publish_prebuilt(started);
     runanywhere::v1::SDKEvent failed = initialization_failed_event(error_code, message);
     failed.set_destination(runanywhere::v1::EVENT_DESTINATION_PUBLIC);
-    return publish_message(failed);
+    return rac::events::publish_prebuilt(failed);
 }
 #endif
 
@@ -439,7 +424,7 @@ rac_result_t publish_shutdown() {
     populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_SHUTDOWN,
                       runanywhere::v1::ERROR_SEVERITY_INFO);
     event.mutable_initialization()->set_stage(runanywhere::v1::INITIALIZATION_STAGE_SHUTDOWN);
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 #endif
@@ -473,7 +458,7 @@ rac_result_t publish_device_registration_failed(rac_result_t error_code, const c
         device->set_error(message);
     populate_error(event.mutable_error(), error_code, message,
                    runanywhere::v1::SDK_COMPONENT_UNSPECIFIED);
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)error_code;
     (void)message;
@@ -491,7 +476,7 @@ rac_result_t publish_device_registration_state_changed(bool registered) {
                                 : runanywhere::v1::DEVICE_EVENT_KIND_DEVICE_STATE_CHANGED);
     device->set_property("registered");
     device->set_new_value(registered ? "true" : "false");
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)registered;
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
@@ -518,7 +503,7 @@ rac_result_t publish_auth_succeeded(const char* subject_id, const char* provider
     if (device_id != nullptr && device_id[0] != '\0') {
         (*event.mutable_properties())["device_id"] = device_id;
     }
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)subject_id;
     (void)provider;
@@ -550,7 +535,7 @@ rac_result_t publish_auth_token_refreshed(const char* subject_id, const char* pr
     if (device_id != nullptr && device_id[0] != '\0') {
         (*event.mutable_properties())["device_id"] = device_id;
     }
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)subject_id;
     (void)provider;
@@ -580,7 +565,7 @@ rac_result_t publish_auth_failed(rac_result_t error_code, const char* message, c
         auth->set_error(message);
     populate_error(event.mutable_error(), error_code, message,
                    runanywhere::v1::SDK_COMPONENT_UNSPECIFIED);
-    return publish_message(event);
+    return rac::events::publish_prebuilt(event);
 #else
     (void)error_code;
     (void)message;

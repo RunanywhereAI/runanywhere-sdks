@@ -5,6 +5,8 @@
  * Handles event queuing, batching by modality, and HTTP callbacks.
  */
 
+#include "telemetry_manager_internal.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -14,11 +16,13 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "../device/rac_device_live_state_internal.h"
+#include "core/internal/sdk_state_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
@@ -27,7 +31,6 @@
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
-#include "telemetry_manager_internal.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include "component_types.pb.h"
@@ -54,10 +57,10 @@ struct rac_telemetry_manager {
     enum class AccountNeed { kUnknown, kNo, kYes };
     std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
     std::atomic<bool> waits_for_start{false};
-    // Raised when the lists below are cleared for another account, under all their locks. A list
-    // takes an event, or what a flush took out of it, only while this is still the run it is
-    // from; checked under the list's lock.
-    std::atomic<uint32_t> run{0};
+    // The run that the lists below belong to, see rac::telemetry::current_run(). Changed under all
+    // their locks, together with the lists. A list takes an event, or what a flush took out of
+    // it, only while this is still the run it is from; checked under the list's lock.
+    uint32_t run = rac::telemetry::current_run();
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -130,6 +133,14 @@ struct rac_telemetry_manager {
 // =============================================================================
 
 namespace {
+
+std::atomic<uint32_t> g_run{0};  // see rac::telemetry::current_run()
+
+/**
+ * Forgets the events and batches of an earlier run, and those being sent. Every way in asks for
+ * this, because a manager that is not the SDK's sink hears of no start.
+ */
+void drop_other_runs(rac_telemetry_manager_t* manager);
 
 // The batch whose HTTP callback is running on this thread, and the one this
 // thread polled last; 0 when there is none. Platforms read them through
@@ -347,16 +358,17 @@ void rac_telemetry_manager_destroy(rac_telemetry_manager_t* manager) {
     rac_telemetry_manager_flush(manager);
 
     // Anything still queued (e.g. flush deferred pre-auth) is freed, not sent
+    std::vector<rac_telemetry_payload_t> unsent;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
-        if (!manager->queue.empty()) {
-            RAC_LOG_WARNING("Telemetry", "Dropping %zu unsent telemetry event(s) on destroy",
-                            manager->queue.size());
-        }
-        for (auto& event : manager->queue) {
-            free_payload_strings(event);
-        }
-        manager->queue.clear();
+        unsent.swap(manager->queue);
+    }
+    if (!unsent.empty()) {
+        RAC_LOG_WARNING("Telemetry", "Dropping %zu unsent telemetry event(s) on destroy",
+                        unsent.size());
+    }
+    for (auto& event : unsent) {
+        free_payload_strings(event);
     }
 
     delete manager;
@@ -398,6 +410,7 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
+    drop_other_runs(manager);
     t_polled_batch_id = 0;
     rac_telemetry_manager::PendingHttpRequest req;
     {
@@ -527,14 +540,16 @@ void stamp_live_device_state(rac_telemetry_manager_t* manager, rac_telemetry_pay
     copy.online_core_count = rac_cpu_online_core_count();
 }
 
-// `run` is read when the event comes in: the app can start with another account while the
-// device is read, and the event is not for that one.
+// `run` is read when the event comes in: the app can start with another account while it is told
+// about the event or the device is read, and the event is not for that one.
 rac_result_t track_event(rac_telemetry_manager_t* manager, const rac_telemetry_payload_t* payload,
                          uint32_t run) {
     // The backend refuses a whole batch for one event without a type.
     if (!payload || !payload->event_type || payload->event_type[0] == '\0') {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+
+    drop_other_runs(manager);
 
     // Deep copy payload for queue
     rac_telemetry_payload_t copy = *payload;
@@ -640,7 +655,8 @@ rac_result_t track_event(rac_telemetry_manager_t* manager, const rac_telemetry_p
 
 rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                                          const rac_telemetry_payload_t* payload) {
-    return manager ? track_event(manager, payload, manager->run) : RAC_ERROR_INVALID_ARGUMENT;
+    return manager ? track_event(manager, payload, rac::telemetry::current_run())
+                   : RAC_ERROR_INVALID_ARGUMENT;
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -990,10 +1006,14 @@ bool telemetry_records(const SDKEvent& ev) {
 
 rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
                                                const uint8_t* sdk_event_bytes, size_t len) {
+    return rac::telemetry::track(manager, rac::telemetry::current_run(), sdk_event_bytes, len);
+}
+
+rac_result_t rac::telemetry::track(rac_telemetry_manager_t* manager, uint32_t run,
+                                   const uint8_t* sdk_event_bytes, size_t len) {
     if (!manager) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
-    const uint32_t run = manager->run;
 
     SDKEvent ev;
     if (sdk_event_bytes != nullptr && len > 0 &&
@@ -1670,6 +1690,11 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
     return manager ? RAC_SUCCESS : RAC_ERROR_INVALID_ARGUMENT;
 }
 
+rac_result_t rac::telemetry::track(rac_telemetry_manager_t* manager, uint32_t /*run*/,
+                                   const uint8_t* sdk_event_bytes, size_t len) {
+    return rac_telemetry_manager_track_proto(manager, sdk_event_bytes, len);
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 // =============================================================================
@@ -1729,23 +1754,39 @@ void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::
 using AccountNeed = rac_telemetry_manager::AccountNeed;
 
 /**
- * A development run has an account only with a key, and the key is there only
- * while the SDK runs. During a start the answer is unknown; a manager that is
- * used without the SDK has none. After shutdown the last answer stands, so unsent
- * events of an account never go out without it.
+ * The SDK says it while it runs: an app can keep its manager for a start in another
+ * environment. During a start the answer is unknown. After a shutdown the last one stands, so
+ * unsent events of an account never go out without it. A manager that is used without the SDK
+ * goes by its own environment.
  */
 AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
-    // Asked on both sides of the key: a start or a shutdown on another thread
-    // must not make a run with a key look like one without.
-    const bool was_running = rac_state_is_initialized();
-    if (rac_env_auth_expected(manager->environment, rac_state_get_api_key())) {
-        manager->account_need = AccountNeed::kYes;
-    } else if (was_running && rac_state_is_initialized()) {
-        manager->account_need = AccountNeed::kNo;
+    const auto to_need = [](bool needs_account) {
+        return needs_account ? AccountNeed::kYes : AccountNeed::kNo;
+    };
+    if (const std::optional<bool> needs_account = rac::state::needs_account()) {
+        manager->account_need = to_need(*needs_account);
     } else if (!manager->waits_for_start && manager->account_need == AccountNeed::kUnknown) {
-        return AccountNeed::kNo;
+        return to_need(rac_env_auth_expected(manager->environment, nullptr));
     }
     return manager->account_need;
+}
+
+void drop_other_runs(rac_telemetry_manager_t* manager) {
+    // All at once, or a flush in between takes old events for those of the new run.
+    const std::scoped_lock lock(manager->queue_mutex, manager->http_queue_mutex,
+                                manager->retry_mutex);
+    const uint32_t run = g_run;
+    if (manager->run == run) {
+        return;
+    }
+    manager->run = run;
+    for (auto& event : manager->queue) {
+        free_payload_strings(event);
+    }
+    manager->queue.clear();
+    manager->http_queue.clear();
+    manager->retry_queue.clear();
+    manager->inflight.clear();
 }
 
 }  // namespace
@@ -1755,18 +1796,15 @@ void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
     manager->account_need = AccountNeed::kUnknown;
 }
 
-void rac::telemetry::drop_unsent(rac_telemetry_manager_t* manager) {
-    // All at once, or a flush in between takes old events for those of the new run.
-    const std::scoped_lock lock(manager->queue_mutex, manager->http_queue_mutex,
-                                manager->retry_mutex);
-    ++manager->run;
-    for (auto& event : manager->queue) {
-        free_payload_strings(event);
+uint32_t rac::telemetry::current_run() {
+    return g_run;
+}
+
+void rac::telemetry::start_run_of_another_account(rac_telemetry_manager_t* sink) {
+    ++g_run;
+    if (sink) {
+        drop_other_runs(sink);
     }
-    manager->queue.clear();
-    manager->http_queue.clear();
-    manager->retry_queue.clear();
-    manager->inflight.clear();
 }
 
 rac_result_t rac::telemetry::flush_with_failed_batches(rac_telemetry_manager_t* manager) {
@@ -1796,7 +1834,8 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     // token: events flush unauthenticated and the backend attributes them to
     // the PUBLIC org. The first event of a start is published before the key is
     // known, so it waits for the next one.
-    const uint32_t run = manager->run;
+    const uint32_t run = rac::telemetry::current_run();
+    drop_other_runs(manager);
     const AccountNeed account = find_account_need(manager);
     const bool requires_auth = account == AccountNeed::kYes;
     if (account == AccountNeed::kUnknown || (requires_auth && !rac_auth_is_authenticated())) {
