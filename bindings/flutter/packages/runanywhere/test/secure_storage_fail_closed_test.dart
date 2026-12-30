@@ -82,7 +82,6 @@ void main() {
       expect(bridge, contains('runCleanup(DartBridgeFileManager.unregister);'));
       expect(bridge, contains('DartBridgeState.instance.shutdown('));
       expect(bridge, contains('runCleanup(DartBridgeAuth.reset);'));
-      expect(bridge, contains('runCleanup(DartBridgeHTTP.instance.shutdown);'));
       expect(
         bridge,
         contains('runCleanup(HTTPClientAdapter.shared.shutdown);'),
@@ -99,7 +98,7 @@ void main() {
       expect(
         bridge.indexOf('DartBridgeState.instance.shutdown('),
         lessThan(
-          bridge.indexOf('runCleanup(DartBridgeHTTP.instance.shutdown);'),
+          bridge.indexOf('runCleanup(HTTPClientAdapter.shared.shutdown);'),
         ),
       );
       expect(
@@ -149,10 +148,13 @@ void main() {
         bridge,
         contains("throw StateError('SDK shutdown is in progress')"),
       );
-      final http = File('lib/native/dart_bridge_http.dart').readAsStringSync();
-      expect(http, contains('_apiKey = null;'));
-      expect(http, contains('_baseURL = null;'));
-      expect(http, contains('_isConfigured = false;'));
+      final http = File(
+        'lib/adapters/http_client_adapter.dart',
+      ).readAsStringSync();
+      final httpShutdown = http.substring(http.indexOf('void shutdown() {'));
+      expect(httpShutdown, contains("_apiKey = '';"));
+      expect(httpShutdown, contains("_baseURL = '';"));
+      expect(httpShutdown, contains('_accessToken = null;'));
       final telemetry = File(
         'lib/native/dart_bridge_telemetry.dart',
       ).readAsStringSync();
@@ -263,7 +265,6 @@ void main() {
       final device = File(
         'lib/native/dart_bridge_device.dart',
       ).readAsStringSync();
-      final http = File('lib/native/dart_bridge_http.dart').readAsStringSync();
       final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
       final platform = File(
         'lib/native/dart_bridge_platform.dart',
@@ -276,17 +277,21 @@ void main() {
       expect(adapter, contains("'x-api-key'"));
       expect(adapter, contains("'cookie'"));
       expect(adapter, isNot(contains('_hostname(')));
-      expect(device, contains('request.followRedirects = false;'));
-      expect(http, contains('followRedirects: false,'));
-      expect(http, contains('followRedirects: extraHeaders.isEmpty,'));
+      expect(device, contains('followRedirects: false,'));
 
-      for (final source in <String>[auth, device, http, platform, telemetry]) {
+      for (final source in <String>[
+        auth,
+        device,
+        adapter,
+        platform,
+        telemetry,
+      ]) {
         expect(source, isNot(matches(RegExp(r'\$e(?:\W|$)'))));
         expect(source, isNot(contains('stack.toString()')));
       }
       expect(device, isNot(contains('Device registration POST to:')));
       expect(device, isNot(contains(r'$responseBody')));
-      expect(http, isNot(contains("metadata: {'baseURL':")));
+      expect(adapter, isNot(contains("metadata: {'baseURL':")));
     });
 
     test('platform callbacks never acknowledge queued persistence', () {

@@ -15,7 +15,6 @@ import 'package:runanywhere/native/dart_bridge_embeddings.dart';
 import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/dart_bridge_events.dart';
 import 'package:runanywhere/native/dart_bridge_file_manager.dart';
-import 'package:runanywhere/native/dart_bridge_http.dart';
 import 'package:runanywhere/native/dart_bridge_llm.dart';
 import 'package:runanywhere/native/dart_bridge_lora.dart';
 import 'package:runanywhere/native/dart_bridge_model_lifecycle.dart';
@@ -246,27 +245,19 @@ class DartBridge {
   /// Initialize service bridges.
   ///
   /// This is Phase 2 of 2-phase initialization:
-  /// 1. Setup HTTP transport/native config (if needed)
-  /// 2. Register platform-owned async callbacks and secure-storage caches
-  /// 3. Initialize C++ state/auth secure storage with resolved credentials
-  /// 4. Drive commons-owned deterministic Phase 2 orchestration
+  /// 1. Register platform-owned async callbacks and secure-storage caches
+  /// 2. Install the auth secure storage
+  /// 3. Drive commons-owned deterministic Phase 2 orchestration
   ///
   /// Call this AFTER Phase 1. Can be called in background.
   ///
-  /// [apiKey] API key for production/staging
-  /// [baseURL] Backend URL for production/staging
-  /// [deviceId] Device identifier
+  /// [buildToken] Build token forwarded to commons
   // `force_refresh_assignments`/`flush_telemetry`/
   // `discover_downloaded_models`/`rescan_local_models` were deleted outright
   // from `SdkInitPhase2Request` (idl/sdk_init.proto): "Telemetry flushing and
   // registry/local-file reconciliation are commons behaviour, not per-call
   // hints" — commons now always performs them during Phase 2.
-  static Future<SdkInitResult?> initializeServices({
-    String? apiKey,
-    String? baseURL,
-    String? deviceId,
-    String? buildToken,
-  }) async {
+  static Future<SdkInitResult?> initializeServices({String? buildToken}) async {
     if (!_isInitialized) {
       throw StateError('Must call initialize() before initializeServices()');
     }
@@ -278,30 +269,10 @@ class DartBridge {
 
     _logger.debug('Starting Phase 2 services initialization');
 
-    // Step 1: HTTP transport — configure C++ HTTP layer BEFORE phase2 so that
-    // rac_sdk_init_phase2_proto's device-registration POST has a live transport.
-    // Mirrors Swift Step 1 in _performServicesInitialization(): setupHTTP runs
-    // before CppBridge.SdkInit.phase2() (RunAnywhere.swift:266-279 → :287).
-    if (!DartBridgeHTTP.instance.isConfigured) {
-      try {
-        await DartBridgeHTTP.instance.configure(
-          environment: _environment,
-          apiKey: apiKey,
-          baseURL: baseURL,
-        );
-        _logger.debug('HTTP transport configured');
-      } catch (_) {
-        _logger.warning('HTTP setup failed; SDK remains offline');
-      }
-    }
-
-    // Step 2: Register platform-owned async callbacks before commons Phase 2.
+    // Step 1: Register platform-owned async callbacks before commons Phase 2.
     // Device registration itself is owned by rac_sdk_init_phase2_proto; this
     // call only installs callbacks, SharedPreferences, and the cached device id.
-    await DartBridgeDevice.register(
-      environment: _environment,
-      baseURL: baseURL,
-    );
+    await DartBridgeDevice.register(environment: _environment);
     _logger.debug('Device callbacks wired for Phase 2');
 
     // Platform services registration also drains the async secure-storage cache
@@ -309,16 +280,13 @@ class DartBridge {
     await DartBridgePlatform.registerServices();
     _logger.debug('Platform services registered');
 
-    // Step 3: Install auth secure storage now that platform async caches are
+    // Step 2: Install auth secure storage now that platform async caches are
     // ready. Commons Phase 1 already owns rac_state_initialize with the
     // resolved credentials/device ID.
-    await DartBridgeState.instance.initialize(
-      environment: _environment,
-      baseURL: baseURL,
-    );
+    await DartBridgeState.instance.initialize(environment: _environment);
     _logger.debug('Auth secure storage initialized');
 
-    // Step 4: Drive the canonical Phase 2 step-list inside commons. HTTP and
+    // Step 3: Drive the canonical Phase 2 step-list inside commons. HTTP and
     // platform callbacks are configured, and model paths are set by
     // RunAnywhere._runPhase2 before this call so commons can discover local
     // downloads through the global registry.
@@ -452,7 +420,6 @@ class DartBridge {
     }
     if (telemetryShutdownComplete) {
       runCleanup(DartBridgeEvents.unregister);
-      runCleanup(DartBridgeHTTP.instance.shutdown);
       runCleanup(HTTPClientAdapter.shared.shutdown);
       runCleanup(DartBridgePlatform.unregister);
       runCleanup(DartBridgeAuth.reset);
@@ -496,9 +463,6 @@ class DartBridge {
 
   /// Events bridge
   static DartBridgeEvents get events => DartBridgeEvents.instance;
-
-  /// HTTP bridge
-  static DartBridgeHTTP get http => DartBridgeHTTP.instance;
 
   /// Embeddings bridge
   static DartBridgeEmbeddings get embeddings => DartBridgeEmbeddings.shared;

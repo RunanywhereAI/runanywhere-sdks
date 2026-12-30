@@ -47,10 +47,7 @@ class DartBridgeAuth {
   // ============================================================================
 
   /// Initialize auth manager with secure storage callbacks
-  static Future<void> initialize({
-    required SDKEnvironment environment,
-    String? baseURL,
-  }) async {
+  static Future<void> initialize({required SDKEnvironment environment}) async {
     if (_isInitialized) return;
 
     try {
@@ -108,10 +105,7 @@ class DartBridgeAuth {
       _isInitialized = true;
       _logger.debug(
         'Auth manager initialized',
-        metadata: {
-          'environment': environment.toString(),
-          'hasBaseURL': '${baseURL != null && baseURL.isNotEmpty}',
-        },
+        metadata: {'environment': environment.toString()},
       );
     } catch (_) {
       _isInitialized = false;

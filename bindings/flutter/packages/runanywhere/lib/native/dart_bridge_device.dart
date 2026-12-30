@@ -12,9 +12,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/constants/sdk_constants.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
-import 'package:runanywhere/generated/ra_defaults_pool.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
-import 'package:runanywhere/native/dart_bridge_auth.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
@@ -57,12 +55,6 @@ class DartBridgeDevice {
 
   /// SharedPreferences instance (lazily initialized)
   static SharedPreferences? _prefs;
-
-  /// Base URL for HTTP calls
-  static String? _baseURL;
-
-  /// Access token for authenticated requests
-  static String? _accessToken;
 
   // ============================================================================
   // Captured HTTP Request (for deferred async execution)
@@ -159,14 +151,7 @@ class DartBridgeDevice {
 
   /// Register device callbacks with C++ (full async init, Phase 2)
   /// Must be called during SDK init after platform adapter
-  static Future<void> register({
-    required SDKEnvironment environment,
-    String? baseURL,
-    String? accessToken,
-  }) async {
-    _baseURL = baseURL;
-    _accessToken = accessToken;
-
+  static Future<void> register({required SDKEnvironment environment}) async {
     // Register callbacks if not already done in Phase 1
     if (!_callbacksRegistered) {
       registerCallbacks();
@@ -222,11 +207,6 @@ class DartBridgeDevice {
     }
   }
 
-  /// Update access token (called after authentication)
-  static void setAccessToken(String? token) {
-    _accessToken = token;
-  }
-
   /// Execute the device-registration HTTP request captured by the C callback.
   /// Commons owns the `rac_device_manager_register_if_needed` call; Flutter
   /// only drains the request because Dart FFI callbacks cannot await network I/O.
@@ -269,8 +249,6 @@ class DartBridgeDevice {
     _cachedDeviceId = null;
     _cachedRegistrationInfo = _DeviceRegistrationInfoSnapshot.defaults();
     _prefs = null;
-    _baseURL = null;
-    _accessToken = null;
     _pendingEndpoint = null;
     _pendingBody = null;
     _pendingRequiresAuth = false;
@@ -295,76 +273,31 @@ class DartBridgeDevice {
     if (endpoint == null || body == null) return;
 
     final logger = SDKLogger('DartBridge.Device.HTTP');
-
-    // Build full URL: baseURL + endpoint path
-    // Matches Kotlin: baseUrl.trimEnd('/') + finalEndpoint
-    final baseURL = _baseURL ?? RADefaultsEnvironment.productionBaseUrl;
-    final trimmedBase = baseURL.endsWith('/')
-        ? baseURL.substring(0, baseURL.length - 1)
-        : baseURL;
-
-    // Every environment registers through the backend endpoint (the C++
-    // callback supplies the resolved path). No datastore-specific rewrite.
-    final fullUrl = '$trimmedBase$endpoint';
-
-    // Build headers matching Kotlin/Swift
-    final headers = <String, String>{
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-    };
-
-    final accessToken =
-        _accessToken ?? DartBridgeAuth.instance.getAccessToken();
-    if (requiresAuth) {
-      // Fall back to the SDK API key when no access token has been issued yet.
-      // Device registration is the first authenticated call (before any JWT
-      // exists), so without this fallback the Authorization header is omitted
-      // and the backend returns 401 "Authorization header missing". Kotlin
-      // parity: HTTPClientAdapter.resolveToken() resolves token -> apiKey.
-      final token = (accessToken != null && accessToken.isNotEmpty)
-          ? accessToken
-          : HTTPClientAdapter.shared.apiKey;
-      if (token.isNotEmpty) {
-        headers['Authorization'] = 'Bearer $token';
-      }
-    }
-
     logger.debug('Device registration POST started');
-
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10);
-
     try {
-      final request = await client.postUrl(Uri.parse(fullUrl));
-      // Registration carries a bearer/API credential and a JSON body. Never
-      // replay either to a redirect target.
-      request.followRedirects = false;
-      headers.forEach((key, value) => request.headers.set(key, value));
-      request.write(body);
-
-      final response = await request.close().timeout(
-        const Duration(seconds: 30),
+      // The shared adapter owns the backend URL and the header rules. The body
+      // and credentials must never be replayed to a redirect target.
+      final response = await HTTPClientAdapter.shared.send(
+        method: 'POST',
+        path: endpoint,
+        body: body,
+        requiresAuth: requiresAuth,
+        followRedirects: false,
       );
-
-      final statusCode = response.statusCode;
-      final isSuccess =
-          (statusCode >= 200 && statusCode < 300) || statusCode == 409;
-
-      if (isSuccess) {
-        logger.debug('Device registration successful (status=$statusCode)');
-      } else {
-        await response.drain<void>();
-        logger.warning('Device registration failed (status=$statusCode)');
-        // Roll back set_registered so it retries on next launch
-        _rollBackRegistration(logger);
+      // 409: the backend already knows this device.
+      if (response.isSuccess || response.statusCode == 409) {
+        logger.debug(
+          'Device registration successful (status=${response.statusCode})',
+        );
+        return;
       }
+      logger.warning(
+        'Device registration failed (status=${response.statusCode})',
+      );
     } catch (_) {
       logger.warning('Device registration HTTP request failed');
-      // Roll back set_registered so it retries on next launch
-      _rollBackRegistration(logger);
-    } finally {
-      client.close();
     }
+    _rollBackRegistration(logger);
   }
 
   /// Roll back device registration on HTTP failure.

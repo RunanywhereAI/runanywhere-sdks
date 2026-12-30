@@ -166,7 +166,6 @@ dart_bridge_environment.dart      # environment proto
 dart_bridge_events.dart           # SDK event stream from C++
 dart_bridge_file_manager.dart     # file ops
 dart_bridge_hardware.dart         # hardware profile
-dart_bridge_http.dart             # HTTP transport (Dart side)
 dart_bridge_llm.dart              # LLM generate / generateStream
 dart_bridge_lora.dart             # LoRA adapter ops
 dart_bridge_model_lifecycle.dart  # load / unload / current

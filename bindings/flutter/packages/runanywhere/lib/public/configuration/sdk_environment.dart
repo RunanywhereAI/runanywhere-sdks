@@ -165,9 +165,9 @@ class SDKInitParams {
   }
 
   factory SDKInitParams.forDevelopment({String apiKey = ''}) {
-    // Development mode uses local analytics; the backend is reached only
-    // through the effective base URL resolved by commons state, so this is a
-    // placeholder. Mirrors Swift's `SDKInitParams(forDevelopmentWithAPIKey:)`.
+    // The placeholder stands for "no URL given": commons replaces it with the
+    // backend URL baked into the binary. Mirrors Swift's
+    // `SDKInitParams(forDevelopmentWithAPIKey:)`.
     return SDKInitParams(
       apiKey: apiKey,
       baseURL: Uri.parse(RADefaultsEnvironment.developmentPlaceholderUrl),

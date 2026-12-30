@@ -312,16 +312,16 @@ abstract final class RunAnywhere {
   ) {
     final key = (apiKey ?? '').trim();
     final url = (baseUrl ?? '').trim();
-    if (url.isEmpty) {
-      // Commons resolves the baked control-plane URL for the environment; the
-      // development placeholder keeps its validated shape.
-      return SDKInitParams(
-        apiKey: key,
-        baseURL: Uri.parse(RADefaultsEnvironment.developmentPlaceholderUrl),
-        environment: environment,
-      );
+    // Without a key or a URL there is nothing to authenticate against, so the
+    // call means keyless development whatever `environment` says.
+    if (url.isEmpty &&
+        (key.isEmpty ||
+            environment == SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT)) {
+      return SDKInitParams.forDevelopment(apiKey: key);
     }
-    final parsed = Uri.tryParse(url);
+    final parsed = Uri.tryParse(
+      url.isEmpty ? RADefaultsEnvironment.productionBaseUrl : url,
+    );
     if (parsed == null) {
       throw SDKException.validationFailed(
         'Invalid base URL: $url',
@@ -364,7 +364,7 @@ abstract final class RunAnywhere {
 
       // Remote setup (auth, device registration, assignment fetch) retries in
       // the background; local inference does not wait for the network.
-      final remote = _dispatchRemoteServices(params, deviceId, logger);
+      final remote = _dispatchRemoteServices(params, logger);
       unawaited(
         remote.catchError((Object _, StackTrace _) {
           logger.warning('Remote service setup failed (non-critical)');
@@ -388,10 +388,11 @@ abstract final class RunAnywhere {
     SDKInitParams params,
     String deviceId,
   ) async {
-    final effectiveBaseURL =
-        DartBridgeState.instance.baseURL ?? params.baseURL.toString();
+    // Commons resolves keyless development to the backend URL baked into the
+    // binary. Without one there is no backend and the adapter stays off.
+    final baseURL = DartBridgeState.instance.baseURL;
     HTTPClientAdapter.shared.configure(
-      baseURL: effectiveBaseURL,
+      baseURL: baseURL ?? '',
       apiKey: params.apiKey,
       environment: params.environment,
     );
@@ -399,19 +400,16 @@ abstract final class RunAnywhere {
     await DartBridgeTelemetry.initialize(
       environment: params.environment,
       deviceId: deviceId,
-      baseURL: HTTPClientAdapter.shared.isConfigured
-          ? params.baseURL.toString()
-          : null,
+      baseURL: baseURL,
     );
     await DartBridgeModelRegistry.instance.initialize();
   }
 
   static Future<void> _dispatchRemoteServices(
     SDKInitParams params,
-    String deviceId,
     SDKLogger logger,
   ) {
-    final future = _runRemoteServices(params, deviceId, logger);
+    final future = _runRemoteServices(params, logger);
     _remoteServicesFuture = future;
     unawaited(_clearWhenSettled(future, () => _remoteServicesFuture, () {
       _remoteServicesFuture = null;
@@ -421,14 +419,9 @@ abstract final class RunAnywhere {
 
   static Future<void> _runRemoteServices(
     SDKInitParams params,
-    String deviceId,
     SDKLogger logger,
   ) async {
-    final result = await DartBridge.initializeServices(
-      apiKey: params.apiKey,
-      baseURL: params.baseURL.toString(),
-      deviceId: deviceId,
-    );
+    final result = await DartBridge.initializeServices();
     _hasCompletedHttpSetup = _isHttpSetupComplete(result);
     _httpSetupApplicable = result?.httpApplicable ?? true;
     logger.info('Remote services ready (${params.environment.description})');
@@ -459,11 +452,7 @@ abstract final class RunAnywhere {
     if (params == null) {
       throw SDKException.notInitialized();
     }
-    await _dispatchRemoteServices(
-      params,
-      await DartBridgeDevice.instance.getDeviceId(),
-      SDKLogger('RunAnywhere.Services'),
-    );
+    await _dispatchRemoteServices(params, SDKLogger('RunAnywhere.Services'));
   }
 
   static bool _isHttpSetupComplete(SdkInitResult? result) {
