@@ -8,6 +8,7 @@ const registrationState = vi.hoisted(() => ({
 }));
 const protoState = vi.hoisted(() => ({
   hasCompletedHttpSetup: true,
+  httpApplicable: true,
 }));
 const deviceIdentityStorage = vi.hoisted(() => new Map<string, string>());
 
@@ -60,7 +61,7 @@ vi.mock('../../../src/runtime/ProtoWasm', () => ({
       callback(16);
       return {
         success: true,
-        hasCompletedHttpSetup: protoState.hasCompletedHttpSetup,
+        ...protoState,
       } as T;
     }
 
@@ -71,7 +72,7 @@ vi.mock('../../../src/runtime/ProtoWasm', () => ({
       await callback(16);
       return {
         success: true,
-        hasCompletedHttpSetup: protoState.hasCompletedHttpSetup,
+        ...protoState,
       } as T;
     }
   },
@@ -125,6 +126,7 @@ describe('RunAnywhere services lifecycle', () => {
   afterEach(async () => {
     registrationState.waitForPendingRegistration.mockReset();
     protoState.hasCompletedHttpSetup = true;
+    protoState.httpApplicable = true;
     runtimeState.module = null;
     deviceIdentityStorage.clear();
     await RunAnywhere.shutdown();
@@ -246,6 +248,23 @@ describe('RunAnywhere services lifecycle', () => {
     const retry = await startWithAccountState(undefined, { signedIn: false });
     await RunAnywhere.ensureServicesReady();
     expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('does not retry when there is no backend to ask', async () => {
+    protoState.hasCompletedHttpSetup = false;
+    protoState.httpApplicable = false;
+    const retry = await startWithAccountState('app-key', { signedIn: false });
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('stops retrying when a retry finds no backend to ask', async () => {
+    protoState.hasCompletedHttpSetup = false;
+    const retry = await startWithAccountState('app-key', { signedIn: false });
+    protoState.httpApplicable = false;
+    await RunAnywhere.ensureServicesReady();
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).toHaveBeenCalledOnce();
   });
 
   it('shares one retry between callers, and a shutdown waits for it', async () => {
