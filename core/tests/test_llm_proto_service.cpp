@@ -915,7 +915,9 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
     prepare.mutable_options()->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
     for (
         const auto* schema :
-        {R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
+        {R"({"$ref":"#/$defs/A","$defs":{"A":{"items":{"type":"string"}}}})",
+         R"({"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"items":{}}}})",
+         R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
          R"({"anyOf":[{"type":"array"},{"type":"null"}],"$ref":"#/$defs/A","$defs":{"A":{"type":"array"}}})"}) {
         prepare.mutable_options()->set_schema(schema);
         CHECK(serialize(prepare, &encoded), "serialize array reference");
@@ -924,7 +926,7 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
                                                          &prepared) == RAC_SUCCESS &&
                   parse_buffer(prepared, &result) &&
                   result.system_prompt().find("character [") != std::string::npos,
-              "an explicit array type takes precedence over root hints across references");
+              "array types and inferred array roots survive references");
         rac_proto_buffer_free(&prepared);
     }
     for (const auto* schema :

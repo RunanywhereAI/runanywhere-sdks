@@ -572,15 +572,16 @@ static const char* expected_json_root_name(const char* json_schema) {
     }
 
     ReferenceBudget budget;
-    const char* hint = nullptr;
-    for (const auto* part : root_schemas(budget, document, document)) {
+    const auto roots = root_schemas(budget, document, document);
+    for (const auto* part : roots) {
         // An explicit type anywhere in the reference chain takes precedence over hints.
         const auto type = part->find("type");
         if (type != part->end() && type->is_string())
             return json_root_hint(*part);
-        if (!hint)
-            hint = part->is_boolean() ? "value" : json_root_hint(*part);
     }
+    // Use the resolved target for inference. Broken chains retain the original $ref.
+    const auto& target = *roots.back();
+    const auto* hint = target.is_boolean() ? "value" : json_root_hint(target);
     return hint ? hint : "object";
 }
 
