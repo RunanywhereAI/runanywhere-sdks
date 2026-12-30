@@ -39,6 +39,14 @@ rac_result_t handle_token_response(const char* json, bool refresh, uint64_t sess
  */
 rac_result_t drop_tokens(uint64_t session);
 
+/**
+ * Forgets tokens that belong to another backend or API key than the SDK runs with now.
+ *
+ * Some platforms restore the stored tokens before phase 1, when neither is known. Tokens
+ * stored by a version that did not note their account count as another one.
+ */
+void drop_tokens_of_another_account();
+
 }  // namespace rac::auth
 
 #endif  // RAC_AUTH_SESSION_INTERNAL_H

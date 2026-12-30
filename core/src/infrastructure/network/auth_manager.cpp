@@ -12,6 +12,7 @@
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_types.h"
+#include "rac/foundation/rac_sha256.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/network/rac_api_types.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
@@ -36,6 +37,7 @@ static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
 static uint64_t g_session = 0;
+static std::string g_account;  // whose tokens g_auth_state holds, see current_account()
 
 // =============================================================================
 // Helpers
@@ -60,7 +62,18 @@ static void free_auth_state_strings_locked() {
 static void reset_auth_state_locked() {
     free_auth_state_strings_locked();
     memset(&g_auth_state, 0, sizeof(g_auth_state));
+    g_account.clear();
     ++g_session;
+}
+
+// The account this run signs in to: its backend and its API key, as a hash. Tokens of one
+// account must never reach another backend. Empty when the SDK runs without a key.
+static std::string current_account() {
+    const std::string api_key = rac_state_get_api_key();
+    if (api_key.empty()) {
+        return "";
+    }
+    return runanywhere::sha256_hex(rac_state_get_base_url() + ('\n' + api_key));
 }
 
 static int64_t current_time_seconds() {
@@ -131,6 +144,7 @@ static int save_tokens_locked() {
     persist(RAC_KEY_DEVICE_ID, g_auth_state.device_id);
     persist(RAC_KEY_USER_ID, g_auth_state.user_id);
     persist(RAC_KEY_ORGANIZATION_ID, g_auth_state.organization_id);
+    persist(RAC_KEY_ACCOUNT, g_account.empty() ? nullptr : g_account.c_str());
 
     return result;
 }
@@ -153,6 +167,7 @@ static rac_result_t delete_stored_auth_locked() {
     delete_key(RAC_KEY_DEVICE_ID);
     delete_key(RAC_KEY_USER_ID);
     delete_key(RAC_KEY_ORGANIZATION_ID);
+    delete_key(RAC_KEY_ACCOUNT);
     return result;
 }
 
@@ -355,6 +370,7 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
     // Calculate expiry timestamp
     g_auth_state.token_expires_at = current_time_seconds() + response->expires_in;
     g_auth_state.is_authenticated = true;
+    g_account = current_account();
 
     return 0;
 }
@@ -511,6 +527,14 @@ rac_result_t rac::auth::drop_tokens(uint64_t session) {
     return delete_stored_auth_locked();
 }
 
+void rac::auth::drop_tokens_of_another_account() {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (is_authenticated_locked() && g_account != current_account()) {
+        reset_auth_state_locked();
+        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+    }
+}
+
 // =============================================================================
 // Persistence
 // =============================================================================
@@ -534,6 +558,7 @@ int rac_auth_load_stored_tokens(void) {
     char* loaded_device_id = nullptr;
     char* loaded_user_id = nullptr;
     char* loaded_organization_id = nullptr;
+    char* loaded_account = nullptr;
 
     const auto free_loaded = [&]() {
         free(loaded_access_token);
@@ -541,6 +566,7 @@ int rac_auth_load_stored_tokens(void) {
         free(loaded_device_id);
         free(loaded_user_id);
         free(loaded_organization_id);
+        free(loaded_account);
     };
 
     const auto retrieve = [&](const char* key, bool required, char** out_value) -> int {
@@ -585,9 +611,19 @@ int rac_auth_load_stored_tokens(void) {
     if (result == RAC_SUCCESS) {
         result = retrieve(RAC_KEY_ORGANIZATION_ID, false, &loaded_organization_id);
     }
+    if (result == RAC_SUCCESS) {
+        result = retrieve(RAC_KEY_ACCOUNT, false, &loaded_account);
+    }
     if (result != RAC_SUCCESS) {
         free_loaded();
         return result;
+    }
+
+    const std::string account = loaded_account ? loaded_account : "";
+    if (rac_state_is_initialized() && account != current_account()) {
+        free_loaded();
+        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+        return RAC_ERROR_FILE_NOT_FOUND;
     }
 
     // Commit only after every read succeeds or cleanly misses. A transient
@@ -599,6 +635,8 @@ int rac_auth_load_stored_tokens(void) {
     g_auth_state.device_id = loaded_device_id;
     g_auth_state.user_id = loaded_user_id;
     g_auth_state.organization_id = loaded_organization_id;
+    free(loaded_account);
+    g_account = account;
     g_auth_state.is_authenticated = true;
     // Token expiry is unknown when loading, so it will trigger refresh on first use.
     g_auth_state.token_expires_at = 0;

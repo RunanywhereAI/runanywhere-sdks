@@ -132,7 +132,8 @@ int main() {
     CHECK(rac_auth_handle_authenticate_response(kAuthResponse) == RAC_ERROR_SECURE_STORAGE_FAILED,
           "authentication reports durable persistence failure");
     CHECK(!rac_auth_is_authenticated(), "persistence failure clears in-memory auth state");
-    CHECK(fake.delete_calls == 5, "persistence rollback attempts every auth-key deletion");
+    // Without an API key there is no account to store, so saving deletes that one too.
+    CHECK(fake.delete_calls == 1 + 6, "persistence rollback attempts every auth-key deletion");
     CHECK(fake.values.empty(), "persistence rollback removes partial durable state");
 
     fake.failing_store_key.clear();
@@ -143,7 +144,8 @@ int main() {
     fake.delete_calls = 0;
     CHECK(rac_auth_handle_refresh_response(kAuthResponseWithoutOptionalIdentity) == RAC_SUCCESS,
           "refresh succeeds when optional identity is omitted");
-    CHECK(fake.delete_calls == 3, "refresh deletes every omitted optional identity value");
+    CHECK(fake.delete_calls == 4,
+          "refresh deletes every omitted optional identity value, and the account without a key");
     CHECK(fake.values.size() == 2 && fake.values.count(RAC_KEY_ACCESS_TOKEN) == 1 &&
               fake.values.count(RAC_KEY_REFRESH_TOKEN) == 1,
           "durable auth snapshot contains no stale optional identity");
@@ -152,7 +154,7 @@ int main() {
     fake.delete_calls = 0;
     CHECK(rac_auth_clear() == RAC_ERROR_SECURE_STORAGE_FAILED,
           "logout reports a durable deletion failure");
-    CHECK(fake.delete_calls == 5, "logout attempts every deletion after one fails");
+    CHECK(fake.delete_calls == 6, "logout attempts every deletion after one fails");
     CHECK(!rac_auth_is_authenticated(), "logout always clears process-local auth state");
     CHECK(fake.values.size() == 1 && fake.values.count(RAC_KEY_REFRESH_TOKEN) == 1,
           "only the injected failed deletion remains persisted");

@@ -625,6 +625,8 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
         // account before phase 1; without this its token would go out with
         // PUBLIC-org telemetry. The stored tokens stay for the next signed-in run.
         rac_auth_reset();
+    } else {
+        rac::auth::drop_tokens_of_another_account();
     }
 
     rac_sdk_config_t sdk_config = {};

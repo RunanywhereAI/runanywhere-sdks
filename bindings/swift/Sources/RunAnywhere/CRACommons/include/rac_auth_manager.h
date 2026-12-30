@@ -91,6 +91,7 @@ typedef struct {
 #define RAC_KEY_DEVICE_ID "com.runanywhere.sdk.deviceId"
 #define RAC_KEY_USER_ID "com.runanywhere.sdk.userId"
 #define RAC_KEY_ORGANIZATION_ID "com.runanywhere.sdk.organizationId"
+#define RAC_KEY_ACCOUNT "com.runanywhere.sdk.account"
 
 // =============================================================================
 // Initialization
@@ -255,7 +256,9 @@ RAC_API rac_result_t rac_auth_clear(void);
  * Call during initialization to restore saved auth state.
  *
  * @return RAC_SUCCESS when tokens loaded, RAC_ERROR_FILE_NOT_FOUND when no
- * access token is stored, or the underlying storage error on a real failure
+ * access token is stored, when the SDK runs keyless in development (which never
+ * signs in) or with another backend or API key than the stored tokens belong to,
+ * or the underlying storage error on a real failure
  */
 RAC_API int rac_auth_load_stored_tokens(void);
 

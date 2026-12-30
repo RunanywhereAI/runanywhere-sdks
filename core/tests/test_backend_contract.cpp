@@ -276,7 +276,8 @@ int fake_secure_delete(const char* key, void*) {
 /** One SDK lifetime: the real two-phase init against the fakes above. */
 class SdkSession {
    public:
-    SdkSession(SDKEnvironment environment, const char* api_key) {
+    SdkSession(SDKEnvironment environment, const char* api_key, const char* base_url = kBaseUrl)
+        : base_url_(base_url) {
         g_http.clear();
         g_device.clear();
         g_telemetry.clear();
@@ -318,7 +319,7 @@ class SdkSession {
         SdkInitPhase1Request request;
         request.set_environment(environment);
         request.set_api_key(api_key);
-        request.set_base_url(kBaseUrl);
+        request.set_base_url(base_url_);
         request.set_device_id("contract-device");
         request.set_platform("ios");
         request.set_sdk_version("0.0.0");
@@ -376,6 +377,7 @@ class SdkSession {
     // The core keeps the pointer until the transport is unregistered.
     rac_http_transport_ops_t transport_ = {};
     rac_telemetry_manager_t* telemetry_ = nullptr;
+    const char* base_url_;
 };
 
 /** What a binding calls to sign in or renew again. */
@@ -890,6 +892,32 @@ void run_keyless_session_after_an_account() {
     CHECK(find_http("/api/v1/auth/sdk/refresh") != nullptr, "the next signed-in run reuses them");
 }
 
+void run_start_with_another_account(const char* label, const char* api_key, const char* base_url,
+                                    bool stored_by_an_older_version = false) {
+    std::fprintf(stdout, "-- a start with %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    { const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey); }
+    if (stored_by_an_older_version)
+        g_secure_storage.erase(RAC_KEY_ACCOUNT);
+    const auto stored = g_secure_storage;
+
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, api_key, base_url);
+    int sign_ins = 0;
+    for (const auto& request : g_http) {
+        CHECK(!request.body_has("refresh-token"), "the stored token is not sent");
+        if (request.url == std::string(base_url) + "/api/v1/auth/sdk/authenticate")
+            ++sign_ins;
+    }
+    CHECK(sign_ins == 1, "it signs in with its own key");
+    CHECK(g_secure_storage != stored, "its own account is stored");
+
+    // Other bindings restore after the state is set.
+    g_secure_storage = stored;
+    CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_FILE_NOT_FOUND, "a later restore finds none");
+    CHECK(g_secure_storage.empty(), "and removes them");
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -937,6 +965,9 @@ int main() {
     run_catalog_refresh_with_an_expired_token();
     run_keyless_session();
     run_keyless_session_after_an_account();
+    run_start_with_another_account("another key", "another-api-key", kBaseUrl);
+    run_start_with_another_account("another backend", kApiKey, "https://other.contract.test");
+    run_start_with_another_account("tokens of an older version", kApiKey, kBaseUrl, true);
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif
