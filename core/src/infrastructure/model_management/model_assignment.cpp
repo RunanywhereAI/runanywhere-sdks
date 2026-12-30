@@ -90,9 +90,11 @@ static bool is_cache_valid() {
     return std::cmp_less(elapsed, g_cache_timeout_seconds);
 }
 
-// Caller must hold g_mutex, and may have waited for it while another request was running. False
-// when `session` ended meanwhile; otherwise the cache is that of its account.
-static bool continue_session_locked(const rac::auth::Session& session) {
+// Takes g_mutex for a request, which can mean to wait for another one. False when `session`
+// ended meanwhile; otherwise the cache is that of its account.
+static bool lock_for_session(std::unique_lock<std::mutex>& lock,
+                             const rac::auth::Session& session) {
+    lock.lock();
     if (session != rac::auth::current_session()) {
         return false;
     }
@@ -100,19 +102,19 @@ static bool continue_session_locked(const rac::auth::Session& session) {
     return true;
 }
 
-// The account that a request is for, taken before it waits for g_mutex. Renews an access token
-// that has run out when the backend will be asked; not under g_mutex, because that publishes
-// events.
-static rac::auth::Session begin_request(bool asks_backend, bool force_refresh) {
-    const rac::auth::Session session = rac::auth::start_session();
-    if (asks_backend && !force_refresh) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        asks_backend = continue_session_locked(session) && !is_cache_valid();
+// The same for a request that asks the backend when the cache does not do. It renews an access
+// token that has run out first; without g_mutex, because that publishes events.
+static bool lock_with_fresh_token(std::unique_lock<std::mutex>& lock,
+                                  const rac::auth::Session& session, bool force_refresh) {
+    if (!lock_for_session(lock, session)) {
+        return false;
     }
-    if (asks_backend) {
-        (void)rac_sdk_get_fresh_access_token();
+    if (!force_refresh && is_cache_valid()) {
+        return true;
     }
-    return session;
+    lock.unlock();
+    (void)rac_sdk_get_fresh_access_token();
+    return lock_for_session(lock, session);
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,29 +1367,10 @@ rac_result_t rac_model_assignment_set_callbacks(const rac_assignment_callbacks_t
     return RAC_SUCCESS;
 }
 
-rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info_t*** out_models,
-                                        size_t* out_count) {
-    if (!out_models || !out_count) {
-        RAC_LOG_ERROR(LOG_CAT, "out_models or out_count is NULL");
-        return RAC_ERROR_NULL_POINTER;
-    }
-    const rac::auth::Session session =
-        begin_request(/*asks_backend=*/true, force_refresh == RAC_TRUE);
-    return rac::infra::model_assignment::fetch(session, force_refresh, out_models, out_count);
-}
-
-rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& session,
-                                                 rac_bool_t force_refresh,
-                                                 rac_model_info_t*** out_models,
-                                                 size_t* out_count) {
-    RAC_LOG_INFO(LOG_CAT, ">>> rac_model_assignment_fetch called");
-
-    std::lock_guard<std::mutex> lock(g_mutex);
+// Caller must hold g_mutex, see lock_for_session().
+static rac_result_t fetch_locked(const rac::auth::Session& session, rac_bool_t force_refresh,
+                                 rac_model_info_t*** out_models, size_t* out_count) {
     char msg[256];
-
-    if (!continue_session_locked(session)) {
-        return RAC_ERROR_CANCELLED;
-    }
     snprintf(msg, sizeof(msg), "force_refresh=%d, cache_valid=%d, cached_count=%zu", force_refresh,
              is_cache_valid() ? 1 : 0, g_cached_models.size());
     RAC_LOG_INFO(LOG_CAT, msg);
@@ -1535,6 +1518,30 @@ rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& sessi
     return result;
 }
 
+rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info_t*** out_models,
+                                        size_t* out_count) {
+    if (!out_models || !out_count) {
+        RAC_LOG_ERROR(LOG_CAT, "out_models or out_count is NULL");
+        return RAC_ERROR_NULL_POINTER;
+    }
+    const rac::auth::Session session = rac::auth::start_session();
+    RAC_LOG_INFO(LOG_CAT, "Model assignments requested");
+    std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
+    return lock_with_fresh_token(lock, session, force_refresh == RAC_TRUE)
+               ? fetch_locked(session, force_refresh, out_models, out_count)
+               : RAC_ERROR_CANCELLED;
+}
+
+rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& session,
+                                                 rac_bool_t force_refresh,
+                                                 rac_model_info_t*** out_models,
+                                                 size_t* out_count) {
+    std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
+    return lock_for_session(lock, session)
+               ? fetch_locked(session, force_refresh, out_models, out_count)
+               : RAC_ERROR_CANCELLED;
+}
+
 rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_bytes,
                                                 size_t request_proto_size,
                                                 rac_proto_buffer_t* out_result) {
@@ -1556,15 +1563,17 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
 
     const bool include_remote = request.include_remote_catalog();
     const bool force_refresh = request.force_refresh();
-    const rac::auth::Session session = begin_request(include_remote, force_refresh);
+    const rac::auth::Session session = rac::auth::start_session();
+    RAC_LOG_INFO(LOG_CAT, "Model assignments requested");
 
     const auto cancelled = [out_result] {
         ModelRegistryRefreshResult result;
         rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_CANCELLED);
         return serialize_assignment_proto(result, out_result);
     };
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!continue_session_locked(session)) {
+    std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
+    if (!(include_remote ? lock_with_fresh_token(lock, session, force_refresh)
+                         : lock_for_session(lock, session))) {
         return cancelled();
     }
 
