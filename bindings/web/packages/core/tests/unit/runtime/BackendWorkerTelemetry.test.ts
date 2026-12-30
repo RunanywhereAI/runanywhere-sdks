@@ -117,6 +117,24 @@ describe('telemetry from a backend worker', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
+  it('gives a waiting batch of a worker that is gone up when another run follows', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeTelemetryModule();
+    const deliver = vi.fn(async () => undefined);
+    setBackendTelemetryRelay({ identity, isReady: () => false, deliver });
+    const host = new BackendWorkerHost(() => createWorker(fake));
+    await host.init();
+    fake.send();
+    await vi.advanceTimersByTimeAsync(0);
+
+    host.dispose();
+    setBackendTelemetryRelay(null);
+    setBackendTelemetryRelay({ identity, isReady, deliver });
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it('does not send a batch of an ended run with the account of the next one', async () => {
     const fake = createFakeTelemetryModule();
     const worker = createWorker(fake);
