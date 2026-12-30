@@ -2378,15 +2378,36 @@ void run_sign_in_request() {
     std::free(request);
 
     // A platform that signs in by itself builds the request from the stored configuration.
-    const std::string long_key(600, 'k');
     config.environment = RAC_ENV_DEVELOPMENT;
-    config.api_key = long_key.c_str();
     config.base_url = kBaseUrl;
-    CHECK(rac_sdk_init(&config) == RAC_VALIDATION_OK, "a long key is stored");
-    request = rac_auth_build_authenticate_request(rac_sdk_get_config());
-    CHECK(request && std::strstr(request, ("\"" + long_key + "\"").c_str()) != nullptr,
+    for (const size_t length : {1100, 5000}) {
+        const std::string letters(length, 'k');
+        const std::string long_key = letters + "\"\\";
+        config.api_key = long_key.c_str();
+        CHECK(rac_sdk_init(&config) == RAC_VALIDATION_OK, "a long key is stored");
+        request = rac_auth_build_authenticate_request(rac_sdk_get_config());
+        CHECK(request && std::string(request) == R"({"api_key":")" + letters +
+                                                     R"(\"\\","device_id":"a-device",)" +
+                                                     R"("platform":"","sdk_version":""})",
+              "and sent whole");
+        std::free(request);
+    }
+    rac_sdk_reset();
+}
+
+void run_refresh_request_with_a_long_token() {
+    const std::string token(5000, 't');
+    const std::string answer = R"({"access_token":"a-token","device_id":"a-device",)"
+                               R"("expires_in":3600,"refresh_token":")" +
+                               token + "\"}";
+    CHECK(rac_auth_handle_authenticate_response(answer.c_str()) == RAC_SUCCESS,
+          "a long refresh token is kept");
+    char* request = rac_auth_build_refresh_request();
+    CHECK(request && std::string(request) ==
+                         R"({"device_id":"a-device","refresh_token":")" + token + "\"}",
           "and sent whole");
     std::free(request);
+    rac_auth_reset();
 }
 
 #endif  // RAC_HAVE_PROTOBUF
@@ -2400,6 +2421,7 @@ int main() {
     return 0;
 #else
     run_sign_in_request();
+    run_refresh_request_with_a_long_token();
     run_authenticated_session();
     run_shutdown();
     run_token_refresh(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION);

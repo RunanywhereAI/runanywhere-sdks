@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <new>
+#include <string>
+#include <utility>
 
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_types.h"
@@ -45,63 +49,54 @@ void rac_api_error_free(rac_api_error_t* error) {
 // =============================================================================
 
 // Escape string for JSON
-static void json_escape_string(const char* src, char* dst, size_t dst_size) {
-    size_t di = 0;
-    for (const char* s = src; *s != '\0' && di < dst_size - 1; s++) {
+static std::string json_escape(const char* src) {
+    std::string escaped;
+    for (const char* s = src; *s != '\0'; s++) {
         switch (*s) {
             case '"':
-                if (di + 2 < dst_size) {
-                    dst[di++] = '\\';
-                    dst[di++] = '"';
-                }
+                escaped += "\\\"";
                 break;
             case '\\':
-                if (di + 2 < dst_size) {
-                    dst[di++] = '\\';
-                    dst[di++] = '\\';
-                }
+                escaped += "\\\\";
                 break;
             case '\n':
-                if (di + 2 < dst_size) {
-                    dst[di++] = '\\';
-                    dst[di++] = 'n';
-                }
+                escaped += "\\n";
                 break;
             case '\r':
-                if (di + 2 < dst_size) {
-                    dst[di++] = '\\';
-                    dst[di++] = 'r';
-                }
+                escaped += "\\r";
                 break;
             case '\t':
-                if (di + 2 < dst_size) {
-                    dst[di++] = '\\';
-                    dst[di++] = 't';
-                }
+                escaped += "\\t";
                 break;
             default:
-                dst[di++] = *s;
+                escaped += *s;
                 break;
         }
     }
-    dst[di] = '\0';
+    return escaped;
 }
 
-// Add string field to JSON buffer
-static int json_add_string(char* buf, size_t buf_size, size_t* pos, const char* key,
-                           const char* value, bool comma) {
-    if (!value)
-        return 0;
-
-    char escaped[1024];
-    json_escape_string(value, escaped, sizeof(escaped));
-
-    int written =
-        snprintf(buf + *pos, buf_size - *pos, R"(%s"%s":"%s")", comma ? "," : "", key, escaped);
-    if (written < 0 || (size_t)written >= buf_size - *pos)
-        return -1;
-    *pos += written;
-    return 0;
+// Build a JSON object of string fields; one without a value is left out.
+// NULL when there is no memory for it.
+static char* json_object(std::initializer_list<std::pair<const char*, const char*>> fields) {
+    try {
+        std::string json = "{";
+        for (const auto& [key, value] : fields) {
+            if (!value)
+                continue;
+            if (json.size() > 1)
+                json += ',';
+            json += '"';
+            json += key;
+            json += "\":\"";
+            json += json_escape(value);
+            json += '"';
+        }
+        json += '}';
+        return rac_strdup(json.c_str());
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
 }
 
 // =============================================================================
@@ -201,24 +196,10 @@ char* rac_auth_request_to_json(const rac_auth_request_t* request) {
     if (!request || !request->api_key || request->api_key[0] == '\0')
         return nullptr;
 
-    char buf[2048];
-    size_t pos = 0;
-
-    buf[pos++] = '{';
-
-    if (json_add_string(buf, sizeof(buf), &pos, "api_key", request->api_key, false) < 0)
-        return nullptr;
-    if (json_add_string(buf, sizeof(buf), &pos, "device_id", request->device_id, true) < 0)
-        return nullptr;
-    if (json_add_string(buf, sizeof(buf), &pos, "platform", request->platform, true) < 0)
-        return nullptr;
-    if (json_add_string(buf, sizeof(buf), &pos, "sdk_version", request->sdk_version, true) < 0)
-        return nullptr;
-
-    buf[pos++] = '}';
-    buf[pos] = '\0';
-
-    return rac_strdup(buf);
+    return json_object({{"api_key", request->api_key},
+                        {"device_id", request->device_id},
+                        {"platform", request->platform},
+                        {"sdk_version", request->sdk_version}});
 }
 
 int rac_auth_response_from_json(const char* json, rac_auth_response_t* out_response) {
@@ -249,20 +230,8 @@ char* rac_refresh_request_to_json(const rac_refresh_request_t* request) {
     if (!request)
         return nullptr;
 
-    char buf[1024];
-    size_t pos = 0;
-
-    buf[pos++] = '{';
-
-    if (json_add_string(buf, sizeof(buf), &pos, "device_id", request->device_id, false) < 0)
-        return nullptr;
-    if (json_add_string(buf, sizeof(buf), &pos, "refresh_token", request->refresh_token, true) < 0)
-        return nullptr;
-
-    buf[pos++] = '}';
-    buf[pos] = '\0';
-
-    return rac_strdup(buf);
+    return json_object(
+        {{"device_id", request->device_id}, {"refresh_token", request->refresh_token}});
 }
 
 // =============================================================================

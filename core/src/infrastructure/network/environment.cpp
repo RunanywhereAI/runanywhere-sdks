@@ -3,9 +3,11 @@
  * @brief SDK environment configuration implementation
  */
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_types.h"
@@ -24,7 +26,7 @@ static rac_sdk_config_t g_sdk_config = {};
 static std::mutex g_sdk_state_mutex;
 
 // Static storage for config strings (to avoid dangling pointers)
-static char g_api_key[2048] = {0};
+static std::string g_api_key;
 static char g_base_url[512] = {0};
 static char g_device_id[128] = {0};
 static char g_platform[32] = {0};
@@ -50,7 +52,7 @@ struct ClientInfoSnapshotStorage {
 };
 
 struct SdkConfigSnapshotStorage {
-    char api_key[sizeof(g_api_key)] = {0};
+    std::string api_key;
     char base_url[sizeof(g_base_url)] = {0};
     char device_id[sizeof(g_device_id)] = {0};
     char platform[sizeof(g_platform)] = {0};
@@ -345,6 +347,12 @@ const char* rac_validation_error_message(rac_validation_result_t result) {
 // Global SDK State Functions
 // =============================================================================
 
+// Clearing a string alone leaves its characters in memory
+static void wipe(std::string& secret) {
+    std::fill(secret.begin(), secret.end(), '\0');
+    secret.clear();
+}
+
 // Helper to safely copy string
 static void safe_strcpy(char* dest, size_t dest_size, const char* src) {
     if (!dest || dest_size == 0)
@@ -445,11 +453,14 @@ rac_validation_result_t rac_sdk_init(const rac_sdk_config_t* config) {
 
     std::lock_guard<std::mutex> lock(g_sdk_state_mutex);
 
-    // Store configuration with deep copy of strings
+    // Store configuration with deep copy of strings. The only copy that can throw comes
+    // first, so that a failure leaves the old configuration whole.
+    std::string api_key = config->api_key ? config->api_key : "";
     g_sdk_config.environment = config->environment;
 
-    safe_strcpy(g_api_key, sizeof(g_api_key), config->api_key);
-    g_sdk_config.api_key = g_api_key;
+    wipe(g_api_key);
+    g_api_key.swap(api_key);
+    g_sdk_config.api_key = g_api_key.c_str();
 
     safe_strcpy(g_base_url, sizeof(g_base_url), config->base_url);
     g_sdk_config.base_url = g_base_url;
@@ -483,8 +494,8 @@ const rac_sdk_config_t* rac_sdk_get_config(void) {
     snapshot.config = {};
     snapshot.config.environment = g_sdk_config.environment;
 
-    safe_strcpy(snapshot.api_key, sizeof(snapshot.api_key), g_sdk_config.api_key);
-    snapshot.config.api_key = snapshot.api_key;
+    snapshot.api_key = g_api_key;
+    snapshot.config.api_key = snapshot.api_key.c_str();
 
     safe_strcpy(snapshot.base_url, sizeof(snapshot.base_url), g_sdk_config.base_url);
     snapshot.config.base_url = snapshot.base_url;
@@ -537,7 +548,7 @@ void rac_sdk_reset(void) {
     std::lock_guard<std::mutex> lock(g_sdk_state_mutex);
     g_sdk_initialized = false;
     memset(&g_sdk_config, 0, sizeof(g_sdk_config));
-    memset(g_api_key, 0, sizeof(g_api_key));
+    wipe(g_api_key);
     memset(g_base_url, 0, sizeof(g_base_url));
     memset(g_device_id, 0, sizeof(g_device_id));
     memset(g_platform, 0, sizeof(g_platform));
