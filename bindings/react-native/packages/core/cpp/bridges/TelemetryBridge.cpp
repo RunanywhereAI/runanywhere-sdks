@@ -305,14 +305,10 @@ static void telemetryHttpCallback(void *userData, const char *endpoint,
   const bool requiresAuthBool = requiresAuth == RAC_TRUE;
 
   {
-    // Effective config from commons state (baked OSS URL fills development when empty)
-    // overrides whatever the app passed (baked URL, keyless), dev/prod use the
-    // effective URL falling back to the SDK-initialization value. There is no
-    // direct-to-datastore path — the backend is always reached through this URL.
+    // Commons owns the backend URL; it fills in the baked URL when the app gave
+    // none in development.
     const char *stateURL = rac_state_get_base_url();
-    baseURL = (stateURL != nullptr && stateURL[0] != '\0')
-                  ? config::trim(stateURL)
-                  : config::trim(InitBridge::shared().getBaseURL());
+    baseURL = config::trim(stateURL != nullptr ? stateURL : "");
 
     accessToken = AuthBridge::shared().getAccessToken();
     if (!config::isUsableSecret(accessToken)) {

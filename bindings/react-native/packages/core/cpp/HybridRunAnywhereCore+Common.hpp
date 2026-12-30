@@ -17,7 +17,6 @@
 #include "bridges/AuthBridge.hpp"
 #include "bridges/StorageBridge.hpp"
 #include "bridges/ModelRegistryBridge.hpp"
-#include "bridges/HTTPBridge.hpp"
 #include "bridges/TelemetryBridge.hpp"
 #include "bridges/FileManagerBridge.hpp"
 

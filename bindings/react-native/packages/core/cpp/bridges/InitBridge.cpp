@@ -10,9 +10,9 @@
 #include "AuthBridge.hpp"
 #include "DeviceBridge.hpp"
 #include "ExternalConfigGuard.hpp"
-#include "HTTPBridge.hpp"
 #include "PlatformDownloadBridge.h"
 #include "rac/core/rac_logger.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/foundation/rac_sha256.h"
 #include "rac/infrastructure/device/rac_device_identity.h" // rac_device_get_or_create_persistent_id
@@ -832,10 +832,16 @@ static std::tuple<bool, int, std::string, std::string> postJsonViaRacHttpClient(
     const std::string& accessToken,
     bool requiresAuth
 ) {
-    std::vector<rac_http_header_kv_t> headers = {
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
+    std::vector<rac_http_header_kv_t> headers;
+    const rac_http_header_kv_t* defaults = nullptr;
+    size_t defaultCount = 0;
+    if (rac_http_default_headers(&defaults, &defaultCount) == RAC_SUCCESS && defaults) {
+        headers.assign(defaults, defaults + defaultCount);
+    }
+    const rac_sdk_config_t* sdkConfig = rac_sdk_get_config();
+    if (sdkConfig && sdkConfig->platform && sdkConfig->platform[0] != '\0') {
+        headers.push_back({"X-Platform", sdkConfig->platform});
+    }
     if (!apiKey.empty()) {
         headers.push_back({"apikey", apiKey.c_str()});
     }
@@ -1912,16 +1918,16 @@ rac_result_t InitBridge::registerDeviceCallbacks() {
         const std::string& jsonBody,
         bool requiresAuth
     ) -> std::tuple<bool, int, std::string, std::string> {
-        // Effective config from commons state (baked OSS URL fills development when empty)
-        // resolves the baked keyless base URL, dev/prod use whatever the app
-        // passed. There is no direct-to-datastore path — the backend is always
-        // reached through this base URL.
-        std::string baseURL = config::trim(InitBridge::shared().getBaseURL());
+        // Commons owns the backend URL and key; it fills in the baked URL when
+        // the app gave none in development.
+        const char* stateURL = rac_state_get_base_url();
+        std::string baseURL = config::trim(stateURL ? stateURL : "");
         std::string accessToken = AuthBridge::shared().getAccessToken();
         if (!config::isUsableSecret(accessToken)) {
             accessToken.clear();
         }
-        std::string apiKey = config::trim(InitBridge::shared().getApiKey());
+        const char* stateKey = rac_state_get_api_key();
+        std::string apiKey = config::trim(stateKey ? stateKey : "");
         if (!config::isUsableSecret(apiKey)) {
             apiKey.clear();
         }
@@ -1931,8 +1937,10 @@ rac_result_t InitBridge::registerDeviceCallbacks() {
         bool hasUsableCredential = !accessToken.empty() || !apiKey.empty();
         if (!config::isUsableHttpUrl(baseURL) ||
             (requiresAuth && !hasUsableCredential)) {
-            LOGI("Skipping device registration: no usable external config");
-            return {true, 204, "{}", ""};
+            // Reported as a failure: a success would mark the device registered
+            // and it would never register once the app has a key.
+            LOGI("Skipping device registration: no usable backend config");
+            return {false, 0, "", "no usable backend config"};
         }
 
         std::string fullURL = config::appendEndpointPath(baseURL, endpoint);
@@ -2038,7 +2046,7 @@ std::string InitBridge::getDefaultModelBaseDirectory() {
 void InitBridge::shutdownCommons() {
   // Quiesce RN device producers first. Commons then owns all remaining
   // native state/auth/config teardown and emits the single shutdown event.
-  // Telemetry, HTTP, the platform adapter, and local configuration stay
+  // Telemetry, the platform adapter, and local configuration stay
   // alive until the coordinator flushes that terminal event.
   initialized_ = false;
   DeviceBridge::shared().unregisterCallbacks();
@@ -2046,7 +2054,6 @@ void InitBridge::shutdownCommons() {
 }
 
 void InitBridge::releasePlatformState() {
-  HTTPBridge::shared().reset();
   adapterRegistered_ = false;
   memset(&adapter_, 0, sizeof(adapter_));
   environment_ = RAC_ENV_DEVELOPMENT;

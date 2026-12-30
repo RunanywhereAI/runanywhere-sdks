@@ -19,9 +19,9 @@ import {
 } from '../Foundation/Logging';
 import { SDKConstants } from '../Foundation/Constants/SDKConstants';
 import {
-  DEFAULT_BASE_URL,
   isUsableHTTPURL,
   isUsableCredential,
+  resolveBaseURL,
 } from '../services/Network/NetworkConfiguration';
 import {
   SdkInitPhase1Request,
@@ -232,16 +232,17 @@ async function initializeCore(options: InitializeOptions): Promise<void> {
     try {
       const environment =
         options.environment ?? SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
-      const effectiveBaseURL = options.baseUrl?.trim() || DEFAULT_BASE_URL;
+      const effectiveBaseURL = resolveBaseURL(options.baseUrl, environment);
       const effectiveApiKey = isUsableCredential(options.apiKey)
         ? options.apiKey!.trim()
         : '';
-      // Keyless staging is valid: commons overrides the base URL with the baked
-      // staging backend and requests go out unauthenticated (PUBLIC-org
-      // ingestion). Only production demands credentials.
+      // Keyless development is valid: requests go out unauthenticated and the
+      // backend attributes them to the PUBLIC org. Only production demands
+      // credentials.
       const requiresCredentials =
         environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION;
       if (
+        effectiveBaseURL !== '' &&
         !isUsableHTTPURL(effectiveBaseURL, {
           requireHTTPS:
             environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,

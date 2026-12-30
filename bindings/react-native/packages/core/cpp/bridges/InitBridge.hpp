@@ -266,18 +266,8 @@ public:
     bool getCoreSplit(int totalCores, int& perfCores, int& effCores);
 
     // =========================================================================
-    // Configuration Getters (for HTTP requests in production mode)
+    // SDK version
     // =========================================================================
-
-    /**
-     * @brief Get configured API key
-     */
-    std::string getApiKey() const { return apiKey_; }
-
-    /**
-     * @brief Get configured base URL
-     */
-    std::string getBaseURL() const { return baseURL_; }
 
     /**
      * @brief Set SDK version (passed from TypeScript layer)

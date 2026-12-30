@@ -92,6 +92,14 @@ describe('RunAnywhere lifecycle serialization', () => {
     jest.restoreAllMocks();
   });
 
+  test('keyless development leaves the backend URL to commons', async () => {
+    await RunAnywhere.initialize();
+
+    expect(
+      JSON.parse(mockNative.initialize.mock.calls[0]![0])
+    ).toMatchObject({ apiKey: '', baseURL: '', environment: 'development' });
+  });
+
   test('reset invalidates and joins an in-flight Phase 1 before destroy', async () => {
     const phase1 = deferred<boolean>();
     mockNative.initialize.mockReturnValueOnce(phase1.promise);

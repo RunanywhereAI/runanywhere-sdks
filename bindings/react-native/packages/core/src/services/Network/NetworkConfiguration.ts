@@ -1,4 +1,5 @@
 import { environmentDefaults } from '@runanywhere/proto-ts/defaults/pool';
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 /**
  * NetworkConfiguration.ts
  *
@@ -10,8 +11,21 @@ import { environmentDefaults } from '@runanywhere/proto-ts/defaults/pool';
 
 const SCAFFOLD_VALUE_PATTERN = /^(?:<your[^>]*>|your(?:[-_ ][a-z0-9]+)+|replace[-_ ]?me|placeholder(?:[-_ ][a-z0-9]+)*)$/i;
 
-/** Default base URL when the app does not override it. */
-export const DEFAULT_BASE_URL = environmentDefaults.productionBaseUrl;
+/**
+ * The base URL handed to commons when the app gives none. Development stays
+ * empty: commons fills in the backend URL baked into the native binary, which
+ * accepts keyless requests.
+ */
+export function resolveBaseURL(
+  baseUrl: string | undefined,
+  environment: SDKEnvironment
+): string {
+  const explicit = baseUrl?.trim();
+  if (explicit) return explicit;
+  return environment === SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT
+    ? ''
+    : environmentDefaults.productionBaseUrl;
+}
 
 function looksLikePlaceholder(value?: string | null): boolean {
   const trimmed = value?.trim();
