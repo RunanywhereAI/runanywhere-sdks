@@ -553,7 +553,7 @@ class Vad:
         """Release the detector. Idempotent."""
         if self._unloaded:
             return
-        self._core.unload_vad(self._handle)  # refused in a stream callback
+        self._core.unload_vad(self._handle)  # refused in a vad stream callback
         self._unloaded = True
 
     # The runtime's teardown loop calls unload(); close() is the ergonomic alias.
@@ -731,7 +731,7 @@ class VoiceAgent:
         """Release the agent. Idempotent."""
         if self._unloaded:
             return
+        self._core.destroy_voice_agent(self._handle)  # refused in a vad stream callback
         self._unloaded = True
-        self._core.destroy_voice_agent(self._handle)
 
     close = unload

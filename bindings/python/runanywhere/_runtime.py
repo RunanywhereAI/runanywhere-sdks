@@ -253,6 +253,7 @@ class Runtime:
     def reset(self) -> None:
         """Unload every model, close the native runtime, and forget all state. Idempotent."""
         with self._lock:
+            self._refuse_in_vad_callback()
             core = self._core
             resident = list(self._resident.values())
             self._resident.clear()
@@ -397,9 +398,17 @@ class Runtime:
             free = 0
         return ModelsState(loaded=loaded, storage_used_bytes=used, storage_free_bytes=free)
 
+    def _refuse_in_vad_callback(self) -> None:
+        """Freeing a detector waits for its stream callback, which cannot wait for itself."""
+        # Native extensions from before this check do not have the function.
+        if self._core is not None and getattr(self._core, "in_vad_callback", bool)():
+            raise SDKException.invalid_state("a vad stream callback cannot free a detector")
+
     def unload(self, category: Optional[ModelCategory] = None) -> None:
         """Unload one category's resident model, or every one when ``category`` is None."""
         with self._lock:
+            if category in (None, ModelCategory.VOICE_ACTIVITY_DETECTION):
+                self._refuse_in_vad_callback()
             targets = (
                 list(self._resident.items())
                 if category is None

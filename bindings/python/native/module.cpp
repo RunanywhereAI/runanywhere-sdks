@@ -1524,6 +1524,15 @@ std::unordered_map<uint64_t, int32_t> g_vad_sessions;  // stream session -> its 
 // The callback for the stream call that runs on this thread, see with_vad_session().
 thread_local const VadCallback* t_vad_callback = nullptr;
 
+bool in_vad_callback() { return t_vad_callback != nullptr; }
+
+// For what waits until no stream call reports an event any more: here it would wait for itself.
+void refuse_in_vad_callback(const std::string& what) {
+    if (in_vad_callback()) {
+        raise_rac_error(RAC_ERROR_INVALID_STATE, "a vad stream callback cannot " + what);
+    }
+}
+
 // Every detector reports its stream events here, on the thread of the stream call.
 void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* /*ud*/) {
     if (!t_vad_callback || !event_bytes || event_size == 0) return;
@@ -1599,6 +1608,7 @@ void vad_reset(int32_t handle) {
 
 void load_vad_model(int32_t handle, const std::string& model_path,
                     std::optional<std::string> id, std::optional<std::string> name) {
+    refuse_in_vad_callback("load a model into a detector");
     std::string mid = id.has_value() ? *id : model_path;
     std::string mname = name.has_value() ? *name : mid;
     rac_result_t rc = RAC_SUCCESS;
@@ -1690,8 +1700,7 @@ void vad_stream_cancel(uint64_t session_id) {
 }
 
 void unload_vad(int32_t handle) {
-    // It would wait for the stream call that reports to the callback.
-    if (t_vad_callback) throw std::runtime_error("a vad stream callback cannot unload a detector");
+    refuse_in_vad_callback("unload a detector");
     {
         py::gil_scoped_release release;
         rac_handle_t h = take_handle_when_idle(g_vad_handles, handle);
@@ -2201,6 +2210,7 @@ static py::dict decode_voice_agent_result(const uint8_t* data, size_t size) {
 }
 
 int32_t create_voice_agent() {
+    refuse_in_vad_callback("create a voice agent");  // it could not free one that fails to start
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_voice_agent_handle_t h = nullptr;
     rac_result_t rc;
@@ -2277,11 +2287,9 @@ py::dict process_voice_turn(int32_t handle, const py::buffer& pcm16) {
 }
 
 void destroy_voice_agent(int32_t handle) {
-    rac_voice_agent_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_voice_handle_when_idle(handle);
-    }
+    refuse_in_vad_callback("free a voice agent");  // which has a detector
+    py::gil_scoped_release release;
+    rac_voice_agent_handle_t h = take_voice_handle_when_idle(handle);
     if (h) {
         rac_voice_agent_cleanup(h);
         rac_voice_agent_destroy(h);
@@ -2384,6 +2392,7 @@ void unload_diffusion_model(int32_t handle) {
 // shutdown()
 // =============================================================================
 void shutdown() {
+    refuse_in_vad_callback("shut the runtime down");
     if (g_initialized.exchange(false)) {
         // Destroy every still-loaded component and clear the handle maps so no id
         // outlives the runtime — a later unload/use can't touch freed native
@@ -2694,6 +2703,8 @@ PYBIND11_MODULE(_core, m) {
           py::arg("id") = py::none(), py::arg("name") = py::none(),
           "Load a Silero/sherpa VAD model onto an existing energy VAD handle.");
     m.def("unload_vad", &unload_vad, py::arg("handle"), "Unload a VAD handle.");
+    m.def("in_vad_callback", &in_vad_callback,
+          "Whether this thread runs a VAD stream callback, which cannot free a detector.");
     m.def("vad_set_stream_callback", &vad_set_stream_callback, py::arg("handle"),
           py::arg("on_event"),
           "Register a VADStreamEvent proto-byte callback on a VAD handle.");

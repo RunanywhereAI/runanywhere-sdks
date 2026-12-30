@@ -120,38 +120,63 @@ def test_a_callback_can_replace_itself(tmp_path) -> None:
     run_python(CHANGE_IN_THE_CALLBACK, home=tmp_path)
 
 
-UNLOAD_IN_THE_CALLBACK = (
+FREE_IN_THE_CALLBACK = (
     START_A_FEED
     + """
-from runanywhere._handles import Vad
+from runanywhere._handles import Vad, VoiceAgent
+from runanywhere.api.voice import VoiceSession
 
 vad = Vad(core, detector)
+other = runtime.vad()
+agent = core.create_voice_agent()
+voice = VoiceSession(VoiceAgent(core, agent))
+calls = [
+    vad.unload,
+    lambda: vad.load_model("no-such-model.onnx"),
+    lambda: runtime.vad("no-such-model"),
+    runtime.unload,
+    core.create_voice_agent,
+    voice.close,
+    core.shutdown,
+    ra.reset,
+]
 
 
-def unload(event):
+def call_all(event):
+    for call in calls:
+        try:
+            call()
+        except ra.SDKException as error:
+            done.append(str(error))
+
+
+core.vad_set_stream_callback(detector, call_all)
+core.vad_stream_feed(session, bytes(3200))
+assert len(done) == len(calls), done
+assert all("a vad stream callback cannot" in error for error in done), done
+assert runtime.vad() is other
+
+done.clear()
+core.vad_set_stream_callback(detector, on_later_event)
+core.vad_stream_feed(session, bytes(3200))
+assert done == ["event for the new callback"], "the detector works as before"
+
+vad.unload()
+voice.close()
+for call in (lambda: vad.process([0.0]), lambda: core.process_voice_turn(agent, b"")):
     try:
-        vad.unload()
+        call()
     except RuntimeError as error:
         done.append(str(error))
-
-
-core.vad_set_stream_callback(detector, unload)
-core.vad_stream_feed(session, bytes(3200))
-assert done == ["a vad stream callback cannot unload a detector"], done
-vad.unload()
-try:
-    vad.process([0.0] * 160)
-except RuntimeError as error:
-    done.append(str(error))
-assert done[1:] == ["invalid vad handle"], done
+assert done[1:] == ["invalid vad handle", "invalid voice agent handle"], done
 ra.reset()
 """
 )
 
 
 @requires_native
-def test_a_callback_cannot_unload_the_detector(tmp_path) -> None:
-    run_python(UNLOAD_IN_THE_CALLBACK, home=tmp_path)
+def test_a_callback_cannot_free_what_waits_for_it(tmp_path) -> None:
+    run_python(FREE_IN_THE_CALLBACK, home=tmp_path)
 
 
 LOAD_A_MODEL = (
