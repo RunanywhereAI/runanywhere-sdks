@@ -20,6 +20,7 @@
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/core/rac_types.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
@@ -342,12 +343,17 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
     }
 
     // Step 10: Mark as registered (server placeholder, if any, is now upgraded). The account
-    // comes first: the flag alone would count for any account. Without it, the next start
-    // registers the device again.
-    if (remember_registered_account(state, session.backend) && !stopped()) {
-        state.callbacks.set_registered(RAC_TRUE, state.callbacks.user_data);
-        state.server_unregistered = false;
+    // comes first: the flag alone would count for any account.
+    const bool is_account_stored = remember_registered_account(state, session.backend);
+    if (stopped()) {
+        return RAC_ERROR_CANCELLED;
     }
+    if (is_account_stored) {
+        state.callbacks.set_registered(RAC_TRUE, state.callbacks.user_data);
+    } else {
+        rac_state_set_device_registered(true);  // for this run, the next one registers it again
+    }
+    state.server_unregistered = false;
     if (stopped()) {
         return RAC_ERROR_CANCELLED;
     }
@@ -388,7 +394,9 @@ rac_bool_t rac_device_manager_is_registered(void) {
         return RAC_FALSE;
     }
 
-    return registration_is_for(state, rac::auth::current_session().backend)
+    // The platform can ask this while the session is locked, so only the account is read here.
+    const std::string account = rac::auth::current_backend();
+    return registration_is_for(state, account) && account == rac::auth::current_backend()
                ? state.callbacks.is_registered(state.callbacks.user_data)
                : RAC_FALSE;
 }

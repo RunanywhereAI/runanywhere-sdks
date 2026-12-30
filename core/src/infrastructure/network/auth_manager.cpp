@@ -71,20 +71,19 @@ std::string rac::auth::account_id(const std::string& base_url, const std::string
     return runanywhere::sha256_hex(base_url + '\n' + api_key);
 }
 
-// What this run talks to, with a key or without one.
-static std::string current_backend() {
-    return rac::auth::account_id(rac_state_get_base_url(), rac_state_get_api_key());
+std::string rac::auth::current_backend() {
+    return account_id(rac_state_get_base_url(), rac_state_get_api_key());
 }
 
 // The account this run signs in to. Tokens of one account must never reach another backend.
 // Empty when the SDK runs without a key.
 static std::string current_account() {
-    return rac_state_get_api_key()[0] == '\0' ? "" : current_backend();
+    return rac_state_get_api_key()[0] == '\0' ? "" : rac::auth::current_backend();
 }
 
 // Caller must hold g_auth_mutex.
 static rac::auth::Session current_session_locked() {
-    return {g_session, current_backend()};
+    return {g_session, rac::auth::current_backend()};
 }
 
 static int64_t current_time_seconds() {

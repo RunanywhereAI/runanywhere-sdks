@@ -34,6 +34,9 @@ struct Session {
  */
 std::string account_id(const std::string& base_url, const std::string& api_key);
 
+/** The id of what this run talks to, with a key or without one. Does not wait for the session. */
+std::string current_backend();
+
 Session current_session();
 
 /**

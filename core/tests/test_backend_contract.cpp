@@ -315,6 +315,7 @@ int fake_secure_delete(const char* key, void*) {
 bool g_platform_storage_is_locked = false;
 bool g_platform_storage_is_read_only = false;
 std::function<void()> g_on_platform_store;
+std::function<void()> g_on_platform_load;
 std::function<void()> g_on_full_queue;  // while the platform logs that it is full
 
 /** The core gets the same storage from the platform, which only keeps that the device is
@@ -324,6 +325,8 @@ void use_platform_storage() {
     g_backend_says_registered = false;
     static rac_platform_adapter_t adapter = {};
     adapter.secure_get = [](const char* key, char** out, void*) -> rac_result_t {
+        if (const auto hook = std::exchange(g_on_platform_load, nullptr))
+            hook();
         if (g_platform_storage_is_locked)
             return RAC_ERROR_SECURE_STORAGE_FAILED;
         const auto it = g_secure_storage.find(key);
@@ -802,10 +805,9 @@ void run_registration_with_a_failing_storage() {
     {
         const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
         CHECK(g_device.size() == 1, "and when the account cannot be read");
+        CHECK(!g_registered_flag, "the flag is not stored without its account");
+        CHECK(rac_state_is_device_registered(), "but the device is registered for this run");
     }
-
-    register_the_first_account();
-    CHECK(!g_registered_flag, "the flag is not stored without its account");
     g_platform_storage_is_locked = false;
     {
         const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
@@ -821,6 +823,22 @@ void run_registration_with_a_failing_storage() {
         CHECK(!g_registered_flag, "nor is a flag from before the update kept without one");
     }
     g_platform_storage_is_read_only = false;
+}
+
+/** The app starts with another key while the platform reads for whom the device is registered. */
+void run_switch_while_the_registration_is_read() {
+    std::fprintf(stdout, "-- another key while the registration is read --\n");
+    register_the_first_account();
+    g_platform_storage_is_locked = true;  // the core has no account to compare yet
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_platform_storage_is_locked = false;
+    g_registered_flag = true;
+    g_on_platform_load = [] {
+        rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
+    };
+    CHECK(rac_device_manager_is_registered() == RAC_FALSE, "it does not count for the new account");
+    CHECK(g_on_platform_load == nullptr, "which starts in between");
+    CHECK(!rac_state_is_device_registered(), "and has no device registered");
 }
 
 /** The app starts with another key while the account of a flag from before it is stored. */
@@ -1070,6 +1088,7 @@ void run_switch_while_tokens_are_stored() {
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         session.track_event();
+        rac_device_manager_is_registered();  // a platform can ask in here
     };
     rac_auth_save_tokens();
     next_start.join();
@@ -1638,6 +1657,7 @@ int main() {
     run_registration_with_a_failing_storage();
     run_switch_while_the_registration_is_stored("the account", g_on_platform_store, false);
     run_switch_while_the_registration_is_stored("the flag", g_on_set_registered, true);
+    run_switch_while_the_registration_is_read();
     run_switch_while_an_older_registration_is_stored();
     run_switch_while_the_full_queue_is_logged();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);

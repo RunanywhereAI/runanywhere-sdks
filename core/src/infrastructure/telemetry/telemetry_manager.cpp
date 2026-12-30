@@ -1975,9 +1975,10 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
     // Exponential backoff: 5s, 10s, ... — re-sent by a later flush.
     batch.next_attempt_ms = get_current_timestamp_ms() +
                             (rac_telemetry_manager::RETRY_BASE_DELAY_MS << (batch.attempts - 1));
-    const bool is_full = manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE;
-    if (is_full) {
+    bool is_full = false;
+    while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
         manager->retry_queue.pop_front();
+        is_full = true;
     }
     manager->retry_queue.push_back(std::move(batch));
     lock.unlock();
