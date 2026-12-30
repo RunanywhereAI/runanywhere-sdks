@@ -14,7 +14,7 @@ import {
   resolveControlPlaneURL,
 } from './ControlPlaneRequest.js';
 import type { TelemetryDelivery, TelemetryIdentity } from './TelemetryAdapter.js';
-import { BackendRefusal, createTokenRenewal, type AuthModule } from './TokenRenewal.js';
+import { backendError, createTokenRenewal, type AuthModule } from './TokenRenewal.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const logger = new SDKLogger('TelemetryDelivery');
@@ -67,7 +67,7 @@ export function createTelemetryDelivery(
         redirect: CONTROL_PLANE_REDIRECT,
         signal: controller.signal,
       });
-      if (!response.ok) throw new BackendRefusal(response.status);
+      if (!response.ok) throw backendError(response.status);
       return await response.text();
     } finally {
       clearTimeout(timer);

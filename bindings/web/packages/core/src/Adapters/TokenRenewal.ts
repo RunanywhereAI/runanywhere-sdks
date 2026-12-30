@@ -32,9 +32,15 @@ export class BackendRefusal extends Error {
   }
 }
 
+/** The error for a failed request. A busy or broken backend says nothing about the credentials. */
+export function backendError(status: number): Error {
+  const isTemporary = status === 408 || status === 429 || status >= 500;
+  return isTemporary ? new Error(`HTTP ${status}`) : new BackendRefusal(status);
+}
+
 /**
  * `send` posts a body and returns the answer. It throws `BackendRefusal` when the
- * backend says no, and anything else when it could not be reached.
+ * backend says no, and anything else when it could not be reached or cannot answer now.
  *
  * Callers that ask while a renewal is running share it.
  */

@@ -253,9 +253,13 @@ describe('TelemetryAdapter backend contract', () => {
       expect(bearers()).toEqual(['Bearer signed-in-jwt', 'Bearer signed-in-jwt']);
     });
 
-    it('keeps the old token when the backend cannot be reached, and tries again later', async () => {
+    it.each([
+      ['cannot be reached', () => Promise.reject(new TypeError('offline'))],
+      ['is down', () => new Response('no', { status: 503 })],
+      ['has too many requests', () => new Response('no', { status: 429 })],
+    ])('keeps the old token when the backend %s, and tries again later', async (_name, refreshAnswer) => {
       const fake = signedIn();
-      answer({ [REFRESH]: () => Promise.reject(new TypeError('offline')) });
+      answer({ [REFRESH]: refreshAnswer });
       fake.send();
       await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
       expect(sent(AUTHENTICATE)).toHaveLength(0);
