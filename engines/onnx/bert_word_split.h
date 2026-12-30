@@ -13,8 +13,9 @@
 
 namespace runanywhere::rag::bert {
 
-// The tables are generated from Python's unicodedata (Unicode 15.1) and cover the BMP, apart from
-// the CJK compatibility ideographs. `ranges` holds the first and last character of each range.
+// The tables follow Hugging Face's tokenizers library, not the latest Unicode. Its data is older,
+// so U+061D or U+08D3 count as letters. They cover the BMP, apart from the CJK compatibility
+// ideographs. `ranges` holds the first and last character of each range.
 inline bool in_ranges(char32_t c, std::u32string_view ranges) {
     const auto it = std::lower_bound(ranges.begin(), ranges.end(), c);
     return it != ranges.end() && (*it == c || (it - ranges.begin()) % 2 == 1);
