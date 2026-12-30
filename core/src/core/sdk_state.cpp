@@ -14,7 +14,6 @@
 
 #include <mutex>
 #include <string>
-#include <utility>
 
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
@@ -55,7 +54,6 @@ class SDKState {
         const std::string key = api_key ? api_key : "";
         const std::string url = rac::network::resolve_base_url(environment, base_url);
         const std::string account = rac::auth::account_id(url, key);
-        bool emit_device_unregistered = false;
 
         rac::events::hold_telemetry_until_started();  // an app can start without phase 1
         rac::auth::change_account(url, key, [&] {
@@ -63,7 +61,7 @@ class SDKState {
             if (!account_.empty() && account_ != account) {
                 // Nothing of the last account may be sent with the new key and URL.
                 rac::events::drop_unsent_telemetry();
-                emit_device_unregistered = std::exchange(is_device_registered_, false);
+                is_device_registered_ = false;
             }
             account_ = account;
             environment_ = environment;
@@ -72,9 +70,6 @@ class SDKState {
             device_id_ = device_id ? device_id : "";
             is_initialized_ = true;
         });
-        if (emit_device_unregistered) {
-            rac::events::publish_device_registration_state_changed(false);
-        }
         return RAC_SUCCESS;
     }
 

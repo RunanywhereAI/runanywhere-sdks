@@ -113,7 +113,8 @@ std::function<void()> g_on_device_post;
 std::function<void()> g_on_set_registered;
 int g_registered = 0;  // how often the platform stored that the device is registered
 bool g_registered_flag = false;
-bool g_flag_is_kept = false;  // whether the platform can read that again
+bool g_flag_is_kept = false;       // whether the platform can read that again
+bool g_flag_cannot_clear = false;  // it can only be set
 std::function<void()> g_on_refresh;
 std::function<void()> g_on_authenticate;
 std::function<void()> g_on_assignments;
@@ -219,15 +220,21 @@ const char* fake_device_id(void*) {
 }
 
 rac_bool_t fake_is_registered(void*) {
-    return g_flag_is_kept && g_registered_flag ? RAC_TRUE : RAC_FALSE;
+    if (!g_flag_is_kept || !g_registered_flag)
+        return RAC_FALSE;
+    rac_state_set_device_registered(true);  // as the desktop does
+    return RAC_TRUE;
 }
 
 void fake_set_registered(rac_bool_t registered, void*) {
+    if (registered == RAC_FALSE) {
+        g_registered_flag = g_flag_cannot_clear && g_registered_flag;
+        return;
+    }
     if (const auto hook = std::exchange(g_on_set_registered, nullptr))
         hook();
-    g_registered_flag = registered == RAC_TRUE;
-    if (g_registered_flag)
-        ++g_registered;
+    g_registered_flag = true;
+    ++g_registered;
 }
 
 rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t requires_auth,
@@ -305,10 +312,17 @@ int fake_secure_delete(const char* key, void*) {
     return 0;
 }
 
-/** The same storage as the platform adapter gives it to the core. */
+bool g_platform_storage_is_locked = false;
+
+/** The core gets the same storage from the platform, which only keeps that the device is
+ *  registered, and the backend says nothing about that. */
 void use_platform_storage() {
+    g_flag_is_kept = true;
+    g_backend_says_registered = false;
     static rac_platform_adapter_t adapter = {};
     adapter.secure_get = [](const char* key, char** out, void*) -> rac_result_t {
+        if (g_platform_storage_is_locked)
+            return RAC_ERROR_SECURE_STORAGE_FAILED;
         const auto it = g_secure_storage.find(key);
         if (it == g_secure_storage.end())
             return RAC_ERROR_FILE_NOT_FOUND;
@@ -316,8 +330,8 @@ void use_platform_storage() {
         return RAC_SUCCESS;
     };
     adapter.secure_set = [](const char* key, const char* value, void*) -> rac_result_t {
-        g_secure_storage[key] = value;
-        return RAC_SUCCESS;
+        return g_platform_storage_is_locked ? RAC_ERROR_SECURE_STORAGE_FAILED
+                                            : fake_secure_store(key, value, nullptr);
     };
     rac_set_platform_adapter(&adapter);
 }
@@ -720,23 +734,22 @@ void run_switch_during_a_registration(const char* label, std::function<void()>& 
     CHECK(g_registered == 1, "until that one has registered it");
 }
 
-/** The platform only stores that the device is registered, and the backend says nothing. */
-void run_registration_for_another_account() {
-    std::fprintf(stdout, "-- the device is registered for another account --\n");
+/** Starts with an empty storage and registers the device for the first account. */
+void register_the_first_account() {
     g_secure_storage.clear();
     g_token_lifetime_seconds = 3600;
     g_registered_flag = false;
-    g_flag_is_kept = true;
-    g_backend_says_registered = false;
-    {
-        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
-        CHECK(g_device.size() == 1, "an account registers the device");
-    }
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    CHECK(g_device.size() == 1, "an account registers the device");
+}
+
+void run_registration_for_another_account() {
+    std::fprintf(stdout, "-- the device is registered for another account --\n");
+    register_the_first_account();
     {
         SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
         CHECK(g_device.empty() && rac_device_manager_is_registered() == RAC_TRUE,
               "which counts at its next start");
-        rac_state_set_device_registered(true);
         rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
         CHECK(rac_device_manager_is_registered() == RAC_FALSE && !rac_state_is_device_registered(),
               "but not for another account");
@@ -758,31 +771,53 @@ void run_registration_for_another_account() {
         const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
         CHECK(g_device.size() == 1, "for the first account only");
     }
-    g_flag_is_kept = false;
-    g_backend_says_registered = true;
 }
 
-/** The app starts with another key while the platform stores that the device is registered. */
-void run_switch_while_the_registration_is_stored() {
-    std::fprintf(stdout, "-- another key while the registration is stored --\n");
-    g_secure_storage.clear();
-    g_token_lifetime_seconds = 3600;
-    g_registered_flag = false;
-    g_flag_is_kept = true;
-    g_backend_says_registered = false;
+/** The platform cannot store, read or clear what says for whom the device is registered. */
+void run_registration_with_a_failing_storage() {
+    std::fprintf(stdout, "-- a failing storage and another account --\n");
+    register_the_first_account();
+    g_flag_cannot_clear = true;
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+        CHECK(g_device.size() == 1, "it registers the device when the flag cannot be cleared");
+    }
+    g_flag_cannot_clear = false;
+
+    register_the_first_account();
+    g_platform_storage_is_locked = true;
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+        CHECK(g_device.size() == 1, "and when the account cannot be read");
+    }
+
+    register_the_first_account();
+    CHECK(!g_registered_flag, "the flag is not stored without its account");
+    g_platform_storage_is_locked = false;
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+        CHECK(g_device.size() == 1, "so another account registers the device");
+    }
+}
+
+/** The app starts with another key while the platform stores the registration. */
+void run_switch_while_the_registration_is_stored(const char* label, std::function<void()>& hook,
+                                                 bool flag_is_stored) {
+    std::fprintf(stdout, "-- another key while the platform stores %s --\n", label);
+    register_the_first_account();
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    rac_state_initialize(RAC_ENV_PRODUCTION, "second-key", kBaseUrl, "contract-device");
     rac_device_manager_clear_registration();
-    g_on_set_registered = [] {
+    hook = [] {
         rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
     };
     CHECK(rac_device_manager_register_if_needed(RAC_ENV_PRODUCTION, nullptr) == RAC_ERROR_CANCELLED,
           "the registration says it was stopped");
+    CHECK(hook == nullptr && g_registered_flag == flag_is_stored, "while it was stored");
     CHECK(rac_device_manager_is_registered() == RAC_FALSE, "it does not count for the new account");
     g_device.clear();
     session.start(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
     CHECK(g_device.size() == 1, "which registers the device itself");
-    g_flag_is_kept = false;
-    g_backend_says_registered = true;
 }
 
 /** The backend refuses the key, and the stored tokens cannot be deleted. */
@@ -948,6 +983,7 @@ void run_switch_while_an_event_is_tracked() {
     g_secure_storage.clear();
     g_token_lifetime_seconds = 3600;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_state_set_device_registered(true);
     session.replace_manager();  // the device is read again for the first event
     g_telemetry.clear();
     g_on_device_info = [] {
@@ -1539,7 +1575,9 @@ int main() {
     run_switch_while_an_event_is_tracked();
     use_platform_storage();
     run_registration_for_another_account();
-    run_switch_while_the_registration_is_stored();
+    run_registration_with_a_failing_storage();
+    run_switch_while_the_registration_is_stored("the account", g_on_secure_store, false);
+    run_switch_while_the_registration_is_stored("the flag", g_on_set_registered, true);
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif
