@@ -366,6 +366,7 @@ static void cancelAllStreams() {
 @property(nonatomic, assign) uint64_t contentLength;
 @property(nonatomic, assign) BOOL cancelled;
 @property(nonatomic, assign) uint64_t resumeFromByte;
+@property(nonatomic, assign) BOOL followRedirects;
 @property(nonatomic, assign) uint64_t streamId;
 @property(nonatomic, weak, nullable) NSURLSessionTask* task;
 - (void)cancelFromExternal;
@@ -375,7 +376,8 @@ static void cancelAllStreams() {
 
 - (instancetype)initWithChunkFn:(rac_http_body_chunk_fn)fn
                        userData:(void*)data
-                 resumeFromByte:(uint64_t)resumeFromByte {
+                 resumeFromByte:(uint64_t)resumeFromByte
+                followRedirects:(BOOL)followRedirects {
     self = [super init];
     if (self) {
         _chunkFn = fn;
@@ -385,6 +387,7 @@ static void cancelAllStreams() {
         _contentLength = 0;
         _cancelled = NO;
         _resumeFromByte = resumeFromByte;
+        _followRedirects = followRedirects;
         _streamId = 0;
     }
     return self;
@@ -431,6 +434,14 @@ didReceiveResponse:(NSURLResponse*)response
         self.cancelled = YES;
         [dataTask cancel];
     }
+}
+
+- (void)URLSession:(NSURLSession*)session
+                          task:(NSURLSessionTask*)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+                    newRequest:(NSURLRequest*)request
+             completionHandler:(void (^)(NSURLRequest*))completionHandler {
+    completionHandler(self.followRedirects ? request : nil);
 }
 
 - (void)URLSession:(NSURLSession*)session
@@ -538,7 +549,8 @@ rac_result_t urlsession_request_stream_impl(const rac_http_request_t* req,
         [[RAC_URLS_OBJC(URLSessionStreamDelegate) alloc]
             initWithChunkFn:cb
                    userData:cb_user_data
-             resumeFromByte:resumeFromByte];
+             resumeFromByte:resumeFromByte
+            followRedirects:snap.followRedirects];
 
     // Prefer a host-provided streaming session (useful for apps that need
     // `.background(...)` or custom retry policy); fall back to a per-call
@@ -579,10 +591,9 @@ rac_result_t urlsession_request_stream_impl(const rac_http_request_t* req,
         // Host-provided sessions carry their own delegate. Bind the
         // callbacks directly onto the task via the task-delegate API (iOS
         // 15+). Assign BEFORE we publish the task anywhere (registry,
-        // delegate.task backref, [task resume]) — `task.delegate` is a weak
-        // property and host-provided sessions can have an active
-        // delegateQueue from unrelated in-flight work, so we must guarantee
-        // the per-task delegate is wired before any code path
+        // delegate.task backref, [task resume]) — host-provided sessions can
+        // have an active delegateQueue from unrelated in-flight work, so we
+        // must guarantee the per-task delegate is wired before any code path
         // (cancelAllStreams via the registry, URLSession's own dispatch on
         // resume) can observe the task. Mirrors the Swift reference's
         // `task.delegate = delegate; task.resume()` ordering in

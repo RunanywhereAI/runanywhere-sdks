@@ -39,6 +39,7 @@ describe('TelemetryAdapter backend contract', () => {
   function sentRequest(): { url: string; method?: string; body: unknown; headers: Headers } {
     expect(fetchStub).toHaveBeenCalledOnce();
     const [url, init] = fetchStub.mock.calls[0] as [string, RequestInit];
+    expect(init.redirect).toBe('error');
     return { url, method: init.method, body: init.body, headers: new Headers(init.headers) };
   }
 

@@ -348,6 +348,7 @@ describe('DeviceRegistrationAdapter', () => {
     const headers = new Headers(request.headers);
     expect(request.method).toBe('POST');
     expect(request.body).toBe('{"device_id":"web-device-id"}');
+    expect(request.redirect).toBe('error');
     expect(headers.get('apikey')).toBe('test-api-key');
     expect(headers.get('authorization')).toBe('Bearer test-access-token');
     adapter.cleanup();

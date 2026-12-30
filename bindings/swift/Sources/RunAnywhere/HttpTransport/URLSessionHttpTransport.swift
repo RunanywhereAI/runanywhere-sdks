@@ -524,7 +524,8 @@ private enum RequestExecutor { // swiftlint:disable:this unused_declaration
         let delegate = StreamDelegate(
             chunkFn: chunkFn,
             chunkUserData: chunkUserData,
-            resumeFromByte: resumeFromByte
+            resumeFromByte: resumeFromByte,
+            followRedirects: snapshot.followRedirects
         )
 
         // Prefer a host-provided streaming session (useful for apps
@@ -684,6 +685,7 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
     private let chunkFn: rac_http_body_chunk_fn
     private let chunkUserData: UnsafeMutableRawPointer?
     private let resumeFromByte: UInt64
+    private let followRedirects: Bool
     let completion = DispatchSemaphore(value: 0)
 
     // Populated on the delegate queue; read on the caller thread after
@@ -703,11 +705,13 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
     init(
         chunkFn: @escaping rac_http_body_chunk_fn,
         chunkUserData: UnsafeMutableRawPointer?,
-        resumeFromByte: UInt64 = 0
+        resumeFromByte: UInt64,
+        followRedirects: Bool
     ) {
         self.chunkFn = chunkFn
         self.chunkUserData = chunkUserData
         self.resumeFromByte = resumeFromByte
+        self.followRedirects = followRedirects
     }
 
     func urlSession(
@@ -779,6 +783,10 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        guard followRedirects else {
+            completionHandler(nil)
+            return
+        }
         completionHandler(
             RedirectAuthorizationPolicy.sanitizedRedirectRequest(
                 for: task,

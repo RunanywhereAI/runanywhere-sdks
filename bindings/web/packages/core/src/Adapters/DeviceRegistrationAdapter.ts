@@ -17,7 +17,11 @@ import {
   RAC_OK,
 } from '../Foundation/RACErrors.js';
 import { SDKLogger } from '../Foundation/SDKLogger.js';
-import { controlPlaneHeaders, resolveControlPlaneURL } from './ControlPlaneRequest.js';
+import {
+  CONTROL_PLANE_REDIRECT,
+  controlPlaneHeaders,
+  resolveControlPlaneURL,
+} from './ControlPlaneRequest.js';
 import type { EmscriptenRunanywhereModule } from '../runtime/EmscriptenModule.js';
 import type { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { networkDefaults } from '@runanywhere/proto-ts/defaults/pool';
@@ -828,6 +832,7 @@ export class DeviceRegistrationAdapter {
           accessToken: options.accessToken,
         }),
         body: options.jsonBody,
+        redirect: CONTROL_PLANE_REDIRECT,
         signal: controller.signal,
       });
       const accepted = response.ok || response.status === 409;

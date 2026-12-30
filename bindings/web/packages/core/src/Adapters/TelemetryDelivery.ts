@@ -8,7 +8,11 @@
 import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 
 import { SDKLogger } from '../Foundation/SDKLogger.js';
-import { controlPlaneHeaders, resolveControlPlaneURL } from './ControlPlaneRequest.js';
+import {
+  CONTROL_PLANE_REDIRECT,
+  controlPlaneHeaders,
+  resolveControlPlaneURL,
+} from './ControlPlaneRequest.js';
 import type { TelemetryDelivery, TelemetryIdentity } from './TelemetryAdapter.js';
 import { BackendRefusal, createTokenRenewal, type AuthModule } from './TokenRenewal.js';
 
@@ -61,6 +65,7 @@ export function createTelemetryDelivery(
           accessToken,
         }),
         body,
+        redirect: CONTROL_PLANE_REDIRECT,
         signal: controller.signal,
       });
       if (!response.ok) throw new BackendRefusal(response.status);

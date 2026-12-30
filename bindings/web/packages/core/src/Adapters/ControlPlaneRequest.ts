@@ -28,6 +28,12 @@ export function resolveControlPlaneURL(baseURL: string, endpoint: string): strin
 }
 
 /**
+ * A redirect is a failure, as in the core. The browser would drop
+ * `Authorization` on the way to another host, but not `apikey`.
+ */
+export const CONTROL_PLANE_REDIRECT: RequestRedirect = 'error';
+
+/**
  * SDK identity plus credentials. `apikey` and `Authorization` are independent:
  * the bearer value is only ever an access token, never the API key.
  */

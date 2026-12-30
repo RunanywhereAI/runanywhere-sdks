@@ -248,20 +248,25 @@ final class URLSessionHttpTransportTests: XCTestCase {
                 body: Data()
             )
         }
-        URLSessionHttpTransport.register()
+        installStubStreamingSession()
 
-        for (follow, expectedStatus, expectedHosts) in [
-            (RAC_FALSE, Int32(307), ["example.test"]),
-            (RAC_TRUE, Int32(200), ["example.test", "elsewhere.test"])
+        for (follow, streamed, expectedStatus, expectedHosts) in [
+            (RAC_FALSE, false, Int32(307), ["example.test"]),
+            (RAC_FALSE, true, Int32(307), ["example.test"]),
+            (RAC_TRUE, false, Int32(200), ["example.test", "elsewhere.test"]),
+            (RAC_TRUE, true, Int32(200), ["example.test", "elsewhere.test"])
         ] {
             hosts.removeAll()
+            let sink = ChunkSink(cancelAtCall: nil)
             var response = rac_http_response_t()
             let rc = withRequest(
                 method: "POST",
                 url: "https://example.test/authenticate",
                 followRedirects: follow
             ) { reqPtr in
-                rac_http_request_send(client, reqPtr, &response)
+                streamed
+                    ? rac_http_request_stream(client, reqPtr, ChunkSink.cCallback, sink.userData, &response)
+                    : rac_http_request_send(client, reqPtr, &response)
             }
             defer { rac_http_response_free(&response) }
 
