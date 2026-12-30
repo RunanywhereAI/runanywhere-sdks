@@ -53,7 +53,7 @@ import {
   type EmscriptenRunanywhereModule,
 } from './EmscriptenModule.js';
 
-// Note: `completeNativePhase1ForModule` is reached through a lazy
+// Note: `runNativePhase1` is reached through a lazy
 // dynamic import to avoid a circular dependency with
 // `../Public/RunAnywhere`, which imports CommonsModule for the V2
 // initialize flow.
@@ -339,8 +339,8 @@ export class CommonsModule {
       this._installTelemetry(this._module, configuration);
       // Lazy import to avoid a static circular dependency with
       // `../Public/RunAnywhere`.
-      const { completeNativePhase1ForModule } = await import('../Public/SDKCore.js');
-      await completeNativePhase1ForModule(this._module);
+      const { runNativePhase1 } = await import('../Public/SDKCore.js');
+      await runNativePhase1(this._module);
 
       // Register against the 'commons' capability so the SDK facade's
       // commons-level calls (init, auth, model registry, lifecycle, events,

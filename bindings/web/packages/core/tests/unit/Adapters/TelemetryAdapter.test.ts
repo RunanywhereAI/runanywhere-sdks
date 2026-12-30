@@ -203,12 +203,12 @@ describe('TelemetryAdapter backend contract', () => {
       });
     }
 
-    const tokens = (access: string, refresh: string) => () => new Response(
+    const tokens = (access: string, refresh: string, lifetime = 3600) => () => new Response(
       JSON.stringify({
         access_token: access,
         refresh_token: refresh,
         device_id: 'backend-device',
-        expires_in: 3600,
+        expires_in: lifetime,
       }),
       { status: 200 },
     );
@@ -235,6 +235,29 @@ describe('TelemetryAdapter backend contract', () => {
       expect(sent(REFRESH)[0].headers.get('apikey')).toBe('test-key');
       expect(sent(REFRESH)[0].headers.has('authorization')).toBe(false);
       expect(bearers()).toEqual(['Bearer new-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
+    });
+
+    it('waits a minute before it renews a token that is about to run out again', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const fake = signedIn();
+        answer({ [REFRESH]: tokens('short-jwt', 'refresh-2', 30) });
+        fake.send();
+        await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
+
+        // The core's flush timer sends the event about the renewal a few seconds later.
+        vi.setSystemTime(Date.now() + 8_000);
+        fake.send();
+        await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
+        expect(sent(REFRESH)).toHaveLength(1);
+        expect(new Set(bearers())).toEqual(new Set(['Bearer short-jwt']));
+
+        vi.setSystemTime(Date.now() + 60_000);
+        fake.send();
+        await vi.waitFor(() => expect(sent(REFRESH)).toHaveLength(2));
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('signs in with the key when the refresh token is refused', async () => {

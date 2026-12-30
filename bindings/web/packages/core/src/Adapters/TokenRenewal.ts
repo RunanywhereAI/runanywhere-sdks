@@ -9,6 +9,10 @@
 const REFRESH_ENDPOINT = '/api/v1/auth/sdk/refresh';
 const AUTHENTICATE_ENDPOINT = '/api/v1/auth/sdk/authenticate';
 
+// The core reports every answer as an event, and that is a batch of its own. When the
+// new token is about to run out as well, that batch must not ask for the next one.
+const PAUSE_AFTER_ANSWER_MS = 60_000;
+
 /** The core exports that hold the account. */
 export interface AuthModule {
   _malloc(size: number): number;
@@ -47,13 +51,15 @@ export function backendError(status: number): Error {
  * `send` posts a body and returns the answer. It throws `BackendRefusal` when the
  * backend says no, and anything else when it could not be reached or cannot answer now.
  *
- * Callers that ask while a renewal is running share it.
+ * Callers that ask while a renewal is running share it. For a minute after the core got
+ * an answer nothing is renewed, and the token stays the one that answer left.
  */
 export function createTokenRenewal(
   module: AuthModule,
   send: (endpoint: string, body: string) => Promise<string>,
 ): () => Promise<void> {
   let running: Promise<void> | null = null;
+  let pausedUntil = 0;
 
   const takeString = (ptr = 0): string => {
     if (!ptr) return '';
@@ -68,6 +74,7 @@ export function createTokenRenewal(
   };
   /** Whether the core took the tokens out of a backend answer. */
   const accepts = (handler: ((jsonPtr: number) => number) | undefined, answer: string): boolean => {
+    pausedUntil = Date.now() + PAUSE_AFTER_ANSWER_MS;
     const size = module.lengthBytesUTF8(answer) + 1;
     const answerPtr = module._malloc(size);
     try {
@@ -116,6 +123,7 @@ export function createTokenRenewal(
   };
 
   return () => {
+    if (!running && Date.now() < pausedUntil) return Promise.resolve();
     running ??= renew().finally(() => { running = null; });
     return running;
   };

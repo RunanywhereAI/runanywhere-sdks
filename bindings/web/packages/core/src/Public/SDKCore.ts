@@ -387,8 +387,16 @@ function throwIfSdkInitFailed(result: ProtoSdkInitResult | null, phase: string):
   }
 }
 
+/** Run phase 1 in a backend's module, unless one in this realm already did. */
 export async function completeNativePhase1ForModule(module: EmscriptenRunanywhereModule): Promise<void> {
-  if (_hasCompletedNativePhase1) return;
+  if (!_hasCompletedNativePhase1) await runNativePhase1(module);
+}
+
+/**
+ * Run phase 1 with the app's options. The commons module always runs its own: a
+ * backend registered before the start ran one in another core, without them.
+ */
+export async function runNativePhase1(module: EmscriptenRunanywhereModule): Promise<void> {
   const sdkModule = module as SdkInitModule;
   if (typeof sdkModule._rac_sdk_init_phase1_proto !== 'function') {
     logger.warning(
