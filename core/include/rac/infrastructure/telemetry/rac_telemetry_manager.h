@@ -100,13 +100,20 @@ RAC_API void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* 
 
 /**
  * @brief Counts the starts of the SDK with another account than the one before
- *
- * For a platform that sends on another thread than the SDK is started on. Read
- * it before rac_telemetry_manager_poll_http_request() and again after the
- * backend URL and the access token: when it is the same, all of them are from
- * one account. Otherwise do not send, and report a failure.
  */
 RAC_API uint32_t rac_telemetry_current_run(void);
+
+/**
+ * @brief The rac_telemetry_current_run() that the batch of rac_telemetry_current_batch_id() is from
+ *
+ * The app can start the SDK with another account while a batch is on its way to
+ * the platform. Read the backend URL, the API key and the access token first, and
+ * then compare this with rac_telemetry_current_run(). When they are the same, all
+ * of it is from one account. Otherwise do not send, and report a failure.
+ *
+ * @return The run of the batch; without meaning when this thread was not handed one
+ */
+RAC_API uint32_t rac_telemetry_current_batch_run(void);
 
 // =============================================================================
 // LIFECYCLE

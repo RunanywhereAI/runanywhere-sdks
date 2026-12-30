@@ -70,6 +70,20 @@ describe('RN backend contract', () => {
     expect(deviceCallback).toContain('(requiresAuth && accessToken.empty())');
   });
 
+  test('a batch goes out only with the URL, key and token of its own account', () => {
+    const at = (call: string) => {
+      expect(telemetryCallback).toContain(call);
+      return telemetryCallback.lastIndexOf(call);
+    };
+    const comparison = at(
+      'if (rac_telemetry_current_batch_run() != rac_telemetry_current_run()) {'
+    );
+    expect(comparison).toBeGreaterThan(at('rac_state_get_base_url()'));
+    expect(comparison).toBeGreaterThan(at('rac_state_get_api_key()'));
+    expect(comparison).toBeGreaterThan(at('getAccessToken()'));
+    expect(comparison).toBeLessThan(at('httpPostSync('));
+  });
+
   test('registration and telemetry use the backend URL commons resolved', () => {
     for (const callback of [deviceCallback, telemetryCallback]) {
       expect(callback).toContain('rac_state_get_base_url()');
@@ -99,7 +113,7 @@ describe('RN backend contract', () => {
   test('every telemetry outcome is reported to commons', () => {
     expect(
       telemetryCallback.match(/rac_telemetry_manager_http_complete\(/g)
-    ).toHaveLength(4);
+    ).toHaveLength(5);
   });
 
   test('telemetry that needs an account is not sent without an access token', () => {

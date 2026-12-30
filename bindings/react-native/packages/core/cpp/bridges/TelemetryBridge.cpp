@@ -323,6 +323,15 @@ static void telemetryHttpCallback(void *userData, const char *endpoint,
          apiKey.empty() ? "absent" : "present",
          accessToken.empty() ? "absent" : "present", requiresAuthBool);
 
+    // After the URL, the key and the token were read: they are from the account
+    // of the batch. Another thread can start the SDK with a different one.
+    if (rac_telemetry_current_batch_run() != rac_telemetry_current_run()) {
+      LOGI("Telemetry not sent: the account changed");
+      rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
+                                          "The account changed");
+      return;
+    }
+
     // Keyless staging is valid: the request goes out unauthenticated and
     // the backend attributes it to the PUBLIC org. Only a usable URL is
     // mandatory.

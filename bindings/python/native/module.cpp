@@ -577,6 +577,13 @@ void py_telemetry_http_callback(void* user_data, const char* endpoint, const cha
         auth_value = "Bearer " + token;
         headers.push_back({"Authorization", auth_value.c_str()});
     }
+    // After the URL, the key and the token were read: they are from the account of the
+    // batch. Another thread can start the SDK with a different one.
+    if (rac_telemetry_current_batch_run() != rac_telemetry_current_run()) {
+        if (manager)
+            rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr, "account changed");
+        return;
+    }
 
     rac_http_client_t* client = nullptr;
     if (rac_http_client_create(&client) != RAC_SUCCESS) {

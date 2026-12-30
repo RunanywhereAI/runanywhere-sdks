@@ -1517,6 +1517,82 @@ void run_count_of_accounts() {
           "and the way back does too");
 }
 
+/** What a platform compares that reads the URL and the token for a batch it was handed. */
+void run_switch_during_a_delivery() {
+    std::fprintf(stdout, "-- another key while a batch is delivered --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    static std::vector<bool> is_current;
+    is_current.clear();
+    static const auto compare = [] {
+        is_current.push_back(rac_telemetry_current_batch_run() == rac_telemetry_current_run());
+    };
+    rac_telemetry_payload_t event = rac_telemetry_payload_default();
+    event.id = "contract-event";
+    event.event_type = "contract.event";
+    event.modality = "system";
+    rac_telemetry_manager_t* manager =
+        rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "contract-device", "ios", "0.0.0");
+
+    rac_telemetry_manager_set_http_callback(
+        manager,
+        [](void*, const char*, const char*, size_t, rac_bool_t) {
+            compare();
+            rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+            compare();
+        },
+        nullptr);
+    rac_telemetry_manager_track(manager, &event);
+    rac_telemetry_manager_flush(manager);
+    CHECK((is_current == std::vector<bool>{true, false}), "a callback sees that its batch is old");
+
+    is_current.clear();
+    rac_auth_handle_authenticate_response(token_response("another-token").c_str());
+    rac_telemetry_manager_set_http_wakeup(manager, [](void*) {}, nullptr);
+    rac_telemetry_manager_track(manager, &event);
+    rac_telemetry_manager_flush(manager);
+    rac_proto_buffer_t request;
+    rac_proto_buffer_init(&request);
+    CHECK(rac_telemetry_manager_poll_http_request(manager, &request) == RAC_SUCCESS,
+          "the next account's batch can be polled");
+    rac_proto_buffer_free(&request);
+    compare();
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+    compare();
+    CHECK((is_current == std::vector<bool>{true, false}), "and so does the thread that polled it");
+    rac_telemetry_manager_destroy(manager);
+}
+
+/** A platform sends the token request itself, and the answer comes after the session ended. */
+void run_late_token_answer(const char* label, const std::function<void()>& end_session) {
+    std::fprintf(stdout, "-- %s before a token answer --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    const std::string answer = token_response("late-token");
+    const uint64_t signed_in = rac_auth_get_session_id();
+    CHECK(rac_auth_handle_session_response(signed_in, answer.c_str(), RAC_TRUE) == RAC_SUCCESS &&
+              std::strcmp(rac_auth_get_access_token(), "late-token") == 0,
+          "an answer in time is stored");
+    CHECK(rac_auth_get_session_id() == signed_in, "and the session goes on");
+
+    end_session();
+    rac_sdk_event_clear_queue();
+    for (const rac_bool_t is_refresh : {RAC_TRUE, RAC_FALSE}) {
+        CHECK(rac_auth_handle_session_response(signed_in, answer.c_str(), is_refresh) ==
+                  RAC_ERROR_CANCELLED,
+              "a late one is refused");
+    }
+    CHECK(rac_auth_handle_session_response(signed_in, "no answer", RAC_TRUE) == RAC_ERROR_CANCELLED,
+          "also when it is not usable");
+    CHECK(!rac_auth_is_authenticated() && g_secure_storage.empty(), "and gives no account a token");
+    rac_proto_buffer_t event;
+    rac_proto_buffer_init(&event);
+    CHECK(rac_sdk_event_poll(&event) != RAC_SUCCESS, "the app hears nothing of it");
+    rac_proto_buffer_free(&event);
+}
+
 /** An app that starts with another key when it hears that the SDK starts. */
 void run_switch_inside_a_start() {
     std::fprintf(stdout, "-- another key inside a start --\n");
@@ -2278,6 +2354,11 @@ int main() {
     run_start_during_the_whole_shutdown("on another thread", true);
     run_starts_at_once();
     run_count_of_accounts();
+    run_switch_during_a_delivery();
+    run_late_token_answer("a sign-out", [] { rac_auth_clear(); });
+    run_late_token_answer("another key", [] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+    });
     run_restart_without_a_key("the same backend", kBaseUrl, 1);
     run_restart_without_a_key("another backend", "https://other.contract.test", 0);
     run_restart_during_the_shutdown("a start without a key", kApiKey, "");

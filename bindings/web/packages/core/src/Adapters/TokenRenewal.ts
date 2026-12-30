@@ -24,12 +24,14 @@ export interface AuthModule {
   stringToUTF8(value: string, ptr: number, maxBytes: number): void;
   _rac_sdk_get_config?(): number;
   _rac_auth_get_access_token?(): number;
+  /** Changes when the account signs out, and when the SDK starts with another one. */
+  _rac_auth_get_session_id?(): bigint;
   /** Unix seconds. */
   _rac_auth_get_token_expires_at?(): bigint;
   _rac_auth_build_refresh_request?(): number;
   _rac_auth_build_authenticate_request?(configPtr: number): number;
-  _rac_auth_handle_refresh_response?(jsonPtr: number): number;
-  _rac_auth_handle_authenticate_response?(jsonPtr: number): number;
+  /** Drops an answer that comes after the session ended. */
+  _rac_auth_handle_session_response?(session: bigint, jsonPtr: number, isRefresh: number): number;
   _rac_auth_clear?(): number;
 }
 
@@ -71,19 +73,16 @@ export function createTokenRenewal(
     module._free(ptr);
     return value;
   };
-  /** The core's token, which it keeps owning. */
-  const accessToken = (): string => {
-    const ptr = module._rac_auth_get_access_token?.() ?? 0;
-    return ptr ? module.UTF8ToString(ptr) : '';
-  };
+  const currentSession = (): bigint => module._rac_auth_get_session_id?.() ?? BigInt(0);
   /** Whether the core took the tokens out of a backend answer. */
-  const accepts = (handler: ((jsonPtr: number) => number) | undefined, answer: string): boolean => {
+  const accepts = (session: bigint, answer: string, isRefresh: boolean): boolean => {
     pausedUntil = Date.now() + PAUSE_AFTER_ANSWER_MS;
     const size = module.lengthBytesUTF8(answer) + 1;
     const answerPtr = module._malloc(size);
     try {
       module.stringToUTF8(answer, answerPtr, size);
-      if (handler?.call(module, answerPtr) !== 0) return false;
+      const result = module._rac_auth_handle_session_response?.(session, answerPtr, isRefresh ? 1 : 0);
+      if (result !== 0) return false;
     } finally {
       module._free(answerPtr);
     }
@@ -93,12 +92,12 @@ export function createTokenRenewal(
   };
 
   /** Resolves to false when there is no refresh token the backend still takes. */
-  const refresh = async (isCurrent: () => boolean): Promise<boolean> => {
+  const refresh = async (session: bigint): Promise<boolean> => {
     const request = takeString(module._rac_auth_build_refresh_request?.());
     if (!request) return false;
     try {
       const answer = await send(REFRESH_ENDPOINT, request);
-      return !isCurrent() || accepts(module._rac_auth_handle_refresh_response, answer);
+      return session !== currentSession() || accepts(session, answer, true);
     } catch (error) {
       if (error instanceof BackendRefusal) return false;
       throw error;
@@ -106,11 +105,11 @@ export function createTokenRenewal(
   };
 
   const renew = async (): Promise<void> => {
-    const expiring = accessToken();
     // While a request is under way the app may sign out or switch to another
     // account. An answer for the old one is dropped then.
-    const isCurrent = (): boolean => accessToken() === expiring;
-    if (!expiring || await refresh(isCurrent) || !isCurrent()) return;
+    const session = currentSession();
+    const isCurrent = (): boolean => currentSession() === session;
+    if (!module._rac_auth_get_access_token?.() || await refresh(session) || !isCurrent()) return;
 
     // Sign in with the key instead, as the core does.
     const request = takeString(module._rac_auth_build_authenticate_request?.(
@@ -124,7 +123,7 @@ export function createTokenRenewal(
       }
       throw error;
     });
-    if (isCurrent() && !accepts(module._rac_auth_handle_authenticate_response, answer)) {
+    if (isCurrent() && !accepts(session, answer, false)) {
       throw new Error('the backend answer has no usable tokens');
     }
   };

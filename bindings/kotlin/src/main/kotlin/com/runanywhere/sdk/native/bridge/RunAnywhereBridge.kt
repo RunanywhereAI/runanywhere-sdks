@@ -1737,28 +1737,6 @@ object RunAnywhereBridge {
 
     @JvmStatic external fun racAuthGetOrganizationId(): String?
 
-    /** Build the JSON body for POST /api/v1/auth/sdk/authenticate.
-     *  Returns null on error. The 6-arg signature mirrors rac_sdk_config_t.
-     *  environment: 0 = DEVELOPMENT, 2 = PRODUCTION (1 reserved). */
-    @JvmStatic external fun racAuthBuildAuthenticateRequest(
-        apiKey: String,
-        baseUrl: String,
-        deviceId: String,
-        platform: String,
-        sdkVersion: String,
-        environment: Int,
-    ): String?
-
-    /** Build the JSON body for POST /api/v1/auth/sdk/refresh.
-     *  Returns null if no refresh token is available. */
-    @JvmStatic external fun racAuthBuildRefreshRequest(): String?
-
-    /** Parse + store an authenticate response. Returns 0 on success, -1 on parse error. */
-    @JvmStatic external fun racAuthHandleAuthenticateResponse(json: String): Int
-
-    /** Parse + store a refresh response. Returns 0 on success, -1 on parse error. */
-    @JvmStatic external fun racAuthHandleRefreshResponse(json: String): Int
-
     /** Returns String[2] = [token-or-null, "true"/"false"-needs-refresh] or null on error.
      *  Java has no clean tuple type so this avoids out-param games; the typed
      *  CppBridgeAuth wrapper unpacks it into a Pair<String?, Boolean>?. */

@@ -38,7 +38,7 @@ constexpr milliseconds kSendTimeout{5'000};
 // A batch as rac_telemetry_manager_poll_http_request() frames it:
 // [u8 requires_auth][u32 LE endpoint length][endpoint][json].
 struct Batch {
-    uint32_t run = 0;  // see rac_telemetry_current_run()
+    uint32_t run = 0;  // see rac_telemetry_current_batch_run()
     uint32_t id = 0;
     bool requires_auth = false;
     std::string endpoint;
@@ -151,13 +151,13 @@ class TelemetrySender {
     bool next_batch(Batch& batch) {
         rac_proto_buffer_t framed;
         rac_proto_buffer_init(&framed);
-        batch.run = rac_telemetry_current_run();
         const rac_result_t rc = rac_telemetry_manager_poll_http_request(manager_, &framed);
         if (rc == RAC_SUCCESS) {
             const uint8_t* bytes = framed.data;
             const size_t endpoint_size = bytes[1] | (bytes[2] << 8) | (bytes[3] << 16) |
                                          (static_cast<size_t>(bytes[4]) << 24);
             const char* endpoint = reinterpret_cast<const char*>(bytes + 5);
+            batch.run = rac_telemetry_current_batch_run();
             batch.id = rac_telemetry_current_batch_id();
             batch.requires_auth = bytes[0] != 0;
             batch.endpoint.assign(endpoint, endpoint_size);

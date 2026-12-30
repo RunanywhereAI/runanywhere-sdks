@@ -140,11 +140,21 @@ std::atomic<uint32_t> g_run{0};  // see rac::telemetry::current_run()
  */
 void drop_other_runs(rac_telemetry_manager_t* manager);
 
+// A batch that this thread was handed; its id is 0 when there is none.
+struct HandedBatch {
+    uint32_t id = 0;
+    uint32_t run = 0;
+};
+
 // The batch whose HTTP callback is running on this thread, and the one this
-// thread polled last; 0 when there is none. Platforms read them through
-// rac_telemetry_current_batch_id().
-thread_local uint32_t t_callback_batch_id = 0;
-thread_local uint32_t t_polled_batch_id = 0;
+// thread polled last. Platforms read them through rac_telemetry_current_batch_id()
+// and rac_telemetry_current_batch_run().
+thread_local HandedBatch t_callback_batch;
+thread_local HandedBatch t_polled_batch;
+
+const HandedBatch& handed_batch() {
+    return t_callback_batch.id != 0 ? t_callback_batch : t_polled_batch;
+}
 
 /**
  * Sending a batch can ask for a token, and that publishes these events. A batch
@@ -409,7 +419,7 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
     }
 
     drop_other_runs(manager);
-    t_polled_batch_id = 0;
+    t_polled_batch = {};
     rac_telemetry_manager::PendingHttpRequest req;
     {
         std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
@@ -418,8 +428,8 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
         }
         req = std::move(manager->http_queue.front());
         manager->http_queue.pop_front();
+        t_polled_batch = {req.batch_id, manager->run};
     }
-    t_polled_batch_id = req.batch_id;
 
     // Framing: [u8 requires_auth][u32 LE endpoint_len][endpoint utf8][json utf8].
     const uint32_t endpoint_len = static_cast<uint32_t>(req.endpoint.size());
@@ -1741,11 +1751,11 @@ void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::
         }
         manager->http_wakeup(manager->http_wakeup_user_data);
     } else if (manager->http_callback) {
-        const uint32_t outer_batch_id = t_callback_batch_id;
-        t_callback_batch_id = batch_id;
+        const HandedBatch outer_batch = t_callback_batch;
+        t_callback_batch = {batch_id, run};
         manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len,
                                requires_auth ? RAC_TRUE : RAC_FALSE);
-        t_callback_batch_id = outer_batch_id;
+        t_callback_batch = outer_batch;
     }
 }
 
@@ -1959,7 +1969,11 @@ uint32_t rac_telemetry_current_run(void) {
 }
 
 uint32_t rac_telemetry_current_batch_id(void) {
-    return t_callback_batch_id != 0 ? t_callback_batch_id : t_polled_batch_id;
+    return handed_batch().id;
+}
+
+uint32_t rac_telemetry_current_batch_run(void) {
+    return handed_batch().run;
 }
 
 namespace {
@@ -2018,7 +2032,7 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
 void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
                                          const char* /*response_json*/, const char* error_message) {
     if (manager) {
-        complete_open_batch(manager, t_callback_batch_id, success, error_message);
+        complete_open_batch(manager, t_callback_batch.id, success, error_message);
     }
 }
 

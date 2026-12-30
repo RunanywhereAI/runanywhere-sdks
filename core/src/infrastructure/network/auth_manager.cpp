@@ -495,6 +495,19 @@ int rac_auth_handle_refresh_response(const char* json) {
     return rac::auth::handle_token_response(json, true, rac::auth::current_session(), [] {});
 }
 
+uint64_t rac_auth_get_session_id(void) {
+    return rac::auth::current_session().id;
+}
+
+rac_result_t rac_auth_handle_session_response(uint64_t session_id, const char* json,
+                                              rac_bool_t is_refresh) {
+    const rac::auth::Session session = rac::auth::current_session();
+    if (session.id != session_id) {
+        return RAC_ERROR_CANCELLED;
+    }
+    return rac::auth::handle_token_response(json, is_refresh == RAC_TRUE, session, [] {});
+}
+
 // =============================================================================
 // Token Management
 // =============================================================================

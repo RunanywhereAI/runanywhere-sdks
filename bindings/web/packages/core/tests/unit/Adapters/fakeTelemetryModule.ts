@@ -21,6 +21,7 @@ export function createFakeTelemetryModule() {
   const state = {
     baseURL: '', accessToken: '', refreshToken: '', deviceId: '', expiring: false, expiresAt: 0,
   };
+  let session = 1;
   const createdWith: string[] = [];
   const completions: Array<{ batchId: number; success: boolean; error: string }> = [];
   let batchId = 0;
@@ -32,9 +33,11 @@ export function createFakeTelemetryModule() {
     return ptr;
   };
   const read = (ptr: number): string => strings.get(ptr) ?? '';
-  // What the core does with a token answer: a malformed one changes nothing. An
-  // app that reacts to the event can send a batch before this returns.
-  const acceptTokens = (answerPtr: number): number => {
+  // What the core does with a token answer: a malformed one changes nothing, and one for
+  // a session that ended not even publishes an event. An app that reacts to the event can
+  // send a batch before this returns.
+  const acceptTokens = (ofSession: bigint, answerPtr: number): number => {
+    if (ofSession !== BigInt(session)) return -1;
     let accepted = false;
     try {
       const answer: unknown = JSON.parse(read(answerPtr));
@@ -87,14 +90,9 @@ export function createFakeTelemetryModule() {
       state.refreshToken && state.deviceId ? intern(`refresh:${state.refreshToken}`) : 0
     ),
     _rac_auth_build_authenticate_request: (config) => (config === CONFIG_PTR ? intern('sign-in') : 0),
-    _rac_auth_handle_refresh_response: acceptTokens,
-    _rac_auth_handle_authenticate_response: acceptTokens,
-    _rac_auth_clear: () => {
-      Object.assign(state, {
-        accessToken: '', refreshToken: '', deviceId: '', expiring: false, expiresAt: 0,
-      });
-      return 0;
-    },
+    _rac_auth_get_session_id: () => BigInt(session),
+    _rac_auth_handle_session_response: acceptTokens,
+    _rac_auth_clear: () => { fake.signOut(); return 0; },
   };
 
   const fake = {
@@ -111,6 +109,12 @@ export function createFakeTelemetryModule() {
       return id;
     },
     onFlush: (): void => undefined,
+    signOut(): void {
+      session += 1;
+      Object.assign(state, {
+        accessToken: '', refreshToken: '', deviceId: '', expiring: false, expiresAt: 0,
+      });
+    },
   };
   return fake;
 }

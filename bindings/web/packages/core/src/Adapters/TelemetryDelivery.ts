@@ -98,11 +98,14 @@ export function createTelemetryRoute(
     if (needsAccount) {
       accessToken = readAccessToken();
       if (module._rac_auth_needs_refresh?.()) {
+        const session = module._rac_auth_get_session_id?.();
         // Without a new token the backend refuses the batch and the core retries it.
         await renewToken().catch(() => logger.warning('Access token not renewed.'));
-        // A shutdown clears the core's URL and token. Its last batches still go out,
-        // with the token they had.
-        if (readBaseURL()) accessToken = readAccessToken();
+        // A shutdown clears the core's URL and token, and another account may start after
+        // it. The last batches still go out, with the token they had.
+        const token = readAccessToken();
+        const isSignedOut = token === '' && readBaseURL() !== '';
+        if (isSignedOut || module._rac_auth_get_session_id?.() === session) accessToken = token;
       }
       if (!accessToken) throw new Error('not signed in yet');
     }

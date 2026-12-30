@@ -283,21 +283,26 @@ describe('TelemetryAdapter backend contract', () => {
       expect(new Set(bearers())).toEqual(new Set(['Bearer new-jwt']));
     });
 
-    it('still sends the last batch when the SDK shuts down during the renewal', async () => {
+    it.each([
+      ['shuts down', { baseURL: '' }],
+      ['starts with another account', {
+        baseURL: 'https://other.test', accessToken: 'other-jwt', refreshToken: 'other-refresh', deviceId: 'web-device-id',
+      }],
+    ])('still sends the last batch when the SDK %s during the renewal', async (_name, next) => {
       const fake = signedIn();
       let answerRefresh: (response: Response) => void = () => undefined;
       answer({ [REFRESH]: () => new Promise<Response>((resolve) => { answerRefresh = resolve; }) });
 
       fake.send();
       await vi.waitFor(() => expect(sent(REFRESH)).toHaveLength(1));
-      // What the core's shutdown leaves.
-      Object.assign(fake.state, { baseURL: '', accessToken: '', refreshToken: '' });
+      fake.signOut();
+      Object.assign(fake.state, next);
       adapter?.uninstall();
       answerRefresh(tokens('new-jwt', 'refresh-2')());
 
       await vi.waitFor(() => expect(bearers()).toEqual(['Bearer old-jwt']));
       expect(new URL(fetchStub.mock.calls.at(-1)?.[0] as string).origin).toBe('https://backend.test');
-      expect(fake.state.accessToken).toBe('');
+      expect(fake.state).toMatchObject({ accessToken: '', refreshToken: '', ...next });
     });
 
     it('signs in with the key when the refresh token is refused', async () => {
@@ -410,7 +415,7 @@ describe('TelemetryAdapter backend contract', () => {
       const fake = signedIn();
       answer({
         [REFRESH]: () => {
-          Object.assign(fake.state, { accessToken: '', refreshToken: '' });
+          fake.signOut();
           return refreshAnswer();
         },
         [AUTHENTICATE]: tokens('signed-in-jwt', 'refresh-2'),

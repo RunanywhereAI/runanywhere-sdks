@@ -5151,60 +5151,6 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthGetOrganizationI
     return id ? env->NewStringUTF(id) : nullptr;
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildAuthenticateRequest(
-    JNIEnv* env, jclass /*cls*/, jstring apiKey, jstring baseUrl, jstring deviceId,
-    jstring platform, jstring sdkVersion, jint environment) {
-    // Maps Kotlin-side credentials to the C rac_sdk_config_t. Kotlin
-    // calls this with the AuthenticationRequest fields it already knows
-    // about; the C side builds the JSON request body.
-    std::string apiKeyStr = getCString(env, apiKey);
-    std::string baseUrlStr = getCString(env, baseUrl);
-    std::string deviceIdStr = getCString(env, deviceId);
-    std::string platformStr = getCString(env, platform);
-    std::string sdkVersionStr = getCString(env, sdkVersion);
-
-    rac_sdk_config_t cfg = {};
-    cfg.environment = static_cast<rac_environment_t>(environment);
-    cfg.api_key = apiKeyStr.empty() ? nullptr : apiKeyStr.c_str();
-    cfg.base_url = baseUrlStr.empty() ? nullptr : baseUrlStr.c_str();
-    cfg.device_id = deviceIdStr.empty() ? nullptr : deviceIdStr.c_str();
-    cfg.platform = platformStr.empty() ? nullptr : platformStr.c_str();
-    cfg.sdk_version = sdkVersionStr.empty() ? nullptr : sdkVersionStr.c_str();
-
-    char* json = rac_auth_build_authenticate_request(&cfg);
-    if (!json)
-        return nullptr;
-    jstring out = env->NewStringUTF(json);
-    free(json);  // C ABI says caller frees
-    return out;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildRefreshRequest(
-    JNIEnv* env, jclass /*cls*/) {
-    char* json = rac_auth_build_refresh_request();
-    if (!json)
-        return nullptr;
-    jstring out = env->NewStringUTF(json);
-    free(json);
-    return out;
-}
-
-JNIEXPORT jint JNICALL
-Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthHandleAuthenticateResponse(
-    JNIEnv* env, jclass /*cls*/, jstring jsonResponse) {
-    std::string json = getCString(env, jsonResponse);
-    return static_cast<jint>(rac_auth_handle_authenticate_response(json.c_str()));
-}
-
-JNIEXPORT jint JNICALL
-Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthHandleRefreshResponse(
-    JNIEnv* env, jclass /*cls*/, jstring jsonResponse) {
-    std::string json = getCString(env, jsonResponse);
-    return static_cast<jint>(rac_auth_handle_refresh_response(json.c_str()));
-}
-
 // Returns a 2-element String[]: [token-or-null, "true"/"false" needs_refresh].
 // Kotlin unpacks via the existing typed wrapper; this avoids out-param games.
 JNIEXPORT jobjectArray JNICALL

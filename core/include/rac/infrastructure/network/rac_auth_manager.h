@@ -192,9 +192,37 @@ RAC_API char* rac_auth_build_refresh_request(void);
 // =============================================================================
 
 /**
+ * @brief Id of the session that goes on now
+ *
+ * A session ends when the account signs out, and when the SDK starts with another
+ * backend or API key. Read the id before rac_auth_build_authenticate_request() or
+ * rac_auth_build_refresh_request(), and hand it to rac_auth_handle_session_response()
+ * with the answer.
+ */
+RAC_API uint64_t rac_auth_get_session_id(void);
+
+/**
+ * @brief Parse and store the answer to a request of this session
+ *
+ * Like the two functions below, but an answer that comes after the session ended is
+ * dropped: nothing is stored and no event is published.
+ *
+ * @param session_id rac_auth_get_session_id() from before the request was built
+ * @param json JSON response body
+ * @param is_refresh RAC_TRUE for a refresh, RAC_FALSE for a sign-in with the API key
+ * @return RAC_ERROR_CANCELLED when the session ended, else as the functions below
+ */
+RAC_API rac_result_t rac_auth_handle_session_response(uint64_t session_id, const char* json,
+                                                      rac_bool_t is_refresh);
+
+/**
  * @brief Parse and store authentication response
  *
  * Updates internal auth state and optionally persists to secure storage.
+ *
+ * The tokens go to the session that goes on now. Only for an app that cannot sign out
+ * or switch the account while it waits for the answer; any other one uses
+ * rac_auth_handle_session_response().
  *
  * @param json JSON response body
  * @return RAC_SUCCESS on success, RAC_ERROR_SECURE_STORAGE_FAILED when the
@@ -206,6 +234,7 @@ RAC_API int rac_auth_handle_authenticate_response(const char* json);
  * @brief Parse and store refresh response
  *
  * Updates internal auth state and optionally persists to secure storage.
+ * See rac_auth_handle_authenticate_response() for when not to use it.
  *
  * @param json JSON response body
  * @return RAC_SUCCESS on success, RAC_ERROR_SECURE_STORAGE_FAILED when the
@@ -227,7 +256,7 @@ RAC_API int rac_auth_handle_refresh_response(const char* json);
  *
  * Platform must then:
  * 1. Execute the HTTP request
- * 2. Call rac_auth_handle_refresh_response with result
+ * 2. Call rac_auth_handle_session_response with result
  * 3. Call this function again to get the new token
  *
  * @param out_token Output pointer for token string
