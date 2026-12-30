@@ -74,6 +74,8 @@ let initOptions: InitializeOptions | null = null;
 let start: Promise<void> = Promise.resolve();
 /** Where a replacement host stands that has to be started; null when none is due. */
 let restore: 'waiting' | 'running' | 'failed' | null = null;
+/** Counts the hosts that died. A host can get a second port, so the port does not identify it. */
+let deadHosts = 0;
 
 ipcRenderer.on('runanywhere-port', (event) => {
   port = event.ports[0];
@@ -108,17 +110,17 @@ ipcRenderer.on('runanywhere-port', (event) => {
   };
   port.onmessageerror = () => { /* ignore an undeserializable message rather than wedge the port */ };
   port.start();
-  if (restore === 'waiting' && initOptions) {
-    restoreHost(initOptions);
-    return;
-  }
-  markReady();
+  if (restore === 'waiting' && initOptions) restoreHost(initOptions);
+  // A second port to a host that is still being restored opens nothing: the
+  // restore goes on over it.
+  if (restore !== 'running') markReady();
 });
 
 // The main process reports when the utility host exits (crash or kill). Fail all
 // outstanding calls and re-arm the gate so a subsequent connect() recovers.
 ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   port = null;
+  deadHosts += 1;
   restore = initOptions ? 'waiting' : null;
   armReady();
   rejectAllPending(
@@ -161,7 +163,7 @@ function send(method: string, args: unknown[], onToken?: (t: unknown) => unknown
  * start. When it fails they fail with its error, and `initialize()` tries again.
  */
 function restoreHost(options: InitializeOptions): void {
-  const connected = port;
+  const deadBefore = deadHosts;
   restore = 'running';
   armReady();
   const replacement = createRunAnywhere(new RpcBackend(post));
@@ -170,12 +172,12 @@ function restoreHost(options: InitializeOptions): void {
   replacement.initialize(options).then(
     () => {
       // A host that died meanwhile left the gate to its own replacement.
-      if (port !== connected) return;
+      if (deadHosts !== deadBefore) return;
       restore = null;
       markReady();
     },
     (error: Error) => {
-      if (port !== connected) return;
+      if (deadHosts !== deadBefore) return;
       restore = 'failed';
       failReady(error);
     }

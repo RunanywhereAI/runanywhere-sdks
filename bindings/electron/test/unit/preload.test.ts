@@ -501,6 +501,29 @@ test('after a start that failed, the options of the next one count', { skip: SKI
   assert.deepEqual(second.posts[0].args, [{ secureDir: '/sec', baseDir: '/base' }]);
 });
 
+test('a second port during the restore neither opens the gate early nor blocks it', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const queued = api.version();
+  const second = connect(state);
+  await tick();
+  const third = connect(state);
+  await tick();
+  assert.deepEqual(second.posts.map((m) => m.method), ['v3.initialize']);
+  assert.equal(third.posts.length, 0, 'the call still waits');
+
+  await Promise.all([queued, pump(second, HOST_REPLIES), pump(third, HOST_REPLIES)]);
+  const methods = [...second.posts, ...third.posts].map((m) => m.method);
+  assert.equal(methods.filter((m) => m === 'v3.initialize').length, 1, 'the host is started once');
+  assert.equal(methods.at(-1), 'version');
+  await Promise.all([api.reset(), pump(third, HOST_REPLIES)]);
+  assert.ok(third.posts.some((m) => m.method === 'v3.shutdown'), 'the restore has ended');
+});
+
 test('a host that dies while it is being restored leaves the calls waiting for the next one', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
