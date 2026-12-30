@@ -268,7 +268,8 @@ runanywhere::v1::ModelInfo build_llm_model() {
     model.set_category(runanywhere::v1::MODEL_CATEGORY_LANGUAGE);
     model.set_format(runanywhere::v1::MODEL_FORMAT_GGUF);
     model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
-    model.set_local_path("/tmp/lifecycle-test.gguf");
+    // Its own folder: for QHexRT the resolver scans the parent directory, which must not be /tmp.
+    model.set_local_path("/tmp/runanywhere-lifecycle-test/model.gguf");
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);  // is_downloaded reserved; registry_status is the single downloaded-ness signal
     model.set_is_available(true);
     return model;
@@ -281,7 +282,7 @@ runanywhere::v1::ModelInfo build_llm_model_alt() {
     model.set_category(runanywhere::v1::MODEL_CATEGORY_LANGUAGE);
     model.set_format(runanywhere::v1::MODEL_FORMAT_GGUF);
     model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
-    model.set_local_path("/tmp/lifecycle-test-alt.gguf");
+    model.set_local_path("/tmp/runanywhere-lifecycle-test/model-alt.gguf");
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);  // is_downloaded reserved; registry_status is the single downloaded-ness signal
     model.set_is_available(true);
     return model;
@@ -491,7 +492,7 @@ int test_success_current_snapshot_unload_events(rac_model_registry_handle_t regi
           "successful load returns parsable ModelLoadResult");
     CHECK(load_result.has_error() == false, "successful load reports success=true");
     CHECK(load_result.model_id() == "lifecycle.llm", "successful load preserves model id");
-    CHECK(load_result.resolved_path() == "/tmp/lifecycle-test.gguf",
+    CHECK(load_result.resolved_path() == "/tmp/runanywhere-lifecycle-test/model.gguf",
           "successful load resolves registry local path");
     CHECK(g_create_count == 1 && g_initialize_count == 1,
           "successful load calls backend create and initialize");

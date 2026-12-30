@@ -442,7 +442,11 @@ for release_doc in \
   bindings/swift/ARCHITECTURE.md \
   bindings/swift/README.md \
   bindings/swift/Sources/LlamaCPPRuntime/README.md \
-  bindings/swift/Sources/ONNXRuntime/README.md; do
+  bindings/swift/Sources/ONNXRuntime/README.md \
+  bindings/python/README.md \
+  bindings/flutter/packages/runanywhere_qhexrt/README.md \
+  bindings/kotlin/modules/runanywhere-core-qhexrt/README.md \
+  bindings/react-native/packages/qhexrt/README.md; do
   expect_literal "${release_doc}" "${VERSION}"
 done
 

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -732,22 +733,25 @@ class PplxJoint {
 
     // Raw code logits at each marker, one row per question of the sequence.
     std::vector<std::vector<float>> logits(llama_context* ctx, const PplxSequence& sequence) const {
-        llama_batch batch = llama_batch_init(static_cast<int32_t>(sequence.tokens.size()), 0, 1);
-        struct Free {
-            llama_batch& b;
-            ~Free() { llama_batch_free(b); }
-        } guard{batch};
-        batch.n_tokens = static_cast<int32_t>(sequence.tokens.size());
-        for (int32_t i = 0; i < batch.n_tokens; ++i) {
-            batch.token[i] = sequence.tokens[static_cast<size_t>(i)];
-            batch.pos[i] = i;
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i] = 0;
-        }
+        // Not llama_batch_init: it does not report a failed allocation.
+        const size_t count = sequence.tokens.size();
+        std::vector<llama_token> tokens = sequence.tokens;
+        std::vector<llama_pos> positions(count);
+        std::iota(positions.begin(), positions.end(), 0);
+        std::vector<int32_t> sequence_counts(count, 1);
+        llama_seq_id sequence_id = 0;
+        std::vector<llama_seq_id*> sequence_ids(count, &sequence_id);
+        std::vector<int8_t> wants_logits(count, 0);
         for (const int32_t marker : sequence.markers) {
-            batch.logits[marker] = 1;
+            wants_logits[static_cast<size_t>(marker)] = 1;
         }
+        llama_batch batch{};
+        batch.n_tokens = static_cast<int32_t>(count);
+        batch.token = tokens.data();
+        batch.pos = positions.data();
+        batch.n_seq_id = sequence_counts.data();
+        batch.seq_id = sequence_ids.data();
+        batch.logits = wants_logits.data();
         llama_memory_clear(llama_get_memory(ctx), true);
         if (llama_decode(ctx, batch) != 0) {
             throw std::runtime_error("llama_decode failed");
@@ -1113,6 +1117,9 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
         rac_error_set_details(error.what());
         rac_decision_result_free(output);
         return RAC_ERROR_TEXT_TOO_LONG;
+    } catch (const std::bad_alloc&) {
+        rac_decision_result_free(output);
+        return RAC_ERROR_OUT_OF_MEMORY;
     } catch (const std::exception&) {
         rac_decision_result_free(output);
         return RAC_ERROR_INFERENCE_FAILED;

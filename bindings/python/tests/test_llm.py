@@ -276,6 +276,21 @@ def test_structured_output_relaxation_is_refused(sdk, gguf) -> None:
     assert error.value.code == ErrorCode.NOT_IMPLEMENTED
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_refuses_relaxation(sdk, gguf, asynchronous) -> None:
+    from runanywhere import StructuredOutput
+
+    schema = {"type": "object"}
+    options = _opts(gguf, structured_output=StructuredOutput(schema=schema, strict=False))
+    with pytest.raises(SDKException) as error:
+        if asynchronous:
+            asyncio.run(ra.llm.agenerate_structured("hi", schema, options))
+        else:
+            ra.llm.generate_structured("hi", schema, options)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
+
+
 # --------------------------------------------------------------------------- tools
 def _weather_tool() -> ToolDefinition:
     return ToolDefinition(

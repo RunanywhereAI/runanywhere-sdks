@@ -188,7 +188,7 @@ class Llm:
         """
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        _configure_structured(opts, schema)
+        _constrain(opts, schema)
         result = _generation.collect(self._plain(text, opts))
         return _structured(result)
 
@@ -203,7 +203,7 @@ class Llm:
         """Async form of :meth:`generate_structured`."""
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        _configure_structured(opts, schema)
+        _constrain(opts, schema)
         result = await _generation.acollect(self._aplain(text, opts))
         return _structured(result)
 
@@ -319,21 +319,27 @@ class Llm:
             )
 
 
-def _configure_structured(opts: LlmOptions, schema: JsonSchema) -> None:
-    structured = StructuredOutput(schema=schema)
-    if opts.structured_output is not None:
-        _require_constrained_mode(opts.structured_output.mode)
-        structured.include_schema_in_prompt = opts.structured_output.include_schema_in_prompt
-    opts.structured_output = structured
-    opts.tools = []
-    opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
-
-
 def _require_constrained_mode(mode: StructuredOutputMode) -> None:
     if mode != StructuredOutputMode.CONSTRAINED:
         raise SDKException.not_implemented(
             f"Python structured output mode {mode!r} (only CONSTRAINED is supported)"
         )
+
+
+def _constrain(opts: LlmOptions, schema: JsonSchema) -> None:
+    """Make ``opts`` decode to ``schema`` with tools off.
+
+    Keeps the caller's structured output settings, so what ``generate`` refuses is refused here too.
+    """
+    wanted = opts.structured_output or StructuredOutput(schema=schema)
+    opts.structured_output = StructuredOutput(
+        schema,
+        strict=wanted.strict,
+        mode=wanted.mode,
+        include_schema_in_prompt=wanted.include_schema_in_prompt,
+    )
+    opts.tools = []
+    opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
 
 
 def _structured(result: GenerationResult) -> StructuredResult:

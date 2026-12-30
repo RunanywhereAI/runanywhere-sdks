@@ -1823,7 +1823,9 @@ endif()
 if(TARGET rac_server)
     add_executable(test_openai_server test_openai_server.cpp)
     target_include_directories(test_openai_server PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/server)
-    target_link_libraries(test_openai_server PRIVATE rac_server)
+    # rac_commons is named so that it comes before the static Protobuf. Otherwise a shared build
+    # links a second copy of Protobuf and Abseil into the test.
+    target_link_libraries(test_openai_server PRIVATE rac_server rac_commons)
     rac_test_define_have_protobuf(test_openai_server)
     rac_link_archive_deps(test_openai_server)
     add_test(NAME openai_server_tests COMMAND test_openai_server)
