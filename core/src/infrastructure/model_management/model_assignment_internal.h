@@ -16,12 +16,13 @@
 namespace rac::infra::model_assignment {
 
 /**
- * rac_model_assignment_fetch() for the account of `session`, without renewing its access token.
+ * rac_model_assignment_fetch() for the account of `session`, from the cache when that is still
+ * good. Does not renew the access token.
  *
  * @return RAC_ERROR_CANCELLED when `session` ended, also while another request was running.
  */
-rac_result_t fetch(const rac::auth::Session& session, rac_bool_t force_refresh,
-                   rac_model_info_t*** out_models, size_t* out_count);
+rac_result_t fetch(const rac::auth::Session& session, rac_model_info_t*** out_models,
+                   size_t* out_count);
 
 }  // namespace rac::infra::model_assignment
 

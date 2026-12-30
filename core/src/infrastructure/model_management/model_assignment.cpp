@@ -102,14 +102,16 @@ static bool lock_for_session(std::unique_lock<std::mutex>& lock,
     return true;
 }
 
-// The same for a request that asks the backend when the cache does not do. It renews an access
-// token that has run out first; without g_mutex, because that publishes events.
+// The same for a request that asks the backend, unless `use_cache` and the cache is still good;
+// `use_cache` tells which. It renews an access token that has run out before it asks; without
+// g_mutex, because that publishes events.
 static bool lock_with_fresh_token(std::unique_lock<std::mutex>& lock,
-                                  const rac::auth::Session& session, bool force_refresh) {
+                                  const rac::auth::Session& session, bool& use_cache) {
     if (!lock_for_session(lock, session)) {
         return false;
     }
-    if (!force_refresh && is_cache_valid()) {
+    use_cache = use_cache && is_cache_valid();
+    if (use_cache) {
         return true;
     }
     lock.unlock();
@@ -1368,15 +1370,10 @@ rac_result_t rac_model_assignment_set_callbacks(const rac_assignment_callbacks_t
 }
 
 // Caller must hold g_mutex, see lock_for_session().
-static rac_result_t fetch_locked(const rac::auth::Session& session, rac_bool_t force_refresh,
+static rac_result_t fetch_locked(const rac::auth::Session& session, bool use_cache,
                                  rac_model_info_t*** out_models, size_t* out_count) {
     char msg[256];
-    snprintf(msg, sizeof(msg), "force_refresh=%d, cache_valid=%d, cached_count=%zu", force_refresh,
-             is_cache_valid() ? 1 : 0, g_cached_models.size());
-    RAC_LOG_INFO(LOG_CAT, msg);
-
-    // Check cache first
-    if (force_refresh == RAC_FALSE && is_cache_valid()) {
+    if (use_cache) {
         snprintf(msg, sizeof(msg), "Returning cached model assignments (%zu models)",
                  g_cached_models.size());
         RAC_LOG_INFO(LOG_CAT, msg);
@@ -1527,18 +1524,18 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
     const rac::auth::Session session = rac::auth::start_session();
     RAC_LOG_INFO(LOG_CAT, "Model assignments requested");
     std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
-    return lock_with_fresh_token(lock, session, force_refresh == RAC_TRUE)
-               ? fetch_locked(session, force_refresh, out_models, out_count)
+    bool use_cache = force_refresh == RAC_FALSE;
+    return lock_with_fresh_token(lock, session, use_cache)
+               ? fetch_locked(session, use_cache, out_models, out_count)
                : RAC_ERROR_CANCELLED;
 }
 
 rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& session,
-                                                 rac_bool_t force_refresh,
                                                  rac_model_info_t*** out_models,
                                                  size_t* out_count) {
     std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
     return lock_for_session(lock, session)
-               ? fetch_locked(session, force_refresh, out_models, out_count)
+               ? fetch_locked(session, is_cache_valid(), out_models, out_count)
                : RAC_ERROR_CANCELLED;
 }
 
@@ -1562,7 +1559,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
     }
 
     const bool include_remote = request.include_remote_catalog();
-    const bool force_refresh = request.force_refresh();
+    bool use_cache = !request.force_refresh();
     const rac::auth::Session session = rac::auth::start_session();
     RAC_LOG_INFO(LOG_CAT, "Model assignments requested");
 
@@ -1572,7 +1569,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         return serialize_assignment_proto(result, out_result);
     };
     std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
-    if (!(include_remote ? lock_with_fresh_token(lock, session, force_refresh)
+    if (!(include_remote ? lock_with_fresh_token(lock, session, use_cache)
                          : lock_for_session(lock, session))) {
         return cancelled();
     }
@@ -1595,7 +1592,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         return serialize_assignment_proto(result, out_result);
     }
 
-    if (!force_refresh && is_cache_valid()) {
+    if (use_cache) {
         models = cached_proto_models_locked();
         ModelRegistryRefreshResult result;
         populate_assignment_refresh_result(&result, std::move(models),

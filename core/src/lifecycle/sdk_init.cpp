@@ -709,8 +709,8 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
             // per-call force hint here. The token is as fresh as step 1 could make it.
             rac_model_info_t** assigned_models = nullptr;
             size_t assigned_count = 0;
-            const rac_result_t fetch_rc = rac::infra::model_assignment::fetch(
-                session, RAC_FALSE, &assigned_models, &assigned_count);
+            const rac_result_t fetch_rc =
+                rac::infra::model_assignment::fetch(session, &assigned_models, &assigned_count);
             if (fetch_rc == RAC_SUCCESS && assigned_models != nullptr) {
                 result.set_linked_models_count(static_cast<uint32_t>(assigned_count));
                 rac_model_info_array_free(assigned_models, assigned_count);
