@@ -35,7 +35,7 @@ URL_LABEL = b"rac-staging-base-url="
 # A log text in rac_core.cpp. It also finds a core that is older than the label, which
 # cannot show its URL and so must not be released.
 CORE_TEXT = b"RunAnywhere Commons shutting down"
-USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/[^\s?#]*)?")
+USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:(?P<port>\d+))?(/[^\s?#]*)?")
 # The runtime treats a URL with one of these as not set (rac_dev_config_usability.cpp).
 PLACEHOLDERS = ("your_", "<your", "replace_me", "placeholder")
 # The default in idl/sdk_defaults.proto: a host that does not exist.
@@ -47,7 +47,8 @@ NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".py
 def is_usable(url: str) -> bool:
     """Whether an app that has this URL compiled in can reach a backend."""
     is_placeholder = any(text in url.lower() for text in (*PLACEHOLDERS, DEFAULT_HOST))
-    return USABLE_URL.fullmatch(url) is not None and not is_placeholder
+    match = USABLE_URL.fullmatch(url)
+    return match is not None and int(match["port"] or 443) in range(1, 65536) and not is_placeholder
 
 
 def architectures(data: bytes) -> list[bytes]:

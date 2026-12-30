@@ -93,6 +93,8 @@ class CheckStagingUrlTest(unittest.TestCase):
             "http://backend.example.test",
             "https://",
             "https://a b.test",
+            "https://backend.example.test:0",
+            "https://backend.example.test:65536",
             "https://backend.example.test/base?key=1",
             "https://backend.example.test/base#part",
             "https://placeholder.example.test",

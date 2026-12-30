@@ -100,7 +100,7 @@ bool g_callback_shuts_down = false;    // a second shutdown while the first one 
 int g_token_lifetime_seconds = 3600;
 bool g_telemetry_fails = false;  // the binding cannot send a batch
 
-enum class Answer { kTokens, kRefused, kBusy, kMissing, kMalformed, kUnreachable };
+enum class Answer { kTokens, kRefused, kBusy, kMissing, kMalformed, kEmptyToken, kUnreachable };
 Answer g_authenticate_answer = Answer::kTokens;
 Answer g_refresh_answer = Answer::kTokens;
 Answer g_assignments_answer = Answer::kTokens;
@@ -199,6 +199,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         return RAC_ERROR_NETWORK_ERROR;
     if (answer == Answer::kMalformed)
         body = "not json";
+    if (answer == Answer::kEmptyToken)
+        body = token_response("");
     response->status = answer == Answer::kRefused   ? 401
                        : answer == Answer::kBusy    ? 503
                        : answer == Answer::kMissing ? 404
@@ -2394,6 +2396,7 @@ int main() {
     run_token_renewal("refreshed", Answer::kTokens, Answer::kTokens, "refreshed-token", 0);
     run_token_renewal("refresh refused", Answer::kRefused, Answer::kTokens, "access-token", 1);
     run_token_renewal("no usable answer", Answer::kMalformed, Answer::kRefused, "", 1);
+    run_token_renewal("an empty token", Answer::kEmptyToken, Answer::kTokens, "access-token", 1);
     run_token_renewal("offline", Answer::kUnreachable, Answer::kTokens, "access-token", 0);
     run_token_renewal("backend busy", Answer::kBusy, Answer::kTokens, "access-token", 0);
     run_renewal_while_the_backend_is_down("503 on the refresh", Answer::kBusy, Answer::kTokens);

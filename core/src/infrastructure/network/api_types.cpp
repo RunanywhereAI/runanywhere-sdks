@@ -236,7 +236,8 @@ int rac_auth_response_from_json(const char* json, rac_auth_response_t* out_respo
     out_response->expires_in = (int32_t)json_extract_int(json, "expires_in", 0);
 
     // Validate required fields
-    if (!out_response->access_token || !out_response->refresh_token) {
+    if (!out_response->access_token || out_response->access_token[0] == '\0' ||
+        !out_response->refresh_token || out_response->refresh_token[0] == '\0') {
         rac_auth_response_free(out_response);
         return -1;
     }
