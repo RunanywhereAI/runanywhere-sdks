@@ -362,23 +362,34 @@ test('a stored token survives a process restart instead of re-authenticating',
 test('a near-expiry token refreshes without the caller seeing a failure',
   { timeout: 180000, ...SKIP },
   async () => {
-    // 30 seconds is inside commons' 60-second refresh window, so the next run
-    // must refresh rather than reuse.
+    // 30 seconds is inside commons' 60-second refresh window, so the token has to
+    // be exchanged before the first telemetry post, and again by the next run.
     const server = await startControlPlane({ expiresIn: 30 });
     const baseDir = freshBaseDir('refresh');
     try {
       const first = await runInFreshProcess({ baseDir, baseUrl: server.baseUrl, apiKey: API_KEY });
       assert.equal(first.state.authenticated, true);
-      assert.equal(first.state.needsRefresh, true, 'a 30s token is already inside the window');
+      const refreshes = server.pathsHit('/api/v1/auth/sdk/refresh');
+      assert.equal(refreshes.length, 1, 'the refresh token was exchanged once');
+      assert.match(refreshes[0].body, /"refresh_token":\s*"refresh-token-1"/);
+      assert.equal(refreshes[0].headers.apikey, API_KEY);
+      assert.equal(refreshes[0].headers.authorization, undefined);
+      const telemetry = server.pathsHit('/api/v2/sdk/telemetry/');
+      assert.ok(telemetry.length > 0, 'telemetry batches reached the backend');
+      for (const batch of telemetry) {
+        assert.equal(batch.headers.authorization, 'Bearer refreshed-token-2');
+      }
+      assert.equal(first.state.needsRefresh, false, 'the run holds the new token');
 
       const second = await runInFreshProcess({ baseDir, baseUrl: server.baseUrl, apiKey: API_KEY });
       assert.equal(second.state.authenticated, true, 'the refresh kept the run authenticated');
       assert.equal(second.state.status, 'authenticated');
       assert.equal(
         server.pathsHit('/api/v1/auth/sdk/refresh').length,
-        1,
-        'the refresh token was exchanged'
+        2,
+        'the stored refresh token was exchanged'
       );
+      assert.equal(server.pathsHit('/api/v1/auth/sdk/authenticate').length, 1);
     } finally {
       await server.close();
     }

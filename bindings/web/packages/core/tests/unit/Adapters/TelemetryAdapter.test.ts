@@ -173,6 +173,123 @@ describe('TelemetryAdapter backend contract', () => {
     });
   });
 
+  describe('when the access token is about to expire', () => {
+    const REFRESH = '/api/v1/auth/sdk/refresh';
+    const AUTHENTICATE = '/api/v1/auth/sdk/authenticate';
+
+    function signedIn(): ReturnType<typeof createFakeTelemetryModule> {
+      const fake = createFakeTelemetryModule();
+      Object.assign(fake.state, {
+        baseURL: 'https://backend.test',
+        accessToken: 'old-jwt',
+        refreshToken: 'refresh-1',
+        expiring: true,
+      });
+      adapter = install(fake.module, {
+        apiKey: 'test-key',
+        deviceId: 'web-device-id',
+        environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
+        sdkVersion: '1.2.3',
+      });
+      return fake;
+    }
+
+    /** Answer each path with its own response; telemetry is accepted. */
+    function answer(byPath: Record<string, () => Response | Promise<Response>>): void {
+      fetchStub.mockImplementation(async (url: string) => {
+        const path = new URL(url).pathname;
+        return byPath[path]?.() ?? new Response('{}', { status: 200 });
+      });
+    }
+
+    const tokens = (access: string, refresh: string) => () => new Response(
+      JSON.stringify({ access_token: access, refresh_token: refresh }),
+      { status: 200 },
+    );
+
+    function sent(path: string): Array<{ body: unknown; headers: Headers }> {
+      return (fetchStub.mock.calls as Array<[string, RequestInit]>)
+        .filter(([url]) => new URL(url).pathname === path)
+        .map(([, init]) => ({ body: init.body, headers: new Headers(init.headers) }));
+    }
+
+    const bearers = () => sent(ENDPOINT).map(({ headers }) => headers.get('authorization'));
+
+    it('refreshes it once for all waiting batches and sends them with the new one', async () => {
+      const fake = signedIn();
+      answer({ [REFRESH]: tokens('new-jwt', 'refresh-2') });
+
+      fake.send(true);
+      fake.send(true);
+      // The third batch is the event the core publishes about the refresh.
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
+
+      expect(sent(REFRESH)).toHaveLength(1);
+      expect(sent(REFRESH)[0].body).toBe('refresh:refresh-1');
+      expect(sent(REFRESH)[0].headers.get('apikey')).toBe('test-key');
+      expect(sent(REFRESH)[0].headers.has('authorization')).toBe(false);
+      expect(bearers()).toEqual(['Bearer new-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
+    });
+
+    it('signs in with the key when the refresh token is refused', async () => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => new Response('no', { status: 401 }),
+        [AUTHENTICATE]: tokens('signed-in-jwt', 'refresh-2'),
+      });
+
+      fake.send(true);
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
+
+      expect(sent(AUTHENTICATE)).toHaveLength(1);
+      expect(sent(AUTHENTICATE)[0].body).toBe('sign-in');
+      expect(sent(AUTHENTICATE)[0].headers.has('authorization')).toBe(false);
+      expect(bearers()).toEqual(['Bearer signed-in-jwt', 'Bearer signed-in-jwt']);
+    });
+
+    it('keeps the old token when the backend cannot be reached, and tries again later', async () => {
+      const fake = signedIn();
+      answer({ [REFRESH]: () => Promise.reject(new TypeError('offline')) });
+      fake.send(true);
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
+      expect(sent(AUTHENTICATE)).toHaveLength(0);
+      expect(bearers()).toEqual(['Bearer old-jwt']);
+
+      answer({ [REFRESH]: tokens('new-jwt', 'refresh-2') });
+      fake.send(true);
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
+      expect(bearers()).toEqual(['Bearer old-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
+    });
+
+    it('does not loop on an answer the core cannot read', async () => {
+      const fake = signedIn();
+      answer({ [REFRESH]: () => new Response('not json', { status: 200 }) });
+
+      fake.send(true);
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
+
+      expect(sent(REFRESH)).toHaveLength(1);
+      expect(bearers()).toEqual(['Bearer old-jwt', 'Bearer old-jwt']);
+    });
+
+    it('drops the answer when the app signed out meanwhile', async () => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => {
+          Object.assign(fake.state, { accessToken: '', refreshToken: '' });
+          return tokens('new-jwt', 'refresh-2')();
+        },
+      });
+
+      fake.send(true);
+      await vi.waitFor(() => expect(fake.completions).toEqual([
+        { batchId: 1, success: false, error: 'not signed in yet' },
+      ]));
+      expect(fake.state.accessToken).toBe('');
+      expect(sent(ENDPOINT)).toHaveLength(0);
+    });
+  });
+
   it('sends what is still queued when it is uninstalled', () => {
     const fake = createFakeTelemetryModule();
     fake.state.baseURL = 'https://baked.test';

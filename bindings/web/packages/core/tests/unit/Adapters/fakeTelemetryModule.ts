@@ -10,6 +10,7 @@ type HttpCallback = (
 ) => void;
 
 export const ENDPOINT = '/api/v2/sdk/telemetry/llm';
+const CONFIG_PTR = 1_000_000;
 export const BODY = '{"device_id":"web-device-id","timestamp":"2026-01-01T00:00:00Z","events":[]}';
 
 /** The slice of the commons WASM the adapter calls, backed by a string table. */
@@ -18,7 +19,7 @@ export function createFakeTelemetryModule() {
   let nextPtr = 1;
   let callback: HttpCallback | null = null;
   // Empty until phase 1 has run, like the real module.
-  const state = { baseURL: '', accessToken: '' };
+  const state = { baseURL: '', accessToken: '', refreshToken: '', expiring: false };
   const createdWith: string[] = [];
   const completions: Array<{ batchId: number; success: boolean; error: string }> = [];
   let batchId = 0;
@@ -30,6 +31,22 @@ export function createFakeTelemetryModule() {
     return ptr;
   };
   const read = (ptr: number): string => strings.get(ptr) ?? '';
+  // What the core does with a token answer: a malformed one changes nothing, and
+  // either way it publishes an event, which flushes telemetry before returning.
+  const acceptTokens = (answerPtr: number): number => {
+    let accepted = false;
+    try {
+      const answer = JSON.parse(read(answerPtr)) as { access_token?: string; refresh_token?: string };
+      if (answer.access_token && answer.refresh_token) {
+        state.accessToken = answer.access_token;
+        state.refreshToken = answer.refresh_token;
+        state.expiring = false;
+        accepted = true;
+      }
+    } catch { /* not JSON */ }
+    fake.send(true);
+    return accepted ? 0 : -1;
+  };
 
   const module: TelemetryModule & BackendStateModule = {
     _malloc: () => nextPtr++,
@@ -53,6 +70,12 @@ export function createFakeTelemetryModule() {
     _rac_events_set_telemetry_sink: () => undefined,
     _rac_state_get_base_url: () => (state.baseURL ? intern(state.baseURL) : 0),
     _rac_auth_get_access_token: () => (state.accessToken ? intern(state.accessToken) : 0),
+    _rac_auth_needs_refresh: () => (state.expiring ? 1 : 0),
+    _rac_sdk_get_config: () => CONFIG_PTR,
+    _rac_auth_build_refresh_request: () => (state.refreshToken ? intern(`refresh:${state.refreshToken}`) : 0),
+    _rac_auth_build_authenticate_request: (config) => (config === CONFIG_PTR ? intern('sign-in') : 0),
+    _rac_auth_handle_refresh_response: acceptTokens,
+    _rac_auth_handle_authenticate_response: acceptTokens,
   };
 
   const fake = {

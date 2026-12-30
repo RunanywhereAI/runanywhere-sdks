@@ -956,10 +956,14 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_sdk_reset"
     "_rac_wasm_set_client_info"
 
-    # Auth manager (read-only state query — used by RunAnywhere auth properties).
-    # Future auth flows (authenticate/refresh) will need additional exports
-    # paired with HTTP transport + secure storage wiring.
+    # Auth manager. The core signs in during init. The build and handle calls
+    # let the browser renew the token later without suspending the module.
     "_rac_auth_is_authenticated"
+    "_rac_auth_needs_refresh"
+    "_rac_auth_build_authenticate_request"
+    "_rac_auth_build_refresh_request"
+    "_rac_auth_handle_authenticate_response"
+    "_rac_auth_handle_refresh_response"
     "_rac_auth_get_user_id"
     "_rac_auth_get_organization_id"
     "_rac_auth_get_access_token"

@@ -685,7 +685,7 @@ void electron_telemetry_http_callback(void* user_data, const char* endpoint, con
     }
     std::string auth_value;
     if (requires_auth == RAC_TRUE) {
-        const char* token = rac_auth_get_access_token();
+        const char* token = rac_sdk_get_fresh_access_token();
         if (token && token[0] != '\0') {
             auth_value = std::string("Bearer ") + token;
             headers.push_back({"Authorization", auth_value.c_str()});

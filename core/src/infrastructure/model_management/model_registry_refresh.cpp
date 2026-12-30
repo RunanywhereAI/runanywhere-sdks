@@ -26,6 +26,7 @@
 #include "rac/infrastructure/model_management/rac_model_assignment.h"
 #include "rac/infrastructure/model_management/rac_model_paths.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
+#include "rac/lifecycle/rac_sdk_init.h"
 
 using namespace rac::infra::model_registry::detail;  // NOLINT(build/namespaces)
 
@@ -655,6 +656,9 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     // transport the SDK wired up.
     rac_result_t refresh_rc = RAC_SUCCESS;
     if (request.include_remote_catalog()) {
+        // Renews an access token that has expired since sign-in. Not left to the
+        // fetch: renewing publishes events, and the fetch holds its lock.
+        (void)rac_sdk_get_fresh_access_token();
         rac_model_info_t** remote_models = nullptr;
         size_t remote_count = 0;
         rac_result_t remote_rc =

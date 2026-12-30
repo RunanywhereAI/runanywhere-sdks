@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -746,6 +747,27 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
     }
     return serialize_result(result, out_RASdkInitResult);
 #endif  // RAC_HAVE_PROTOBUF
+}
+
+const char* rac_sdk_get_fresh_access_token(void) {
+#if defined(RAC_HAVE_PROTOBUF)
+    // One thread renews; the others wait and then find a fresh token.
+    static std::mutex renewal_mutex;
+    // Renewing publishes auth events, and those can send telemetry on this
+    // thread, which asks for a token again.
+    static thread_local bool renewing = false;
+    if (!renewing && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
+        const std::lock_guard<std::mutex> lock(renewal_mutex);
+        renewing = true;
+        SdkInitResult result;
+        const rac_result_t rc = perform_authentication(&result);
+        renewing = false;
+        if (rc != RAC_SUCCESS) {
+            RAC_LOG_WARNING("SDKInit", "Access token not renewed (rc=%d)", rc);
+        }
+    }
+#endif
+    return rac_auth_get_access_token();
 }
 
 }  // extern "C"

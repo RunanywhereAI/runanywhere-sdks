@@ -76,6 +76,13 @@ describe('RN backend contract', () => {
     }
   });
 
+  test('an access token that ran out is renewed before it is sent', () => {
+    expect(telemetryCallback).toContain('AuthBridge::shared().getAccessToken()');
+    expect(readSource('bridges/AuthBridge.cpp')).toContain(
+      'copyNullable(rac_sdk_get_fresh_access_token())'
+    );
+  });
+
   test('a registration that was not sent is not reported as registered', () => {
     expect(deviceCallback).not.toContain('return {true,');
   });

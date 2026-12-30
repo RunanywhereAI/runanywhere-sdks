@@ -27,7 +27,8 @@ public:
     static AuthBridge& shared();
 
     /**
-     * Get current access token
+     * Get the access token for a request that is about to be sent. Blocks on the
+     * network when the token has to be renewed first.
      */
     std::string getAccessToken() const;
 

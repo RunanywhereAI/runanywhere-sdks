@@ -7,10 +7,13 @@
 
 import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 
+import { SDKLogger } from '../Foundation/SDKLogger.js';
 import { controlPlaneHeaders, resolveControlPlaneURL } from './ControlPlaneRequest.js';
 import type { TelemetryDelivery, TelemetryIdentity } from './TelemetryAdapter.js';
+import { BackendRefusal, createTokenRenewal, type AuthModule } from './TokenRenewal.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const logger = new SDKLogger('TelemetryDelivery');
 
 export interface TelemetryConfiguration extends TelemetryIdentity {
   environment: SDKEnvironment;
@@ -19,10 +22,10 @@ export interface TelemetryConfiguration extends TelemetryIdentity {
 }
 
 /** The core exports that hold the backend URL and the access token. */
-export interface BackendStateModule {
-  UTF8ToString(ptr: number): string;
+export interface BackendStateModule extends AuthModule {
   _rac_state_get_base_url?(): number;
   _rac_auth_get_access_token?(): number;
+  _rac_auth_needs_refresh?(): number;
 }
 
 export function createTelemetryDelivery(
@@ -40,15 +43,11 @@ export function createTelemetryDelivery(
     return ptr ? module.UTF8ToString(ptr) : '';
   };
 
-  return async ({ endpoint, body, requiresAuth }) => {
-    // Read per batch: the core learns the URL in phase 1 (it fills in the baked
-    // one for keyless development) and renews the token while the app runs.
+  const post = async (endpoint: string, body: string, accessToken = ''): Promise<string> => {
+    // Read per request: the core learns the URL in phase 1 (it fills in the baked
+    // one for keyless development).
     const url = resolveControlPlaneURL(readString(module._rac_state_get_base_url), endpoint);
     if (!url) throw new Error('telemetry base URL unavailable');
-    const needsToken = requiresAuth && needsAccount;
-    const accessToken = needsToken ? readString(module._rac_auth_get_access_token) : '';
-    // The backend would answer 401. Failing here leaves the batch to the core's retry.
-    if (needsToken && !accessToken) throw new Error('not signed in yet');
 
     // Not AbortSignal.timeout: the SDK supports browsers that lack it.
     const controller = new AbortController();
@@ -64,9 +63,24 @@ export function createTelemetryDelivery(
         body,
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw new BackendRefusal(response.status);
+      return await response.text();
     } finally {
       clearTimeout(timer);
     }
+  };
+  const renewToken = createTokenRenewal(module, post);
+
+  return async ({ endpoint, body, requiresAuth }) => {
+    let accessToken = '';
+    if (requiresAuth && needsAccount) {
+      if (module._rac_auth_needs_refresh?.()) {
+        // Without a new token the backend refuses the batch and the core retries it.
+        await renewToken().catch(() => logger.warning('Access token not renewed.'));
+      }
+      accessToken = readString(module._rac_auth_get_access_token);
+      if (!accessToken) throw new Error('not signed in yet');
+    }
+    await post(endpoint, body, accessToken);
   };
 }

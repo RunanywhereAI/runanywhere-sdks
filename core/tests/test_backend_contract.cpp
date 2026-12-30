@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
@@ -27,11 +28,13 @@
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/model_management/rac_model_assignment.h"
+#include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/lifecycle/rac_sdk_init.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
+#include "model_types.pb.h"
 #include "sdk_init.pb.h"
 #endif
 
@@ -67,6 +70,7 @@ struct SentRequest {
     std::string body;
     bool requires_auth = false;
     std::string base_url;  // what a binding can read while it sends
+    std::string token;
 
     bool has_header(const char* name) const { return headers.count(name) > 0; }
     std::string header(const char* name) const {
@@ -81,12 +85,27 @@ std::vector<SentRequest> g_device;     // handed to the binding's device callbac
 std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry callback
 int g_token_lifetime_seconds = 3600;
 
+enum class Answer { kTokens, kRefused, kMalformed, kUnreachable };
+Answer g_authenticate_answer = Answer::kTokens;
+Answer g_refresh_answer = Answer::kTokens;
+// The bindings that send inside the telemetry callback read the token there.
+bool g_callback_reads_token = false;
+
 const SentRequest* find_http(const std::string& path) {
     for (const auto& request : g_http) {
         if (request.url.rfind(kBaseUrl + path, 0) == 0)
             return &request;
     }
     return nullptr;
+}
+
+size_t count_http(const std::string& path) {
+    size_t count = 0;
+    for (const auto& request : g_http) {
+        if (request.url.rfind(kBaseUrl + path, 0) == 0)
+            ++count;
+    }
+    return count;
 }
 
 std::string token_response(const char* access_token) {
@@ -109,13 +128,20 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
     g_http.push_back(sent);
 
     std::string body = "{\"models\":[]}";
+    Answer answer = Answer::kTokens;
     if (sent.url.find("/auth/sdk/authenticate") != std::string::npos) {
+        answer = g_authenticate_answer;
         body = token_response("access-token");
     } else if (sent.url.find("/auth/sdk/refresh") != std::string::npos) {
+        answer = g_refresh_answer;
         g_token_lifetime_seconds = 3600;
         body = token_response("refreshed-token");
     }
-    response->status = 200;
+    if (answer == Answer::kUnreachable)
+        return RAC_ERROR_NETWORK_ERROR;
+    if (answer == Answer::kMalformed)
+        body = "not json";
+    response->status = answer == Answer::kRefused ? 401 : 200;
     response->body_len = body.size();
     response->body_bytes = static_cast<uint8_t*>(std::malloc(body.size()));
     if (!response->body_bytes)
@@ -162,6 +188,10 @@ void fake_telemetry_post(void* manager, const char* endpoint, const char* json, 
     sent.body.assign(json, length);
     sent.requires_auth = requires_auth == RAC_TRUE;
     sent.base_url = rac_state_get_base_url();
+    if (g_callback_reads_token) {
+        const char* token = rac_sdk_get_fresh_access_token();
+        sent.token = token ? token : "";
+    }
     g_telemetry.push_back(sent);
     rac_telemetry_manager_http_complete(static_cast<rac_telemetry_manager_t*>(manager), RAC_TRUE,
                                         nullptr, nullptr);
@@ -197,6 +227,9 @@ class SdkSession {
         g_http.clear();
         g_device.clear();
         g_telemetry.clear();
+        g_authenticate_answer = Answer::kTokens;
+        g_refresh_answer = Answer::kTokens;
+        g_callback_reads_token = false;
         rac_state_shutdown();
         rac_model_assignment_clear_cache();
 
@@ -251,6 +284,16 @@ class SdkSession {
         rac_http_transport_register(nullptr, nullptr);
         rac_state_shutdown();
         rac_auth_init(nullptr);
+    }
+
+    void send_telemetry() {
+        g_telemetry.clear();
+        rac_telemetry_payload_t event = rac_telemetry_payload_default();
+        event.id = "contract-event";
+        event.event_type = "contract.event";
+        event.modality = "system";
+        rac_telemetry_manager_track(telemetry_, &event);
+        rac_telemetry_manager_flush(telemetry_);
     }
 
     SdkSession(const SdkSession&) = delete;
@@ -363,6 +406,57 @@ void run_token_refresh(SDKEnvironment environment) {
     CHECK(token && std::string(token) == "refreshed-token", "the new token replaces the old one");
 }
 
+/** A token runs out while the app is up; the next request needs a new one. */
+void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
+                       const char* expected_token, size_t expected_sign_ins) {
+    std::fprintf(stdout, "-- renewal before a request: %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    // Development sends every event at once, so the auth events published while
+    // the token is renewed reach the telemetry callback in the middle of it.
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_http.clear();
+    g_token_lifetime_seconds = 3600;
+    g_refresh_answer = refresh;
+    g_authenticate_answer = authenticate;
+    g_callback_reads_token = true;
+
+    session.send_telemetry();
+    CHECK(!g_telemetry.empty() && g_telemetry.back().token == expected_token,
+          "telemetry goes out with the right token");
+    CHECK(count_http("/api/v1/auth/sdk/refresh") == 1, "one refresh");
+    CHECK(count_http("/api/v1/auth/sdk/authenticate") == expected_sign_ins,
+          "signs in with the key only when the refresh is refused");
+    g_callback_reads_token = false;
+
+    if (rac_auth_is_authenticated() && !rac_auth_needs_refresh()) {
+        rac_sdk_get_fresh_access_token();
+        CHECK(count_http("/api/v1/auth/sdk/refresh") == 1, "a fresh token is not renewed again");
+    }
+}
+
+void run_catalog_refresh_with_an_expired_token() {
+    std::fprintf(stdout, "-- catalog refresh after the token ran out --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_http.clear();
+
+    ::runanywhere::v1::ModelRegistryRefreshRequest request;
+    request.set_include_remote_catalog(true);
+    const std::string bytes = request.SerializeAsString();
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_model_registry_refresh_proto(rac_get_model_registry(),
+                                     reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+                                     &out);
+    rac_proto_buffer_free(&out);
+
+    const SentRequest* assignments = find_http("/api/v1/model-assignments/for-sdk");
+    CHECK(assignments && assignments->header("Authorization") == "Bearer refreshed-token",
+          "model assignments sends the renewed token");
+}
+
 void run_keyless_session() {
     std::fprintf(stdout, "-- keyless development --\n");
     g_secure_storage.clear();
@@ -372,6 +466,8 @@ void run_keyless_session() {
     CHECK(g_device.empty(), "no device registration");
     CHECK(!g_telemetry.empty(), "telemetry is still sent");
     CHECK(!rac_auth_is_authenticated(), "there is no token to attach");
+    CHECK(rac_sdk_get_fresh_access_token() == nullptr && g_http.empty(),
+          "and asking for one sends nothing");
 }
 
 void run_keyless_session_after_an_account() {
@@ -412,6 +508,11 @@ int main() {
     run_shutdown();
     run_token_refresh(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION);
     run_token_refresh(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT);
+    run_token_renewal("refreshed", Answer::kTokens, Answer::kTokens, "refreshed-token", 0);
+    run_token_renewal("refresh refused", Answer::kRefused, Answer::kTokens, "access-token", 1);
+    run_token_renewal("no usable answer", Answer::kMalformed, Answer::kRefused, "", 1);
+    run_token_renewal("offline", Answer::kUnreachable, Answer::kTokens, "access-token", 0);
+    run_catalog_refresh_with_an_expired_token();
     run_keyless_session();
     run_keyless_session_after_an_account();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
