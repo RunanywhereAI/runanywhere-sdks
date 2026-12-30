@@ -358,6 +358,18 @@ class SdkSession {
     rac_telemetry_manager_t* telemetry_ = nullptr;
 };
 
+/** What a binding calls to sign in or renew again. */
+SdkInitResult retry_http() {
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_sdk_retry_http_proto(&out);
+    SdkInitResult result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
+          "the retry answers");
+    rac_proto_buffer_free(&out);
+    return result;
+}
+
 void check_sdk_headers(const SentRequest& request) {
     CHECK(request.header("X-Platform") == "ios", "names the platform");
     CHECK(request.has_header("X-SDK-Client"), "names the SDK");
@@ -435,10 +447,7 @@ void run_token_refresh(SDKEnvironment environment) {
     g_token_lifetime_seconds = 1;
     const SdkSession session(environment, kApiKey);
 
-    rac_proto_buffer_t out;
-    rac_proto_buffer_init(&out);
-    rac_sdk_retry_http_proto(&out);
-    rac_proto_buffer_free(&out);
+    retry_http();
 
     const SentRequest* refresh = find_http("/api/v1/auth/sdk/refresh");
     CHECK(refresh != nullptr, "refreshes");
@@ -521,6 +530,38 @@ void run_renewal_inside_a_registration() {
     CHECK(!g_device.empty() && g_device[0].token == "access-token", "with the new token");
 }
 
+/**
+ * The backend asks for a registration in the answer to a sign-in. A binding may
+ * send it on another thread, which finds the new token about to run out.
+ */
+void run_renewal_on_another_thread_for_a_registration() {
+    std::fprintf(stdout, "-- renewal on another thread for a device registration --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    rac_auth_clear();
+    g_token_lifetime_seconds = 1;
+    g_backend_knows_device = false;
+
+    std::string token;
+    std::promise<void> renewed;
+    std::thread sender;
+    bool in_time = false;
+    g_on_device_info = [&] {
+        sender = std::thread([&] {
+            token = rac_sdk_get_fresh_access_token();
+            renewed.set_value();
+        });
+        in_time = renewed.get_future().wait_for(std::chrono::seconds(2)) ==
+                  std::future_status::ready;
+    };
+    retry_http();
+    if (sender.joinable())
+        sender.join();
+    CHECK(in_time, "the registration gets its token");
+    CHECK(token == "refreshed-token", "and it is the new one");
+}
+
 /** Telemetry needs a token while the start, or a retry, already renews it. */
 void run_two_renewals_at_once() {
     std::fprintf(stdout, "-- two threads need a new token --\n");
@@ -534,12 +575,7 @@ void run_two_renewals_at_once() {
         renewing.set_value();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     };
-    std::thread retry([] {
-        rac_proto_buffer_t out;
-        rac_proto_buffer_init(&out);
-        rac_sdk_retry_http_proto(&out);
-        rac_proto_buffer_free(&out);
-    });
+    std::thread retry([] { retry_http(); });
     renewing.get_future().wait();
     const char* token = rac_sdk_get_fresh_access_token();
     retry.join();
@@ -581,14 +617,8 @@ void run_refused_key_with_a_locked_storage() {
     g_authenticate_answer = Answer::kRefused;
 
     g_delete_fails = true;
-    rac_proto_buffer_t out;
-    rac_proto_buffer_init(&out);
-    rac_sdk_retry_http_proto(&out);
+    const SdkInitResult result = retry_http();
     g_delete_fails = false;
-    SdkInitResult result;
-    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
-          "the retry answers");
-    rac_proto_buffer_free(&out);
     CHECK(result.warning().find(rac_error_message(RAC_ERROR_SECURE_STORAGE_FAILED)) !=
               std::string::npos,
           "and says that the tokens are still stored");
@@ -651,10 +681,7 @@ void run_sign_out_during_renewal(const char* label, Answer refresh, const char* 
     CHECK(g_secure_storage.empty(), "and no token is stored");
 
     g_sign_out_during = nullptr;
-    rac_proto_buffer_t out;
-    rac_proto_buffer_init(&out);
-    rac_sdk_retry_http_proto(&out);
-    rac_proto_buffer_free(&out);
+    retry_http();
     CHECK(rac_auth_is_authenticated(), "until it asks to sign in again");
 }
 
@@ -746,6 +773,7 @@ int main() {
     run_renewal_while_the_backend_is_down("offline for the sign-in", Answer::kRefused,
                                           Answer::kUnreachable);
     run_renewal_inside_a_registration();
+    run_renewal_on_another_thread_for_a_registration();
     run_two_renewals_at_once();
     run_registration_while_the_device_is_read();
     run_refused_key_with_a_locked_storage();

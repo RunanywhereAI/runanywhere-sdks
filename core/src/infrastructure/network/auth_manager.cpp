@@ -359,14 +359,17 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
     return 0;
 }
 
-rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, uint64_t session) {
+rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, uint64_t session,
+                                              const std::function<void()>& before_callbacks) {
     if (!json) {
+        before_callbacks();
         publish_auth_failure_event("Authentication response body is missing", refresh);
         return -1;
     }
 
     rac_auth_response_t response = {};
     if (rac_auth_response_from_json(json, &response) != 0) {
+        before_callbacks();
         publish_auth_failure_event("Authentication response is invalid", refresh);
         return -1;
     }
@@ -401,6 +404,8 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
             }
         }
     }
+
+    before_callbacks();
 
     // Flag the device manager so the phase-2 registration runs even when the
     // platform-persisted is_registered flag says otherwise.
@@ -437,12 +442,12 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
 }
 
 int rac_auth_handle_authenticate_response(const char* json) {
-    return rac::auth::handle_token_response(json, false, rac::auth::current_session());
+    return rac::auth::handle_token_response(json, false, rac::auth::current_session(), [] {});
 }
 
 int rac_auth_handle_refresh_response(const char* json) {
     // Same response format as authenticate; event semantics are distinct.
-    return rac::auth::handle_token_response(json, true, rac::auth::current_session());
+    return rac::auth::handle_token_response(json, true, rac::auth::current_session(), [] {});
 }
 
 // =============================================================================

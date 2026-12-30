@@ -10,6 +10,7 @@
 #define RAC_AUTH_SESSION_INTERNAL_H
 
 #include <cstdint>
+#include <functional>
 
 #include "rac/core/rac_error.h"
 
@@ -21,9 +22,14 @@ uint64_t current_session();
 /**
  * Applies the answer to a refresh or authenticate request.
  *
+ * `before_callbacks` runs when the tokens are stored and before events and a
+ * device registration call into the platform. A callback may wait for a token on
+ * another thread, so a lock that thread needs has to be released there.
+ *
  * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
  */
-rac_result_t handle_token_response(const char* json, bool refresh, uint64_t session);
+rac_result_t handle_token_response(const char* json, bool refresh, uint64_t session,
+                                   const std::function<void()>& before_callbacks);
 
 /**
  * Forgets tokens the backend no longer accepts.

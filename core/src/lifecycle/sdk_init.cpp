@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -194,13 +195,14 @@ rac_result_t token_request_error(int32_t status) {
 
 /**
  * Posts to the refresh or the authenticate endpoint and applies the answer for `session`.
+ * For `before_callbacks` see rac::auth::handle_token_response().
  *
  * @return RAC_ERROR_UNAUTHORIZED when the backend refuses the credentials,
  *         RAC_ERROR_SERVER_ERROR when it cannot answer now, and
  *         RAC_ERROR_HTTP_ERROR for any other failed answer.
  */
 rac_result_t request_tokens(rac_environment_t env, const char* request_json, bool refresh,
-                            uint64_t session) {
+                            uint64_t session, const std::function<void()>& before_callbacks) {
     if (!has_nonempty_string(request_json)) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -269,7 +271,8 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
     std::string body(reinterpret_cast<const char*>(response.body_bytes), response.body_len);
     rac_http_response_free(&response);
 
-    const rac_result_t result = rac::auth::handle_token_response(body.c_str(), refresh, session);
+    const rac_result_t result =
+        rac::auth::handle_token_response(body.c_str(), refresh, session, before_callbacks);
     if (result == RAC_SUCCESS || result == RAC_ERROR_SECURE_STORAGE_FAILED ||
         result == RAC_ERROR_CANCELLED) {
         return result;
@@ -277,7 +280,8 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
     return RAC_ERROR_INVALID_RESPONSE;
 }
 
-rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session);
+rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session,
+                                   const std::function<void()>& before_callbacks);
 
 // Whether this thread signs in or renews. That publishes auth events, and those
 // can send telemetry on this thread, which asks for a token again.
@@ -301,7 +305,14 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
         return RAC_ERROR_SERVICE_BUSY;
     }
     static std::mutex mutex;
-    const std::lock_guard<std::mutex> lock(mutex);
+    std::unique_lock<std::mutex> turn(mutex);
+    // Called before events and a registration reach the platform, see
+    // rac::auth::handle_token_response().
+    const auto end_turn = [&turn] {
+        if (turn.owns_lock()) {
+            turn.unlock();
+        }
+    };
     const AuthenticationScope scope;
 
     // Single gate, shared with phase-2 step 2 (register/assignments): a JWT is
@@ -317,13 +328,16 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
         return RAC_SUCCESS;
     }
 
-    if (rac_auth_is_authenticated() && !rac_auth_needs_refresh()) {
+    const auto has_fresh_token = [] {
+        return rac_auth_is_authenticated() && !rac_auth_needs_refresh();
+    };
+    if (has_fresh_token()) {
         result->set_has_completed_http_setup(true);
         return RAC_SUCCESS;
     }
     const bool renewing = rac_auth_is_authenticated();
     if (renewing) {
-        const rac_result_t refresh_rc = perform_token_refresh(result, session);
+        const rac_result_t refresh_rc = perform_token_refresh(result, session, end_turn);
         if (refresh_rc == RAC_SUCCESS) {
             return RAC_SUCCESS;
         }
@@ -337,6 +351,13 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
         // The backend rejected the refresh token (expired/rotated) or the
         // persisted state is unusable: sign in with the API key instead.
         RAC_LOG_WARNING("SDKInit", "Token refresh rejected (rc=%d), re-authenticating", refresh_rc);
+        if (!turn.owns_lock()) {
+            turn.lock();
+            if (has_fresh_token()) {  // from another thread meanwhile
+                result->set_has_completed_http_setup(true);
+                return RAC_SUCCESS;
+            }
+        }
     }
 
     const char* base_url = rac_state_get_base_url();
@@ -356,7 +377,8 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
         return RAC_ERROR_INVALID_CONFIGURATION;
     }
 
-    const rac_result_t rc = request_tokens(env, request_json, /*refresh=*/false, session);
+    const rac_result_t rc =
+        request_tokens(env, request_json, /*refresh=*/false, session, end_turn);
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
         // Only a refused key ends the account. After any other failure the old
@@ -372,7 +394,8 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     return RAC_SUCCESS;
 }
 
-rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session) {
+rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session,
+                                   const std::function<void()>& before_callbacks) {
     if (result == nullptr) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -384,7 +407,8 @@ rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session) {
     }
 
     const rac_result_t rc =
-        request_tokens(rac_state_get_environment(), request_json, /*refresh=*/true, session);
+        request_tokens(rac_state_get_environment(), request_json, /*refresh=*/true, session,
+                       before_callbacks);
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
         result->set_has_completed_http_setup(false);
