@@ -335,6 +335,7 @@ int main() {
             rac_proto_buffer_free(&request);
             rac_proto_buffer_init(&request);
         }
+        CHECK(rac_telemetry_current_batch_id() == 0, "retry: an empty poll hands out no batch");
         CHECK(resent.size() == 2, "retry: only the failed batches are re-sent");
         if (resent.size() == 2) {
             CHECK(has(resent[0], "inline-model"), "retry: the one that failed in its callback");
@@ -350,6 +351,7 @@ int main() {
             rac_proto_buffer_free(&request);
             rac_proto_buffer_init(&request);
         }
+        rac_telemetry_manager_http_complete_batch(mgr, 0, RAC_TRUE, nullptr);  // no batch
         rac_telemetry_manager_http_complete(mgr, RAC_FALSE, nullptr, "simulated");
         rac_telemetry_manager_http_complete(mgr, RAC_TRUE, nullptr, nullptr);
         std::this_thread::sleep_for(std::chrono::milliseconds(5200));

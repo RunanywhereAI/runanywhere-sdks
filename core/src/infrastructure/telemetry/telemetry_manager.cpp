@@ -376,6 +376,7 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
+    t_polled_batch_id = 0;
     rac_telemetry_manager::PendingHttpRequest req;
     {
         std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
@@ -1813,16 +1814,11 @@ uint32_t rac_telemetry_current_batch_id(void) {
     return t_callback_batch_id != 0 ? t_callback_batch_id : t_polled_batch_id;
 }
 
-void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
-                                         const char* /*response_json*/, const char* error_message) {
-    rac_telemetry_manager_http_complete_batch(manager, t_callback_batch_id, success, error_message);
-}
+namespace {
 
-void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager, uint32_t batch_id,
-                                               rac_bool_t success, const char* error_message) {
-    if (!manager)
-        return;
-
+// Close the open batch with this id; 0 means the oldest one.
+void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, rac_bool_t success,
+                         const char* error_message) {
     rac_telemetry_manager::PendingBatch batch;
     bool have_batch = false;
     {
@@ -1866,4 +1862,20 @@ void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager,
         manager->retry_queue.pop_front();
     }
     manager->retry_queue.push_back(std::move(batch));
+}
+
+}  // namespace
+
+void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
+                                         const char* /*response_json*/, const char* error_message) {
+    if (manager) {
+        complete_open_batch(manager, t_callback_batch_id, success, error_message);
+    }
+}
+
+void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager, uint32_t batch_id,
+                                               rac_bool_t success, const char* error_message) {
+    if (manager && batch_id != 0) {
+        complete_open_batch(manager, batch_id, success, error_message);
+    }
 }

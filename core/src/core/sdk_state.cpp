@@ -91,11 +91,12 @@ class SDKState {
         if (emit_device_unregistered) {
             rac::events::publish_device_registration_state_changed(false);
         }
-        if (was_initialized) {
-            rac::events::publish_shutdown();
-            // The last batch needs the URL and key, so send it before they are cleared.
-            (void)rac_events_flush_telemetry_sink();
+        if (!was_initialized) {
+            return;  // Nothing to clear, or another shutdown still needs the configuration.
         }
+        rac::events::publish_shutdown();
+        // The last batch needs the URL and key, so send it before they are cleared.
+        (void)rac_events_flush_telemetry_sink();
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (is_initialized_) {

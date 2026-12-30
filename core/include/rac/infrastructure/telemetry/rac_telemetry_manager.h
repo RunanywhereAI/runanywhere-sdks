@@ -85,7 +85,7 @@ RAC_API uint32_t rac_telemetry_current_batch_id(void);
  * @brief Report the outcome of one batch, in any order and from any thread
  *
  * The core sends a failed batch again with backoff. An id that is no longer
- * open is ignored.
+ * open is ignored, and so is 0.
  *
  * @param manager The telemetry manager
  * @param batch_id Id from rac_telemetry_current_batch_id()

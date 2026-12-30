@@ -83,6 +83,7 @@ struct SentRequest {
 std::vector<SentRequest> g_http;       // sent by the core through the transport
 std::vector<SentRequest> g_device;     // handed to the binding's device callback
 std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry callback
+bool g_callback_shuts_down = false;    // a second shutdown while the first one sends
 int g_token_lifetime_seconds = 3600;
 
 enum class Answer { kTokens, kRefused, kMalformed, kUnreachable };
@@ -187,6 +188,9 @@ void fake_telemetry_post(void* manager, const char* endpoint, const char* json, 
     sent.url = endpoint;
     sent.body.assign(json, length);
     sent.requires_auth = requires_auth == RAC_TRUE;
+    if (g_callback_shuts_down) {
+        rac_state_shutdown();
+    }
     sent.base_url = rac_state_get_base_url();
     if (g_callback_reads_token) {
         const char* token = rac_sdk_get_fresh_access_token();
@@ -251,9 +255,9 @@ class SdkSession {
         rac_device_manager_set_callbacks(&device);
 
         const bool production = environment == ::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION;
-        telemetry_ = rac_telemetry_manager_create(
-            production ? RAC_ENV_PRODUCTION : RAC_ENV_DEVELOPMENT, "contract-device", "ios",
-            "0.0.0");
+        telemetry_ =
+            rac_telemetry_manager_create(production ? RAC_ENV_PRODUCTION : RAC_ENV_DEVELOPMENT,
+                                         "contract-device", "ios", "0.0.0");
         rac_telemetry_manager_set_http_callback(telemetry_, fake_telemetry_post, telemetry_);
         rac_events_set_telemetry_sink(telemetry_);
 
@@ -373,10 +377,12 @@ void run_shutdown() {
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
 
     g_telemetry.clear();
+    g_callback_shuts_down = true;
     rac_state_shutdown();
+    g_callback_shuts_down = false;
     CHECK(!g_telemetry.empty(), "the shutdown event is sent");
     for (const auto& batch : g_telemetry) {
-        CHECK(batch.base_url == kBaseUrl, "while the backend URL is still set");
+        CHECK(batch.base_url == kBaseUrl, "a second shutdown leaves the URL to it");
     }
     CHECK(std::string(rac_state_get_base_url()).empty(), "then the URL is cleared");
     CHECK(std::string(rac_state_get_api_key()).empty(), "and the key");
