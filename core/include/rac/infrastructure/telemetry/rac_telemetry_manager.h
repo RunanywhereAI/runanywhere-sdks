@@ -98,6 +98,21 @@ RAC_API void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* 
                                                        uint32_t batch_id, rac_bool_t success,
                                                        const char* error_message);
 
+/**
+ * @brief Whether a batch still has to be sent, from any thread
+ *
+ * A start of the SDK with another account closes the open batches for good. A
+ * platform that reads the backend URL and the access token on another thread
+ * than the SDK is started on asks after it has read them: when the batch is
+ * still open, both are from the account of the batch.
+ *
+ * @param manager The telemetry manager
+ * @param batch_id Id from rac_telemetry_current_batch_id()
+ * @return RAC_TRUE until its outcome is reported or the SDK has another account
+ */
+RAC_API rac_bool_t rac_telemetry_manager_is_batch_open(rac_telemetry_manager_t* manager,
+                                                       uint32_t batch_id);
+
 // =============================================================================
 // LIFECYCLE
 // =============================================================================
