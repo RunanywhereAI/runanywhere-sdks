@@ -130,7 +130,7 @@ export class BackendWorkerHost {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly activeStreamIds = new Set<string>();
   private waitingTelemetryBatches = 0;
-  /** The run of the SDK the worker's telemetry belongs to: its request id and relay. */
+  /** The run of the SDK the worker's telemetry belongs to: its request id and relay. Null without a worker. */
   private telemetryRun: { id: string; relay: BackendTelemetryRelay } | null = null;
   private executionContext: 'main' | 'worker' = 'main';
   /** Last successful/requested init payload — reused after crash recovery. */
@@ -360,6 +360,7 @@ export class BackendWorkerHost {
     this.worker = null;
     this.ready = null;
     this.executionContext = 'main';
+    this.telemetryRun = null;
     // Terminating the worker destroys its WASM heap, so every model this host
     // owned is gone — for ONNX exactly as much as for llamacpp. Clearing only
     // llamacpp left `currentModel()` answering "Silero is loaded" from stale
@@ -438,7 +439,9 @@ export class BackendWorkerHost {
     try {
       while (!relay.isReady()) {
         await new Promise((resolve) => setTimeout(resolve, signInCheckMs));
-        if (getBackendTelemetryRelay() !== relay) throw new Error('telemetry is off');
+        if (this.telemetryRun !== run || getBackendTelemetryRelay() !== relay) {
+          throw new Error('telemetry is off');
+        }
       }
       return relay;
     } finally {
@@ -525,6 +528,7 @@ export class BackendWorkerHost {
     // inference as a successful recovery — worker-owned models are gone.
     const message = error instanceof Error ? error.message : String(error);
     this.executionContext = 'main';
+    this.telemetryRun = null;
     this.ready = null;
     this.worker?.terminate();
     this.worker = null;

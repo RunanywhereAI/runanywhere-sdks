@@ -135,6 +135,28 @@ describe('telemetry from a backend worker', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
+  for (const end of ['is disposed', 'crashes'] as const) {
+    it(`stops waiting for the sign-in when the worker ${end}`, async () => {
+      vi.useFakeTimers();
+      const fake = createFakeTelemetryModule();
+      const worker = createWorker(fake);
+      const isSignedIn = vi.fn(() => false);
+      setBackendTelemetryRelay({ identity, isReady: isSignedIn, deliver: async () => undefined });
+      const host = new BackendWorkerHost(() => worker);
+      await host.init();
+      fake.send();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(isSignedIn).toHaveBeenCalledTimes(3);
+
+      if (end === 'crashes') worker.onerror?.({ message: 'boom' } as ErrorEvent);
+      else host.dispose();
+      isSignedIn.mockClear();
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(isSignedIn).not.toHaveBeenCalled();
+    });
+  }
+
   it('does not send a batch of an ended run with the account of the next one', async () => {
     const fake = createFakeTelemetryModule();
     const worker = createWorker(fake);
