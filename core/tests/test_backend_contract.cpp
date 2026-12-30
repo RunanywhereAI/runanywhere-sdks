@@ -366,7 +366,6 @@ class SdkSession {
         g_callback_reads_token = false;
         g_backend_knows_device = true;
         rac_state_shutdown();
-        rac_model_assignment_clear_cache();
 
         // Some bindings restore the stored account before phase 1.
         const rac_secure_storage_t storage = {fake_secure_store, fake_secure_retrieve,
@@ -438,6 +437,7 @@ class SdkSession {
         rac_http_transport_register(nullptr, nullptr);
         rac_state_shutdown();
         rac_auth_init(nullptr);
+        rac_model_assignment_clear_cache();
     }
 
     void send_telemetry() {

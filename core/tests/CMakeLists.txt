@@ -700,7 +700,7 @@ target_include_directories(test_auth_secure_storage PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(test_auth_secure_storage PRIVATE rac_commons)
+target_link_libraries(test_auth_secure_storage PRIVATE rac_commons Threads::Threads)
 rac_link_archive_deps(test_auth_secure_storage)
 target_compile_features(test_auth_secure_storage PRIVATE cxx_std_17)
 add_test(NAME auth_secure_storage_tests COMMAND test_auth_secure_storage)
