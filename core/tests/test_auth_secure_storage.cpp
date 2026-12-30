@@ -156,6 +156,25 @@ void run_loads_during_a_switch(const FakeSecureStorage& stored) {
     rac_auth_reset();
 }
 
+void run_restore_of_long_tokens() {
+    const std::string access_token(5000, 'a');
+    const std::string refresh_token(5000, 'r');
+    const std::string answer = R"({"access_token":")" + access_token + R"(","refresh_token":")" +
+                               refresh_token + R"(","device_id":"d","expires_in":3600})";
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
+    CHECK(rac_auth_handle_authenticate_response(answer.c_str()) == RAC_SUCCESS, "signed in");
+    rac_state_shutdown();
+    rac_auth_reset();
+    CHECK(rac_auth_load_stored_tokens() == RAC_SUCCESS, "long tokens are restored");
+    const char* restored = rac_auth_get_access_token();
+    CHECK(restored && access_token == restored, "the access token whole");
+    char* request = rac_auth_build_refresh_request();
+    CHECK(request && std::string(request).find(refresh_token) != std::string::npos,
+          "the refresh token too");
+    std::free(request);
+    rac_auth_reset();
+}
+
 /** Some platforms restore before the start says which account it is. */
 void run_restore_before_a_start(FakeSecureStorage& stored) {
     rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
@@ -329,6 +348,7 @@ int main() {
     rac_auth_clear();
     run_reads_during_a_switch();
     run_loads_during_a_switch(fake);
+    run_restore_of_long_tokens();
     run_restore_before_a_start(fake);
 
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);

@@ -347,9 +347,10 @@ const char* rac_validation_error_message(rac_validation_result_t result) {
 // Global SDK State Functions
 // =============================================================================
 
-// Clearing a string alone leaves its characters in memory
+// Clearing a string alone leaves its characters in memory. The compiler may drop writes that
+// nobody reads, but not volatile ones.
 static void wipe(std::string& secret) {
-    std::fill(secret.begin(), secret.end(), '\0');
+    std::fill_n(static_cast<volatile char*>(secret.data()), secret.size(), '\0');
     secret.clear();
 }
 

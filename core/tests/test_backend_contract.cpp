@@ -2376,6 +2376,12 @@ void run_sign_in_request() {
     CHECK(request && std::string(request) == R"({"api_key":"a-key","device_id":"a-device"})",
           "a sign-in with a key is valid JSON");
     std::free(request);
+    config.api_key = "a\x01\n\x1f\xc3\xa9";
+    request = rac_auth_build_authenticate_request(&config);
+    CHECK(request && std::string(request) ==
+                         "{\"api_key\":\"a\\u0001\\n\\u001f\xc3\xa9\",\"device_id\":\"a-device\"}",
+          "also with control characters in it");
+    std::free(request);
 
     // A platform that signs in by itself builds the request from the stored configuration.
     config.environment = RAC_ENV_DEVELOPMENT;

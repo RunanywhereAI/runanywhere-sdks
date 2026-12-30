@@ -667,7 +667,8 @@ int rac_auth_load_stored_tokens(void) {
     };
 
     const auto retrieve = [&](const char* key, bool required, char** out_value) -> int {
-        char buffer[2048] = {};
+        // More than a server takes in a header, so a token that works fits
+        char buffer[16 * 1024] = {};
         const int result = g_storage.retrieve(key, buffer, sizeof(buffer), g_storage.context);
 
         if (result > 0) {
