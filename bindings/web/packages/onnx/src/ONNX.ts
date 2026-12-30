@@ -20,6 +20,7 @@
 
 import {
   BackendWorkerHost,
+  SDKException,
   SDKLogger,
   clearOnnxBackendWorkerDead,
   getBackendWorkerFactory,
@@ -44,6 +45,8 @@ let _accelerationMode: 'cpu' | 'webgpu' = 'cpu';
 let _threads = 1;
 let _lastFallbackReason: string | null = null;
 let _lastWorkerDiagnostics: string[] = [];
+let _registeringPromise: Promise<void> | null = null;
+let _unregisterRequested = false;
 
 export type ONNXAccelerationMode = 'auto' | 'cpu' | 'webgpu';
 
@@ -135,29 +138,56 @@ export const ONNX = {
    * the BackendWorker so STT/TTS/VAD calls route off the UI thread.
    */
   async register(options: ONNXRegisterOptions = {}): Promise<void> {
-    const bridge = SherpaONNXBridge.shared;
-    if (options.wasmUrl) bridge.wasmUrl = options.wasmUrl;
-    _registrationState = 'registering';
-    try {
-      // Main bridge stays on CPU when a worker is preferred (mirrors llama:
-      // avoid dual-heap GPU contention; worker owns accelerated inference).
-      await bridge.ensureLoaded(options);
-      await installONNXBackendWorker(options);
-      publishSpeechDiagnostics();
-      _registrationState = 'registered';
-      logger.info(
-        `ONNX/Sherpa backends registered (accel=${_accelerationMode}, threads=${_threads}`
-          + `${_backendWorkerHost ? ', executionContext=worker' : ', executionContext=main'})`,
-      );
-    } catch (error) {
-      if (_installedBackendWorkerFactory && getBackendWorkerFactory() === _backendWorkerFactory) {
-        setBackendWorkerFactory(null);
-      }
-      _installedBackendWorkerFactory = false;
-      _backendWorkerFactory = null;
-      _registrationState = 'failed';
-      throw error;
+    if (_registeringPromise) {
+      logger.debug('ONNX registration in progress, awaiting...');
+      return _registeringPromise;
     }
+
+    _registeringPromise = (async () => {
+      const bridge = SherpaONNXBridge.shared;
+      if (options.wasmUrl) bridge.wasmUrl = options.wasmUrl;
+      _registrationState = 'registering';
+      try {
+        // Main bridge stays on CPU when a worker is preferred (mirrors llama:
+        // avoid dual-heap GPU contention; worker owns accelerated inference).
+        await bridge.ensureLoaded(options);
+        await installONNXBackendWorker(options);
+        publishSpeechDiagnostics();
+        _registrationState = 'registered';
+        logger.info(
+          `ONNX/Sherpa backends registered (accel=${_accelerationMode}, threads=${_threads}`
+            + `${_backendWorkerHost ? ', executionContext=worker' : ', executionContext=main'})`,
+        );
+      } catch (error) {
+        clearONNXBackendWorker();
+        bridge.unregister();
+        setSpeechAccelerationMode({
+          acceleration: null,
+          threads: 1,
+          executionContext: 'main',
+        });
+        _accelerationMode = 'cpu';
+        _threads = 1;
+        _lastFallbackReason = null;
+        _lastWorkerDiagnostics = [];
+        _registrationState = _unregisterRequested ? 'unregistered' : 'failed';
+        _unregisterRequested = false;
+        throw error;
+      } finally {
+        _registeringPromise = null;
+      }
+
+      if (_unregisterRequested) {
+        _unregisterRequested = false;
+        ONNX.unregister();
+        throw SDKException.invalidState(
+          'ONNX.register() was superseded by unregister() while it was in flight; '
+          + 'retry register() to use the backend.',
+        );
+      }
+    })();
+
+    return _registeringPromise;
   },
 
   /**
@@ -169,6 +199,10 @@ export const ONNX = {
    * call `unregister()` again to finish the teardown.
    */
   unregister(): void {
+    if (_registrationState === 'registering') {
+      _unregisterRequested = true;
+      return;
+    }
     if (!SherpaONNXBridge.shared.unregister()) {
       _registrationState = 'registered';
       return;
@@ -204,6 +238,7 @@ async function installONNXBackendWorker(options: ONNXRegisterOptions): Promise<v
   const workerAvailable = typeof Worker !== 'undefined' && typeof URL !== 'undefined';
   const prefer = options.preferBackendWorker !== false && workerAvailable;
   if (!prefer) {
+    clearONNXBackendWorker();
     const reason = !workerAvailable
       ? 'Web Worker API unavailable; speech inference stays on the main thread.'
       : 'BackendWorker disabled via ONNX.register({ preferBackendWorker: false }).';
