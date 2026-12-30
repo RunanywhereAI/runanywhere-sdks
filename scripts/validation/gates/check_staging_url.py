@@ -4,8 +4,7 @@
 core/CMakeLists.txt compiles $STAGING_BASE_URL into rac_commons. A build without
 that variable keeps the placeholder, so an app that starts the SDK without an API
 key has no backend and its telemetry goes nowhere. Nothing else about such a file
-looks wrong. The 0.20.37 iOS and Linux files shipped like that: they were built by
-hand and uploaded over the files from CI.
+looks wrong. The 0.20.37 iOS and Linux files shipped like that.
 
 Run it on the exact files that go on a GitHub Release, hand-built ones included:
 

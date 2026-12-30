@@ -116,8 +116,11 @@ test('a window that starts during a shutdown waits for all of it', async () => {
   await backend.configureControlPlane(START);
   await shutdown;
   assert.deepEqual(
-    calls.filter((call) => call.endsWith('begins')),
-    ['voice close begins', 'shutdown begins', 'native start begins', 'sign-in begins']
+    calls,
+    ['voice close', 'shutdown', 'native start', 'sign-in'].flatMap((name) => [
+      `${name} begins`,
+      `${name} ends`,
+    ])
   );
 });
 
