@@ -325,6 +325,20 @@ int test_default_key_collision_scan_shapes() {
         rac_tool_call_free(&call);
     }
 
+    // A direct root-array call takes precedence over a later envelope element
+    // the parser never decodes.
+    const std::string root_array_direct =
+        "<tool_call>[{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}},"
+        "{\"function\":{\"name\":\"read_file\",\"arguments\":"
+        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]</tool_call>";
+    ASSERT_TRUE(!default_call_has_repaired_key_collision(root_array_direct));
+    {
+        rac_tool_call_t call{};
+        ASSERT_EQ_INT(rac_tool_call_parse(root_array_direct.c_str(), &call), RAC_SUCCESS);
+        ASSERT_EQ_INT(call.has_tool_call, RAC_TRUE);
+        rac_tool_call_free(&call);
+    }
+
     // The same shapes with the invalid byte only in a value stay accepted.
     const std::string missing_tags_ok =
         "<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"

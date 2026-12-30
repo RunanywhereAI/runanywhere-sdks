@@ -275,6 +275,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         bool elements_are_root_calls = false;
         bool element_names_call = false;
         bool element_collides = false;
+        bool element_direct_names_call = false;
+        bool element_direct_collides = false;
+        bool element_envelope_collides = false;
 
         // Objects: the parser level this object is reached at, and the tool
         // alias it was reached through when it is an envelope.
@@ -327,6 +330,20 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                 parent->calls_match = parent->calls_match || frame.element_names_call;
                 parent->calls_collide = parent->calls_collide || frame.element_collides;
             }
+            if (frame.elements_are_root_calls) {
+                if (parent != nullptr) {
+                    parent->element_direct_names_call =
+                        parent->element_direct_names_call || frame.element_direct_names_call;
+                    parent->element_direct_collides =
+                        parent->element_direct_collides || frame.element_direct_collides;
+                    parent->element_envelope_collides =
+                        parent->element_envelope_collides || frame.element_envelope_collides;
+                } else {
+                    return frame.element_direct_collides ||
+                           (!frame.element_direct_names_call &&
+                            frame.element_envelope_collides);
+                }
+            }
             return false;
         }
         bool names_call = false;
@@ -350,6 +367,17 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         }
         switch (frame.nesting) {
             case Nesting::kRoot:
+                if (parent != nullptr && parent->is_array && parent->elements_are_root_calls) {
+                    if (frame.names_call || frame.calls_match) {
+                        parent->element_direct_names_call = true;
+                        parent->element_direct_collides =
+                            parent->element_direct_collides || collides;
+                    } else if (frame.envelope_match != kAbsent) {
+                        parent->element_envelope_collides =
+                            parent->element_envelope_collides || collides;
+                    }
+                    return false;
+                }
                 return collides;
             case Nesting::kEnvelope:
                 if (parent != nullptr) {
@@ -472,7 +500,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
             last_key.clear();
         } else if (text[i] == ']') {
             if (!containers.empty() && containers.back().is_array) {
-                close_innermost();
+                if (close_innermost()) {
+                    return true;
+                }
             }
             last_key.clear();
         } else if (text[i] == ',') {
@@ -600,6 +630,9 @@ inline bool has_repaired_key_collision(const std::string& text, bool first_objec
  * `<tool_call>` tag that only exists once an earlier call's text is removed.
  */
 inline bool default_call_has_repaired_key_collision(const std::string& text) {
+    if (rac::llm::sanitize_utf8(text) == text) {
+        return false;
+    }
     constexpr const char* start_tag = "<tool_call>";
     constexpr const char* end_tag = "</tool_call>";
     const size_t start_tag_len = std::char_traits<char>::length(start_tag);
