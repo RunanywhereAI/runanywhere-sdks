@@ -179,6 +179,107 @@ def test_a_callback_cannot_free_what_waits_for_it(tmp_path) -> None:
     run_python(FREE_IN_THE_CALLBACK, home=tmp_path)
 
 
+USE_THE_RUNTIME_IN_THE_CALLBACK = (
+    START_A_FEED
+    + """
+import os
+
+from runanywhere._handles import Vad
+from runanywhere.inputs import ModelCategory
+
+category = ModelCategory.VOICE_ACTIVITY_DETECTION
+if sys.argv[1] in ("replaces the detector", "resets the runtime"):
+    runtime._put(category, "another detector", Vad(core, detector))
+model = os.path.join(os.environ["RUNANYWHERE_HOME"], "model.onnx")
+open(model, "w").close()
+wait_for_the_callback = {
+    "replaces the detector": runtime.vad,
+    "loads a detector": lambda: runtime.vad(model),
+    "starts a voice agent": lambda: runtime.create_voice_agent(model, model, model),
+    "resets the runtime": ra.reset,
+}[sys.argv[1]]
+
+calls = [runtime.vad, runtime.unload, ra.reset]
+if sys.argv[1] != "resets the runtime":  # which does not keep the lock while it waits
+    calls.append(runtime.device_id)
+
+
+def use_the_runtime(event):
+    in_event.set()
+    go_on.wait(5)
+    for call in calls:
+        try:
+            call()
+        except ra.SDKException as error:
+            done.append(str(error))
+
+
+def wait():
+    try:
+        wait_for_the_callback()
+    except Exception:
+        pass  # the model is an empty file
+
+
+core.vad_set_stream_callback(detector, use_the_runtime)
+feeding = threading.Thread(target=core.vad_stream_feed, args=(session, bytes(3200)))
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+waiting = threading.Thread(target=wait)
+waiting.start()
+waiting.join(0.2)
+assert waiting.is_alive(), "it did not wait for the callback"
+go_on.set()
+feeding.join()
+waiting.join()
+assert len(done) == len(calls), done
+assert all("a vad stream callback cannot" in error for error in done), done
+if sys.argv[1] == "replaces the detector":
+    assert runtime.resident_id(category) == "builtin-energy-vad"
+ra.reset()
+"""
+)
+
+
+@requires_native
+@pytest.mark.parametrize(
+    "other",
+    ["replaces the detector", "loads a detector", "starts a voice agent", "resets the runtime"],
+)
+def test_a_callback_does_not_wait_for_a_thread_that(other: str, tmp_path) -> None:
+    run_python(USE_THE_RUNTIME_IN_THE_CALLBACK, other, home=tmp_path)
+
+
+WAIT_IN_THE_CALLBACK = (
+    START_A_FEED
+    + """
+def use_the_runtime(event):
+    in_event.set()
+    done.append(runtime.device_id())
+
+
+core.vad_set_stream_callback(detector, use_the_runtime)
+feeding = threading.Thread(target=core.vad_stream_feed, args=(session, bytes(3200)))
+unloading = threading.Thread(target=runtime.unload)
+with runtime._lock:  # as a thread that loads a language model
+    unloading.start()  # it waits for the lock too, and has nothing to free yet
+    feeding.start()
+    assert in_event.wait(5), "the callback did not run"
+    feeding.join(0.2)
+    assert feeding.is_alive(), "the callback did not wait"
+feeding.join()
+unloading.join()
+assert done == [runtime.device_id()], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_callback_waits_for_a_thread_that_changes_no_detector(tmp_path) -> None:
+    run_python(WAIT_IN_THE_CALLBACK, home=tmp_path)
+
+
 LOAD_A_MODEL = (
     START_A_FEED
     + """
