@@ -373,15 +373,10 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
 
     // Registration heal: the authenticate response reports
     // device_registered=false when the backend only holds a placeholder row
-    // for this device. Flag the device manager so the phase-2 registration
-    // runs even when the platform-persisted is_registered flag says otherwise.
-    // Absent field (older backends) means no override.
+    // for this device. Absent field (older backends) means no override.
     const bool server_unregistered =
         !refresh && (strstr(json, "\"device_registered\":false") != nullptr ||
                      strstr(json, "\"device_registered\": false") != nullptr);
-    if (server_unregistered) {
-        rac_device_manager_notify_server_unregistered();
-    }
 
     int result;
     {
@@ -405,6 +400,12 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
                 (void)delete_stored_auth_locked();
             }
         }
+    }
+
+    // Flag the device manager so the phase-2 registration runs even when the
+    // platform-persisted is_registered flag says otherwise.
+    if (server_unregistered) {
+        rac_device_manager_notify_server_unregistered();
     }
 
     // Publish events outside the lock (lock-copy-dispatch) — subscribers may

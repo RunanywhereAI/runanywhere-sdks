@@ -140,9 +140,19 @@ rac_result_t rac_device_manager_sample_live_state(rac_device_live_state_t* out) 
     return RAC_SUCCESS;
 }
 
+// Whether this thread runs a registration. It holds the mutex then and must not
+// ask for it again, not even with try_lock.
+static thread_local bool t_registering = false;
+
+struct RegistrationScope {
+    RegistrationScope() { t_registering = true; }
+    ~RegistrationScope() { t_registering = false; }
+};
+
 // Caller must hold state.mutex.
 static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_environment_t env,
                                               const char* build_token) {
+    const RegistrationScope scope;
     if (!state.callbacks_set) {
         // Benign during early init: the platform adapter may bind callbacks
         // after the first register-attempt (Web SDK ordering). Caller surfaces
@@ -284,6 +294,9 @@ rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const 
 }
 
 rac_result_t rac_device_manager_register_unless_busy(rac_environment_t env) {
+    if (t_registering) {
+        return RAC_ERROR_SERVICE_BUSY;
+    }
     auto& state = get_state();
     std::unique_lock<std::mutex> lock(state.mutex, std::try_to_lock);
     if (!lock.owns_lock()) {

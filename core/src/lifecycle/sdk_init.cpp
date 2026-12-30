@@ -183,16 +183,21 @@ std::vector<rac_http_header_kv_t> control_plane_headers(const rac_sdk_config_t& 
     return headers;
 }
 
-/** The backend is busy or down. That says nothing about the credentials that were sent. */
-bool is_temporary_failure(int32_t status) {
-    return status == 408 || status == 429 || status >= 500;
+/** What a failed answer to a token request means. Only 401 and 403 are about the credentials. */
+rac_result_t token_request_error(int32_t status) {
+    if (status == 401 || status == 403) {
+        return RAC_ERROR_UNAUTHORIZED;
+    }
+    const bool temporary = status == 408 || status == 429 || status >= 500;
+    return temporary ? RAC_ERROR_SERVER_ERROR : RAC_ERROR_HTTP_ERROR;
 }
 
 /**
  * Posts to the refresh or the authenticate endpoint and applies the answer for `session`.
  *
- * @return RAC_ERROR_HTTP_ERROR when the backend refuses the credentials,
- *         RAC_ERROR_SERVER_ERROR when it cannot answer now.
+ * @return RAC_ERROR_UNAUTHORIZED when the backend refuses the credentials,
+ *         RAC_ERROR_SERVER_ERROR when it cannot answer now, and
+ *         RAC_ERROR_HTTP_ERROR for any other failed answer.
  */
 rac_result_t request_tokens(rac_environment_t env, const char* request_json, bool refresh,
                             uint64_t session) {
@@ -251,9 +256,9 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
     }
 
     if (response.status < 200 || response.status >= 300) {
-        const bool temporary = is_temporary_failure(response.status);
+        const rac_result_t error = token_request_error(response.status);
         rac_http_response_free(&response);
-        return temporary ? RAC_ERROR_SERVER_ERROR : RAC_ERROR_HTTP_ERROR;
+        return error;
     }
 
     if (response.body_bytes == nullptr || response.body_len == 0) {
@@ -306,7 +311,8 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
         if (refresh_rc == RAC_SUCCESS) {
             return RAC_SUCCESS;
         }
-        if (refresh_rc != RAC_ERROR_HTTP_ERROR && refresh_rc != RAC_ERROR_INVALID_RESPONSE &&
+        if (refresh_rc != RAC_ERROR_UNAUTHORIZED && refresh_rc != RAC_ERROR_HTTP_ERROR &&
+            refresh_rc != RAC_ERROR_INVALID_RESPONSE &&
             refresh_rc != RAC_ERROR_INVALID_CONFIGURATION) {
             // Offline, timeout or a backend that cannot answer now — keep the
             // persisted tokens so a later retry can still refresh.
@@ -339,7 +345,7 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     if (rc != RAC_SUCCESS) {
         // Only a refused key ends the account. After any other failure the old
         // tokens stay, so the next request tries to renew them again.
-        if (renewing && rc == RAC_ERROR_HTTP_ERROR) {
+        if (renewing && rc == RAC_ERROR_UNAUTHORIZED) {
             (void)rac::auth::drop_tokens(session);
         }
         result->set_has_completed_http_setup(false);
@@ -753,7 +759,9 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
 }
 
 const char* rac_sdk_get_fresh_access_token(void) {
-#if defined(RAC_HAVE_PROTOBUF)
+    // Not in the browser: HTTP suspends the module there, and the callers do not
+    // expect that. The Web SDK renews the token itself.
+#if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
     // One thread renews; the others wait and then find a fresh token.
     static std::mutex renewal_mutex;
     // Renewing publishes auth events, and those can send telemetry on this

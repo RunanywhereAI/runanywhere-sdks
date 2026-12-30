@@ -86,7 +86,7 @@ std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry call
 bool g_callback_shuts_down = false;    // a second shutdown while the first one sends
 int g_token_lifetime_seconds = 3600;
 
-enum class Answer { kTokens, kRefused, kBusy, kMalformed, kUnreachable };
+enum class Answer { kTokens, kRefused, kBusy, kMissing, kMalformed, kUnreachable };
 Answer g_authenticate_answer = Answer::kTokens;
 Answer g_refresh_answer = Answer::kTokens;
 // The bindings that send inside the telemetry or device callback read the token there.
@@ -147,7 +147,10 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         return RAC_ERROR_NETWORK_ERROR;
     if (answer == Answer::kMalformed)
         body = "not json";
-    response->status = answer == Answer::kRefused ? 401 : answer == Answer::kBusy ? 503 : 200;
+    response->status = answer == Answer::kRefused   ? 401
+                       : answer == Answer::kBusy    ? 503
+                       : answer == Answer::kMissing ? 404
+                                                    : 200;
     response->body_len = body.size();
     response->body_bytes = static_cast<uint8_t*>(std::malloc(body.size()));
     if (!response->body_bytes)
@@ -455,7 +458,7 @@ void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
     }
 }
 
-/** The backend cannot answer for a while. The account must survive that. */
+/** The backend does not answer as it should for a while. The account must survive that. */
 void run_renewal_while_the_backend_is_down(const char* label, Answer refresh, Answer authenticate) {
     std::fprintf(stdout, "-- renewal while the backend is down: %s --\n", label);
     g_secure_storage.clear();
@@ -616,6 +619,7 @@ int main() {
     run_token_renewal("backend busy", Answer::kBusy, Answer::kTokens, "access-token", 0);
     run_renewal_while_the_backend_is_down("503 on the refresh", Answer::kBusy, Answer::kTokens);
     run_renewal_while_the_backend_is_down("503 on the sign-in", Answer::kRefused, Answer::kBusy);
+    run_renewal_while_the_backend_is_down("404 on both", Answer::kMissing, Answer::kMissing);
     run_renewal_while_the_backend_is_down("no usable answer", Answer::kMalformed,
                                           Answer::kMalformed);
     run_renewal_while_the_backend_is_down("offline for the sign-in", Answer::kRefused,
