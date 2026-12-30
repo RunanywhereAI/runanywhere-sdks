@@ -32,8 +32,8 @@ export function createFakeTelemetryModule() {
     return ptr;
   };
   const read = (ptr: number): string => strings.get(ptr) ?? '';
-  // What the core does with a token answer: a malformed one changes nothing, and
-  // either way it publishes an event, which flushes telemetry before returning.
+  // What the core does with a token answer: a malformed one changes nothing. An
+  // app that reacts to the event can send a batch before this returns.
   const acceptTokens = (answerPtr: number): number => {
     let accepted = false;
     try {

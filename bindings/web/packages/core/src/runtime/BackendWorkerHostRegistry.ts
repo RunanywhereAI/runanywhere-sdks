@@ -7,15 +7,15 @@
  * @internal
  */
 
-import type { TelemetryDelivery, TelemetryIdentity } from '../Adapters/TelemetryAdapter.js';
+import type { TelemetryIdentity } from '../Adapters/TelemetryAdapter.js';
+import type { TelemetryRoute } from '../Adapters/TelemetryDelivery.js';
 import type { BackendWorkerBackendId } from './BackendWorkerProtocol.js';
 import type { BackendWorkerHost } from './BackendWorkerHost.js';
 import type { BackendWorkerDiagnostics } from './BackendWorkerProtocol.js';
 
 /** How workers get their telemetry out: whose it is, and who sends it. */
-export interface BackendTelemetryRelay {
+export interface BackendTelemetryRelay extends TelemetryRoute {
   identity: TelemetryIdentity;
-  deliver: TelemetryDelivery;
 }
 
 const hosts = new Map<BackendWorkerBackendId, BackendWorkerHost>();

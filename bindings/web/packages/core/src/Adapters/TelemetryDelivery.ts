@@ -31,10 +31,16 @@ export interface BackendStateModule extends AuthModule {
   _rac_auth_needs_refresh?(): number;
 }
 
-export function createTelemetryDelivery(
+/** Sends batches, and says whether it can: with an account, only after the sign-in. */
+export interface TelemetryRoute {
+  isReady(): boolean;
+  deliver: TelemetryDelivery;
+}
+
+export function createTelemetryRoute(
   module: BackendStateModule,
   configuration: TelemetryConfiguration,
-): TelemetryDelivery {
+): TelemetryRoute {
   const apiKey = configuration.apiKey?.trim() ?? '';
   // The core's `rac_env_auth_expected`: only development without a key is anonymous.
   const needsAccount = apiKey !== ''
@@ -74,17 +80,19 @@ export function createTelemetryDelivery(
     }
   };
   const renewToken = createTokenRenewal(module, post);
+  const readAccessToken = (): string => readString(module._rac_auth_get_access_token);
 
-  return async ({ endpoint, body }) => {
+  const deliver: TelemetryDelivery = async ({ endpoint, body }) => {
     let accessToken = '';
     if (needsAccount) {
       if (module._rac_auth_needs_refresh?.()) {
         // Without a new token the backend refuses the batch and the core retries it.
         await renewToken().catch(() => logger.warning('Access token not renewed.'));
       }
-      accessToken = readString(module._rac_auth_get_access_token);
+      accessToken = readAccessToken();
       if (!accessToken) throw new Error('not signed in yet');
     }
     await post(endpoint, body, accessToken);
   };
+  return { isReady: () => !needsAccount || readAccessToken() !== '', deliver };
 }

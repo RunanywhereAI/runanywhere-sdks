@@ -46,6 +46,9 @@ describe('CommonsModule telemetry', () => {
       deviceId: 'web-device-id',
       sdkVersion: '1.2.3',
     });
+    // Without a key in production there is never a sign-in to send with.
+    expect(getBackendTelemetryRelay()?.isReady())
+      .toBe(environment === SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT);
 
     bridge.shutdown();
     expect(getBackendTelemetryRelay()).toBeNull();

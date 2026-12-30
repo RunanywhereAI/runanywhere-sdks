@@ -36,7 +36,10 @@ function createWorker(fake: ReturnType<typeof createFakeTelemetryModule>): Backe
 }
 
 describe('telemetry from a backend worker', () => {
+  const isReady = (): boolean => true;
+
   afterEach(() => {
+    vi.useRealTimers();
     setBackendTelemetryRelay(null);
     clearAllBackendWorkerHosts();
   });
@@ -44,7 +47,9 @@ describe('telemetry from a backend worker', () => {
   it('delivers a batch on the main thread and reports the outcome to the worker', async () => {
     const fake = createFakeTelemetryModule();
     const delivered: TelemetryBatch[] = [];
-    setBackendTelemetryRelay({ identity, deliver: async (batch) => { delivered.push(batch); } });
+    setBackendTelemetryRelay({
+      identity, isReady, deliver: async (batch) => { delivered.push(batch); },
+    });
 
     await new BackendWorkerHost(() => createWorker(fake)).init();
     // 0 is development: in production the worker's commons would keep every
@@ -62,7 +67,9 @@ describe('telemetry from a backend worker', () => {
     await new BackendWorkerHost(() => createWorker(fake)).init();
     expect(fake.createdWith).toEqual([]);
 
-    setBackendTelemetryRelay({ identity, deliver: () => Promise.reject(new Error('HTTP 503')) });
+    setBackendTelemetryRelay({
+      identity, isReady, deliver: () => Promise.reject(new Error('HTTP 503')),
+    });
     expect(fake.createdWith[1]).toBe('web-device-id');
     fake.send();
 
@@ -71,10 +78,45 @@ describe('telemetry from a backend worker', () => {
     });
   });
 
+  it('holds a batch until the main thread is signed in, up to a limit', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeTelemetryModule();
+    const deliver = vi.fn(async () => undefined);
+    let signedIn = false;
+    setBackendTelemetryRelay({ identity, isReady: () => signedIn, deliver });
+    await new BackendWorkerHost(() => createWorker(fake)).init();
+
+    for (let batch = 0; batch < 65; batch += 1) fake.send();
+    await vi.advanceTimersByTimeAsync(60_000);
+    // One more than it holds. The others do not use up a try.
+    expect(fake.completions).toEqual([{ batchId: 65, success: false, error: 'not signed in yet' }]);
+    expect(deliver).not.toHaveBeenCalled();
+
+    signedIn = true;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(deliver).toHaveBeenCalledTimes(64);
+    expect(fake.completions.filter(({ success }) => success)).toHaveLength(64);
+  });
+
+  it('gives a waiting batch up when the SDK stops, also when another run follows', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeTelemetryModule();
+    const deliver = vi.fn(async () => undefined);
+    setBackendTelemetryRelay({ identity, isReady: () => false, deliver });
+    await new BackendWorkerHost(() => createWorker(fake)).init();
+    fake.send();
+
+    setBackendTelemetryRelay(null);
+    setBackendTelemetryRelay({ identity, isReady, deliver });
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it('sends the queued events when the worker is torn down', async () => {
     const fake = createFakeTelemetryModule();
     const deliver = vi.fn(async () => undefined);
-    setBackendTelemetryRelay({ identity, deliver });
+    setBackendTelemetryRelay({ identity, isReady, deliver });
     const host = new BackendWorkerHost(() => createWorker(fake));
     await host.init();
     fake.onFlush = () => fake.send();

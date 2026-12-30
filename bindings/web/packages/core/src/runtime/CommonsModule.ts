@@ -41,7 +41,7 @@ import {
 import { ModelRegistryAdapter } from '../Adapters/ModelRegistryAdapter.js';
 import { TelemetryAdapter, type TelemetryModule } from '../Adapters/TelemetryAdapter.js';
 import {
-  createTelemetryDelivery,
+  createTelemetryRoute,
   type BackendStateModule,
   type TelemetryConfiguration,
 } from '../Adapters/TelemetryDelivery.js';
@@ -385,14 +385,14 @@ export class CommonsModule {
   private _installTelemetry(module: CoreCommonsModule, configuration: CommonsConfiguration): void {
     const { deviceId, environment, sdkVersion } = configuration;
     const identity = { deviceId, sdkVersion };
-    const deliver = createTelemetryDelivery(module as unknown as BackendStateModule, configuration);
+    const route = createTelemetryRoute(module as unknown as BackendStateModule, configuration);
     this._telemetryAdapter = TelemetryAdapter.install(
       module as unknown as TelemetryModule,
       identity,
       environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
-      deliver,
+      route.deliver,
     );
-    setBackendTelemetryRelay({ identity, deliver });
+    setBackendTelemetryRelay({ identity, ...route });
   }
 
   private async _initRACommons(): Promise<void> {

@@ -3,7 +3,7 @@ import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 
 import { TelemetryAdapter, type TelemetryModule } from '../../../src/Adapters/TelemetryAdapter';
 import {
-  createTelemetryDelivery,
+  createTelemetryRoute,
   type BackendStateModule,
   type TelemetryConfiguration,
 } from '../../../src/Adapters/TelemetryDelivery';
@@ -17,7 +17,7 @@ function install(
     module,
     configuration,
     configuration.environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
-    createTelemetryDelivery(module, configuration),
+    createTelemetryRoute(module, configuration).deliver,
   );
 }
 
