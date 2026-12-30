@@ -1565,14 +1565,13 @@ void vad_reset(int32_t handle) {
 
 void load_vad_model(int32_t handle, const std::string& model_path,
                     std::optional<std::string> id, std::optional<std::string> name) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
     std::string mid = id.has_value() ? *id : model_path;
     std::string mname = name.has_value() ? *name : mid;
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_component_load_model(h, model_path.c_str(), mid.c_str(), mname.c_str());
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_component_load_model(h, model_path.c_str(), mid.c_str(), mname.c_str());
+        })) {
+        throw std::runtime_error("invalid vad handle");
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "load_vad_model");
 }
@@ -1646,15 +1645,14 @@ void vad_unset_stream_callback(int32_t handle) {
 }
 
 uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
     uint64_t session_id = 0;
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_start_proto(
-            h, reinterpret_cast<const uint8_t*>(options_bytes.data()), options_bytes.size(),
-            &session_id);
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_stream_start_proto(
+                h, reinterpret_cast<const uint8_t*>(options_bytes.data()), options_bytes.size(),
+                &session_id);
+        })) {
+        throw std::runtime_error("invalid vad handle");
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_start");
     return session_id;
