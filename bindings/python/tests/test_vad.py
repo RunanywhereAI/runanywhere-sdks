@@ -255,7 +255,7 @@ START_DURING_A_RESET = (
     + """
 feeding.start()
 assert in_event.wait(5), "the callback did not run"
-resetting = threading.Thread(target=ra.reset)
+resetting = threading.Thread(target=lambda: (ra.reset(), done.append("reset")))
 resetting.start()
 resetting.join(0.2)
 assert resetting.is_alive(), "it did not wait for the callback"
@@ -266,7 +266,7 @@ except ra.SDKException as error:
 go_on.set()
 feeding.join()
 resetting.join()
-assert done == ["event", ra.ErrorCode.INVALID_STATE, "event"], done
+assert done == ["event", ra.ErrorCode.INVALID_STATE, "event", "reset"], done
 assert not ra.is_ready()
 ra.initialize()
 runtime.vad().process([0.0] * 1600)
