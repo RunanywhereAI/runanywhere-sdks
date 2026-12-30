@@ -141,9 +141,9 @@ RAC_API rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitR
  *
  * @return The token, or NULL when the SDK is not signed in, also because the
  *         backend refused both the refresh and the API key (401 or 403), or
- *         because the app signed out meanwhile. When the renewal fails for any
- *         other reason, the token it had. Valid until the next rac_auth_* or
- *         rac_sdk_* call on this thread.
+ *         because the app signed out or switched to another account meanwhile.
+ *         When the renewal fails for any other reason, the token it had. Valid
+ *         until the next rac_auth_* or rac_sdk_* call on this thread.
  */
 RAC_API const char* rac_sdk_get_fresh_access_token(void);
 

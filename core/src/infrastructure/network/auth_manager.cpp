@@ -525,6 +525,16 @@ rac::auth::Session rac::auth::current_session() {
     return current_session_locked();
 }
 
+const char* rac::auth::access_token(const Session& session) {
+    static thread_local std::string tl_access_token;
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (session != current_session_locked() || !is_authenticated_locked()) {
+        return nullptr;
+    }
+    tl_access_token = g_auth_state.access_token;
+    return tl_access_token.c_str();
+}
+
 rac_result_t rac::auth::drop_tokens(const Session& session) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
     if (session != current_session_locked()) {

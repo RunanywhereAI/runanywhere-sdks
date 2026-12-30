@@ -942,6 +942,27 @@ void run_switch_during_the_sign_in(const char* label, const char* api_key, const
           "to its backend, with its key");
 }
 
+/** A request waits for a renewal while the app signs in to another account. */
+void run_switch_during_a_renewal() {
+    std::fprintf(stdout, "-- a switch to another account during a renewal --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_token_lifetime_seconds = 3600;
+    g_on_refresh = [] {
+        std::thread([] {
+            rac_auth_clear();
+            rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+            const std::string answer = token_response("another-token");
+            rac_auth_handle_authenticate_response(answer.c_str());
+        }).join();
+    };
+    CHECK(rac_sdk_get_fresh_access_token() == nullptr, "the request gets no token");
+    CHECK(g_on_refresh == nullptr, "after its renewal was sent");
+    const char* token = rac_sdk_get_fresh_access_token();
+    CHECK(token && std::strcmp(token, "another-token") == 0, "the next one gets the new account's");
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -994,6 +1015,7 @@ int main() {
     run_start_with_another_account("tokens of an older version", kApiKey, kBaseUrl, true);
     run_switch_during_the_sign_in("another key", "another-api-key", kBaseUrl);
     run_switch_during_the_sign_in("another backend", kApiKey, "https://other.contract.test");
+    run_switch_during_a_renewal();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif

@@ -31,6 +31,12 @@ struct Session {
 Session current_session();
 
 /**
+ * The access token of the account that is signed in, or NULL when `session` ended.
+ * Valid until the next call on this thread.
+ */
+const char* access_token(const Session& session);
+
+/**
  * Applies the answer to a refresh or authenticate request.
  *
  * `before_callbacks` runs before events and a device registration call into the

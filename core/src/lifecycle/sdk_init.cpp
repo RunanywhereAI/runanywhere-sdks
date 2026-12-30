@@ -814,8 +814,11 @@ const char* rac_sdk_get_fresh_access_token(void) {
             RAC_LOG_WARNING("SDKInit", "Access token not renewed (rc=%d)", rc);
         }
     }
-#endif
+    // The caller's request belongs to the account it asked for, not to the next one.
+    return rac::auth::access_token(session);
+#else
     return rac_auth_get_access_token();
+#endif
 }
 
 }  // extern "C"
