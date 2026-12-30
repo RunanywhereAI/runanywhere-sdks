@@ -635,10 +635,6 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     const auto env = static_cast<rac_environment_t>(environment);
 
-    // Install the urllib poster + register our transport before any HTTP runs.
-    g_http_poster = http_poster;
-    rac_http_transport_register(&g_py_transport_ops, nullptr);
-
     // The copied configuration first, because it is what checks the URL and the
     // key: a key must not go to an http:// backend in production. Then the
     // runtime state, which auth, device and telemetry read them from.
@@ -657,6 +653,11 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
     if (validation != RAC_VALIDATION_OK) {
         raise_rac_error(RAC_ERROR_INVALID_CONFIGURATION, rac_validation_error_message(validation));
     }
+
+    // Install the urllib poster + register our transport before any HTTP runs.
+    g_http_poster = http_poster;
+    rac_http_transport_register(&g_py_transport_ops, nullptr);
+
     rac_state_initialize(env, api_key.c_str(), base_url.c_str(), device_id.c_str());
 
     // Per-run auth (NULL secure storage: tokens aren't persisted across runs,
