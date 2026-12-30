@@ -20,6 +20,8 @@
  *     non-NULL destination are left NULL, so field cleanup is safe. Helpers
  *     that also free the destination struct itself (e.g. rac_lora_entry_free)
  *     are safe only when that struct was heap-allocated compatibly with free().
+ *     rac_vlm_image_from_proto clears the image output on failure, but an
+ *     error buffer it fills still needs rac_proto_buffer_free().
  */
 
 // Pull in <cstddef> (and friends) BEFORE the protobuf-bearing header so newer

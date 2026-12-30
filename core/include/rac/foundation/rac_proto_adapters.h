@@ -10,10 +10,12 @@
  * Compilation contract:
  *   - The adapter implementations are compiled only when Protobuf is
  *     available (RAC_HAVE_PROTOBUF defined by the root CMake when `protoc`'s
- *     C++ output under `src/generated/proto/` is linked). rac_commons defines
- *     it privately, so dependent targets do not inherit it; targets that call
- *     adapters must define RAC_HAVE_PROTOBUF from RAC_PROTOBUF_RUNTIME_ENABLED
- *     themselves, as core/tests/CMakeLists.txt does.
+ *     C++ output under `src/generated/proto/` is linked). Packaged consumers
+ *     of RunAnywhere::commons inherit RAC_HAVE_PROTOBUF=1 from the exported
+ *     package config, but source-tree/internal targets linking rac_commons do
+ *     not: it is defined privately there, so those targets must define it
+ *     from RAC_PROTOBUF_RUNTIME_ENABLED themselves, as core/tests/CMakeLists.txt
+ *     does.
  *   - Without Protobuf these declarations are still visible (so headers
  *     compile) but have no definitions — there are no stubs — so an unguarded
  *     call fails to link. Callers MUST guard usage with `#ifdef
