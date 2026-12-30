@@ -37,8 +37,16 @@ URL_LABEL = b"rac-staging-base-url="
 # cannot show its URL and so must not be released.
 CORE_TEXT = b"RunAnywhere Commons shutting down"
 USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/[^\s?#]*)?")
+# The runtime treats a URL with one of these as not set (rac_dev_config_usability.cpp).
+PLACEHOLDERS = ("your_", "<your", "replace_me", "placeholder")
 UNIVERSAL_MAGIC = b"\xca\xfe\xba\xbe"
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
+
+
+def is_usable(url: str) -> bool:
+    """Whether an app that has this URL compiled in can reach a backend."""
+    is_placeholder = any(text in url.lower() for text in PLACEHOLDERS)
+    return USABLE_URL.fullmatch(url) is not None and not is_placeholder
 
 
 def architectures(data: bytes) -> list[bytes]:
@@ -79,8 +87,8 @@ def main(paths: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     url = os.environ.get("STAGING_BASE_URL", "")
-    if not USABLE_URL.fullmatch(url):
-        print("STAGING_BASE_URL is not set to an https URL, so nothing can be checked.", file=sys.stderr)
+    if not is_usable(url):
+        print("STAGING_BASE_URL is not set to a usable https URL, so nothing can be checked.", file=sys.stderr)
         return 2
     # The URL has to end there: a longer one is a different one.
     expected = re.compile(re.escape(URL_LABEL + url.encode()) + rb"(?![!-~])")

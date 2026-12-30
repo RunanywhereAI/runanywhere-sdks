@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import struct
 import tarfile
 import tempfile
@@ -13,7 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from check_staging_url import CORE_TEXT, URL_LABEL, architectures, main
+from check_staging_url import CORE_TEXT, PLACEHOLDERS, URL_LABEL, architectures, main
 
 URL = "https://backend.example.test"
 CORE_SOURCES = Path(__file__).resolve().parents[3] / "core/src"
@@ -94,6 +95,8 @@ class CheckStagingUrlTest(unittest.TestCase):
             "https://a b.test",
             "https://backend.example.test/base?key=1",
             "https://backend.example.test/base#part",
+            "https://placeholder.example.test",
+            "https://backend.example.test/REPLACE_ME",
         ):
             with self.subTest(url=url):
                 self.assertEqual(self.check("librac_commons.so", core(url), url=url), 2)
@@ -120,6 +123,11 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertIn(CORE_TEXT, (CORE_SOURCES / "core/rac_core.cpp").read_bytes())
         templates = [path.read_bytes() for path in CORE_SOURCES.rglob("development_config.cpp.template")]
         self.assertTrue(any(URL_LABEL in template for template in templates))
+
+    def test_knows_every_placeholder_of_the_runtime(self) -> None:
+        source = (CORE_SOURCES / "infrastructure/network/rac_dev_config_usability.cpp").read_text()
+        refused = re.findall(r'normalized\.find\("([^"]+)"\)', source)
+        self.assertEqual(sorted(refused), sorted(PLACEHOLDERS))
 
     def test_ignores_source_code_with_the_label(self) -> None:
         files = zipped(
