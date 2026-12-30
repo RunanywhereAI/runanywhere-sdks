@@ -300,6 +300,46 @@ def test_a_detector_still_reports_after_a_model_load(tmp_path) -> None:
     run_python(LOAD_A_MODEL, home=tmp_path)
 
 
+USE_THE_DETECTOR_DURING_A_LOAD = (
+    START_A_FEED
+    + """
+def use_the_detector(event):
+    in_event.set()
+    go_on.wait(5)
+    core.vad_set_threshold(detector, 0.02)
+    done.append(core.vad_is_active(detector))
+    done.append(core.vad_process(detector, array.array("f", [0.0] * 1600)))
+
+
+def load():
+    try:
+        core.load_vad_model(detector, "no-such-model.onnx")
+    except ra.SDKException:
+        done.append("not loaded")
+
+
+core.vad_set_stream_callback(detector, use_the_detector)
+feeding = threading.Thread(target=core.vad_stream_feed, args=(session, bytes(3200)))
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+loading = threading.Thread(target=load)
+loading.start()
+loading.join(0.2)
+assert loading.is_alive(), "the load did not wait for the callback"
+go_on.set()
+feeding.join()
+loading.join()
+assert done == [False, False, "not loaded"], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_callback_can_use_a_detector_that_waits_to_load(tmp_path) -> None:
+    run_python(USE_THE_DETECTOR_DURING_A_LOAD, home=tmp_path)
+
+
 UNLOAD_DURING_A_FEED = (
     START_A_FEED
     + """
