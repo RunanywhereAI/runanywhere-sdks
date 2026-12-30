@@ -273,11 +273,19 @@ void main() {
     });
 
     test('is waited for, and sent once', () async {
+      final answers = holdRequests();
       capture();
-      await sender.flush();
-      expect(requests, hasLength(1));
+      var waited = false;
+      final wait = sender.flush().then((_) => waited = true);
       await pumpEventQueue();
-      expect(requests, hasLength(1));
+      expect(answers, hasLength(1));
+      expect(waited, isFalse);
+
+      answers.single.complete(_response(201));
+      await wait;
+      await pumpEventQueue();
+      expect(answers, hasLength(1));
+      expect(failures, 0);
     });
 
     test('fails on every answer but a success and a known device', () async {
