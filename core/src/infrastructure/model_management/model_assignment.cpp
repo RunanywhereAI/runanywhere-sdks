@@ -104,19 +104,22 @@ static bool lock_for_session(std::unique_lock<std::mutex>& lock,
 
 // The same for a request that asks the backend, unless `use_cache` and the cache is still good;
 // `use_cache` tells which. It renews an access token that has run out before it asks; without
-// g_mutex, because that publishes events.
+// g_mutex, because that publishes events. Another request can fill the cache meanwhile.
 static bool lock_with_fresh_token(std::unique_lock<std::mutex>& lock,
                                   const rac::auth::Session& session, bool& use_cache) {
     if (!lock_for_session(lock, session)) {
         return false;
     }
-    use_cache = use_cache && is_cache_valid();
-    if (use_cache) {
+    if (use_cache && is_cache_valid()) {
         return true;
     }
     lock.unlock();
     (void)rac_sdk_get_fresh_access_token();
-    return lock_for_session(lock, session);
+    if (!lock_for_session(lock, session)) {
+        return false;
+    }
+    use_cache = use_cache && is_cache_valid();
+    return true;
 }
 
 // ---------------------------------------------------------------------------
