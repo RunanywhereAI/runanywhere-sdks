@@ -66,6 +66,7 @@ struct SentRequest {
     std::map<std::string, std::string> headers;
     std::string body;
     bool requires_auth = false;
+    std::string base_url;  // what a binding can read while it sends
 
     bool has_header(const char* name) const { return headers.count(name) > 0; }
     std::string header(const char* name) const {
@@ -160,9 +161,33 @@ void fake_telemetry_post(void* manager, const char* endpoint, const char* json, 
     sent.url = endpoint;
     sent.body.assign(json, length);
     sent.requires_auth = requires_auth == RAC_TRUE;
+    sent.base_url = rac_state_get_base_url();
     g_telemetry.push_back(sent);
     rac_telemetry_manager_http_complete(static_cast<rac_telemetry_manager_t*>(manager), RAC_TRUE,
                                         nullptr, nullptr);
+}
+
+// Secure storage that outlives an SDK lifetime, like a Keychain.
+std::map<std::string, std::string> g_secure_storage;
+
+int fake_secure_store(const char* key, const char* value, void*) {
+    g_secure_storage[key] = value;
+    return 0;
+}
+
+int fake_secure_retrieve(const char* key, char* out, size_t size, void*) {
+    const auto it = g_secure_storage.find(key);
+    if (it == g_secure_storage.end())
+        return RAC_ERROR_FILE_NOT_FOUND;
+    if (it->second.size() >= size)
+        return RAC_ERROR_BUFFER_TOO_SMALL;
+    std::memcpy(out, it->second.c_str(), it->second.size() + 1);
+    return static_cast<int>(it->second.size());
+}
+
+int fake_secure_delete(const char* key, void*) {
+    g_secure_storage.erase(key);
+    return 0;
 }
 
 /** One SDK lifetime: the real two-phase init against the fakes above. */
@@ -173,8 +198,13 @@ class SdkSession {
         g_device.clear();
         g_telemetry.clear();
         rac_state_shutdown();
-        rac_auth_reset();
         rac_model_assignment_clear_cache();
+
+        // Some bindings restore the stored account before phase 1.
+        const rac_secure_storage_t storage = {fake_secure_store, fake_secure_retrieve,
+                                              fake_secure_delete, nullptr};
+        rac_auth_init(&storage);
+        rac_auth_load_stored_tokens();
 
         transport_.request_send = fake_send;
         rac_http_transport_register(&transport_, nullptr);
@@ -220,7 +250,7 @@ class SdkSession {
         rac_device_manager_clear_callbacks();
         rac_http_transport_register(nullptr, nullptr);
         rac_state_shutdown();
-        rac_auth_reset();
+        rac_auth_init(nullptr);
     }
 
     SdkSession(const SdkSession&) = delete;
@@ -249,6 +279,7 @@ void check_sdk_headers(const SentRequest& request) {
 
 void run_authenticated_session() {
     std::fprintf(stdout, "-- with an API key --\n");
+    g_secure_storage.clear();
     g_token_lifetime_seconds = 3600;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
 
@@ -292,10 +323,27 @@ void run_authenticated_session() {
     }
 }
 
-void run_token_refresh() {
-    std::fprintf(stdout, "-- an expiring token is refreshed --\n");
-    g_token_lifetime_seconds = 1;
+void run_shutdown() {
+    std::fprintf(stdout, "-- shutdown sends the last batch --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+
+    g_telemetry.clear();
+    rac_state_shutdown();
+    CHECK(!g_telemetry.empty(), "the shutdown event is sent");
+    for (const auto& batch : g_telemetry) {
+        CHECK(batch.base_url == kBaseUrl, "while the backend URL is still set");
+    }
+    CHECK(std::string(rac_state_get_base_url()).empty(), "then the URL is cleared");
+    CHECK(std::string(rac_state_get_api_key()).empty(), "and the key");
+}
+
+void run_token_refresh(SDKEnvironment environment) {
+    std::fprintf(stdout, "-- an expiring token is refreshed (environment %d) --\n", environment);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(environment, kApiKey);
 
     rac_proto_buffer_t out;
     rac_proto_buffer_init(&out);
@@ -317,12 +365,37 @@ void run_token_refresh() {
 
 void run_keyless_session() {
     std::fprintf(stdout, "-- keyless development --\n");
+    g_secure_storage.clear();
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
 
     CHECK(g_http.empty(), "no authenticate or assignments call");
     CHECK(g_device.empty(), "no device registration");
     CHECK(!g_telemetry.empty(), "telemetry is still sent");
     CHECK(!rac_auth_is_authenticated(), "there is no token to attach");
+}
+
+void run_keyless_session_after_an_account() {
+    std::fprintf(stdout, "-- keyless development after a run with an account --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    { const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey); }
+    const auto stored = g_secure_storage;
+    CHECK(!stored.empty(), "the first run stores its tokens");
+
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+        CHECK(!g_telemetry.empty(), "telemetry is still sent");
+        CHECK(rac_auth_get_access_token() == nullptr, "without the stored account's token");
+        CHECK(rac_auth_get_organization_id() == nullptr, "and without its organization");
+        // Other bindings restore after the state is set.
+        CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_FILE_NOT_FOUND,
+              "a later restore finds nothing");
+        CHECK(rac_auth_get_access_token() == nullptr, "and brings no token back");
+    }
+    CHECK(g_secure_storage == stored, "the stored tokens are kept");
+
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    CHECK(find_http("/api/v1/auth/sdk/refresh") != nullptr, "the next signed-in run reuses them");
 }
 
 #endif  // RAC_HAVE_PROTOBUF
@@ -336,8 +409,11 @@ int main() {
     return 0;
 #else
     run_authenticated_session();
-    run_token_refresh();
+    run_shutdown();
+    run_token_refresh(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION);
+    run_token_refresh(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT);
     run_keyless_session();
+    run_keyless_session_after_an_account();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif

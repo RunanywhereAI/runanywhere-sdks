@@ -274,19 +274,17 @@ void rac_shutdown(void) {
     rac_device_manager_clear_callbacks();
 
     // Canonical ownership boundary: one call clears every Commons copy of SDK
-    // configuration and credentials. rac_state_shutdown publishes the
-    // shutdown event when Phase 1 state exists; core-only users still receive
-    // exactly one event from the fallback below.
-    rac_state_shutdown();
-    if (core_was_initialized && !state_was_initialized) {
-        rac::events::publish_shutdown();
-    }
-
-    // Deliver the terminal event while auth and the platform HTTP callback are
+    // configuration and credentials. rac_state_shutdown publishes and delivers
+    // the shutdown event when Phase 1 state exists; core-only users still
+    // receive exactly one event from the fallback below.
+    //
+    // Both deliver the event while auth and the platform HTTP callback are
     // still valid. Platform SDKs drain callback work before releasing their
     // transport; flushing after rac_auth_init(nullptr) would defer the batch as
     // unauthenticated and the subsequent telemetry-manager destroy would drop it.
-    if (core_was_initialized || state_was_initialized) {
+    rac_state_shutdown();
+    if (core_was_initialized && !state_was_initialized) {
+        rac::events::publish_shutdown();
         (void)rac_events_flush_telemetry_sink();
     }
 

@@ -84,13 +84,8 @@ class SDKState {
             was_initialized = is_initialized_;
             emit_device_unregistered = is_device_registered_;
 
-            // Clear everything
             is_device_registered_ = false;
             is_initialized_ = false;
-            environment_ = RAC_ENV_DEVELOPMENT;
-            api_key_.clear();
-            base_url_.clear();
-            device_id_.clear();
         }
 
         if (emit_device_unregistered) {
@@ -98,7 +93,18 @@ class SDKState {
         }
         if (was_initialized) {
             rac::events::publish_shutdown();
+            // The last batch needs the URL and key, so send it before they are cleared.
+            (void)rac_events_flush_telemetry_sink();
         }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (is_initialized_) {
+            return;  // Started again meanwhile: the configuration is the new one.
+        }
+        environment_ = RAC_ENV_DEVELOPMENT;
+        api_key_.clear();
+        base_url_.clear();
+        device_id_.clear();
     }
 
     // ==========================================================================

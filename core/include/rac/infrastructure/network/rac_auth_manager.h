@@ -255,7 +255,8 @@ RAC_API rac_result_t rac_auth_clear(void);
  * Call during initialization to restore saved auth state.
  *
  * @return RAC_SUCCESS when tokens loaded, RAC_ERROR_FILE_NOT_FOUND when no
- * access token is stored, or the underlying storage error on a real failure
+ * access token is stored or the SDK runs keyless in development (which never
+ * signs in), or the underlying storage error on a real failure
  */
 RAC_API int rac_auth_load_stored_tokens(void);
 

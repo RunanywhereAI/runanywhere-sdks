@@ -272,6 +272,19 @@ rac_result_t perform_authentication(SdkInitResult* result) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
+    // Single gate, shared with phase-2 step 2 (register/assignments): a JWT is
+    // fetched and renewed exactly when this env+key combination expects one. A
+    // split predicate previously let "skip auth" (env says development) coexist
+    // with "register with a bearer token" (key present), wedging every JWT-gated
+    // request behind an API-key bearer.
+    const rac_environment_t env = rac_state_get_environment();
+    if (!rac_env_auth_expected(env, rac_state_get_api_key())) {
+        // Keyless development: requests go out unauthenticated (PUBLIC org),
+        // there is no token to fetch.
+        result->set_has_completed_http_setup(true);
+        return RAC_SUCCESS;
+    }
+
     if (rac_auth_is_authenticated() && !rac_auth_needs_refresh()) {
         result->set_has_completed_http_setup(true);
         return RAC_SUCCESS;
@@ -303,26 +316,12 @@ rac_result_t perform_authentication(SdkInitResult* result) {
         }
     }
 
-    // Single gate, shared with phase-2 step 2 (register/assignments): if a JWT
-    // is expected for this env+key combination, authenticate here. A split
-    // predicate previously let "skip auth" (env says development) coexist with
-    // "register with a bearer token" (key present), wedging every JWT-gated
-    // request behind an API-key bearer.
-    const rac_environment_t env = rac_state_get_environment();
-    const char* api_key = rac_state_get_api_key();
-    if (!rac_env_auth_expected(env, api_key)) {
-        // Keyless development: requests go out unauthenticated (PUBLIC org),
-        // there is no token to fetch.
-        result->set_has_completed_http_setup(true);
-        return RAC_SUCCESS;
-    }
-
     const char* base_url = rac_state_get_base_url();
     if (!has_nonempty_string(base_url)) {
         result->set_has_completed_http_setup(false);
         return RAC_ERROR_INVALID_CONFIGURATION;
     }
-    if (!has_nonempty_string(api_key)) {
+    if (!has_nonempty_string(rac_state_get_api_key())) {
         result->set_has_completed_http_setup(false);
         return RAC_ERROR_INVALID_CONFIGURATION;
     }
@@ -351,12 +350,6 @@ rac_result_t perform_token_refresh(SdkInitResult* result) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
-    const rac_environment_t env = rac_state_get_environment();
-    if (!environment_requires_external_config(env)) {
-        result->set_has_completed_http_setup(true);
-        return RAC_SUCCESS;
-    }
-
     char* request_json = rac_auth_build_refresh_request();
     if (request_json == nullptr) {
         result->set_has_completed_http_setup(false);
@@ -364,7 +357,8 @@ rac_result_t perform_token_refresh(SdkInitResult* result) {
     }
 
     const rac_result_t rc =
-        post_auth_json(env, RAC_ENDPOINT_REFRESH, request_json, handle_refresh_response_for_init);
+        post_auth_json(rac_state_get_environment(), RAC_ENDPOINT_REFRESH, request_json,
+                       handle_refresh_response_for_init);
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
         result->set_has_completed_http_setup(false);
@@ -573,6 +567,12 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     if (state_rc != RAC_SUCCESS) {
         return phase1_failure(state_rc, "rac_state_initialize failed",
                               out_RASdkInitResult);
+    }
+    if (!rac_env_auth_expected(env, api_key.c_str())) {
+        // Keyless development is anonymous. Some platforms restore the stored
+        // account before phase 1; without this its token would go out with
+        // PUBLIC-org telemetry. The stored tokens stay for the next signed-in run.
+        rac_auth_reset();
     }
 
     rac_sdk_config_t sdk_config = {};

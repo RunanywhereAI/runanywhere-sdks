@@ -483,6 +483,13 @@ rac_result_t rac_auth_clear(void) {
 // =============================================================================
 
 int rac_auth_load_stored_tokens(void) {
+    // Platforms that restore after the state is set: a keyless development run
+    // is anonymous, so an account from an earlier run must not come back.
+    if (rac_state_is_initialized() &&
+        !rac_env_auth_expected(rac_state_get_environment(), rac_state_get_api_key())) {
+        return RAC_ERROR_FILE_NOT_FOUND;
+    }
+
     std::lock_guard<std::mutex> lock(g_auth_mutex);
 
     if (!g_storage_available) {
