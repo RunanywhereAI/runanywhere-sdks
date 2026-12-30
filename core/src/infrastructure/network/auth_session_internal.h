@@ -11,13 +11,24 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 
 #include "rac/core/rac_error.h"
 
 namespace rac::auth {
 
-/** Changes whenever the auth state is cleared or reset. */
-uint64_t current_session();
+/**
+ * What a token request belongs to. It ends when the auth state is cleared, or when the
+ * SDK starts with another backend or API key.
+ */
+struct Session {
+    uint64_t id = 0;
+    std::string account;  // the backend and API key, as a hash
+
+    bool operator==(const Session&) const = default;
+};
+
+Session current_session();
 
 /**
  * Applies the answer to a refresh or authenticate request.
@@ -29,7 +40,7 @@ uint64_t current_session();
  *
  * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
  */
-rac_result_t handle_token_response(const char* json, bool refresh, uint64_t session,
+rac_result_t handle_token_response(const char* json, bool refresh, const Session& session,
                                    const std::function<void()>& before_callbacks);
 
 /**
@@ -37,7 +48,7 @@ rac_result_t handle_token_response(const char* json, bool refresh, uint64_t sess
  *
  * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
  */
-rac_result_t drop_tokens(uint64_t session);
+rac_result_t drop_tokens(const Session& session);
 
 /**
  * Forgets tokens that belong to another backend or API key than the SDK runs with now.

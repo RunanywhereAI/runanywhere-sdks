@@ -36,7 +36,7 @@ static std::mutex g_auth_mutex;
 static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
-static uint64_t g_session = 0;
+static uint64_t g_session = 0;  // the id of rac::auth::Session
 static std::string g_account;  // whose tokens g_auth_state holds, see current_account()
 
 // =============================================================================
@@ -74,6 +74,11 @@ static std::string current_account() {
         return "";
     }
     return runanywhere::sha256_hex(rac_state_get_base_url() + ('\n' + api_key));
+}
+
+// Caller must hold g_auth_mutex.
+static rac::auth::Session current_session_locked() {
+    return {g_session, current_account()};
 }
 
 static int64_t current_time_seconds() {
@@ -341,7 +346,8 @@ char* rac_auth_build_refresh_request(void) {
 // =============================================================================
 
 // Caller must hold g_auth_mutex.
-static int update_auth_state_from_response_locked(const rac_auth_response_t* response) {
+static int update_auth_state_from_response_locked(const rac_auth_response_t* response,
+                                                  const std::string& account) {
     if (!response || !response->access_token || !response->refresh_token) {
         return -1;
     }
@@ -370,12 +376,13 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
     // Calculate expiry timestamp
     g_auth_state.token_expires_at = current_time_seconds() + response->expires_in;
     g_auth_state.is_authenticated = true;
-    g_account = current_account();
+    g_account = account;
 
     return 0;
 }
 
-rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, uint64_t session,
+rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
+                                              const Session& session,
                                               const std::function<void()>& before_callbacks) {
     if (!json) {
         before_callbacks();
@@ -401,12 +408,12 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
     bool renewed;
     {
         std::lock_guard<std::mutex> lock(g_auth_mutex);
-        if (session != g_session) {
+        if (session != current_session_locked()) {
             rac_auth_response_free(&response);
             return RAC_ERROR_CANCELLED;
         }
         renewed = is_authenticated_locked();
-        result = update_auth_state_from_response_locked(&response);
+        result = update_auth_state_from_response_locked(&response, session.account);
 
         // Save to secure storage atomically while still holding the lock so
         // we cannot race a concurrent rac_auth_clear() between the in-memory
@@ -513,14 +520,14 @@ rac_result_t rac_auth_clear(void) {
     return delete_stored_auth_locked();
 }
 
-uint64_t rac::auth::current_session() {
+rac::auth::Session rac::auth::current_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
-    return g_session;
+    return current_session_locked();
 }
 
-rac_result_t rac::auth::drop_tokens(uint64_t session) {
+rac_result_t rac::auth::drop_tokens(const Session& session) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
-    if (session != g_session) {
+    if (session != current_session_locked()) {
         return RAC_ERROR_CANCELLED;
     }
     reset_auth_state_locked();

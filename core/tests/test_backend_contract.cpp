@@ -106,6 +106,7 @@ bool g_delete_fails = false;  // the secure storage cannot delete
 std::function<void()> g_on_contract_event;
 std::function<void()> g_on_device_info;
 std::function<void()> g_on_refresh;
+std::function<void()> g_on_authenticate;
 
 const SentRequest* find_http(const std::string& path) {
     for (const auto& request : g_http) {
@@ -158,6 +159,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
     std::string body = "{\"models\":[]}";
     Answer answer = Answer::kTokens;
     if (sent.url.find("/auth/sdk/authenticate") != std::string::npos) {
+        if (const auto hook = std::exchange(g_on_authenticate, nullptr))
+            hook();
         answer = g_authenticate_answer;
         body = token_response("access-token");
     } else if (sent.url.find("/auth/sdk/refresh") != std::string::npos) {
@@ -918,6 +921,27 @@ void run_start_with_another_account(const char* label, const char* api_key, cons
     CHECK(g_secure_storage.empty(), "and removes them");
 }
 
+/** The answer to a sign-in comes when the app already starts with another key or backend. */
+void run_switch_during_the_sign_in(const char* label, const char* api_key, const char* base_url) {
+    std::fprintf(stdout, "-- a switch to %s during the sign-in --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+    g_on_authenticate = [&] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, api_key, base_url, "contract-device");
+    };
+    retry_http();
+    CHECK(g_on_authenticate == nullptr, "the first account signs in");
+    CHECK(!rac_auth_is_authenticated() && g_secure_storage.empty(), "its late answer is dropped");
+
+    retry_http();
+    CHECK(rac_auth_is_authenticated(), "the other one signs in");
+    CHECK(g_http.size() == 2, "with a request of its own");
+    CHECK(g_http.back().url.rfind(base_url, 0) == 0 && g_http.back().header("apikey") == api_key,
+          "to its backend, with its key");
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -968,6 +992,8 @@ int main() {
     run_start_with_another_account("another key", "another-api-key", kBaseUrl);
     run_start_with_another_account("another backend", kApiKey, "https://other.contract.test");
     run_start_with_another_account("tokens of an older version", kApiKey, kBaseUrl, true);
+    run_switch_during_the_sign_in("another key", "another-api-key", kBaseUrl);
+    run_switch_during_the_sign_in("another backend", kApiKey, "https://other.contract.test");
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif

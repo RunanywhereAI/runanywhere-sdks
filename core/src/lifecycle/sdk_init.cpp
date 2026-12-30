@@ -203,13 +203,10 @@ rac_result_t token_request_error(int32_t status) {
  *         RAC_ERROR_HTTP_ERROR for any other failed answer.
  */
 rac_result_t request_tokens(rac_environment_t env, const char* request_json, bool refresh,
-                            uint64_t session, const std::function<void()>& before_callbacks) {
+                            const rac::auth::Session& session,
+                            const std::function<void()>& before_callbacks) {
     if (!has_nonempty_string(request_json)) {
         return RAC_ERROR_INVALID_ARGUMENT;
-    }
-
-    if (session != rac::auth::current_session()) {
-        return RAC_ERROR_CANCELLED;
     }
 
     const char* endpoint = refresh ? RAC_ENDPOINT_REFRESH : RAC_ENDPOINT_AUTHENTICATE;
@@ -250,7 +247,10 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
     // tokens in the JSON body. Never replay either across a redirect.
     request.follow_redirects = RAC_FALSE;
 
-    rc = rac_http_request_send(client, &request, &response);
+    // Last, so the key or token of one account never goes to the backend of another.
+    rc = session == rac::auth::current_session()
+             ? rac_http_request_send(client, &request, &response)
+             : RAC_ERROR_CANCELLED;
     rac_http_client_destroy(client);
 
     if (rc != RAC_SUCCESS) {
@@ -281,7 +281,7 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
     return RAC_ERROR_INVALID_RESPONSE;
 }
 
-rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session,
+rac_result_t perform_token_refresh(SdkInitResult* result, const rac::auth::Session& session,
                                    const std::function<void()>& before_callbacks);
 
 // Whether this thread signs in or renews. That publishes auth events, and those
@@ -298,7 +298,7 @@ struct AuthenticationScope {
  * after `session` was taken wins over both. One thread does it at a time; the
  * others wait and then find a fresh token.
  */
-rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
+rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Session& session) {
     if (result == nullptr) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -395,7 +395,7 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     return RAC_SUCCESS;
 }
 
-rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session,
+rac_result_t perform_token_refresh(SdkInitResult* result, const rac::auth::Session& session,
                                    const std::function<void()>& before_callbacks) {
     if (result == nullptr) {
         return RAC_ERROR_INVALID_ARGUMENT;
@@ -806,7 +806,7 @@ const char* rac_sdk_get_fresh_access_token(void) {
     // Not in the browser: HTTP suspends the module there, and the callers do not
     // expect that. The Web SDK renews the token itself.
 #if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
-    const uint64_t session = rac::auth::current_session();
+    const rac::auth::Session session = rac::auth::current_session();
     if (!t_authenticating && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
         SdkInitResult result;
         const rac_result_t rc = perform_authentication(&result, session);
