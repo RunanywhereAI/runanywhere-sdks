@@ -10,6 +10,7 @@
 
 package com.runanywhere.sdk.foundation.bridge
 
+import com.runanywhere.sdk.foundation.errors.SDKException
 import com.runanywhere.sdk.public.RunAnywhere
 import com.runanywhere.sdk.public.configuration.SDKEnvironment
 import com.runanywhere.sdk.public.configuration.SDKInitParams
@@ -22,7 +23,9 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class BackendContractTest {
     private data class SentRequest(
@@ -63,7 +66,7 @@ class BackendContractTest {
             coEvery { platformResolveAuthToken() } returns null
             HTTPClientAdapter.configure(BASE_URL, apiKey = "")
 
-            HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true)
+            HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = false)
 
             val request = sent.single()
             assertEquals("POST", request.method)
@@ -91,14 +94,16 @@ class BackendContractTest {
         }
 
     @Test
-    fun `a missing access token is never replaced by the key`() =
+    fun `nothing that needs an account is sent without an access token`() =
         runBlocking {
             coEvery { platformResolveAuthToken() } returns null
             HTTPClientAdapter.configure(BASE_URL, apiKey = API_KEY)
 
-            HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true)
+            assertFailsWith<SDKException> {
+                HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true)
+            }
 
-            assertFalse("Authorization" in sent.single().headers)
+            assertTrue(sent.isEmpty())
         }
 
     @Test

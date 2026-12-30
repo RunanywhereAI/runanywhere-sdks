@@ -46,7 +46,9 @@ typedef struct rac_telemetry_manager rac_telemetry_manager_t;
  * @param endpoint The API endpoint path (e.g., "/api/v1/sdk/telemetry")
  * @param json_body The JSON request body (null-terminated string)
  * @param json_length Length of JSON body
- * @param requires_auth Whether request needs authentication
+ * @param requires_auth RAC_TRUE when the app has an account. Without an access token such a batch
+ *                      must not be sent: report a failure, and it is sent again later. A backend
+ *                      that accepts telemetry without a token would count it as anonymous.
  */
 typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpoint,
                                               const char* json_body, size_t json_length,

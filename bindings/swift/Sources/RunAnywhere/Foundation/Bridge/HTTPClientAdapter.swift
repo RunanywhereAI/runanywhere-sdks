@@ -145,6 +145,9 @@ public actor HTTPClientAdapter {
         }
         let urlString = Self.buildURL(base: configuration.baseURL, path: path).absoluteString
         let token = try await resolveToken(requiresAuth: requiresAuth)
+        if requiresAuth, token == nil {
+            throw SDKException(code: .unauthorized, message: "Not signed in", category: .network)
+        }
         guard configurationIsCurrent(generation: configuration.generation) else {
             throw SDKException(
                 code: .invalidState,
@@ -168,9 +171,9 @@ public actor HTTPClientAdapter {
     /// bearer substitute — it already travels in the `apikey` header, and
     /// putting it in `Authorization: Bearer` turns a missing-token failure
     /// into the backend's misleading "Invalid JWT token: Not enough
-    /// segments". `nil` means no `Authorization` header is sent, whether
-    /// because auth was not required, no JWT is available yet, or the
-    /// resolver/refresh attempt failed.
+    /// segments". `nil` means there is no token: auth was not required, no
+    /// JWT is available yet, or the refresh failed. `execute` does not send
+    /// a request that requires auth then.
     ///
     /// Not `private` so `@testable import` can characterize this contract
     /// directly against the real native auth state.

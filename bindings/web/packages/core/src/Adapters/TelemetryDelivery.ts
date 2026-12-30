@@ -28,7 +28,6 @@ export interface TelemetryConfiguration extends TelemetryIdentity {
 /** The core exports that hold the backend URL and the access token. */
 export interface BackendStateModule extends AuthModule {
   _rac_state_get_base_url?(): number;
-  _rac_auth_get_access_token?(): number;
   _rac_auth_needs_refresh?(): number;
 }
 
@@ -76,9 +75,9 @@ export function createTelemetryDelivery(
   };
   const renewToken = createTokenRenewal(module, post);
 
-  return async ({ endpoint, body, requiresAuth }) => {
+  return async ({ endpoint, body }) => {
     let accessToken = '';
-    if (requiresAuth && needsAccount) {
+    if (needsAccount) {
       if (module._rac_auth_needs_refresh?.()) {
         // Without a new token the backend refuses the batch and the core retries it.
         await renewToken().catch(() => logger.warning('Access token not renewed.'));

@@ -189,7 +189,8 @@ export class CommonsModule {
     };
 
     // Telemetry first: it flushes the final batch through the still-registered
-    // fetch transport before the module + event sink are torn down.
+    // fetch transport before the module + event sink are torn down. Workers have
+    // handed over every event already; only a batch that failed is lost.
     setBackendTelemetryRelay(null);
     if (this._telemetryAdapter) {
       try {

@@ -73,7 +73,6 @@ export interface TelemetryIdentity {
 export interface TelemetryBatch {
   endpoint: string;
   body: string;
-  requiresAuth: boolean;
 }
 
 /** Resolves once the backend accepted the batch, rejects otherwise. */
@@ -96,7 +95,8 @@ export class TelemetryAdapter {
    * initialization.
    *
    * `waitForSignIn` makes commons keep events until this module holds an access
-   * token. Only the core module ever signs in; a worker passes `false`.
+   * token. Only the core module ever signs in; a worker passes `false`, and its
+   * commons then hands every event over at once.
    */
   static install(
     module: TelemetryModule,
@@ -129,14 +129,14 @@ export class TelemetryAdapter {
     }
 
     // Signature: void (i32 userData, i32 endpoint, i32 jsonBody, i32 jsonLen, i32 requiresAuth).
+    // The last one goes unused: a worker's core does not know the account, the main thread does.
     adapter.callbackPtr = module.addFunction(
       (
         _userData: number,
         endpointPtr: number,
         jsonBodyPtr: number,
         jsonLength: number,
-        requiresAuth: number,
-      ) => adapter.onBatch(endpointPtr, jsonBodyPtr, jsonLength, requiresAuth),
+      ) => adapter.onBatch(endpointPtr, jsonBodyPtr, jsonLength),
       'viiiii',
     );
     module._rac_telemetry_manager_set_http_callback(adapter.managerPtr, adapter.callbackPtr, 0);
@@ -146,7 +146,7 @@ export class TelemetryAdapter {
     return adapter;
   }
 
-  private onBatch(endpointPtr: number, jsonBodyPtr: number, jsonLength: number, requiresAuth: number): void {
+  private onBatch(endpointPtr: number, jsonBodyPtr: number, jsonLength: number): void {
     // Posts run side by side and can finish in any order.
     const batchId = this.module._rac_telemetry_current_batch_id();
     if (!endpointPtr || !jsonBodyPtr) {
@@ -156,7 +156,6 @@ export class TelemetryAdapter {
     this.deliver({
       endpoint: this.module.UTF8ToString(endpointPtr),
       body: this.module.UTF8ToString(jsonBodyPtr, jsonLength > 0 ? jsonLength : undefined),
-      requiresAuth: requiresAuth !== 0,
     }).then(
       () => this.complete(batchId, null),
       (error: unknown) => this.complete(batchId, error instanceof Error ? error.message : String(error)),

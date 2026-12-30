@@ -686,10 +686,13 @@ void electron_telemetry_http_callback(void* user_data, const char* endpoint, con
     std::string auth_value;
     if (requires_auth == RAC_TRUE) {
         const char* token = rac_sdk_get_fresh_access_token();
-        if (token && token[0] != '\0') {
-            auth_value = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", auth_value.c_str()});
+        if (!token || token[0] == '\0') {
+            if (manager)
+                rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr, "not signed in");
+            return;
         }
+        auth_value = std::string("Bearer ") + token;
+        headers.push_back({"Authorization", auth_value.c_str()});
     }
 
     rac_http_client_t* client = nullptr;

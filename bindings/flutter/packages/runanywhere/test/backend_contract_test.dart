@@ -98,19 +98,23 @@ void main() {
     expect(requests.single.headers.containsKey('Authorization'), isFalse);
   });
 
-  test('a missing token never puts the API key in Authorization', () async {
+  test('nothing that needs an account is sent without a token', () async {
     adapter.configure(baseURL: 'https://backend.test', apiKey: 'test-key');
     adapter.setTokenResolver(({required bool requiresAuth}) async => null);
 
-    await adapter.send(
-      method: 'POST',
-      path: _registerPath,
-      body: '{}',
-      requiresAuth: true,
-    );
+    for (final path in <String>[_registerPath, _telemetryPath]) {
+      await expectLater(
+        adapter.send(
+          method: 'POST',
+          path: path,
+          body: '{}',
+          requiresAuth: true,
+        ),
+        throwsA(isA<HttpClientException>()),
+      );
+    }
 
-    expect(requests.single.headers['apikey'], 'test-key');
-    expect(requests.single.headers.containsKey('Authorization'), isFalse);
+    expect(requests, isEmpty);
   });
 
   test('a 401 is retried once with the refreshed token', () async {

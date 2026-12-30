@@ -471,6 +471,9 @@ class HTTPClientAdapter {
       tokenResolver: snapshot.tokenResolver,
       onResolverError: (_) => _logger.debug('Token resolver failed'),
     );
+    if (requiresAuth && (token == null || token.isEmpty)) {
+      throw HttpClientException('Not signed in');
+    }
     headers.addAll(
       buildAuthHeaders(apiKey: snapshot.apiKey, accessToken: token),
     );

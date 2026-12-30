@@ -1639,7 +1639,7 @@ namespace {
 // Deliver one serialized batch and record it in the in-flight window so its
 // completion can retry it on failure.
 void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoint,
-                     const char* json, size_t json_len, int attempts) {
+                     const char* json, size_t json_len, int attempts, bool requires_auth) {
     const uint32_t batch_id = next_batch_id();
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
@@ -1662,13 +1662,15 @@ void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoi
                                 manager->http_queue.size());
                 manager->http_queue.pop_front();
             }
-            manager->http_queue.push_back({batch_id, endpoint, std::string(json, json_len), true});
+            manager->http_queue.push_back(
+                {batch_id, endpoint, std::string(json, json_len), requires_auth});
         }
         manager->http_wakeup(manager->http_wakeup_user_data);
     } else if (manager->http_callback) {
         const uint32_t outer_batch_id = t_callback_batch_id;
         t_callback_batch_id = batch_id;
-        manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len, RAC_TRUE);
+        manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len,
+                               requires_auth ? RAC_TRUE : RAC_FALSE);
         t_callback_batch_id = outer_batch_id;
     }
 }
@@ -1691,8 +1693,8 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     // kicks a flush the moment a token lands. Keyless staging never expects a
     // token: events flush unauthenticated and the backend attributes them to
     // the PUBLIC org.
-    if (rac_env_auth_expected(manager->environment, rac_state_get_api_key()) &&
-        !rac_auth_is_authenticated()) {
+    const bool requires_auth = rac_env_auth_expected(manager->environment, rac_state_get_api_key());
+    if (requires_auth && !rac_auth_is_authenticated()) {
         size_t queued = 0;
         {
             std::lock_guard<std::mutex> lock(manager->queue_mutex);
@@ -1726,7 +1728,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
             RAC_LOG_DEBUG("Telemetry", "Retrying telemetry batch (attempt %d): %s",
                           batch.attempts + 1, batch.endpoint.c_str());
             send_batch_json(manager, batch.endpoint, batch.json.c_str(), batch.json.size(),
-                            batch.attempts);
+                            batch.attempts, requires_auth);
         }
     }
 
@@ -1784,7 +1786,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
 
         const std::string endpoint = std::string(RAC_ENDPOINT_TELEMETRY_V2_PREFIX) + modality;
         RAC_LOG_DEBUG("Telemetry", "POST %s (%zu bytes): %.500s", endpoint.c_str(), json_len, json);
-        send_batch_json(manager, endpoint, json, json_len, 0);
+        send_batch_json(manager, endpoint, json, json_len, 0, requires_auth);
         free(json);
     }
 

@@ -333,6 +333,15 @@ static void telemetryHttpCallback(void *userData, const char *endpoint,
       return;
     }
 
+    // Renewal and sign-in failed. Without a token the backend could count the
+    // batch as anonymous; the core sends it again later.
+    if (requiresAuthBool && accessToken.empty()) {
+      LOGI("Telemetry not sent: not signed in");
+      rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
+                                          "Not signed in");
+      return;
+    }
+
     LOGD("Telemetry using configured production/staging endpoint");
   }
 

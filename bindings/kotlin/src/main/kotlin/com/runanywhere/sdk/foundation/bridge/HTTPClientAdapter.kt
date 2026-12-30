@@ -195,6 +195,7 @@ public object HTTPClientAdapter {
         val snapshot = configuration ?: throw SDKException.networkError("HTTP adapter not configured")
         val url = buildURL(base = snapshot.baseURL, path = path)
         val token = resolveToken(requiresAuth = requiresAuth)
+        if (requiresAuth && token.isEmpty()) throw SDKException.networkError("Not signed in")
         requireCurrentConfiguration(snapshot)
 
         val headers =
@@ -233,7 +234,8 @@ public object HTTPClientAdapter {
      * bearer substitute — it already travels in the `apikey` header, and
      * putting it in `Authorization: Bearer` turns a missing-token failure
      * into the backend's misleading "Invalid JWT token: Not enough segments".
-     * An empty return means no Authorization header is sent.
+     * An empty return means there is no token; a request that requires one is
+     * not sent then.
      */
     private suspend fun resolveToken(requiresAuth: Boolean): String {
         if (!requiresAuth) return ""

@@ -77,9 +77,14 @@ describe('RN backend contract', () => {
   });
 
   test('an access token that ran out is renewed before it is sent', () => {
-    expect(telemetryCallback).toContain('AuthBridge::shared().getAccessToken()');
-    expect(readSource('bridges/AuthBridge.cpp')).toContain(
-      'copyNullable(rac_sdk_get_fresh_access_token())'
+    const getter = section(
+      readSource('bridges/AuthBridge.cpp'),
+      'std::string AuthBridge::getAccessToken() const {',
+      '\n}\n'
+    );
+    expect(getter).toContain('copyNullable(rac_sdk_get_fresh_access_token())');
+    expect(telemetryCallback).toMatch(
+      /accessToken = AuthBridge::shared\(\)\.getAccessToken\(\);[\s\S]*httpPostSync\(fullURL, json, apiKey, accessToken,/
     );
   });
 
@@ -90,7 +95,22 @@ describe('RN backend contract', () => {
   test('every telemetry outcome is reported to commons', () => {
     expect(
       telemetryCallback.match(/rac_telemetry_manager_http_complete\(/g)
-    ).toHaveLength(3);
+    ).toHaveLength(4);
+  });
+
+  test('telemetry that needs an account is not sent without an access token', () => {
+    const guard = section(
+      telemetryCallback,
+      'if (requiresAuthBool && accessToken.empty()) {',
+      '\n    }\n'
+    );
+    expect(guard).toContain(
+      'rac_telemetry_manager_http_complete(manager, RAC_FALSE,'
+    );
+    expect(guard).toContain('return;');
+    expect(telemetryCallback.indexOf(guard)).toBeLessThan(
+      telemetryCallback.indexOf('httpPostSync(')
+    );
   });
 
   test('commons fetches model assignments itself, with the access token', () => {
