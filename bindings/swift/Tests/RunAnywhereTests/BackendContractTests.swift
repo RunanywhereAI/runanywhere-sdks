@@ -86,11 +86,13 @@ final class BackendContractTests: XCTestCase {
             _ = try await HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: true)
             XCTFail("sent without a token")
         } catch {
-            XCTAssertTrue(sent.withLock { $0.isEmpty })
+            XCTAssertEqual((error as? SDKException)?.code, .unauthorized)
+            XCTAssertEqual((error as? SDKException)?.category, .auth)
         }
+        XCTAssertTrue(sent.withLock { $0.isEmpty })
     }
 
-    func testTheLastBatchIsSentWithTheTokenItWasMadeWith() async throws {
+    func testAHeldTokenIsUsedWhenThereIsNoCurrentOne() async throws {
         await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
 
         _ = try await HTTPClientAdapter.shared.post(

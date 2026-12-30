@@ -331,6 +331,8 @@ object CppBridge {
     /** Shut down native core state while the platform adapter is still valid. */
     private fun shutdownNativeCore(failures: ShutdownFailureCollector): Boolean {
         if (!CppBridgeState.nativeLibraryLoaded) return true
+        // It clears the account before the last telemetry batch is sent, so keep the token.
+        runCatching { CppBridgeTelemetry.holdToken() }
         val succeeded = failures.captureNativeShutdown(RunAnywhereBridge::racShutdown)
         if (!succeeded) {
             logger.warn("Native SDK shutdown failed")

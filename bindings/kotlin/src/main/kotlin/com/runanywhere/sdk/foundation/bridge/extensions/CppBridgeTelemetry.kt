@@ -78,6 +78,9 @@ internal object CppBridgeTelemetry {
 
     private var callbackLifetime: CallbackLifetime? = null
 
+    @Volatile
+    private var heldToken: String? = null
+
     // Lifecycle (parity with Swift `CppBridge.Events.register/unregister`
     // and `CppBridge.Telemetry.initialize/shutdown`)
 
@@ -135,8 +138,6 @@ internal object CppBridgeTelemetry {
                         requiresAuth: Boolean,
                         batchId: Int,
                     ) {
-                        // A shutdown hands over its last batch and then clears the account at once.
-                        val heldToken = if (requiresAuth) RunAnywhereBridge.racAuthGetAccessToken() else null
                         synchronized(lock) {
                             if (callbackLifetime !== lifetime) return
                             val managerHandle = telemetryManagerHandle
@@ -146,7 +147,6 @@ internal object CppBridgeTelemetry {
                                         path = endpoint,
                                         json = body,
                                         requiresAuth = requiresAuth,
-                                        heldToken = heldToken,
                                     )
                                 RunAnywhereBridge.racTelemetryManagerHttpComplete(managerHandle, batchId, error)
                             }
@@ -175,6 +175,11 @@ internal object CppBridgeTelemetry {
                 "Telemetry manager initialized (handle=$telemetryManagerHandle, env=${environment.description})",
             )
         }
+    }
+
+    /** Keep the access token for the batches that a shutdown still sends. */
+    fun holdToken() {
+        heldToken = RunAnywhereBridge.racAuthGetAccessToken()
     }
 
     /**
@@ -255,6 +260,7 @@ internal object CppBridgeTelemetry {
             callbackJob.children.toList().joinAll()
             callbackJob.cancelAndJoin()
         }
+        heldToken = null
         runCatching {
             log(CppBridgePlatformAdapter.LogLevel.DEBUG, "Telemetry unregistered")
         }
@@ -298,7 +304,6 @@ internal object CppBridgeTelemetry {
         path: String,
         json: String,
         requiresAuth: Boolean,
-        heldToken: String?,
     ): String? {
         if (telemetryHttpDisabled) {
             log(CppBridgePlatformAdapter.LogLevel.DEBUG, "Skipping telemetry $path: endpoint disabled")

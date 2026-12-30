@@ -10,6 +10,7 @@
 
 package com.runanywhere.sdk.foundation.bridge
 
+import ai.runanywhere.proto.v1.ErrorCategory
 import com.runanywhere.sdk.foundation.errors.SDKException
 import com.runanywhere.sdk.public.RunAnywhere
 import com.runanywhere.sdk.public.configuration.SDKEnvironment
@@ -99,15 +100,17 @@ class BackendContractTest {
             coEvery { platformResolveAuthToken() } returns null
             HTTPClientAdapter.configure(BASE_URL, apiKey = API_KEY)
 
-            assertFailsWith<SDKException> {
-                HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true)
-            }
+            val error =
+                assertFailsWith<SDKException> {
+                    HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true)
+                }
 
+            assertEquals(ErrorCategory.ERROR_CATEGORY_AUTH, error.category)
             assertTrue(sent.isEmpty())
         }
 
     @Test
-    fun `the last batch is sent with the token it was made with`() =
+    fun `a held token is used when there is no current one`() =
         runBlocking {
             coEvery { platformResolveAuthToken() } returns null
             HTTPClientAdapter.configure(BASE_URL, apiKey = API_KEY)

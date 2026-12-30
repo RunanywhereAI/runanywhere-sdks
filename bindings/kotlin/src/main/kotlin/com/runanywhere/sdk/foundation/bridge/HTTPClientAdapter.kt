@@ -156,9 +156,9 @@ public object HTTPClientAdapter {
     ): ByteArray = post(path, json, requiresAuth = requiresAuth, heldToken = null)
 
     /**
-     * Post for telemetry. [heldToken] is the access token from when the batch
-     * was made; it is used only when there is no current one, as after a
-     * shutdown. Mirrors Swift `post(_:json:requiresAuth:heldToken:)`.
+     * Post for telemetry. [heldToken] is the access token a shutdown kept for
+     * its last batches; it is used only when there is no current one. Mirrors
+     * Swift `post(_:json:requiresAuth:heldToken:)`.
      */
     internal suspend fun post(
         path: String,
@@ -211,7 +211,7 @@ public object HTTPClientAdapter {
         val snapshot = configuration ?: throw SDKException.networkError("HTTP adapter not configured")
         val url = buildURL(base = snapshot.baseURL, path = path)
         val token = resolveToken(requiresAuth = requiresAuth).ifEmpty { heldToken.orEmpty() }
-        if (requiresAuth && token.isEmpty()) throw SDKException.networkError("Not signed in")
+        if (requiresAuth && token.isEmpty()) throw SDKException.unauthorized()
         requireCurrentConfiguration(snapshot)
 
         val headers =

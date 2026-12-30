@@ -179,6 +179,7 @@ extension CppBridge {
         // `OpaquePointer` itself is not Sendable under Swift 6.
         private static let manager = OSAllocatedUnfairLock<ManagerHandle?>(initialState: nil)
         private static let activeEnvironment = OSAllocatedUnfairLock<SDKEnvironment?>(initialState: nil)
+        private static let heldToken = OSAllocatedUnfairLock<String?>(initialState: nil)
 
         /// Initialize telemetry manager
         static func initialize(environment: SDKEnvironment, deviceId: String) {
@@ -222,6 +223,16 @@ extension CppBridge {
             rac_telemetry_manager_set_http_callback(newManager?.ptr, telemetryHttpCallback, userData)
         }
 
+        /// Keep the access token for the batches that a shutdown still sends.
+        static func holdToken() {
+            let token = rac_auth_get_access_token().map { String(cString: $0) }
+            heldToken.withLock { $0 = token }
+        }
+
+        fileprivate static var tokenHeldByShutdown: String? { // swiftlint:disable:this strict_fileprivate
+            heldToken.withLock { $0 }
+        }
+
         /// Shutdown telemetry manager and drain every accepted HTTP callback.
         static func shutdown() async {
             let mgr = manager.withLock { current -> ManagerHandle? in
@@ -239,6 +250,7 @@ extension CppBridge {
             // terminal batches are admitted. Close admission before awaiting to
             // prevent a late callback from escaping this SDK lifetime.
             await telemetryHTTPTasks.drain()
+            heldToken.withLock { $0 = nil }
             activeEnvironment.withLock { $0 = nil }
         }
 
@@ -313,24 +325,15 @@ private func telemetryHttpCallback(
     let needsAuth = requiresAuth == RAC_TRUE
     // Posts run side by side and can finish in any order.
     let batch = rac_telemetry_current_batch_id()
-    // A shutdown hands over its last batch and then clears the account at once.
-    let heldToken = needsAuth ? rac_auth_get_access_token().map { String(cString: $0) } : nil
 
     telemetryHTTPTasks.submit {
-        let error = await performTelemetryHTTP(
-            path: path, json: json, requiresAuth: needsAuth, heldToken: heldToken
-        )
+        let error = await performTelemetryHTTP(path: path, json: json, requiresAuth: needsAuth)
         CppBridge.Telemetry.complete(batch: batch, error: error)
     }
 }
 
 /// Post one batch. Returns nil once the backend accepted it, otherwise why not.
-private func performTelemetryHTTP(
-    path: String,
-    json: String,
-    requiresAuth: Bool,
-    heldToken: String?
-) async -> String? {
+private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool) async -> String? {
     let logger = SDKLogger(category: "CppBridge.Telemetry")
 
     let hasUsableConfiguration = await CppBridge.HTTP.hasUsableConfiguration
@@ -341,7 +344,7 @@ private func performTelemetryHTTP(
 
     do {
         _ = try await CppBridge.HTTP.shared.post(
-            path, json: json, requiresAuth: requiresAuth, heldToken: heldToken
+            path, json: json, requiresAuth: requiresAuth, heldToken: CppBridge.Telemetry.tokenHeldByShutdown
         )
         logger.debug("✅ Telemetry sent to \(path)")
         return nil

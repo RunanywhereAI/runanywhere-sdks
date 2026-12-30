@@ -112,8 +112,8 @@ public actor HTTPClientAdapter {
         try await post(path, json: json, requiresAuth: requiresAuth, heldToken: nil)
     }
 
-    /// Post for telemetry. `heldToken` is the access token from when the batch was
-    /// made; it is used only when there is no current one, as after a shutdown.
+    /// Post for telemetry. `heldToken` is the access token a shutdown kept for its
+    /// last batches; it is used only when there is no current one.
     func post(_ path: String, json: String, requiresAuth: Bool, heldToken: String?) async throws -> Data {
         guard let data = json.data(using: .utf8) else {
             throw SDKException(code: .validationFailed, message: "Invalid JSON string", category: .internal)
@@ -155,7 +155,7 @@ public actor HTTPClientAdapter {
         let urlString = Self.buildURL(base: configuration.baseURL, path: path).absoluteString
         let token = try await resolveToken(requiresAuth: requiresAuth) ?? heldToken
         if requiresAuth, token == nil {
-            throw SDKException(code: .unauthorized, message: "Not signed in", category: .network)
+            throw SDKException(code: .unauthorized, message: "Not signed in", category: .auth)
         }
         guard configurationIsCurrent(generation: configuration.generation) else {
             throw SDKException(
