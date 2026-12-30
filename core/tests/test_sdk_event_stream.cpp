@@ -209,6 +209,25 @@ int main() {
           "poll reports empty queue after ordered events are consumed");
     rac_proto_buffer_free(&empty_poll);
 
+    // The C++ functions of the installed header, for a caller that starts without phase 1.
+    rac_sdk_event_clear_queue();
+    CHECK(rac::events::publish_initialization_started() == RAC_SUCCESS &&
+              rac::events::publish_initialization_completed() == RAC_SUCCESS &&
+              rac::events::publish_initialization_completed(12) == RAC_SUCCESS,
+          "the public lifecycle publishers succeed");
+    runanywhere::v1::SDKEvent public_started;
+    runanywhere::v1::SDKEvent without_duration;
+    runanywhere::v1::SDKEvent with_duration;
+    CHECK(poll_event(&public_started) && poll_event(&without_duration) &&
+              poll_event(&with_duration) &&
+              public_started.initialization().stage() ==
+                  runanywhere::v1::INITIALIZATION_STAGE_STARTED &&
+              with_duration.initialization().stage() ==
+                  runanywhere::v1::INITIALIZATION_STAGE_COMPLETED,
+          "and reach the app in order");
+    CHECK(without_duration.properties_size() == 0 && with_duration.properties_size() == 1,
+          "with the duration only when there is one");
+
     rac_sdk_event_clear_queue();
     rac_state_set_device_registered(true);
     runanywhere::v1::SDKEvent device_registered;

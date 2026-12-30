@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 
+#include "core/internal/sdk_state_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_model_lifecycle.h"
@@ -256,6 +257,8 @@ rac_result_t rac_init(const rac_config_t* config) {
 
 void rac_shutdown(void) {
     std::lock_guard<std::mutex> lock(s_init_mutex);
+    // An app can start again when it hears of the shutdown, but not before all of it is done.
+    const rac::state::RefuseStarts refuse_starts;
 
     const bool core_was_initialized = s_initialized.load(std::memory_order_acquire);
     const bool state_was_initialized = rac_state_is_initialized();

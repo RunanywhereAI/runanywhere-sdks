@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "infrastructure/device/rac_device_live_state_internal.h"
+#include "infrastructure/events/sdk_event_publish.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -1546,6 +1547,46 @@ void run_switch_inside_a_start() {
           "only the new start is reported as completed");
 }
 
+/** Another start while rac_shutdown() runs, which clears what a start stores. */
+void run_start_during_the_whole_shutdown(const char* label, bool is_on_another_thread) {
+    std::fprintf(stdout, "-- a start while everything shuts down, %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    static std::function<void()> start_again;
+    SdkInitResult result;
+    const auto start = [&] {
+        rac_proto_buffer_t out =
+            session.run_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+        result.ParseFromArray(out.data, static_cast<int>(out.size));
+        rac_proto_buffer_free(&out);
+    };
+    start_again = [&] {
+        if (is_on_another_thread) {
+            std::thread(start).join();
+        } else {
+            start();
+        }
+    };
+    const uint64_t subscription = rac_sdk_event_subscribe(
+        [](const uint8_t* bytes, size_t size, void*) {
+            ::runanywhere::v1::SDKEvent event;
+            if (start_again && event.ParseFromArray(bytes, static_cast<int>(size)) &&
+                event.initialization().stage() == ::runanywhere::v1::INITIALIZATION_STAGE_SHUTDOWN)
+                std::exchange(start_again, nullptr)();
+        },
+        nullptr);
+    rac_shutdown();
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(start_again == nullptr, "the app starts again when it hears of the shutdown");
+    CHECK(result.error().c_abi_code() == RAC_ERROR_INVALID_STATE, "that start is refused");
+    CHECK(!rac_state_is_initialized() && !rac_sdk_is_initialized(), "nothing runs afterwards");
+    CHECK(rac_state_get_api_key()[0] == '\0', "and no key is left");
+
+    session.start_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    CHECK(rac_state_is_initialized() && rac_sdk_is_initialized(), "then the app can start again");
+}
+
 /** Threads start with different keys. Whichever is last, the SDK runs with one of them only. */
 void run_starts_at_once() {
     std::fprintf(stdout, "-- starts at once --\n");
@@ -1637,9 +1678,12 @@ void run_shutdown_with_a_slow_backend() {
     for (int i = 0; i < 3; ++i)
         session.track_event();
 
+    constexpr int kQueueSize = 64;
     int sent = 0;
     const std::function<void()> time_out = [&] {
         ++sent;
+        for (int i = 0; i < kQueueSize; ++i)
+            session.track_event();  // these fail as well
         g_on_contract_event = time_out;
         std::this_thread::sleep_for(std::chrono::milliseconds(5100));
     };
@@ -1647,6 +1691,11 @@ void run_shutdown_with_a_slow_backend() {
     rac_state_shutdown();
     g_on_contract_event = nullptr;
     CHECK(sent == 1, "it does not wait for every batch that failed before");
+
+    g_telemetry_fails = false;
+    g_telemetry.clear();
+    rac::events::flush_telemetry_with_failed_batches();
+    CHECK(g_telemetry.size() == kQueueSize, "and keeps no more of them than fit");
 }
 
 /** A platform's timer flushes while events come from another thread. */
@@ -2166,6 +2215,8 @@ int main() {
     run_new_manager_during_a_start_and_a_shutdown();
     run_refused_start();
     run_switch_inside_a_start();
+    run_start_during_the_whole_shutdown("in the event handler", false);
+    run_start_during_the_whole_shutdown("on another thread", true);
     run_starts_at_once();
     run_count_of_accounts();
     run_restart_without_a_key("the same backend", kBaseUrl, 1);

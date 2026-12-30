@@ -7,9 +7,28 @@
 #define RAC_CORE_INTERNAL_SDK_STATE_INTERNAL_H
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
+#include "rac/core/rac_types.h"
+#include "rac/infrastructure/network/rac_environment.h"
+
 namespace rac::state {
+
+/** rac_state_initialize(), and with it `store_rest`: what a start stores elsewhere. Those of two
+ *  starts never mix. */
+rac_result_t initialize(rac_environment_t env, const char* api_key, const char* base_url,
+                        const char* device_id, const std::function<void()>& store_rest);
+
+/** While it lives, starts are refused: rac_shutdown() clears what they store, and the platform
+ *  adapter. A start that is being stored is finished first. */
+class RefuseStarts {
+   public:
+    RefuseStarts();
+    ~RefuseStarts();
+    RefuseStarts(const RefuseStarts&) = delete;
+    RefuseStarts& operator=(const RefuseStarts&) = delete;
+};
 
 /** Whether the backend expects an account for what is sent. */
 enum class AccountNeed {

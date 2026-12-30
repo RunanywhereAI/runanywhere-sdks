@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "core/internal/sdk_state_internal.h"
 #include "infrastructure/device/device_registration_internal.h"
 #include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/model_management/model_assignment_internal.h"
@@ -544,17 +545,15 @@ struct StoredStart {
     uint32_t run;  // see rac::telemetry::current_run()
 };
 
-/** Stores the state and the configuration of a start. Those of two starts at once never mix. */
+/** Stores the state and the configuration of a start. */
 StoredStart store_start(const rac_sdk_config_t& config) {
-    static std::mutex mutex;
-    const std::lock_guard<std::mutex> lock(mutex);
     StoredStart start = {};
-    start.state_result =
-        rac_state_initialize(config.environment, config.api_key, config.base_url, config.device_id);
-    if (start.state_result == RAC_SUCCESS) {
+    const auto store_config = [&] {
         start.config_result = rac_sdk_init(&config);
         start.run = rac::telemetry::current_run();
-    }
+    };
+    start.state_result = rac::state::initialize(config.environment, config.api_key, config.base_url,
+                                                config.device_id, store_config);
     return start;
 }
 
@@ -638,7 +637,7 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
 
     const StoredStart start = store_start(sdk_config);
     if (start.state_result != RAC_SUCCESS) {
-        return refuse(start.state_result, "rac_state_initialize failed");
+        return refuse(start.state_result, "The SDK is shutting down. Start it again after that.");
     }
     rac::events::publish_initialization_started(start.run);
     if (start.config_result != RAC_VALIDATION_OK) {

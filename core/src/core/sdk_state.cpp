@@ -13,6 +13,7 @@
  */
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -50,7 +51,11 @@ class SDKState {
     // caller (rac_sdk_init_phase1_proto), which owns the whole Phase-1 span —
     // including validation — and the duration_ms payload.
     rac_result_t initialize(rac_environment_t env, const char* api_key, const char* base_url,
-                            const char* device_id) {
+                            const char* device_id, const std::function<void()>& store_rest = {}) {
+        const std::lock_guard<std::mutex> start_lock(start_mutex_);
+        if (refuses_starts_) {
+            return RAC_ERROR_INVALID_STATE;
+        }
         const rac_environment_t environment = rac_env_normalize(env);
         const std::string key = api_key ? api_key : "";
         const std::string url = rac::network::resolve_base_url(environment, base_url);
@@ -58,11 +63,11 @@ class SDKState {
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            ++pending_starts_;
+            is_starting_ = true;
         }
         rac::auth::change_account(url, key, [&] {
             std::lock_guard<std::mutex> lock(mutex_);
-            --pending_starts_;
+            is_starting_ = false;
             ++start_count_;
             if (!account_.empty() && account_ != account) {
                 // Nothing of the last account may be sent with the new key and URL.
@@ -80,7 +85,16 @@ class SDKState {
                                 ? rac::state::AccountNeed::kYes
                                 : rac::state::AccountNeed::kNo;
         });
+        if (store_rest) {
+            store_rest();
+        }
         return RAC_SUCCESS;
+    }
+
+    // See rac::state::RefuseStarts.
+    void refuseStarts(bool refuses) {
+        const std::lock_guard<std::mutex> start_lock(start_mutex_);
+        refuses_starts_ = refuses;
     }
 
     bool isInitialized() const {
@@ -186,7 +200,7 @@ class SDKState {
 
     rac::state::AccountNeed accountNeed(uint32_t since) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!is_active_ && pending_starts_ > 0) {
+        if (!is_active_ && is_starting_) {
             return rac::state::AccountNeed::kStarting;
         }
         return is_active_ || shutdown_count_ != since ? account_need_
@@ -228,13 +242,17 @@ class SDKState {
         return start_count_;
     }
 
+    // Held for a whole start, before every other lock.
+    std::mutex start_mutex_;
+    bool refuses_starts_ = false;
+
     // State
     mutable std::mutex mutex_;
     bool is_initialized_ = false;
     bool is_active_ = false;  // until a shutdown has sent the last batch
-    // Starts that have not stored their key yet. They wait until the tokens of the last account
-    // are gone, and the last run can end meanwhile.
-    uint32_t pending_starts_ = 0;
+    // A start that has not stored its key yet. It waits until the tokens of the last account are
+    // gone, and the last run can end meanwhile.
+    bool is_starting_ = false;
     uint32_t start_count_ = 0;
     uint32_t shutdown_count_ = 0;
 
@@ -250,6 +268,20 @@ class SDKState {
     // Device
     bool is_device_registered_ = false;
 };
+
+rac_result_t rac::state::initialize(rac_environment_t env, const char* api_key,
+                                    const char* base_url, const char* device_id,
+                                    const std::function<void()>& store_rest) {
+    return SDKState::instance().initialize(env, api_key, base_url, device_id, store_rest);
+}
+
+rac::state::RefuseStarts::RefuseStarts() {
+    SDKState::instance().refuseStarts(true);
+}
+
+rac::state::RefuseStarts::~RefuseStarts() {
+    SDKState::instance().refuseStarts(false);
+}
 
 uint32_t rac::state::shutdown_count() {
     return SDKState::instance().shutdownCount();

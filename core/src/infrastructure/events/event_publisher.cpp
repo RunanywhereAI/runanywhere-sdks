@@ -32,6 +32,7 @@
 #include "sdk_events.pb.h"
 
 #include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
 #endif
 
 // =============================================================================
@@ -373,6 +374,23 @@ void rac_sdk_event_clear_queue(void) {
 
 namespace rac::events {
 
+rac_result_t publish_initialization_started() {
+#if defined(RAC_HAVE_PROTOBUF)
+    return publish_initialization_started(rac::telemetry::current_run());
+#else
+    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+#endif
+}
+
+rac_result_t publish_initialization_completed(int64_t duration_ms) {
+#if defined(RAC_HAVE_PROTOBUF)
+    return publish_initialization_completed(rac::telemetry::current_run(), duration_ms);
+#else
+    (void)duration_ms;
+    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+#endif
+}
+
 rac_result_t publish_initialization_failed(rac_result_t error_code, const char* message) {
 #if defined(RAC_HAVE_PROTOBUF)
     return rac::events::publish_prebuilt(initialization_failed_event(error_code, message));
@@ -393,7 +411,9 @@ rac_result_t publish_initialization_completed(uint32_t run, int64_t duration_ms)
     populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
                       runanywhere::v1::ERROR_SEVERITY_INFO);
     event.mutable_initialization()->set_stage(runanywhere::v1::INITIALIZATION_STAGE_COMPLETED);
-    (*event.mutable_properties())["duration_ms"] = std::to_string(duration_ms);
+    if (duration_ms >= 0) {
+        (*event.mutable_properties())["duration_ms"] = std::to_string(duration_ms);
+    }
     return rac::events::publish_prebuilt(event, run);
 }
 

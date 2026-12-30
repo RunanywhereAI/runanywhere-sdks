@@ -1700,6 +1700,19 @@ rac_result_t rac::telemetry::track(rac_telemetry_manager_t* manager, uint32_t /*
 
 namespace {
 
+/** Keeps a batch for a later flush. The caller holds the retry lock. True when the oldest one had
+ *  to go for it. */
+bool queue_retry_locked(rac_telemetry_manager_t* manager,
+                        rac_telemetry_manager::PendingBatch batch) {
+    bool is_full = false;
+    while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
+        manager->retry_queue.pop_front();
+        is_full = true;
+    }
+    manager->retry_queue.push_back(std::move(batch));
+    return is_full;
+}
+
 // Deliver one serialized batch of this run and record it in the in-flight window
 // so its completion can retry it on failure.
 void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::string& endpoint,
@@ -1853,7 +1866,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
             if (get_current_timestamp_ms() >= resend_until) {
                 std::lock_guard<std::mutex> lock(manager->retry_mutex);
                 if (run == g_run) {
-                    manager->retry_queue.push_back(std::move(batch));
+                    (void)queue_retry_locked(manager, std::move(batch));
                 }
                 continue;
             }
@@ -1994,12 +2007,7 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
     // Exponential backoff: 5s, 10s, ... — re-sent by a later flush.
     batch.next_attempt_ms = get_current_timestamp_ms() +
                             (rac_telemetry_manager::RETRY_BASE_DELAY_MS << (batch.attempts - 1));
-    bool is_full = false;
-    while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
-        manager->retry_queue.pop_front();
-        is_full = true;
-    }
-    manager->retry_queue.push_back(std::move(batch));
+    const bool is_full = queue_retry_locked(manager, std::move(batch));
     lock.unlock();
     if (is_full) {
         RAC_LOG_WARNING("Telemetry", "Retry queue full — dropped oldest pending batch");
