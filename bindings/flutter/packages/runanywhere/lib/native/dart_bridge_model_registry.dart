@@ -548,29 +548,36 @@ class DartBridgeModelRegistry {
     required bool includeRemoteCatalog,
     required bool pruneOrphans,
   }) async {
-    if (includeRemoteCatalog) {
-      // Commons would send the refresh token that a running renewal has sent.
-      await DartBridgeAuth.instance.finishRenewal();
-    }
+    // Full request mirrors Swift RunAnywhere+ModelRegistry.swift
+    // refreshModelRegistry: rescanLocal is forwarded and
+    // includeDownloadedState is always true so the refreshed registry
+    // carries downloaded-state reconciliation.
+    bool refresh() => _refresh(
+      model_pb.ModelRegistryRefreshRequest(
+        rescanLocal: rescanLocal,
+        includeRemoteCatalog: includeRemoteCatalog,
+        pruneOrphans: pruneOrphans,
+        includeDownloadedState: true,
+      ),
+    );
+    // Commons can renew the token for the catalog, and would send the refresh
+    // token of a running renewal again.
+    return includeRemoteCatalog
+        ? DartBridgeAuth.instance.whenNotRenewing(refresh)
+        : refresh();
+  }
+
+  bool _refresh(model_pb.ModelRegistryRefreshRequest request) {
     final handle = _registryHandle;
     if (handle == null) return false;
     final fn = RacNative.bindings.rac_model_registry_refresh_proto;
     try {
-      // Full request mirrors Swift RunAnywhere+ModelRegistry.swift
-      // refreshModelRegistry: rescanLocal is forwarded and
-      // includeDownloadedState is always true so the refreshed registry
-      // carries downloaded-state reconciliation.
       final result =
           DartBridgeProtoUtils.callRequestWithHandle<
             model_pb.ModelRegistryRefreshResult
           >(
             handle: handle,
-            request: model_pb.ModelRegistryRefreshRequest(
-              rescanLocal: rescanLocal,
-              includeRemoteCatalog: includeRemoteCatalog,
-              pruneOrphans: pruneOrphans,
-              includeDownloadedState: true,
-            ),
+            request: request,
             invoke: fn,
             decode: model_pb.ModelRegistryRefreshResult.fromBuffer,
             symbol: 'rac_model_registry_refresh_proto',

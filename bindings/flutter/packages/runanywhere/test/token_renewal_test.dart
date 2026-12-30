@@ -296,19 +296,26 @@ void main() {
     expect(held, hasLength(1));
   });
 
-  test('others can wait for the renewal', () async {
-    await renewal.finish();
-
+  test('commons can wait until no renewal is running', () async {
     final held = holdRequests();
     unawaited(renewal.freshToken());
-    var finished = false;
-    final wait = renewal.finish().then((_) => finished = true);
+    final seen = renewal.whenIdle(() => account.accessToken);
     await pumpEventQueue();
-    expect(finished, isFalse);
+    // Another account asks for a token before the first one has its answer.
+    account.signOut();
+    account.accessToken = 'other';
+    unawaited(renewal.freshToken());
 
-    held.single.complete(_response(200, 'new'));
-    await wait;
-    expect(account.accessToken, 'new');
+    held.first.complete(_response(200, 'new'));
+    await pumpEventQueue();
+    held.last.complete(_response(200, 'other-new'));
+    expect(await seen, 'other-new');
+  });
+
+  test('without a renewal it does not wait', () {
+    var done = false;
+    unawaited(renewal.whenIdle(() => done = true));
+    expect(done, isTrue, reason: 'no renewal can start in between');
   });
 
   // The bridge needs the native library, so its side is checked in the source.
@@ -324,7 +331,7 @@ void main() {
     }
 
     final bridge = File('lib/native/dart_bridge.dart').readAsStringSync();
-    final wait = bridge.indexOf('DartBridgeAuth.instance.finishRenewal');
+    final wait = bridge.indexOf('DartBridgeAuth.instance.whenNotRenewing(');
     expect(wait, isNonNegative);
     for (final later in <String>[
       'runCleanup(DartBridgeDevice.shutdown)',
@@ -336,17 +343,14 @@ void main() {
   });
 
   test('commons does not renew while a renewal is running', () {
-    for (final (path, request) in <(String, String)>[
-      ('lib/public/runanywhere.dart', 'DartBridgeSdkInit.retryHTTP()'),
-      (
-        'lib/native/dart_bridge_model_registry.dart',
-        'bindings.rac_model_registry_refresh_proto;',
-      ),
-    ]) {
-      final source = File(path).readAsStringSync();
-      final wait = source.indexOf('finishRenewal();');
-      expect(wait, isNonNegative, reason: path);
-      expect(wait, lessThan(source.indexOf(request)), reason: path);
-    }
+    final publicApi = File('lib/public/runanywhere.dart').readAsStringSync();
+    expect(publicApi, contains('whenNotRenewing(_retryHttpSetup)'));
+    expect('_retryHttpSetup'.allMatches(publicApi), hasLength(2));
+
+    final registry = File(
+      'lib/native/dart_bridge_model_registry.dart',
+    ).readAsStringSync();
+    expect(registry, contains('whenNotRenewing(refresh)'));
+    expect('_refresh('.allMatches(registry), hasLength(2));
   });
 }

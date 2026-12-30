@@ -442,7 +442,8 @@ abstract final class RunAnywhere {
     if (DartBridge.servicesInitialized &&
         !_hasCompletedHttpSetup &&
         _httpSetupApplicable) {
-      await _retryHttpSetup();
+      // Commons would send the refresh token of a running renewal again.
+      await DartBridge.auth.whenNotRenewing(_retryHttpSetup);
       return;
     }
     final inFlight = _remoteServicesFuture;
@@ -468,9 +469,7 @@ abstract final class RunAnywhere {
     return false;
   }
 
-  static Future<void> _retryHttpSetup() async {
-    // Commons would send the refresh token that a running renewal has sent.
-    await DartBridge.auth.finishRenewal();
+  static void _retryHttpSetup() {
     if (!DartBridge.isInitialized) {
       throw SDKException.notInitialized();
     }

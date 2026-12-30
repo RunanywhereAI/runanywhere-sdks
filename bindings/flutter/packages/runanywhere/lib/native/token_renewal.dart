@@ -61,8 +61,14 @@ class TokenRenewal {
     return _account.sessionId == session ? _account.accessToken : null;
   }
 
-  /// Waits for the renewal that is on its way, if there is one.
-  Future<void> finish() async => _running?.done;
+  /// Runs [action] when no renewal is on its way. It is for what commons does
+  /// with the token itself: it would send the same refresh token.
+  Future<T> whenIdle<T>(T Function() action) async {
+    for (var running = _running; running != null; running = _running) {
+      await running.done;
+    }
+    return action();
+  }
 
   /// Callers that ask while a renewal of their session is running share it.
   Future<void> _renewOnce(int session) {
@@ -106,7 +112,8 @@ class TokenRenewal {
     if (answer.isSuccess) {
       _account.handleAnswer(session, answer.body, isRefresh: false);
     } else if (answer.statusCode == 401 || answer.statusCode == 403) {
-      // It takes neither the tokens nor the key.
+      // It takes neither the tokens nor the key. An account changes only on this
+      // isolate, so these are still the tokens that were checked above.
       await _account.clear();
     }
   }

@@ -252,9 +252,9 @@ class DartBridgeAuth {
   /// Adapter-facing refresh hook, for a token that the backend refused.
   Future<String?> _refreshForAdapter() => _renewal.freshToken();
 
-  /// Waits for a token renewal that is on its way. Its answer needs the native
-  /// account and the device callbacks.
-  Future<void> finishRenewal() => _renewal.finish();
+  /// Runs [action] when no token renewal is on its way.
+  Future<T> whenNotRenewing<T>(T Function() action) =>
+      _renewal.whenIdle(action);
 }
 
 /// The native auth manager, for [TokenRenewal].

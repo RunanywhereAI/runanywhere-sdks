@@ -432,9 +432,7 @@ class HTTPClientAdapter {
     if (path.startsWith('http://') || path.startsWith('https://')) {
       return path;
     }
-    final base = configuredBaseURL.endsWith('/')
-        ? configuredBaseURL.substring(0, configuredBaseURL.length - 1)
-        : configuredBaseURL;
+    final base = configuredBaseURL.replaceFirst(RegExp(r'/+$'), '');
     final endpoint = path.startsWith('/') ? path : '/$path';
     return '$base$endpoint';
   }

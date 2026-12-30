@@ -91,6 +91,17 @@ void main() {
     }
   });
 
+  test('slashes at the end of the backend URL are dropped', () async {
+    for (final slashes in <String>['', '/', '//']) {
+      adapter.configure(baseURL: 'https://backend.test$slashes', apiKey: '');
+      await adapter.send(method: 'POST', path: _telemetryPath, body: '{}');
+    }
+
+    expect(requests.map((request) => request.url).toSet(), <String>{
+      'https://backend.test$_telemetryPath',
+    });
+  });
+
   test('keyless: telemetry goes out without any credential', () async {
     adapter.configure(baseURL: 'https://backend.test', apiKey: '');
 
