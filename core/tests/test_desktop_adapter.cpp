@@ -26,7 +26,9 @@
 #endif
 
 #include "rac/core/rac_platform_adapter.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/desktop/rac_desktop.h"
+#include "rac/infrastructure/device/rac_device_manager.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/model_management/rac_model_paths.h"
 
@@ -346,6 +348,49 @@ TestResult test_http_transport_registration() {
     return result;
 }
 
+// The app starts with another key while the stored flag of the first account is read.
+TestResult test_registration_flag_during_a_switch() {
+    TestResult result;
+    result.test_name = "registration_flag_during_a_switch";
+
+    static int reads = 0;
+    reads = 0;
+    static rac_platform_adapter_t adapter{};  // the core keeps the pointer
+    adapter.secure_get = [](const char* key, char** out, void*) -> rac_result_t {
+        if (std::strcmp(key, "device_registered") != 0) {
+            return RAC_ERROR_FILE_NOT_FOUND;
+        }
+        if (++reads == 2) {
+            rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", "https://backend.test", "id");
+        }
+        *out = rac_strdup("1");
+        return RAC_SUCCESS;
+    };
+    rac_set_platform_adapter(&adapter);
+    rac_desktop_http_transport_register();
+
+    const auto start = [] {
+        rac_state_initialize(RAC_ENV_PRODUCTION, "key", "https://backend.test", "id");
+    };
+    start();
+    const bool counts =
+        rac_device_manager_is_registered() == RAC_TRUE && rac_state_is_device_registered();
+    rac_state_shutdown();
+    start();
+    const bool counts_for_the_other =
+        rac_device_manager_is_registered() == RAC_TRUE || rac_state_is_device_registered();
+
+    rac_state_shutdown();
+    rac_device_manager_clear_callbacks();
+    rac_http_transport_register(nullptr, nullptr);
+    if (!counts || reads != 2 || counts_for_the_other) {
+        result.details = counts ? "the flag counts for the new account" : "the flag does not count";
+        return result;
+    }
+    result.passed = true;
+    return result;
+}
+
 TestResult test_model_paths_desktop_dedup() {
     TestResult result;
     result.test_name = "model_paths_desktop_dedup";
@@ -432,5 +477,7 @@ int main(int argc, char** argv) {
     suite.add("http_transport_registration", test_http_transport_registration);
     suite.add("model_paths_desktop_dedup", test_model_paths_desktop_dedup);
     suite.add("default_base_dir", test_default_base_dir);
+    // Last, because its platform adapter stays.
+    suite.add("registration_flag_during_a_switch", test_registration_flag_during_a_switch);
     return suite.run(argc, argv);
 }

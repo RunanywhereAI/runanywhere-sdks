@@ -1247,6 +1247,34 @@ void run_restart_inside_a_shutdown() {
           "a manager made after both sends without an account");
 }
 
+/** An app that starts with another key when a shutdown says that no device is registered. */
+void run_switch_at_the_beginning_of_a_shutdown() {
+    std::fprintf(stdout, "-- another key at the beginning of a shutdown --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_state_set_device_registered(true);
+    static bool has_started = false;
+    has_started = false;
+    const uint64_t subscription = rac_sdk_event_subscribe(
+        [](const uint8_t* bytes, size_t size, void*) {
+            ::runanywhere::v1::SDKEvent event;
+            if (has_started || !event.ParseFromArray(bytes, static_cast<int>(size)) ||
+                !event.has_device())
+                return;
+            has_started = true;
+            rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+        },
+        nullptr);
+    rac_state_shutdown();
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(has_started && rac_state_is_initialized(), "the new run goes on");
+    g_telemetry.clear();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    CHECK(count_telemetry("sdk.init.completed") == 1, "it sends its events");
+    CHECK(count_telemetry("\"sdk.init\"") == 0, "and not the shutdown of the last one");
+}
+
 /** An app that starts again before phase 2 ran, with an event that waits for the sign-in. */
 void run_restart_before_phase_2(const char* label, const char* next_key, const char* next_url,
                                 size_t expected) {
@@ -2010,6 +2038,7 @@ int main() {
     run_new_manager_after_shutdown();
     run_new_manager_during_shutdown();
     run_restart_inside_a_shutdown();
+    run_switch_at_the_beginning_of_a_shutdown();
     run_restart_before_phase_2("a start without a key", "", kBaseUrl, 0);
     run_restart_before_phase_2("a start with another key", "another-key", kBaseUrl, 0);
     run_restart_before_phase_2("a start with another backend", kApiKey,
