@@ -9086,6 +9086,14 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSdkRetryHttpProto(JN
     return makeProtoCallResult(env, rc, &result, "racSdkRetryHttpProto");
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSdkGetFreshAccessToken(JNIEnv* env,
+                                                                                   jclass clazz) {
+    (void)clazz;
+    const char* token = rac_sdk_get_fresh_access_token();
+    return token ? env->NewStringUTF(token) : nullptr;
+}
+
 }  // extern "C"
 // NOLINTEND(misc-unused-parameters,readability-implicit-bool-conversion,performance-no-int-to-ptr)
 

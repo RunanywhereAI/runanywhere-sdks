@@ -2028,6 +2028,13 @@ object RunAnywhereBridge {
      */
     @JvmStatic external fun racSdkRetryHttpProto(): ByteArray?
 
+    /**
+     * The access token for a request that is about to be sent, renewed first when it is about
+     * to run out, or null when nobody is signed in. Waits for the network while it renews.
+     * Forwards to `rac_sdk_get_fresh_access_token`.
+     */
+    @JvmStatic external fun racSdkGetFreshAccessToken(): String?
+
     // FILE MANAGER — FULL PROTO/STRUCTURED SURFACE
     //
     // The racFileManager* bindings below provide the Swift-aligned naming for

@@ -24,7 +24,6 @@
 
 package com.runanywhere.sdk.foundation.bridge
 
-import com.runanywhere.sdk.foundation.bridge.extensions.CppBridgeSdkInit
 import com.runanywhere.sdk.foundation.constants.SDKConstants
 import com.runanywhere.sdk.foundation.errors.SDKException
 import com.runanywhere.sdk.infrastructure.logging.SDKLogger
@@ -493,19 +492,7 @@ internal fun platformParseAPIError(
 }
 
 internal suspend fun platformResolveAuthToken(): String? =
-    withContext(Dispatchers.IO) {
-        val first = RunAnywhereBridge.racAuthGetValidToken() ?: return@withContext null
-        val token = first.getOrNull(0)
-        val needsRefresh = first.getOrNull(1)?.toBooleanStrictOrNull() == true
-        if (!needsRefresh && !token.isNullOrEmpty()) {
-            return@withContext token
-        }
-
-        runCatching { CppBridgeSdkInit.retryHTTP() }
-        // racAuthGetValidToken() would ask for another renewal when the new token
-        // lives for less than a minute.
-        RunAnywhereBridge.racAuthGetAccessToken()
-    }
+    withContext(Dispatchers.IO) { RunAnywhereBridge.racSdkGetFreshAccessToken() }
 
 // Private helpers
 

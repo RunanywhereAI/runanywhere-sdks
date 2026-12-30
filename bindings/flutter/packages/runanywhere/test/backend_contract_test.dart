@@ -232,6 +232,13 @@ void main() {
     expect(publicApi, contains("baseURL: baseURL ?? '',"));
   });
 
+  test('a request asks for a token without signing in again', () {
+    final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
+
+    expect(auth, contains("'rac_sdk_get_fresh_access_token'"));
+    expect(auth, isNot(contains('retryHTTP(')));
+  });
+
   group('device registration', () {
     late DeviceRegistrationSender sender;
     late int failures;

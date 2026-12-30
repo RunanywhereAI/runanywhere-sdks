@@ -3,33 +3,14 @@
 import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
-import 'package:runanywhere/native/dart_bridge_sdk_init.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
-
-/// The access token for a request, renewed first when it is about to run out.
-///
-/// It is read again after the renewal, also when that failed: the old token can
-/// be valid for a little longer, but commons drops it when the backend refused
-/// the account or the app signed out meanwhile.
-@visibleForTesting
-Future<String?> resolveRenewedToken({
-  required String? Function() readToken,
-  required bool Function() needsRefresh,
-  required Future<void> Function() renew,
-}) async {
-  final current = readToken();
-  if (current != null && current.isNotEmpty && !needsRefresh()) return current;
-  await renew();
-  return readToken();
-}
 
 // =============================================================================
 // Secure Storage Callbacks
@@ -156,7 +137,7 @@ class DartBridgeAuth {
 
   /// Auth request construction, HTTP POSTs, response parsing, and token refresh
   /// are owned by commons via `rac_sdk_init_phase2_proto` and
-  /// `rac_sdk_retry_http_proto`. Dart only installs secure-storage callbacks
+  /// `rac_sdk_get_fresh_access_token`. Dart only installs secure-storage callbacks
   /// and reads the resulting native auth state.
 
   /// Clear all auth state (in-memory + persisted via the secure-storage
@@ -182,20 +163,6 @@ class DartBridgeAuth {
         'rac_auth_is_authenticated',
       );
       return isAuth() != 0;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Check if token needs refresh
-  bool needsRefresh() {
-    try {
-      final lib = PlatformLoader.loadCommons();
-      final needsRefreshFn = lib
-          .lookupFunction<Int32 Function(), int Function()>(
-            'rac_auth_needs_refresh',
-          );
-      return needsRefreshFn() != 0;
     } catch (e) {
       return false;
     }
@@ -277,36 +244,27 @@ class DartBridgeAuth {
   /// bearer on `requiresAuth: true` requests. Returns null when no
   /// token is available (the adapter does not send the request then).
   Future<String?> _resolveToken({required bool requiresAuth}) async {
-    if (!requiresAuth) return null;
-    return resolveRenewedToken(
-      readToken: getAccessToken,
-      needsRefresh: needsRefresh,
-      renew: _retryHTTPViaCommons,
-    );
+    return requiresAuth ? _freshAccessToken() : null;
   }
 
-  /// Adapter-facing refresh hook. Returns the new access token, or
-  /// null if the refresh attempt failed.
-  Future<String?> _refreshForAdapter() async {
-    return _retryHTTPViaCommons();
-  }
+  /// Adapter-facing refresh hook, for a token that the backend refused.
+  Future<String?> _refreshForAdapter() async => _freshAccessToken();
 
   // ============================================================================
   // Internal Helpers
   // ============================================================================
 
-  Future<String?> _retryHTTPViaCommons() async {
-    try {
-      final result = DartBridgeSdkInit.retryHTTP();
-      if (result.hasError()) return null;
-    } catch (_) {
-      _logger.debug('HTTP retry did not refresh auth');
-      return null;
-    }
-
-    final fresh = getAccessToken();
-    if (fresh != null && fresh.isNotEmpty) return fresh;
-    return null;
+  /// The access token, renewed first when it is about to run out. After a
+  /// renewal that failed it is the token from before, and null when nobody is
+  /// signed in: the API key that is kept does not bring back an account that
+  /// signed out.
+  String? _freshAccessToken() {
+    final getToken = PlatformLoader.loadCommons()
+        .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
+          'rac_sdk_get_fresh_access_token',
+        );
+    final token = getToken();
+    return token == nullptr ? null : token.toDartString();
   }
 }
 

@@ -188,22 +188,12 @@ public actor HTTPClientAdapter {
     /// directly against the real native auth state.
     func resolveToken(requiresAuth: Bool) async throws -> String? {
         if !requiresAuth { return nil }
-        // `rac_auth_get_valid_token` encodes the "valid → return / expired
-        // → signal refresh" handshake in one call.
-        var tokenPtr: UnsafePointer<CChar>?
-        var needsRefresh = false
-        _ = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
-        if needsRefresh {
-            // Off this actor: a renewal can register the device, and that request
-            // goes through the actor while the renewal waits for it.
-            try await Self.runBlocking { _ = try CppBridge.SdkInit.retryHTTP() }
-            // `rac_auth_get_valid_token` would ask for another renewal when the new
-            // token lives for less than a minute.
-            tokenPtr = rac_auth_get_access_token()
+        // One call, so that a sign-out cannot come between the check and the renewal.
+        // Off this actor: a renewal can register the device, and that request
+        // goes through the actor while the renewal waits for it.
+        return try await Self.runBlocking {
+            rac_sdk_get_fresh_access_token().map { String(cString: $0) }
         }
-        guard let tokenPtr else { return nil }
-        let token = String(cString: tokenPtr)
-        return token.isEmpty ? nil : token
     }
 
     /// Split-header auth overlay, pure and FFI-free so it is unit-testable

@@ -63,12 +63,8 @@ final class BackendContractTests: XCTestCase {
     }
 
     func testDeviceRegistrationSendsTheKeyAndTheAccessTokenSeparately() async throws {
-        let signIn = """
-        {"access_token":"jwt-token","refresh_token":"refresh","device_id":"device",\
-        "organization_id":"org","token_type":"bearer","expires_in":3600}
-        """
-        XCTAssertEqual(rac_auth_handle_authenticate_response(signIn), 0)
-        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
+        await signIn(with: "jwt-token", lifetime: 3600)
+        defer { rac_state_shutdown() }
 
         _ = try await HTTPClientAdapter.shared.postRaw(Self.registerPath, Data("{}".utf8), requiresAuth: true)
 
@@ -124,12 +120,8 @@ final class BackendContractTests: XCTestCase {
     }
 
     func testACurrentTokenReplacesTheHeldOne() async throws {
-        let signIn = """
-        {"access_token":"jwt-token","refresh_token":"refresh","device_id":"device",\
-        "organization_id":"org","token_type":"bearer","expires_in":3600}
-        """
-        XCTAssertEqual(rac_auth_handle_authenticate_response(signIn), 0)
-        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
+        await signIn(with: "jwt-token", lifetime: 3600)
+        defer { rac_state_shutdown() }
 
         _ = try await HTTPClientAdapter.shared.post(
             Self.telemetryPath, json: "{}", requiresAuth: true, heldToken: "held-token"
@@ -140,7 +132,7 @@ final class BackendContractTests: XCTestCase {
 
     /// A renewal can register the device, and that request goes through the adapter too.
     func testATokenRenewalLeavesTheAdapterFree() async throws {
-        await signInWithAnExpiringToken()
+        await signIn(with: "old-token", lifetime: 1)
         defer { rac_state_shutdown() }
 
         let sent = self.sent
@@ -170,7 +162,7 @@ final class BackendContractTests: XCTestCase {
 
     /// Such a token is due again as soon as it arrives.
     func testARenewedTokenIsUsedWhenItLivesForLessThanAMinute() async throws {
-        await signInWithAnExpiringToken()
+        await signIn(with: "old-token", lifetime: 1)
         defer { rac_state_shutdown() }
         let sent = self.sent
         StubURLProtocol.responder = { request in
@@ -185,6 +177,28 @@ final class BackendContractTests: XCTestCase {
         _ = try await HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: true)
 
         XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer short-token")
+    }
+
+    /// The API key that is kept must not bring the account back.
+    func testASignOutDuringTheRenewalStaysOne() async throws {
+        await signIn(with: "old-token", lifetime: 1)
+        defer { rac_state_shutdown() }
+        let sent = self.sent
+        StubURLProtocol.responder = { request in
+            sent.withLock { $0.append(request) }
+            _ = rac_auth_clear()
+            return StubResponse(statusCode: 200, headers: [:], body: Data(Self.tokenAnswer("new-token", lifetime: 3600).utf8))
+        }
+
+        for _ in 1...2 {
+            do {
+                _ = try await HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: true)
+                XCTFail("a request was sent without an account")
+            } catch let error as SDKException {
+                XCTAssertEqual(error.code, .unauthorized)
+            }
+        }
+        XCTAssertEqual(try onlyRequest().url?.path, "/api/v1/auth/sdk/refresh")
     }
 
     func testNoKeyAndNoURLMeansKeylessDevelopment() throws {
@@ -214,9 +228,9 @@ final class BackendContractTests: XCTestCase {
         """
     }
 
-    private func signInWithAnExpiringToken() async {
+    private func signIn(with token: String, lifetime: Int) async {
         XCTAssertEqual(rac_state_initialize(RAC_ENV_PRODUCTION, Self.apiKey, Self.baseURL, "device"), RAC_SUCCESS)
-        XCTAssertEqual(rac_auth_handle_authenticate_response(Self.tokenAnswer("old-token", lifetime: 1)), 0)
+        XCTAssertEqual(rac_auth_handle_authenticate_response(Self.tokenAnswer(token, lifetime: lifetime)), 0)
         await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
     }
 
