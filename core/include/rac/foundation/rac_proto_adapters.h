@@ -11,9 +11,11 @@
  *   - The adapter implementations are compiled only when Protobuf is
  *     available (RAC_HAVE_PROTOBUF defined by the root CMake when `protoc`'s
  *     C++ output under `src/generated/proto/` is linked). Packaged consumers
- *     of RunAnywhere::commons inherit RAC_HAVE_PROTOBUF=1 from the exported
- *     package config, but source-tree/internal targets linking rac_commons do
- *     not: it is defined privately there, so those targets must define it
+ *     of a Protobuf-enabled kit inherit RAC_HAVE_PROTOBUF=1 from the exported
+ *     package config. A kit built without Protobuf omits these definitions
+ *     even though the exported config still defines the macro, so calls then
+ *     fail to link. Source-tree/internal targets linking rac_commons do not
+ *     inherit it at all (it is defined privately there) and must define it
  *     from RAC_PROTOBUF_RUNTIME_ENABLED themselves, as core/tests/CMakeLists.txt
  *     does.
  *   - Without Protobuf these declarations are still visible (so headers
