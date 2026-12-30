@@ -138,6 +138,44 @@ final class BackendContractTests: XCTestCase {
         XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer jwt-token")
     }
 
+    /// A renewal can register the device, and that request goes through the adapter too.
+    func testATokenRenewalLeavesTheAdapterFree() async throws {
+        let answer = { (token: String, lifetime: Int) in
+            """
+            {"access_token":"\(token)","refresh_token":"refresh","device_id":"device",\
+            "organization_id":"org","token_type":"bearer","expires_in":\(lifetime)}
+            """
+        }
+        XCTAssertEqual(rac_auth_handle_authenticate_response(answer("old-token", 1)), 0)
+        XCTAssertEqual(rac_state_initialize(RAC_ENV_PRODUCTION, Self.apiKey, Self.baseURL, "device"), RAC_SUCCESS)
+        defer { rac_state_shutdown() }
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
+
+        let sent = self.sent
+        let renewing = expectation(description: "the renewal is sent")
+        let adapterAnswered = DispatchSemaphore(value: 0)
+        let wasFree = OSAllocatedUnfairLock(initialState: false)
+        StubURLProtocol.responder = { request in
+            guard request.url?.path.hasSuffix("/auth/sdk/refresh") == true else {
+                sent.withLock { $0.append(request) }
+                return StubResponse(statusCode: 200, headers: [:], body: Data("{}".utf8))
+            }
+            renewing.fulfill()
+            let free = adapterAnswered.wait(timeout: .now() + 5) == .success
+            wasFree.withLock { $0 = free }
+            return StubResponse(statusCode: 200, headers: [:], body: Data(answer("new-token", 3600).utf8))
+        }
+
+        async let posted = HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: true)
+        await fulfillment(of: [renewing], timeout: 5)
+        _ = await HTTPClientAdapter.shared.isConfigured
+        adapterAnswered.signal()
+        _ = try await posted
+
+        XCTAssertTrue(wasFree.withLock { $0 })
+        XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer new-token")
+    }
+
     func testNoKeyAndNoURLMeansKeylessDevelopment() throws {
         for blank in [nil, "", " \n"] {
             let params = try RunAnywhere.resolveInitParams(apiKey: blank, baseUrl: blank, environment: .production)

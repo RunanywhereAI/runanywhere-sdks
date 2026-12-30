@@ -38,8 +38,8 @@ public actor HTTPClientAdapter {
     private var nextConfigurationGeneration: UInt64 = 0
     private let logger = SDKLogger(category: "HTTPClientAdapter")
 
-    /// Concurrent queue used to run the blocking `rac_http_client_*`
-    /// request off the Swift concurrency pool.
+    /// Concurrent queue for the blocking calls into commons (requests and token
+    /// renewals), off the Swift concurrency pool.
     private static let executionQueue = DispatchQueue(
         label: "com.runanywhere.sdk.httpclient.adapter",
         qos: .userInitiated,
@@ -194,7 +194,9 @@ public actor HTTPClientAdapter {
         var needsRefresh = false
         var status = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
         if status == 1 || needsRefresh {
-            _ = try CppBridge.SdkInit.retryHTTP()
+            // Off this actor: a renewal can register the device, and that request
+            // goes through the actor while the renewal waits for it.
+            try await Self.runBlocking { _ = try CppBridge.SdkInit.retryHTTP() }
             status = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
         }
         if status == 0, let ptr = tokenPtr {
@@ -248,6 +250,14 @@ public actor HTTPClientAdapter {
 
     // MARK: - C ABI marshalling (URLSession-flavoured continuation)
 
+    private static func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            executionQueue.async {
+                continuation.resume(with: Result(catching: work))
+            }
+        }
+    }
+
     /// Runs a single `rac_http_request_send` off the cooperative pool and
     /// maps the result back to `Data` / `SDKException`.
     private static func dispatch(
@@ -259,20 +269,16 @@ public actor HTTPClientAdapter {
         trustBoundary: RequestTrustBoundary,
         logger: SDKLogger
     ) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            executionQueue.async {
-                continuation.resume(with: Result {
-                    try syncDispatch(
-                        method: method,
-                        urlString: urlString,
-                        apiKey: apiKey,
-                        authToken: authToken,
-                        body: body,
-                        trustBoundary: trustBoundary,
-                        logger: logger
-                    )
-                })
-            }
+        try await runBlocking {
+            try syncDispatch(
+                method: method,
+                urlString: urlString,
+                apiKey: apiKey,
+                authToken: authToken,
+                body: body,
+                trustBoundary: trustBoundary,
+                logger: logger
+            )
         }
     }
 
