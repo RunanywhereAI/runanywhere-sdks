@@ -11,9 +11,11 @@
 #include "rac_device_live_state_internal.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -37,6 +39,8 @@ struct DeviceManagerState {
     // is_registered flag is stale and must not skip registration. Atomic,
     // because that response can arrive inside a registration's own callback.
     std::atomic<bool> server_unregistered{false};
+    // A registration holds the mutex, on this thread or another one.
+    std::atomic<bool> registering{false};
     std::mutex mutex;
 };
 
@@ -140,19 +144,18 @@ rac_result_t rac_device_manager_sample_live_state(rac_device_live_state_t* out) 
     return RAC_SUCCESS;
 }
 
-// Whether this thread runs a registration. It holds the mutex then and must not
-// ask for it again, not even with try_lock.
-static thread_local bool t_registering = false;
-
 struct RegistrationScope {
-    RegistrationScope() { t_registering = true; }
-    ~RegistrationScope() { t_registering = false; }
+    explicit RegistrationScope(std::atomic<bool>& running) : running_(running) { running_ = true; }
+    ~RegistrationScope() { running_ = false; }
+
+   private:
+    std::atomic<bool>& running_;
 };
 
 // Caller must hold state.mutex.
 static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_environment_t env,
                                               const char* build_token) {
-    const RegistrationScope scope;
+    const RegistrationScope scope(state.registering);
     if (!state.callbacks_set) {
         // Benign during early init: the platform adapter may bind callbacks
         // after the first register-attempt (Web SDK ordering). Caller surfaces
@@ -294,15 +297,18 @@ rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const 
 }
 
 rac_result_t rac_device_manager_register_unless_busy(rac_environment_t env) {
-    if (t_registering) {
-        return RAC_ERROR_SERVICE_BUSY;
-    }
+    // Other holders of the mutex only read device values, so they are worth a short
+    // wait. A registration is not: it may be waiting for the caller's token.
+    constexpr int kMaxWaitMs = 1000;
     auto& state = get_state();
-    std::unique_lock<std::mutex> lock(state.mutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-        return RAC_ERROR_SERVICE_BUSY;
+    std::unique_lock<std::mutex> lock(state.mutex, std::defer_lock);
+    for (int waited_ms = 0; !state.registering && waited_ms < kMaxWaitMs; ++waited_ms) {
+        if (lock.try_lock()) {
+            return register_if_needed_locked(state, env, nullptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return register_if_needed_locked(state, env, nullptr);
+    return RAC_ERROR_SERVICE_BUSY;
 }
 
 rac_bool_t rac_device_manager_is_registered(void) {

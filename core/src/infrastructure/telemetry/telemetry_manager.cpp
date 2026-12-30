@@ -49,8 +49,9 @@ struct rac_telemetry_manager {
     // session/operation id, so the dashboard can group a run's telemetry and no
     // row has a blank Session Id. Generated at manager creation.
     std::string sdk_session_id;
-    // Whether the events of this run belong to an account; see events_need_account().
-    std::atomic<bool> account_expected{false};
+    // Whether the events of this run belong to an account; see find_account_need().
+    enum class AccountNeed { kUnknown, kNo, kYes };
+    std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -1677,18 +1678,23 @@ void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoi
     }
 }
 
+using AccountNeed = rac_telemetry_manager::AccountNeed;
+
 /**
- * Whether the events belong to an account. A development run has one only with a
- * key, and shutdown clears the key: what is still unsent then must not go out
- * unauthenticated, so the last answer stands until the SDK starts again.
+ * A development run has an account only with a key, and the key is there only
+ * while the SDK runs. Before the start the answer is unknown. After shutdown the
+ * last answer stands, so unsent events of an account never go out without it.
  */
-bool events_need_account(rac_telemetry_manager_t* manager) {
+AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
+    // Asked on both sides of the key: a start or a shutdown on another thread
+    // must not make a run with a key look like one without.
+    const bool was_running = rac_state_is_initialized();
     if (rac_env_auth_expected(manager->environment, rac_state_get_api_key())) {
-        manager->account_expected = true;
-    } else if (rac_state_is_initialized()) {
-        manager->account_expected = false;
+        manager->account_need = AccountNeed::kYes;
+    } else if (was_running && rac_state_is_initialized()) {
+        manager->account_need = AccountNeed::kNo;
     }
-    return manager->account_expected;
+    return manager->account_need;
 }
 
 }  // namespace
@@ -1708,17 +1714,19 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     // is fire-and-forget). Keep events queued — rac_auth_handle_*_response
     // kicks a flush the moment a token lands. Keyless staging never expects a
     // token: events flush unauthenticated and the backend attributes them to
-    // the PUBLIC org.
-    const bool requires_auth = events_need_account(manager);
-    if (requires_auth && !rac_auth_is_authenticated()) {
+    // the PUBLIC org. The first event of a start is published before the key is
+    // known, so it waits for the next one.
+    const AccountNeed account = find_account_need(manager);
+    const bool requires_auth = account == AccountNeed::kYes;
+    if (account == AccountNeed::kUnknown || (requires_auth && !rac_auth_is_authenticated())) {
         size_t queued = 0;
         {
             std::lock_guard<std::mutex> lock(manager->queue_mutex);
             queued = manager->queue.size();
         }
         if (queued > 0) {
-            RAC_LOG_DEBUG("Telemetry", "Deferring flush of %zu events: not authenticated yet",
-                          queued);
+            RAC_LOG_DEBUG("Telemetry", "Deferring flush of %zu events: %s", queued,
+                          requires_auth ? "not authenticated yet" : "SDK not started yet");
         }
         return RAC_SUCCESS;
     }

@@ -509,6 +509,7 @@ int main() {
         rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "lease-device", "test", "0.20.0");
     CHECK(telemetry_manager != nullptr, "telemetry lease manager initializes");
     rac_events_set_telemetry_sink(telemetry_manager);
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "", "https://example.invalid", "lease-device");
     // Seed before installing the blocking callback: development managers
     // auto-flush every event as soon as a callback exists.
     rac_sdk_event_publish_failure(RAC_ERROR_INVALID_ARGUMENT, "lease seed", "llm", "leaseSeed",
@@ -557,6 +558,7 @@ int main() {
     CHECK(detach_finished.load(std::memory_order_acquire),
           "telemetry detach completes after all leases quiesce");
     rac_telemetry_manager_destroy(telemetry_manager);
+    rac_state_shutdown();
     rac_sdk_event_clear_queue();
 
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);

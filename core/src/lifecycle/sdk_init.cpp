@@ -279,14 +279,30 @@ rac_result_t request_tokens(rac_environment_t env, const char* request_json, boo
 
 rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session);
 
+// Whether this thread signs in or renews. That publishes auth events, and those
+// can send telemetry on this thread, which asks for a token again.
+thread_local bool t_authenticating = false;
+
+struct AuthenticationScope {
+    AuthenticationScope() { t_authenticating = true; }
+    ~AuthenticationScope() { t_authenticating = false; }
+};
+
 /**
  * Signs in, or renews the token of the account that is signed in. A sign-out
- * after `session` was taken wins over both.
+ * after `session` was taken wins over both. One thread does it at a time; the
+ * others wait and then find a fresh token.
  */
 rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     if (result == nullptr) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+    if (t_authenticating) {
+        return RAC_ERROR_SERVICE_BUSY;
+    }
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const AuthenticationScope scope;
 
     // Single gate, shared with phase-2 step 2 (register/assignments): a JWT is
     // fetched and renewed exactly when this env+key combination expects one. A
@@ -345,11 +361,11 @@ rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     if (rc != RAC_SUCCESS) {
         // Only a refused key ends the account. After any other failure the old
         // tokens stay, so the next request tries to renew them again.
-        if (renewing && rc == RAC_ERROR_UNAUTHORIZED) {
-            (void)rac::auth::drop_tokens(session);
-        }
+        const rac_result_t dropped = renewing && rc == RAC_ERROR_UNAUTHORIZED
+                                         ? rac::auth::drop_tokens(session)
+                                         : RAC_SUCCESS;
         result->set_has_completed_http_setup(false);
-        return rc;
+        return dropped != RAC_SUCCESS ? dropped : rc;
     }
 
     result->set_has_completed_http_setup(true);
@@ -762,18 +778,10 @@ const char* rac_sdk_get_fresh_access_token(void) {
     // Not in the browser: HTTP suspends the module there, and the callers do not
     // expect that. The Web SDK renews the token itself.
 #if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
-    // One thread renews; the others wait and then find a fresh token.
-    static std::mutex renewal_mutex;
-    // Renewing publishes auth events, and those can send telemetry on this
-    // thread, which asks for a token again.
-    static thread_local bool renewing = false;
     const uint64_t session = rac::auth::current_session();
-    if (!renewing && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
-        const std::lock_guard<std::mutex> lock(renewal_mutex);
-        renewing = true;
+    if (!t_authenticating && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
         SdkInitResult result;
         const rac_result_t rc = perform_authentication(&result, session);
-        renewing = false;
         if (rc != RAC_SUCCESS) {
             RAC_LOG_WARNING("SDKInit", "Access token not renewed (rc=%d)", rc);
         }

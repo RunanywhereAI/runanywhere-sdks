@@ -721,6 +721,7 @@ add_executable(test_backend_contract test_backend_contract.cpp)
 target_include_directories(test_backend_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/core/src
 )
 target_link_libraries(test_backend_contract PRIVATE rac_commons)
 rac_link_archive_deps(test_backend_contract)

@@ -13,12 +13,19 @@
  *   POST /api/v2/sdk/telemetry/{modality}    bearer with a key, open without
  */
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <map>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#include "infrastructure/device/rac_device_live_state_internal.h"
 
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
@@ -93,6 +100,10 @@ Answer g_refresh_answer = Answer::kTokens;
 bool g_callback_reads_token = false;
 const char* g_sign_out_during = nullptr;  // the app signs out before this path is answered
 bool g_backend_knows_device = true;
+bool g_delete_fails = false;  // the secure storage cannot delete
+// Each runs once, inside the callback.
+std::function<void()> g_on_device_info;
+std::function<void()> g_on_refresh;
 
 const SentRequest* find_http(const std::string& path) {
     for (const auto& request : g_http) {
@@ -106,6 +117,15 @@ size_t count_http(const std::string& path) {
     size_t count = 0;
     for (const auto& request : g_http) {
         if (request.url.rfind(kBaseUrl + path, 0) == 0)
+            ++count;
+    }
+    return count;
+}
+
+size_t count_telemetry(const char* event_type) {
+    size_t count = 0;
+    for (const auto& batch : g_telemetry) {
+        if (batch.body_has(event_type))
             ++count;
     }
     return count;
@@ -139,6 +159,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         answer = g_authenticate_answer;
         body = token_response("access-token");
     } else if (sent.url.find("/auth/sdk/refresh") != std::string::npos) {
+        if (const auto hook = std::exchange(g_on_refresh, nullptr))
+            hook();
         answer = g_refresh_answer;
         g_token_lifetime_seconds = 3600;
         body = token_response("refreshed-token");
@@ -160,6 +182,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
 }
 
 void fake_device_info(rac_device_registration_info_t* info, void*) {
+    if (const auto hook = std::exchange(g_on_device_info, nullptr))
+        hook();
     info->device_id = "contract-device";
     info->device_model = "Contract Model";
     info->device_name = "Contract Device";
@@ -232,6 +256,8 @@ int fake_secure_retrieve(const char* key, char* out, size_t size, void*) {
 }
 
 int fake_secure_delete(const char* key, void*) {
+    if (g_delete_fails)
+        return RAC_ERROR_SECURE_STORAGE_FAILED;
     g_secure_storage.erase(key);
     return 0;
 }
@@ -495,6 +521,101 @@ void run_renewal_inside_a_registration() {
     CHECK(!g_device.empty() && g_device[0].token == "access-token", "with the new token");
 }
 
+/** Telemetry needs a token while the start, or a retry, already renews it. */
+void run_two_renewals_at_once() {
+    std::fprintf(stdout, "-- two threads need a new token --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_http.clear();
+
+    std::promise<void> renewing;
+    g_on_refresh = [&renewing] {
+        renewing.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    };
+    std::thread retry([] {
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        rac_sdk_retry_http_proto(&out);
+        rac_proto_buffer_free(&out);
+    });
+    renewing.get_future().wait();
+    const char* token = rac_sdk_get_fresh_access_token();
+    retry.join();
+    CHECK(token && std::string(token) == "refreshed-token", "both use the new token");
+    CHECK(count_http("/api/v1/auth/sdk/refresh") == 1, "which was asked for once");
+}
+
+/** Another thread reads the battery level while the backend asks for a registration. */
+void run_registration_while_the_device_is_read() {
+    std::fprintf(stdout, "-- registration while telemetry reads the device --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_device.clear();
+    g_backend_knows_device = false;
+
+    std::promise<void> reading;
+    g_on_device_info = [&reading] {
+        reading.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    };
+    std::thread reader([] {
+        rac_device_live_state_t live = {};
+        rac_device_manager_sample_live_state(&live);
+    });
+    reading.get_future().wait();
+    rac_auth_handle_authenticate_response(token_response("access-token").c_str());
+    reader.join();
+    CHECK(g_device.size() == 1, "the registration waits for the reader");
+}
+
+/** The backend refuses the key, and the stored tokens cannot be deleted. */
+void run_refused_key_with_a_locked_storage() {
+    std::fprintf(stdout, "-- the key is refused and the storage cannot delete --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_refresh_answer = Answer::kRefused;
+    g_authenticate_answer = Answer::kRefused;
+
+    g_delete_fails = true;
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_sdk_retry_http_proto(&out);
+    g_delete_fails = false;
+    SdkInitResult result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
+          "the retry answers");
+    rac_proto_buffer_free(&out);
+    CHECK(result.warning().find(rac_error_message(RAC_ERROR_SECURE_STORAGE_FAILED)) !=
+              std::string::npos,
+          "and says that the tokens are still stored");
+    CHECK(!rac_auth_is_authenticated(), "the account has ended");
+}
+
+/** A development run with a key: no batch leaves as an anonymous one. */
+void run_start_of_development_with_a_key() {
+    std::fprintf(stdout, "-- development with a key: the start --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+        CHECK(count_telemetry("sdk.init.started") == 1, "the first event of the start is sent");
+        CHECK(count_telemetry("sdk.init.completed") == 1, "and the last one");
+        for (const auto& batch : g_telemetry) {
+            CHECK(batch.requires_auth, "each batch says it needs the account");
+        }
+    }
+
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    CHECK(count_telemetry("sdk.init.started") == 1, "without a key it is sent as well");
+    for (const auto& batch : g_telemetry) {
+        CHECK(!batch.requires_auth, "and needs no account");
+    }
+}
+
 /** Events that waited for the account when the SDK stopped. */
 void run_unsent_events_after_shutdown() {
     std::fprintf(stdout, "-- development with a key: unsent events after shutdown --\n");
@@ -625,6 +746,10 @@ int main() {
     run_renewal_while_the_backend_is_down("offline for the sign-in", Answer::kRefused,
                                           Answer::kUnreachable);
     run_renewal_inside_a_registration();
+    run_two_renewals_at_once();
+    run_registration_while_the_device_is_read();
+    run_refused_key_with_a_locked_storage();
+    run_start_of_development_with_a_key();
     run_unsent_events_after_shutdown();
     run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);
