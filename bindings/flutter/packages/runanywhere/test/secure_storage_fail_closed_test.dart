@@ -266,9 +266,10 @@ void main() {
       final adapter = File(
         'lib/adapters/http_client_adapter.dart',
       ).readAsStringSync();
-      final device = File(
+      final device = <String>[
         'lib/native/dart_bridge_device.dart',
-      ).readAsStringSync();
+        'lib/native/device_registration_sender.dart',
+      ].map((path) => File(path).readAsStringSync()).join();
       final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
       final platform = File(
         'lib/native/dart_bridge_platform.dart',

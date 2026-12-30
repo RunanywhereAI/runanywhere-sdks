@@ -5,6 +5,7 @@
 // core and covered by `core/tests/test_backend_contract.cpp`; Dart sends device
 // registration and telemetry, both through `HTTPClientAdapter`.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File;
 import 'dart:typed_data';
@@ -14,6 +15,7 @@ import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/constants/sdk_constants.dart';
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/native/dart_bridge_telemetry.dart';
+import 'package:runanywhere/native/device_registration_sender.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
 import 'package:runanywhere/public/runanywhere.dart';
 
@@ -211,7 +213,7 @@ void main() {
   // in the source.
   test('registration and telemetry use the shared adapter and URL', () {
     final device = File(
-      'lib/native/dart_bridge_device.dart',
+      'lib/native/device_registration_sender.dart',
     ).readAsStringSync();
     final telemetry = File(
       'lib/native/dart_bridge_telemetry.dart',
@@ -230,16 +232,117 @@ void main() {
     expect(publicApi, contains("baseURL: baseURL ?? '',"));
   });
 
-  test('a registration outside of the start is sent too', () {
+  group('device registration', () {
+    late DeviceRegistrationSender sender;
+    late int failures;
+
+    setUp(() {
+      adapter.configure(baseURL: 'https://backend.test', apiKey: 'test-key');
+      adapter.setTokenResolver(({required bool requiresAuth}) async => 'jwt');
+      failures = 0;
+      sender = DeviceRegistrationSender(onFailure: () => failures++);
+    });
+
+    void capture([String body = '{}']) => sender.capture(
+      endpoint: _registerPath,
+      body: body,
+      requiresAuth: true,
+    );
+
+    /// Holds every request until the test answers it.
+    List<Completer<HttpClientResponse>> holdRequests() {
+      final answers = <Completer<HttpClientResponse>>[];
+      adapter.transport = (request) {
+        final answer = Completer<HttpClientResponse>();
+        answers.add(answer);
+        return answer.future;
+      };
+      return answers;
+    }
+
+    test('is sent without anyone asking for it', () async {
+      capture('{"device":1}');
+      expect(requests, isEmpty, reason: 'still inside the call into commons');
+      await pumpEventQueue();
+
+      expect(requests.single.url, 'https://backend.test$_registerPath');
+      expect(utf8.decode(requests.single.body!), '{"device":1}');
+      expect(requests.single.headers['Authorization'], 'Bearer jwt');
+      expect(requests.single.followRedirects, isFalse);
+      expect(failures, 0);
+    });
+
+    test('is waited for, and sent once', () async {
+      capture();
+      await sender.flush();
+      expect(requests, hasLength(1));
+      await pumpEventQueue();
+      expect(requests, hasLength(1));
+    });
+
+    test('fails on every answer but a success and a known device', () async {
+      for (final (status, expected) in <(int, int)>[
+        (201, 0),
+        (409, 0),
+        (500, 1),
+      ]) {
+        failures = 0;
+        statuses.add(status);
+        capture();
+        await sender.flush();
+        expect(failures, expected, reason: 'status $status');
+      }
+    });
+
+    test('unfinished at shutdown counts as failed, once', () async {
+      final answers = holdRequests();
+      capture();
+      await pumpEventQueue();
+
+      sender.stop();
+      expect(failures, 1);
+
+      // The next session has its own registration by now.
+      answers.single.complete(_response(500));
+      await pumpEventQueue();
+      sender.stop();
+      expect(failures, 1);
+    });
+
+    test('not sent yet at shutdown is not sent afterwards', () async {
+      capture();
+      sender.stop();
+      await pumpEventQueue();
+
+      expect(requests, isEmpty);
+      expect(failures, 1);
+    });
+
+    test('that was replaced by a newer one has no say', () async {
+      final answers = holdRequests();
+      capture();
+      await pumpEventQueue();
+      capture();
+      await pumpEventQueue();
+
+      answers.last.complete(_response(201));
+      answers.first.complete(_response(500));
+      await pumpEventQueue();
+
+      expect(failures, 0);
+    });
+  });
+
+  // `DartBridgeDevice` needs the native library.
+  test('commons registrations go through the sender until shutdown', () {
     final device = File(
       'lib/native/dart_bridge_device.dart',
     ).readAsStringSync();
     final callback = device.substring(device.indexOf('int _httpPostCallback('));
-    expect(
-      callback,
-      contains(
-        'scheduleMicrotask(DartBridgeDevice.flushPendingRegistrationPost);',
-      ),
-    );
+    expect(callback, contains('_registrationSender.capture('));
+
+    final stop = device.indexOf('_registrationSender.stop();');
+    expect(stop, isNonNegative);
+    expect(stop, lessThan(device.lastIndexOf('_prefs = null;')));
   });
 }
