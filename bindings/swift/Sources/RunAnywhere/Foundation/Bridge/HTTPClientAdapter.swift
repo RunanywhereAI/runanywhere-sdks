@@ -153,7 +153,7 @@ public actor HTTPClientAdapter {
             throw SDKException(code: .serviceNotAvailable, message: "HTTP adapter not configured", category: .network)
         }
         let urlString = Self.buildURL(base: configuration.baseURL, path: path).absoluteString
-        let token = try await resolveToken(requiresAuth: requiresAuth) ?? heldToken
+        let token = try await resolveToken(requiresAuth: requiresAuth) ?? (requiresAuth ? heldToken : nil)
         if requiresAuth, token == nil {
             throw SDKException(code: .unauthorized, message: "Not signed in", category: .auth)
         }

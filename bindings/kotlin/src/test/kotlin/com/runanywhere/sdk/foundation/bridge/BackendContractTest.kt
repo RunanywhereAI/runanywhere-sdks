@@ -27,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BackendContractTest {
@@ -122,12 +123,27 @@ class BackendContractTest {
         }
 
     @Test
+    fun `an anonymous batch carries no held token`() =
+        runBlocking {
+            coEvery { platformResolveAuthToken() } returns null
+            HTTPClientAdapter.configure(BASE_URL, apiKey = "")
+
+            HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = false, heldToken = "held-token")
+
+            assertFalse("Authorization" in sent.single().headers)
+        }
+
+    @Test
     fun `a repeated shutdown keeps the held token`() {
         for (token in listOf("held-token", null, "")) {
             CppBridgeTelemetry.holdToken(token)
 
             assertEquals("held-token", CppBridgeTelemetry.heldToken)
         }
+
+        CppBridgeTelemetry.unregister()
+
+        assertNull(CppBridgeTelemetry.heldToken)
     }
 
     @Test

@@ -210,7 +210,9 @@ public object HTTPClientAdapter {
     ): ByteArray {
         val snapshot = configuration ?: throw SDKException.networkError("HTTP adapter not configured")
         val url = buildURL(base = snapshot.baseURL, path = path)
-        val token = resolveToken(requiresAuth = requiresAuth).ifEmpty { heldToken.orEmpty() }
+        val token =
+            resolveToken(requiresAuth = requiresAuth)
+                .ifEmpty { heldToken.takeIf { requiresAuth }.orEmpty() }
         if (requiresAuth && token.isEmpty()) throw SDKException.unauthorized()
         requireCurrentConfiguration(snapshot)
 

@@ -102,6 +102,16 @@ final class BackendContractTests: XCTestCase {
         XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer held-token")
     }
 
+    func testAnAnonymousBatchCarriesNoHeldToken() async throws {
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: "")
+
+        _ = try await HTTPClientAdapter.shared.post(
+            Self.telemetryPath, json: "{}", requiresAuth: false, heldToken: "held-token"
+        )
+
+        XCTAssertNil(try onlyRequest().value(forHTTPHeaderField: "Authorization"))
+    }
+
     func testARepeatedShutdownKeepsTheHeldToken() async {
         for token in ["held-token", nil, ""] {
             CppBridge.Telemetry.holdToken(token)
