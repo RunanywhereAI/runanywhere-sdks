@@ -67,9 +67,14 @@ export interface InitializeOptions {
    * with a `baseUrl`, this drives authentication + telemetry via the two-phase init.
    */
   apiKey?: string;
-  /** Control-plane base URL. Required (with `apiKey`) to enable auth + telemetry. */
+  /** Control-plane base URL. Required (with `apiKey`) in production. */
   baseUrl?: string;
-  /** Deployment environment. Defaults to production. */
+  /**
+   * Deployment environment. Defaults to production when an `apiKey` or a
+   * `baseUrl` is given, and to development otherwise. Development without an
+   * `apiKey` sends telemetry without an account. Production without an
+   * `apiKey` sends nothing.
+   */
   environment?: Environment;
   /** Root for model storage and the secure store. Defaults to `~/.runanywhere`. */
   baseDir?: string;
@@ -388,6 +393,14 @@ const CONTROL_PLANE_DISABLED: ControlPlaneOutcome = {
   deviceId: null,
 };
 
+/** An explicit environment is kept. Otherwise a key or a URL means production, and
+ * neither means keyless development, as in the other SDKs. */
+function resolveEnvironment(options: InitializeOptions): Environment {
+  if (options.environment) return options.environment;
+  const hasConnection = Boolean(options.apiKey?.trim() || options.baseUrl?.trim());
+  return hasConnection ? Environment.PRODUCTION : Environment.DEVELOPMENT;
+}
+
 /** Read an SdkInitResult the way commons means it: `httpApplicable` says whether
  * a control plane was reachable in principle, `hasCompletedHttpSetup` whether the
  * handshake actually landed, and a populated `error` means the backend refused. */
@@ -472,7 +485,12 @@ async function runControlPlane(
       phase1Bytes: phase1,
       phase2Bytes: phase2,
     });
-    return outcomeOf(resultBytes, deviceId);
+    const outcome = outcomeOf(resultBytes, deviceId);
+    // Commons reports keyless development as set up, but there is no account and
+    // so no token that could be called live.
+    return apiKey || outcome.status !== 'authenticated'
+      ? outcome
+      : { ...outcome, status: 'disabled', message: 'no apiKey: telemetry is sent without an account' };
   } catch (error) {
     const failure = asSDKException(error);
     return {
@@ -582,7 +600,7 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   async function initialize(options: InitializeOptions = {}): Promise<void> {
     if (ready) return;
     if (initializing) return initializing;
-    environment = options.environment ?? Environment.PRODUCTION;
+    environment = resolveEnvironment(options);
     baseDir = options.baseDir;
     initializing = (async () => {
       await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });

@@ -157,11 +157,13 @@ function runInFreshProcess({
   baseDir,
   baseUrl,
   apiKey,
+  environment = 'production',
   flushTelemetry,
 }: {
   baseDir: string;
   baseUrl?: string;
   apiKey?: string;
+  environment?: 'production' | 'development';
   flushTelemetry?: boolean;
 }): Promise<ChildOutcome> {
   const script = `
@@ -172,7 +174,7 @@ function runInFreshProcess({
       const events = [];
       (async () => { for await (const e of sdk.events) events.push(e); })();
       await sdk.initialize({
-        environment: 'production',
+        environment: ${JSON.stringify(environment)},
         apiKey: ${JSON.stringify(apiKey ?? '')},
         baseUrl: ${JSON.stringify(baseUrl ?? '')},
         baseDir: ${JSON.stringify(baseDir)},
@@ -293,6 +295,36 @@ test('handshake: authenticate, register the device, and POST telemetry with a be
       };
       const events = batch.events ?? batch.telemetry ?? [];
       assert.ok(events.length > 0, 'the batch carries events');
+    } finally {
+      await server.close();
+    }
+  }
+);
+
+test('keyless development: telemetry arrives without an account and nothing signs in',
+  { timeout: 180000, ...SKIP },
+  async () => {
+    const server = await startControlPlane();
+    try {
+      const result = await runInFreshProcess({
+        baseDir: freshBaseDir('keyless'),
+        baseUrl: server.baseUrl,
+        environment: 'development',
+        flushTelemetry: true,
+      });
+
+      assert.equal(result.state.status, 'disabled', JSON.stringify(result.state));
+      assert.equal(result.state.authenticated, false);
+      assert.equal(server.pathsHit('/api/v1/auth/').length, 0, 'there is no key to exchange');
+
+      const telemetry = server.pathsHit('/api/v2/sdk/telemetry/');
+      assert.ok(telemetry.length > 0, 'telemetry batches reached the backend');
+      for (const request of telemetry) {
+        assert.equal(request.method, 'POST');
+        assert.equal(request.headers.authorization, undefined, 'no token is made up');
+        const batch = JSON.parse(request.body) as { events?: unknown[] };
+        assert.ok((batch.events ?? []).length > 0, 'the batch carries events');
+      }
     } finally {
       await server.close();
     }

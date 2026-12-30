@@ -148,6 +148,12 @@ function send(method: string, args: unknown[], onToken?: (t: unknown) => unknown
 /** Control-plane credentials for {@link initialize}. */
 type ControlPlaneOptions = { apiKey?: string; baseUrl?: string; environment?: string };
 
+/** The page passes a plain string. Left out, the facade picks the default. */
+function preloadEnvironment(name: string | undefined): Environment | undefined {
+  if (!name) return undefined;
+  return name === 'production' ? Environment.PRODUCTION : Environment.DEVELOPMENT;
+}
+
 // The v3 surface, built over the same utility host the verbs below talk to.
 // `RpcBackend` forwards each call as `v3.<op>`, so the renderer gets the exact
 // namespaces the main process has without a second implementation. Everything
@@ -244,10 +250,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
         baseDir,
         apiKey: controlPlane?.apiKey,
         baseUrl: controlPlane?.baseUrl,
-        environment:
-          (controlPlane?.environment ?? 'production') === 'production'
-            ? Environment.PRODUCTION
-            : Environment.DEVELOPMENT,
+        environment: preloadEnvironment(controlPlane?.environment),
       })
       .then(() => {
         // Remembered so a re-forked host is initialised automatically (see above).

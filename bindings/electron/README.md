@@ -77,6 +77,10 @@ await RunAnywhere.reset();
 `apiKey` and `baseUrl` drive authentication and telemetry on a desktop-control-plane
 build (`RAC_DESKTOP_ADAPTER=ON`): `initialize` runs the two-phase handshake over the
 bundled libcurl transport. On an inference-only build they are accepted and ignored.
+Without either of them `initialize` starts in development and sends usage telemetry
+without an account: model names, timings, token counts, error messages and device
+details, not prompts, responses, audio or images. Pass `environment: 'production'`
+without an `apiKey` to send nothing.
 `deviceId` is the persistent id commons mints once the control plane runs, otherwise a
 locally-minted fallback.
 

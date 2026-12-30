@@ -1,0 +1,90 @@
+// Which backend `initialize()` talks to when the caller leaves things out, and
+// what `auth.state()` says about it. The native side is a stand-in here;
+// test/feature/telemetry-auth.feature.test.ts runs the real one.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
+import { SdkInitPhase1Request, SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
+
+import type { ControlPlaneRequest, RaBackend } from '../../dist/api/backend';
+import { createRunAnywhere } from '../../dist/api/facade';
+import type { InitializeOptions } from '../../dist/api/facade';
+
+const BAKED_URL = 'https://baked.example.test';
+const KEY = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
+
+/** Start the SDK over a backend that accepts everything, and keep what it was asked. */
+async function start(options?: InitializeOptions, bakedUrl = BAKED_URL) {
+  const requests: ControlPlaneRequest[] = [];
+  const signedIn = (): boolean => Boolean(requests[0]?.apiKey);
+  const backend = {
+    initialize: async () => undefined,
+    version: async () => '0.0.0',
+    secureGet: async () => null,
+    devicePersistentId: async () => 'device-1',
+    hasControlPlane: async () => true,
+    devStagingBaseUrl: async () => bakedUrl,
+    configureControlPlane: async (request: ControlPlaneRequest) => {
+      requests.push(request);
+      return SdkInitResult.encode(
+        SdkInitResult.create({ httpApplicable: true, hasCompletedHttpSetup: true })
+      ).finish();
+    },
+    authState: async () => ({ authenticated: signedIn() }),
+  } as unknown as RaBackend;
+  const sdk = createRunAnywhere(backend);
+  await sdk.initialize(options);
+  return { sdk, request: requests[0], state: await sdk.auth.state() };
+}
+
+for (const options of [undefined, {}, { apiKey: ' ', baseUrl: ' ' }]) {
+  test(`initialize(${JSON.stringify(options) ?? ''}) means keyless development`, async () => {
+    const { sdk, request, state } = await start(options);
+
+    assert.equal(sdk.environment, 'development');
+    assert.equal(request.environment, 0);
+    assert.equal(request.apiKey, '');
+    assert.equal(request.baseUrl, BAKED_URL);
+    const phase1 = SdkInitPhase1Request.decode(request.phase1Bytes);
+    assert.equal(phase1.environment, SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT);
+    assert.equal(phase1.baseUrl, BAKED_URL);
+
+    assert.equal(state.status, 'disabled', 'without an account there is no live token');
+    assert.equal(state.authenticated, false);
+  });
+}
+
+test('a build without a baked URL stays offline when nothing is given', async () => {
+  const { request, state } = await start({}, '');
+  assert.equal(request, undefined);
+  assert.equal(state.status, 'disabled');
+});
+
+test('an explicit production environment without a key sends nothing', async () => {
+  for (const options of [
+    { environment: 'production' as const },
+    { environment: 'production' as const, baseUrl: KEY.baseUrl },
+  ]) {
+    const { sdk, request, state } = await start(options);
+    assert.equal(sdk.environment, 'production');
+    assert.equal(request, undefined);
+    assert.equal(state.status, 'disabled');
+  }
+});
+
+test('a key and a URL mean production on that URL', async () => {
+  const { sdk, request, state } = await start(KEY);
+  assert.equal(sdk.environment, 'production');
+  assert.equal(request.environment, 2);
+  assert.equal(request.apiKey, KEY.apiKey);
+  assert.equal(request.baseUrl, KEY.baseUrl);
+  assert.equal(state.status, 'authenticated');
+});
+
+test('an explicit development environment keeps the key and the URL', async () => {
+  const { sdk, request } = await start({ ...KEY, environment: 'development' });
+  assert.equal(sdk.environment, 'development');
+  assert.equal(request.apiKey, KEY.apiKey);
+  assert.equal(request.baseUrl, KEY.baseUrl);
+});
