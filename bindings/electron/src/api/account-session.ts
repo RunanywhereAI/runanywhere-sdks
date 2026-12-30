@@ -16,6 +16,7 @@ export class AccountSession {
   private answer: Uint8Array | null = null;
   /** Done when the main process knows the last change of `signedOut`. */
   private reported: Promise<void> | void = undefined;
+  private signOutCount = 0;
 
   constructor(
     private signedOut = false,
@@ -24,6 +25,11 @@ export class AccountSession {
 
   get isSignedOut(): boolean {
     return this.signedOut;
+  }
+
+  /** How often the app asked to sign out of this host. */
+  get signOuts(): number {
+    return this.signOutCount;
   }
 
   /** The app starts without an account. That takes its turn too: the core has one state. */
@@ -38,13 +44,15 @@ export class AccountSession {
   }
 
   signOut(run: () => Promise<void>): Promise<void> {
+    this.signOutCount += 1;
     this.set(true);
     return this.onceReported(this.inTurn(run));
   }
 
   /**
    * Bring a host to where the last one was. The first window that comes back does it for all of
-   * them: another start would replace the account that is back already.
+   * them: another start would replace the account that is back already, or bring back one that
+   * signed out.
    */
   restore(run: () => Promise<Uint8Array>): Promise<Uint8Array> {
     return this.onceReported(this.inTurn(async () => this.answer ?? this.remember(run)));

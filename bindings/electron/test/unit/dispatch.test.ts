@@ -67,6 +67,50 @@ function makeDeps(overrides: Partial<DispatchDeps> = {}): DispatchDeps {
   };
 }
 
+// ---- RUNS ----------------------------------------------------------------
+
+test('a request for a run that is over does not reach the host', async () => {
+  const calls: string[] = [];
+  const methods = ['v3.retryControlPlane', 'v3.clearAuth', 'v3.unload', 'v3.llmGenerate', 'v3.shutdown'];
+  const api = Object.fromEntries(methods.map((name) => [name, async () => void calls.push(name)]));
+  let end = Promise.resolve();
+  const deps = makeDeps({ api, endOf: (run) => (run === 'run-2' ? undefined : end) });
+  const answers = async (run?: string) => {
+    calls.length = 0;
+    const port = makePort();
+    methods.forEach((method, id) => dispatch(port, { id, method, args: [], run }, deps));
+    await tick();
+    return port.posts;
+  };
+
+  const late = await answers('run-1');
+  assert.deepEqual(calls, []);
+  assert.deepEqual(late.map(({ id, ok }) => [id, ok]), [
+    [0, false],
+    [1, false],
+    [2, false],
+    [3, false],
+    [4, true], // it is shut down already
+  ]);
+  end = Promise.reject(new Error('teardown'));
+  assert.match(asSDKException((await answers('run-1')).at(-1)?.error).message, /teardown/);
+  let finish = () => {};
+  end = new Promise((resolve) => (finish = resolve));
+  const during = await answers('run-1');
+  assert.equal(during.length, 4, 'a shutdown that is still running is waited for');
+  finish();
+  await tick();
+  assert.deepEqual([during[4].id, during[4].ok], [4, true]);
+  const error = asSDKException(late[0].error);
+  assert.match(error.message, /was shut down: call initialize\(\) again/);
+  assert.equal(error.code, ErrorCodes.INVALID_STATE);
+
+  for (const run of ['run-2', undefined]) {
+    await answers(run);
+    assert.deepEqual(calls, methods);
+  }
+});
+
 // ---- STREAMING ----------------------------------------------------------
 
 test('streaming method injects onToken and posts token, token, done in order', async () => {

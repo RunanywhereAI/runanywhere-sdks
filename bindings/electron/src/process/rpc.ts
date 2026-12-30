@@ -7,6 +7,8 @@ export interface RpcRequest {
   id: number;
   method: string; // an addon method name, or "version"
   args: unknown[];
+  /** The run of the host that the client started. The host refuses the request when it is over. */
+  run?: string;
 }
 
 /** utility host -> renderer/main. Either a stream event or a terminal reply. */
@@ -66,16 +68,30 @@ export function isSignOutReport(message: unknown): message is SignOutReport {
   );
 }
 
-/** main process -> utility host: a `SignOutReport` is kept for the next host. */
-export interface SignOutReceipt {
-  signOutRecorded: true;
+/** utility host -> main process: the app shut the SDK down, which ended this run of the host. */
+export interface ShutdownReport {
+  endedRun: string;
 }
 
-export function isSignOutReceipt(message: unknown): message is SignOutReceipt {
+export function isShutdownReport(message: unknown): message is ShutdownReport {
   return (
     typeof message === 'object' &&
     message !== null &&
-    (message as SignOutReceipt).signOutRecorded === true
+    typeof (message as ShutdownReport).endedRun === 'string'
+  );
+}
+
+/** main process -> utility host: a sign-out is kept for the next host, or every window was told
+ * of a shutdown. Reports are answered in order. */
+export interface ReportReceipt {
+  reportHandled: true;
+}
+
+export function isReportReceipt(message: unknown): message is ReportReceipt {
+  return (
+    typeof message === 'object' &&
+    message !== null &&
+    (message as ReportReceipt).reportHandled === true
   );
 }
 

@@ -1,5 +1,6 @@
-// Who stays signed out after a host crash. All windows share one utility host, so each
-// test here is one NativeBackend that gets the requests of several of them.
+// What the windows of an app do to each other, and who stays signed out after a host crash.
+// All windows share one utility host, so each test here is one NativeBackend that gets the
+// requests of several of them.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
@@ -8,13 +9,16 @@ import { SDKError } from '@runanywhere/proto-ts/errors';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import { AccountSession } from '../../dist/api/account-session';
-import type { ControlPlaneRequest } from '../../dist/api/backend';
+import type { ControlPlaneRequest, RaBackend } from '../../dist/api/backend';
 import { createRunAnywhere } from '../../dist/api/facade';
+import type { RunAnywhereApi } from '../../dist/api/facade';
 import { NativeBackend } from '../../dist/api/native-backend';
+import { Environment } from '../../dist/api/types';
 import type { NativeAddon } from '../../dist/bridge';
 import { clearCatalog, registerCatalog } from '../../dist/catalog';
+import type { Catalog } from '../../dist/catalog';
 
-const START = { apiKey: 'key', hostRun: 0 } as ControlPlaneRequest;
+const START = { apiKey: 'key' } as ControlPlaneRequest;
 const RESTORE = { ...START, restoring: true };
 const SIGNED_IN = SdkInitResult.encode(
   SdkInitResult.fromPartial({ httpApplicable: true, hasCompletedHttpSetup: true })
@@ -28,10 +32,12 @@ function host({
   signedOut = false,
   started = SIGNED_IN,
   reported = Promise.resolve(),
+  windowsKnow = Promise.resolve(),
   others = {} as Partial<NativeAddon>,
 } = {}) {
   const calls: string[] = [];
   const reports: boolean[] = [];
+  const endedRuns: string[] = [];
   /** Native work takes a moment, on another thread. */
   const run = async <T>(name: string, result: T): Promise<T> => {
     calls.push(`${name} begins`);
@@ -54,7 +60,11 @@ function host({
     reports.push(now);
     return reported;
   });
-  return { backend: new NativeBackend(addon, account), calls, reports };
+  const backend = new NativeBackend(addon, account, (run) => {
+    endedRuns.push(run);
+    return windowsKnow;
+  });
+  return { backend, calls, reports, endedRuns };
 }
 
 async function messageOf(result: Promise<Uint8Array>): Promise<string> {
@@ -123,8 +133,8 @@ test('a window that starts during a shutdown waits for all of it', async () => {
   const { backend, calls } = host();
   await backend.voiceOpen(new Uint8Array());
   const shutdown = backend.shutdown();
-  const hostRun = await backend.initialize();
-  await backend.configureControlPlane({ ...START, hostRun });
+  const begun = await backend.initialize();
+  await backend.configureControlPlane({ ...START, begun });
   await shutdown;
   assert.deepEqual(
     calls,
@@ -139,15 +149,22 @@ test('a host that was shut down is started again', async () => {
   const { backend, calls } = host();
   await backend.configureControlPlane(RESTORE);
   await backend.shutdown();
-  await backend.configureControlPlane({ ...RESTORE, hostRun: await backend.hostRun() });
+  await backend.configureControlPlane({ ...RESTORE, begun: await backend.initialize() });
   assert.deepEqual(
     calls.filter((call) => call.endsWith('begins')),
-    ['sign-in begins', 'shutdown begins', 'sign-in begins']
+    ['sign-in begins', 'shutdown begins', 'native start begins', 'sign-in begins']
   );
 });
 
 const ACCOUNT = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
 const NO_BACKEND = { environment: 'production' } as const;
+const CATALOG = {
+  'fixture-llm': {
+    type: 'llm',
+    files: [{ url: 'https://example.com/model.gguf', as: 'model.gguf' }],
+    primary: 'model.gguf',
+  },
+} satisfies Catalog;
 /** What the facade reads from the addon during a start. */
 const FACADE_READS = {
   version: '0.0.0',
@@ -165,13 +182,7 @@ for (const [moment, call, answer, options] of [
   for (const restarts of [false, true]) {
     const what = restarts ? 'shuts the host down and starts it' : 'shuts the host down';
     test(`a start fails when another window ${what} while it ${moment}`, async () => {
-      registerCatalog({
-        'fixture-llm': {
-          type: 'llm',
-          files: [{ url: 'https://example.com/model.gguf', as: 'model.gguf' }],
-          primary: 'model.gguf',
-        },
-      });
+      registerCatalog(CATALOG);
       try {
         let meanwhile: (() => Promise<void>) | undefined;
         let wasReady = false;
@@ -197,7 +208,7 @@ for (const [moment, call, answer, options] of [
           if (restarts) await other.initialize(options);
         };
         calls.length = 0;
-        await assert.rejects(window.initialize(options), /shut the SDK down while it started/);
+        await assert.rejects(window.initialize(options), /was shut down meanwhile/);
         assert.deepEqual([window.isReady, window.version, window.deviceId], [false, '', '']);
         // The other calls come after the window is ready for local use.
         if (call === 'modelRegistryRegister') assert.equal(wasReady, false, 'nor was it before');
@@ -216,6 +227,19 @@ for (const [moment, call, answer, options] of [
   }
 }
 
+test('a backend of the app can be frozen', async () => {
+  const { backend } = host({ others: FACADE_READS });
+  const own = Object.fromEntries(
+    Object.getOwnPropertyNames(NativeBackend.prototype).map((name) => {
+      const operation = Reflect.get(backend, name) as (...args: unknown[]) => unknown;
+      return [name, (...args: unknown[]) => operation.apply(backend, args)];
+    })
+  );
+  const window = createRunAnywhere(Object.freeze(own) as unknown as RaBackend);
+  await window.initialize(ACCOUNT);
+  assert.equal(window.isReady, true);
+});
+
 for (const [signIn, started] of [
   ['works', SIGNED_IN],
   ['is refused', REFUSED],
@@ -226,12 +250,142 @@ for (const [signIn, started] of [
     await other.initialize(ACCOUNT);
     calls.length = 0;
     const start = window.initialize(ACCOUNT);
-    const failed = assert.rejects(start, /shut the SDK down while it started/);
+    const failed = assert.rejects(start, /was shut down meanwhile/);
     while (!calls.includes('sign-in begins')) await setImmediate();
     await other.reset();
     await failed;
     assert.deepEqual([window.isReady, window.version, window.deviceId], [false, '', '']);
     assert.equal((await window.auth.state()).status, 'disabled');
+  });
+}
+
+/** `window` starts, and `meanwhile` happens in another one while the native `call` is running. */
+async function startWhile(
+  call: keyof NativeAddon,
+  options: { apiKey?: string; baseUrl?: string },
+  meanwhile: (other: RunAnywhereApi) => Promise<unknown>
+) {
+  let hold: (() => Promise<unknown>) | undefined;
+  const { backend, calls } = host({
+    others: {
+      ...FACADE_READS,
+      [call]: async () => {
+        const held = hold;
+        hold = undefined;
+        await held?.();
+        return call === 'devicePersistentId' ? 'device-1' : new Uint8Array();
+      },
+    },
+  });
+  const [window, other] = [createRunAnywhere(backend), createRunAnywhere(backend)];
+  await other.initialize(options);
+  calls.length = 0;
+  hold = () => meanwhile(other);
+  registerCatalog(CATALOG);
+  try {
+    await window.initialize(options);
+  } finally {
+    clearCatalog();
+  }
+  assert.equal(hold, undefined, 'it happened during the start');
+  assert.equal(calls[0], 'native start begins');
+  return { window, other, calls: calls.slice(2).filter((name) => name.endsWith('begins')) };
+}
+
+for (const [moment, call] of [
+  ['adds its catalog', 'modelRegistryRegister'],
+  ['is about to sign in', 'devicePersistentId'],
+] as const) {
+  test(`a sign-out in another window counts for a start that ${moment}`, async () => {
+    const { window, other, calls } = await startWhile(call, ACCOUNT, (app) => app.auth.clear());
+    assert.deepEqual(calls, ['sign-out begins'], 'nothing signs in after it');
+    assert.equal(window.isReady, true, 'the window works without an account');
+    for (const { auth } of [window, other]) {
+      const { status, message } = await auth.state();
+      assert.deepEqual([status, message], ['offline', 'signed out']);
+    }
+  });
+
+  test(`a start signs in when the app did so again while it ${moment}`, async () => {
+    const { window, calls } = await startWhile(call, ACCOUNT, async (app) => {
+      await app.auth.clear();
+      await app.auth.retry();
+    });
+    assert.deepEqual(calls, ['sign-out begins', 'retry begins', 'sign-in begins']);
+    assert.equal(window.isReady, true);
+  });
+}
+
+test('without an account, a sign-out in another window does not hold up a start', async () => {
+  const keyless = { environment: Environment.DEVELOPMENT, baseUrl: ACCOUNT.baseUrl };
+  const { calls } = await startWhile('devicePersistentId', keyless, (app) => app.auth.clear());
+  assert.deepEqual(calls, ['sign-out begins', 'sign-in begins']);
+});
+
+test('a second sign-out counts for a start that began after the first', async () => {
+  const { backend, calls } = host();
+  await backend.clearAuth();
+  const begun = await backend.initialize();
+  await backend.clearAuth();
+  calls.length = 0;
+  assert.equal(await messageOf(backend.configureControlPlane({ ...START, begun })), 'signed out');
+  assert.equal(calls[0], 'start without a sign-in begins');
+});
+
+test('a start that began after a sign-out signs in', async () => {
+  const { backend, calls, reports } = host();
+  await backend.clearAuth();
+  const begun = await backend.initialize();
+  assert.equal(await messageOf(backend.configureControlPlane({ ...START, begun })), '');
+  assert.equal(calls.at(-1), 'sign-in ends');
+  assert.deepEqual(reports, [true, false]);
+});
+
+test('a sign-out during the sign-in of another window is what both of them see', async () => {
+  const { backend, calls } = host({ others: FACADE_READS });
+  const [window, other] = [createRunAnywhere(backend), createRunAnywhere(backend)];
+  await other.initialize(ACCOUNT);
+  calls.length = 0;
+  const start = window.initialize(ACCOUNT);
+  while (!calls.includes('sign-in begins')) await setImmediate();
+  await other.auth.clear();
+  await start;
+  assert.equal(calls.at(-1), 'sign-out ends');
+  assert.equal((await window.auth.state()).message, 'signed out');
+});
+
+test('a host that the app shut down is not restored', async () => {
+  const { backend, calls } = host();
+  await backend.initialize({ restoring: true });
+  await backend.shutdown();
+  calls.length = 0;
+  await assert.rejects(backend.initialize({ restoring: true }), /nothing is restored/);
+  assert.deepEqual(calls, [], 'it stays shut down');
+  await backend.initialize();
+  assert.equal(calls.length, 2, 'until the app starts it');
+});
+
+for (const works of [true, false]) {
+  test(`a shutdown that ${works ? 'works' : 'fails'} begins when every window knows`, async () => {
+    let confirm = () => {};
+    const windowsKnow = new Promise<void>((resolve) => (confirm = resolve));
+    const { backend, calls, endedRuns } = host({
+      windowsKnow,
+      others: works ? {} : { shutdown: () => Promise.reject(new Error('native')) },
+    });
+    const { run } = await backend.initialize();
+    await backend.voiceOpen(new Uint8Array());
+    calls.length = 0;
+    assert.equal(backend.endOf(run), undefined);
+    const shutdown = backend.shutdown();
+    shutdown.catch(() => {});
+    assert.equal(backend.endOf(run), shutdown, 'a second window gets the same one');
+    for (let i = 0; i < 4; i++) await setImmediate();
+    assert.deepEqual(endedRuns, [run]);
+    assert.deepEqual(calls, [], 'the host can die in the teardown');
+    confirm();
+    await (works ? shutdown : assert.rejects(shutdown, /native/));
+    assert.notEqual(await backend.hostRun(), run);
   });
 }
 
@@ -241,7 +395,7 @@ test('a shutdown waits for a sign-in, and a window that comes back after it star
   await Promise.all([
     backend.retryControlPlane(),
     backend.shutdown(),
-    backend.configureControlPlane({ ...RESTORE, hostRun: 1 }),
+    backend.configureControlPlane(RESTORE),
   ]);
   assert.deepEqual(calls.slice(2), [
     'retry begins',

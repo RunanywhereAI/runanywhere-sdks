@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import * as path from 'node:path';
 
 import type { RunAnywhereMain as RunAnywhereMainClass, RunAnywhereMainOptions } from '../../dist/process/main';
-import { isSignOutReceipt } from '../../dist/process/rpc';
+import { isReportReceipt } from '../../dist/process/rpc';
 
 // If electron isn't installed (resolve throws), skip the whole file gracefully.
 let electronPath: string | null = null;
@@ -299,7 +299,7 @@ test('a host is told that its report is kept, one that was replaced is not', { s
   const { RunAnywhereMain, state } = freshMain();
   const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
   const receipts = (fork: number) =>
-    state.forks[fork].child.posts.map(({ msg }) => msg).filter(isSignOutReceipt).length;
+    state.forks[fork].child.posts.map(({ msg }) => msg).filter(isReportReceipt).length;
   m.connect(asWebContents(fakeWebContents()));
   state.forks[0].child.emit('message', { ready: true });
   assert.equal(receipts(0), 0);
@@ -310,6 +310,34 @@ test('a host is told that its report is kept, one that was replaced is not', { s
   m.connect(asWebContents(fakeWebContents()));
   state.forks[0].child.emit('message', { signedOut: true });
   assert.deepEqual([receipts(0), receipts(1)], [2, 0]);
+});
+
+test('every window is told of a shutdown before the host may answer the one that asked', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+  const windows = [fakeWebContents(), fakeWebContents(), fakeWebContents()];
+  for (const wc of windows) m.connect(asWebContents(wc));
+  windows[2].destroyed = true;
+  const { child } = state.forks[0];
+  const toldFirst: number[] = [];
+  const post = child.postMessage.bind(child);
+  child.postMessage = (msg, transfer) => {
+    toldFirst.push(windows.filter((wc) => wc.sent.length > 0).length);
+    post(msg, transfer);
+  };
+  child.emit('message', { endedRun: 'run-1' });
+  assert.deepEqual(
+    windows.map((wc) => wc.sent),
+    [...Array(2).fill([{ channel: 'runanywhere-host-shut-down', args: ['run-1'] }]), []]
+  );
+  assert.deepEqual(toldFirst, [2]);
+  assert.ok(isReportReceipt(child.posts.at(-1)?.msg));
+
+  m.kill();
+  m.connect(asWebContents(windows[0]));
+  windows[0].sent.length = 0;
+  child.emit('message', { endedRun: 'run-1' });
+  assert.deepEqual(windows[0].sent, [], 'a host that was replaced is over anyway');
 });
 
 test('a killed host does not undo the sign-out of the one that replaced it', { skip: SKIP }, () => {

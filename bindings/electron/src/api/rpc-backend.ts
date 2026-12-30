@@ -14,10 +14,12 @@ import type {
   NativeTtsOptions,
   NativeVadConfig,
 } from './options';
+import { SDKException } from '../errors';
 import { rpcMethodFor } from './backend';
 import type {
   BackendLoadOptions,
   ControlPlaneRequest,
+  HostMark,
   LoadSlot,
   LoadedModel,
   NativeAudio,
@@ -47,6 +49,11 @@ export type RpcSend = (
   onChunk?: (chunk: unknown) => void
 ) => Promise<unknown>;
 
+function isHostMark(value: unknown): value is HostMark {
+  const mark = value as HostMark | null;
+  return typeof mark?.run === 'string' && mark.run !== '' && typeof mark.signOuts === 'number';
+}
+
 /** Renderer-side backend that forwards every operation to the utility host. */
 export class RpcBackend implements RaBackend {
   constructor(private readonly send: RpcSend) {}
@@ -59,10 +66,17 @@ export class RpcBackend implements RaBackend {
   version(): Promise<string> {
     return this.call('version', []);
   }
-  initialize(opts: { secureDir?: string; baseDir?: string }): Promise<number> {
-    return this.call('initialize', [opts]);
+  async initialize(opts: {
+    secureDir?: string;
+    baseDir?: string;
+    restoring?: boolean;
+  }): Promise<HostMark | undefined> {
+    const mark = await this.call<unknown>('initialize', [opts]);
+    // The host file of a release before 0.21 (`hostPath`) answers nothing.
+    if (mark === undefined || isHostMark(mark)) return mark;
+    throw SDKException.unknown('the inference host is not from this SDK version');
   }
-  hostRun(): Promise<number> {
+  hostRun(): Promise<string> {
     return this.call('hostRun', []);
   }
   shutdown(): Promise<void> {

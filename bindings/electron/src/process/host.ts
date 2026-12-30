@@ -13,8 +13,8 @@ import { addon } from '../bridge';
 import { isCatalogId, registerCatalog } from '../catalog';
 import { resolveModel, isRemoteSource, assertRemoteSupported, ModelKind, modelStatus, pathExists } from '../download';
 import { dispatch, DuplexCalls } from './dispatch';
-import { isCallReply, isSignOutReceipt, RpcRequest, SIGNED_OUT_ENV } from './rpc';
-import type { SignOutReport } from './rpc';
+import { isCallReply, isReportReceipt, RpcRequest, SIGNED_OUT_ENV } from './rpc';
+import type { ShutdownReport, SignOutReport } from './rpc';
 
 // Catalog registration is per process, and this is the process that resolves and
 // downloads models. RunAnywhereMain passes the app's catalog module through
@@ -134,16 +134,16 @@ interface ParentPort {
 }
 const parentPort = (process as unknown as { parentPort: ParentPort }).parentPort;
 
-// The reports of a sign-out or a sign-in that the main process has not confirmed, oldest first.
+// The reports that the main process has not confirmed, oldest first.
 const unconfirmedReports: Array<() => void> = [];
-const account = new AccountSession(
-  process.env[SIGNED_OUT_ENV] === '1',
-  (signedOut) =>
-    new Promise((confirmed) => {
-      unconfirmedReports.push(confirmed);
-      const report: SignOutReport = { signedOut };
-      parentPort.postMessage(report);
-    })
+function tellMain(report: SignOutReport | ShutdownReport): Promise<void> {
+  return new Promise((confirmed) => {
+    unconfirmedReports.push(confirmed);
+    parentPort.postMessage(report);
+  });
+}
+const account = new AccountSession(process.env[SIGNED_OUT_ENV] === '1', (signedOut) =>
+  tellMain({ signedOut })
 );
 
 // Route addon methods to the native addon (bound so `this` is the addon), plus
@@ -152,10 +152,8 @@ const account = new AccountSession(
 // The v3 surface's single source of native state. The renderer's RpcBackend
 // forwards each `v3.<op>` call straight to a method on this instance, so every
 // integer handle stays inside this process.
-const v3Backend = new NativeBackend(addon, account) as unknown as Record<
-  string,
-  (...a: unknown[]) => unknown
->;
+const nativeBackend = new NativeBackend(addon, account, (endedRun) => tellMain({ endedRun }));
+const v3Backend = nativeBackend as unknown as Record<string, (...a: unknown[]) => unknown>;
 
 const addonMap = addon as unknown as Record<string, (...a: unknown[]) => unknown>;
 const api = new Proxy(addonMap, {
@@ -186,10 +184,11 @@ const deps = {
   getVersion: () => addon.version,
   resolveLoadArgs,
   duplex,
+  endOf: (run: string) => nativeBackend.endOf(run),
 };
 
 parentPort.on('message', (e) => {
-  if (isSignOutReceipt(e.data)) {
+  if (isReportReceipt(e.data)) {
     unconfirmedReports.shift()?.();
     return;
   }

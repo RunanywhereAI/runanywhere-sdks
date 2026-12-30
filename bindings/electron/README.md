@@ -181,10 +181,11 @@ Tool executors passed from a renderer run in the renderer. They cannot reach the
 native addon directly.
 
 All windows of one `RunAnywhereMain` share one utility process, and so one account: start
-them with the same options. `reset()` in one window shuts the SDK down for all of them: a
-start that still runs in another window then fails, and can be repeated. After a crash of
-that process the first window that reconnects starts the next one for all, and signs in
-again when there is an account.
+them with the same options. `auth.clear()` in one window signs all of them out, also one that
+is still starting. `reset()` in a window that has started the SDK shuts it down for all of
+them: a start that still runs in another window then fails, and in every window `isReady()`
+is false until it calls `initialize()` again. After a crash of that process the first window
+that reconnects starts the next one for all, and signs in again when there is an account.
 
 Renderers that bundle the SDK can import audio helpers:
 

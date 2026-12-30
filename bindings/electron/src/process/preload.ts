@@ -130,14 +130,36 @@ ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   );
 });
 
+// A window shut the SDK down for all of them, so this one must not start it again by itself:
+// the app does, with the options it wants then.
+ipcRenderer.on('runanywhere-host-shut-down', (_e, run: string) => {
+  if (!forgetStart(restore ? undefined : run)) return;
+  initOptions = null;
+  if (restore) cancelRestore();
+});
+
+/** Fail the calls that wait for a replacement host, and leave that one as it is. */
+function cancelRestore(): void {
+  restore = null;
+  failReady(SDKException.invalidState('another window shut the SDK down: call initialize() again'));
+  armReady();
+  if (port) markReady();
+}
+
 /** Let calls through to a host that did not start. */
 function openGate(): void {
   armReady();
   markReady();
 }
 
-/** Post one request on the current port, whether or not the gate is open. */
-function post(method: string, args: unknown[], onToken?: (t: unknown) => unknown): Promise<unknown> {
+/** Post one request on the current port, whether or not the gate is open. `run` is the one it
+ * belongs to, when a start of this window knows it. */
+function post(
+  run: string | undefined,
+  method: string,
+  args: unknown[],
+  onToken?: (t: unknown) => unknown
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     if (!port) {
       reject(SDKException.unknown('inference host is not connected'));
@@ -145,12 +167,14 @@ function post(method: string, args: unknown[], onToken?: (t: unknown) => unknown
     }
     const id = nextId++;
     pending.set(id, { resolve, reject, onToken });
-    port.postMessage({ id, method, args });
+    port.postMessage({ id, method, args, ...(run !== undefined && { run }) });
   });
 }
 
 function send(method: string, args: unknown[], onToken?: (t: unknown) => unknown): Promise<unknown> {
-  return ready.then(() => post(method, args, onToken));
+  // Read after the wait, because a replacement host has a run of its own. `v3` knows nothing of
+  // one that did not start.
+  return ready.then(() => post(restore ? undefined : started().begun?.run, method, args, onToken));
 }
 
 /**
@@ -164,21 +188,27 @@ function send(method: string, args: unknown[], onToken?: (t: unknown) => unknown
  */
 function restoreHost(options: InitializeOptions): void {
   const deadBefore = deadHosts;
+  // A host that died meanwhile left the gate to its own replacement, and a shutdown opened it.
+  const isOver = () => deadHosts !== deadBefore || restore !== 'running';
   restore = 'running';
   armReady();
-  const replacement = createFacade(new RpcBackend(post), { restoring: true });
+  // What is left of a start that is over must not reach the next one.
+  const postForRestore: typeof send = (...request) =>
+    isOver()
+      ? Promise.reject(SDKException.invalidState('this start is over'))
+      : post(replacement.started().begun?.run, ...request);
+  const replacement = createFacade(new RpcBackend(postForRestore), { restoring: true });
   // Creating a facade points the audio helpers at its backend.
   bindAudioBackend(backend);
   replacement.api.initialize(options).then(
     () => {
-      // A host that died meanwhile left the gate to its own replacement.
-      if (deadHosts !== deadBefore) return;
+      if (isOver()) return;
       restore = null;
       continueFrom(replacement.started());
       markReady();
     },
     (error: Error) => {
-      if (deadHosts !== deadBefore) return;
+      if (isOver()) return;
       restore = 'failed';
       failReady(error);
     }
@@ -199,7 +229,7 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 // namespaces the main process has without a second implementation. Everything
 // it returns is contextBridge-safe (see iter.ts's bridgeStream).
 const backend = new RpcBackend(send);
-const { api: v3, continueFrom } = createFacade(backend);
+const { api: v3, started, continueFrom, forgetStart } = createFacade(backend);
 
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,
@@ -244,9 +274,15 @@ contextBridge.exposeInMainWorld('runanywhere', {
     if (restore) await ready.catch(() => {});
     // A host that did not start is still there, so it can be shut down.
     if (restore === 'failed') openGate();
-    await v3.reset();
-    initOptions = null;
-    restore = null;
+    try {
+      await v3.reset();
+    } finally {
+      // Also when the shutdown failed: the next host must not start by itself then.
+      if (!v3.isReady) {
+        initOptions = null;
+        restore = null;
+      }
+    }
   },
 
   // ---- core members, every one a FUNCTION ----

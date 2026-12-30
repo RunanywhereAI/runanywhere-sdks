@@ -19,7 +19,7 @@ import {
   createSegmentationNamespace,
 } from './assets';
 import type { ImagesNamespace, LoraNamespace, ModelsNamespace, SegmentationNamespace } from './assets';
-import type { AuthState, RaBackend } from './backend';
+import type { AuthState, HostMark, RaBackend } from './backend';
 import {
   backendsForRegistry,
   unavailableCapabilities,
@@ -452,7 +452,7 @@ async function runControlPlane(
   environment: Environment,
   version: string,
   restoring: boolean,
-  hostRun: number | undefined,
+  begun: HostMark | undefined,
   reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
   let deviceId = '';
@@ -511,7 +511,7 @@ async function runControlPlane(
       phase1Bytes: phase1,
       phase2Bytes: phase2,
       restoring,
-      hostRun,
+      begun,
     });
     return outcomeOf(resultBytes, deviceId, apiKey !== '');
   } catch (error) {
@@ -567,18 +567,46 @@ async function findDownloadedModels(abi: ModelAbi): Promise<void> {
   }
 }
 
+/** `backend` for the calls that belong to a start: when that is over, those that wait fail at
+ * once, and no other one is sent. */
+function callsUntil(over: AbortSignal, backend: RaBackend): RaBackend {
+  // Not a proxy of `backend` itself: one that is frozen allows no other functions.
+  return new Proxy({} as RaBackend, {
+    get(_, name) {
+      const operation: unknown = Reflect.get(backend, name);
+      if (typeof operation !== 'function') return operation;
+      return async (...args: unknown[]): Promise<unknown> => {
+        over.throwIfAborted();
+        let end = (): void => {};
+        const ended = new Promise<never>((_, reject) => {
+          end = () => reject(over.reason);
+        });
+        over.addEventListener('abort', end);
+        try {
+          return await Promise.race([operation.apply(backend, args), ended]);
+        } finally {
+          over.removeEventListener('abort', end);
+        }
+      };
+    },
+  });
+}
+
 /** The public surface, plus what the preload needs when it replaces a host. */
 export interface Facade {
   api: RunAnywhereApi;
-  /** The run of the host that this facade started, and how the sign-in went. */
+  /** Where the host stood when this facade started it, and how the sign-in went. */
   started(): HostStart;
   /** Go on with a host that another facade started: keep how the sign-in went, and tell
    * the app when it failed. */
   continueFrom(start: HostStart): void;
+  /** Another window shut the host down, so the app has to call `initialize` again. With `run`,
+   * only a start that belongs to it is forgotten. Answers whether there was one. */
+  forgetStart(run?: string): boolean;
 }
 
 interface HostStart {
-  hostRun: number | undefined;
+  begun: HostMark | undefined;
   controlPlane: ControlPlaneOutcome;
 }
 
@@ -601,10 +629,16 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   let deviceId = '';
   let environment: Environment = Environment.PRODUCTION;
   let initializing: Promise<void> | null = null;
+  let resetting: Promise<void> | null = null;
   /** How the last sign-in went; null until there was one. */
   let controlPlane: ControlPlaneOutcome | null = null;
-  /** The run of the host that the last start belongs to, when the host counts them. */
-  let hostRun: number | undefined;
+  /** Aborted when the last start is over. */
+  let lastStart = new AbortController();
+  /** Where the host stood when the last start began, when the host tells. */
+  let begun: HostMark | undefined;
+  /** The runs that other windows ended while the host has not told a start of its run yet. */
+  const endedRuns = new Set<string>();
+  let isShuttingDown = false;
   let baseDir: string | undefined;
   let hasAccount = false;
 
@@ -665,20 +699,26 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     baseDir = options.baseDir;
     hasAccount = Boolean(options.apiKey?.trim());
     controlPlane = null;
+    lastStart = new AbortController();
+    const host = callsUntil(lastStart.signal, backend);
     initializing = (async () => {
-      const run = await backend.initialize({
+      const mark = await host.initialize({
         baseDir: options.baseDir,
         secureDir: options.secureDir,
+        ...(restoring && { restoring }),
       });
-      hostRun = typeof run === 'number' ? run : undefined;
-      version = await backend.version();
+      begun = mark ?? undefined;
+      const hasEnded = begun !== undefined && endedRuns.has(begun.run);
+      endedRuns.clear();
+      if (hasEnded) throw startUndone();
+      version = await host.version();
       // A token a previous run stored is re-applied before anything can reach
       // HuggingFace, so a gated model still downloads on a cold start instead of
       // making the app ask for the token again. Nothing stored leaves commons on
       // its own environment fallback, which is the right default.
       try {
-        const storedToken = await backend.secureGet(HF_TOKEN_KEY);
-        if (storedToken) await backend.hfTokenSet(storedToken);
+        const storedToken = await host.secureGet(HF_TOKEN_KEY);
+        if (storedToken) await host.hfTokenSet(storedToken);
       } catch {
         // No keystore, or an addon predating the binding: public repos still
         // download, and setHfToken() reports the real reason if one is set.
@@ -686,8 +726,8 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       // The app's staged catalog becomes registry rows here, before anything can
       // list or load. Commons' registry is in-memory per process, so this runs on
       // every start — the same reseed Swift does in ModelCatalogBootstrap.
-      await seedCatalog(backend);
-      await requireSameRun();
+      await seedCatalog(host);
+      await requireSameRun(host);
       // READY IS SET HERE, AFTER SEEDING — not before it.
       //
       // `ready` was set immediately after `backend.version()`, which made
@@ -707,7 +747,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       ready = true;
       // Commons owns the stable install identifier even when no control plane is configured.
       try {
-        deviceId = await backend.devicePersistentId();
+        deviceId = await host.devicePersistentId();
       } catch {
         // A secure store that is unavailable must not block local inference.
         deviceId = '';
@@ -717,18 +757,18 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       // locally-minted fallback above. Never blocks local inference — a failure
       // lands in `auth.state()` instead of being swallowed.
       const outcome = await runControlPlane(
-        backend,
+        host,
         options,
         environment,
         version,
         restoring,
-        hostRun,
+        begun,
         () => controlPlane
       );
       // Phase 2 does it too, but it does not run when the app signed out or the start failed.
       if (restoring) await findDownloadedModels(modelAbi);
       if (outcome.deviceId) deviceId = outcome.deviceId;
-      await requireSameRun();
+      await requireSameRun(host);
       // A host that replaced the first one has signed in itself.
       if (!controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
@@ -743,33 +783,55 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     }
   }
 
+  const startUndone = (): SDKException =>
+    SDKException.invalidState(
+      'the SDK was shut down meanwhile, for example by another window: call initialize() again'
+    );
+
   /** Another window can shut the host down at any moment of a start, which undoes the start. */
-  async function requireSameRun(): Promise<void> {
-    if (hostRun === undefined) return;
+  async function requireSameRun(host: RaBackend): Promise<void> {
+    lastStart.signal.throwIfAborted();
+    if (!begun) return; // the host tells nothing about its runs
     // When the host dies in this call, the second one waits for the next host.
-    const runNow = await backend.hostRun?.().catch(() => backend.hostRun?.());
-    if (runNow !== hostRun) {
-      throw SDKException.invalidState(
-        'another window shut the SDK down while it started: call initialize() again'
-      );
-    }
+    const runNow = await host.hostRun?.().catch(() => host.hostRun?.());
+    if (runNow !== begun?.run) throw startUndone();
   }
 
   function forgetStart(): void {
+    lastStart.abort(startUndone());
+    begun = undefined;
     ready = false;
     version = '';
     deviceId = '';
     controlPlane = null;
   }
 
-  async function reset(): Promise<void> {
+  /** Calls at the same moment share one shutdown, so none of them undoes a start after it. */
+  function reset(): Promise<void> {
+    resetting ??= shutDown().finally(() => (resetting = null));
+    return resetting;
+  }
+
+  async function shutDown(): Promise<void> {
     // Wait for a start that is still running, however it ends.
     await initializing?.catch(() => {});
     if (!ready) return;
-    await backend.unload();
-    await backend.shutdown();
-    forgetStart();
-    hub.clear();
+    const { signal } = lastStart;
+    try {
+      await callsUntil(signal, backend).unload();
+    } catch (error) {
+      if (signal.aborted) return; // another window has shut the host down
+      throw error;
+    }
+    isShuttingDown = true;
+    try {
+      await backend.shutdown();
+    } finally {
+      isShuttingDown = false;
+      // One that failed ended the run as well.
+      forgetStart();
+      hub.clear();
+    }
   }
 
   const secure: SecureStore = {
@@ -780,25 +842,26 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
 
   async function setHfToken(token: string | null): Promise<void> {
     requireReady();
+    const host = callsUntil(lastStart.signal, backend);
     const normalized = token === null ? null : token.trim();
     // The backend applies it to both transfer paths before anything is
     // persisted, so a rejected addon binding fails here rather than leaving a
     // stored token that nothing is using.
-    await backend.hfTokenSet(normalized);
+    await host.hfTokenSet(normalized);
     // A cleared token forgets the stored one rather than persisting the
     // clearing: the next run then resolves the environment chain again, which
     // is what a machine-wide `hf auth login` is supposed to mean.
     if (!normalized) {
-      await backend.secureDelete(HF_TOKEN_KEY);
+      await host.secureDelete(HF_TOKEN_KEY);
       return;
     }
-    await backend.secureSet(HF_TOKEN_KEY, normalized);
+    await host.secureSet(HF_TOKEN_KEY, normalized);
   }
 
   /** Commons' live token state wins over whatever initialize saw: a token loaded
    * from the previous run is real even when this run never reached the network. */
-  async function authInfo(): Promise<AuthInfo> {
-    const state: AuthState = await backend.authState();
+  async function authInfo(host = backend): Promise<AuthInfo> {
+    const state: AuthState = await host.authState();
     if (state.authenticated) return { ...state, status: 'authenticated', message: '' };
     const { status, message } = controlPlane ?? CONTROL_PLANE_DISABLED;
     if (status === 'authenticated') {
@@ -808,13 +871,16 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   }
 
   const auth: AuthNamespace = {
-    state: authInfo,
+    state: () => authInfo(),
     async retry() {
       requireReady();
       if (!controlPlane || controlPlane.status === 'disabled') return authInfo();
+      const { signal } = lastStart;
+      const host = callsUntil(signal, backend);
       try {
-        controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId, hasAccount);
+        controlPlane = outcomeOf(await host.retryControlPlane(), deviceId, hasAccount);
       } catch (error) {
+        if (signal.aborted) throw error; // a shutdown says nothing about the account
         const failure = asSDKException(error);
         controlPlane = {
           status: failure.category === ErrorCategory.ERROR_CATEGORY_NETWORK ? 'offline' : 'rejected',
@@ -822,7 +888,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
           deviceId: deviceId || null,
         };
       }
-      return authInfo();
+      return authInfo(host);
     },
     async clear() {
       // The sign-in of a start that is still running would undo it.
@@ -888,10 +954,17 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   };
   return {
     api,
-    started: () => ({ hostRun, controlPlane: controlPlane ?? CONTROL_PLANE_DISABLED }),
+    started: () => ({ begun, controlPlane: controlPlane ?? CONTROL_PLANE_DISABLED }),
     continueFrom(start) {
-      hostRun = start.hostRun;
+      begun = start.begun;
       reportControlPlane(start.controlPlane);
+    },
+    forgetStart(run = begun?.run) {
+      if (isShuttingDown) return false; // this window needs no word of its own shutdown
+      if (initializing && !begun && run !== undefined) endedRuns.add(run);
+      if (begun?.run !== run) return false;
+      forgetStart();
+      return true;
     },
   };
 }

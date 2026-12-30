@@ -5,6 +5,7 @@
 // it directly; the renderer reaches it through the utility host, so a handle never
 // crosses a process boundary.
 
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -34,6 +35,7 @@ import type {
 } from './options';
 import type {
   BackendLoadOptions,
+  HostMark,
   LoadSlot,
   LoadedModel,
   AuthState,
@@ -152,12 +154,16 @@ export class NativeBackend implements RaBackend {
   private readonly storageAbi = new StorageAbi(this);
   private downloadWatchDone: (() => void) | null = null;
   private loggingWatchDone: (() => void) | null = null;
-  /** Counts the shutdowns that were asked for: a start that is older than one is undone. */
-  private run = 0;
+  /** Changes when a shutdown is asked for: a start that is older is undone. */
+  private run: string = randomUUID();
+  /** The last shutdown, once there was one. */
+  private ending: Promise<void> | undefined;
 
+  /** `onShutdown` tells the other windows that the shutdown ended `run`. */
   constructor(
     private readonly addon: NativeAddon,
-    private readonly account = new AccountSession()
+    private readonly account = new AccountSession(),
+    private readonly onShutdown: (run: string) => Promise<void> | void = () => {}
   ) {}
 
   // ---- lifecycle ----
@@ -166,21 +172,37 @@ export class NativeBackend implements RaBackend {
     return this.addon.version;
   }
 
-  async initialize(opts: { secureDir?: string; baseDir?: string } = {}): Promise<number> {
-    const run = this.run; // now, because a shutdown can be asked for before this has its turn
+  async initialize(
+    opts: { secureDir?: string; baseDir?: string; restoring?: boolean } = {}
+  ): Promise<HostMark> {
+    if (opts.restoring && this.ending) {
+      throw SDKException.invalidState('the app shut the SDK down, so nothing is restored');
+    }
+    // Now, because another window can ask for more before this has its turn.
+    const begun = { run: this.run, signOuts: this.account.signOuts };
     const base = opts.baseDir ?? path.join(os.homedir(), '.runanywhere');
     const secure = opts.secureDir ?? path.join(base, 'secure');
     await this.account.inTurn(() => this.addon.initialize(secure, base));
-    return run;
+    return begun;
   }
 
-  async hostRun(): Promise<number> {
+  async hostRun(): Promise<string> {
     return this.run;
   }
 
-  async shutdown(): Promise<void> {
-    this.run += 1;
-    await this.account.end(() => this.closeAll());
+  /** The shutdown that ended `run`, or undefined while that is the current one. */
+  endOf(run: string): Promise<void> | undefined {
+    return run === this.run ? undefined : this.ending;
+  }
+
+  shutdown(): Promise<void> {
+    const ended = this.run;
+    this.run = randomUUID();
+    this.ending = this.account.end(async () => {
+      await this.onShutdown(ended); // first, because the host can die in the rest
+      await this.closeAll();
+    });
+    return this.ending;
   }
 
   private async closeAll(): Promise<void> {
@@ -232,20 +254,24 @@ export class NativeBackend implements RaBackend {
   }
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
-    if (req.hostRun !== undefined && req.hostRun !== this.run) {
+    const { begun, restoring } = req;
+    if (begun && this.endOf(begun.run)) {
       throw SDKException.invalidState('the SDK was shut down after this start began');
     }
     // Without a key there is no account, and phase 2 sends the telemetry.
     const hasAccount = Boolean(req.apiKey);
-    if (!req.restoring) {
-      const start = () => this.startControlPlane(req, true);
-      return hasAccount ? this.account.signIn(start) : this.account.start(start);
-    }
-    // An app that signed out stays signed out. A window that signs in after this has its turn later.
-    const wasSignedOut = hasAccount && this.account.isSignedOut;
-    const result = await this.account.restore(() => this.startControlPlane(req, !wasSignedOut));
+    // An app that signed out stays signed out: only a start that began after that signs in. A
+    // window that signs in after this has its turn later.
+    const isOlderThanSignOut = begun !== undefined && begun.signOuts !== this.account.signOuts;
+    const staysSignedOut =
+      hasAccount && this.account.isSignedOut && (restoring || isOlderThanSignOut);
+    const start = () => this.startControlPlane(req, !staysSignedOut);
+    let result: Uint8Array;
+    if (restoring || staysSignedOut) result = await this.account.restore(start);
+    else if (hasAccount) result = await this.account.signIn(start);
+    else result = await this.account.start(start);
     // Another window can have signed out meanwhile.
-    const isSignedOut = wasSignedOut || (hasAccount && this.account.isSignedOut);
+    const isSignedOut = staysSignedOut || (hasAccount && this.account.isSignedOut);
     return isSignedOut ? signedOutResult(result) : result;
   }
 

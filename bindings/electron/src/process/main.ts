@@ -17,8 +17,8 @@ import {
   RUNANYWHERE_PLUGIN_PATHS_ENV,
   backendPluginPathsEnvValue,
 } from '../backend/plugin-registry';
-import { SIGNED_OUT_ENV, isSignOutReport } from './rpc';
-import type { SignOutReceipt } from './rpc';
+import { SIGNED_OUT_ENV, isShutdownReport, isSignOutReport } from './rpc';
+import type { ReportReceipt } from './rpc';
 
 export interface RunAnywhereMainOptions {
   /** Path to the compiled utility host (defaults to ./host.js beside this file). */
@@ -94,8 +94,12 @@ export class RunAnywhereMain {
   private retire(child: UtilityProcess, code?: number): void {
     if (this.child !== child) return;
     this.child = undefined; // the next connect() forks a new one
+    this.tellRenderers('runanywhere-host-exited', code);
+  }
+
+  private tellRenderers(channel: string, value: unknown): void {
     for (const wc of this.connected) {
-      if (!wc.isDestroyed()) wc.send('runanywhere-host-exited', code);
+      if (!wc.isDestroyed()) wc.send(channel, value);
     }
   }
 
@@ -114,9 +118,12 @@ export class RunAnywhereMain {
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
     child.on('message', (message: unknown) => {
       // A host that was replaced can report late, and the next one knows better.
-      if (this.newest !== child || !isSignOutReport(message)) return;
-      this.signedOut = message.signedOut;
-      const receipt: SignOutReceipt = { signOutRecorded: true };
+      if (this.newest !== child) return;
+      if (isSignOutReport(message)) this.signedOut = message.signedOut;
+      else if (isShutdownReport(message)) {
+        this.tellRenderers('runanywhere-host-shut-down', message.endedRun);
+      } else return;
+      const receipt: ReportReceipt = { reportHandled: true };
       child.postMessage(receipt);
     });
     child.on('exit', (code) => {

@@ -186,6 +186,14 @@ export interface MemoryInfo {
   usedBytes: number;
 }
 
+/** Where a host stood when a start began. It shows what another window asked for since. */
+export interface HostMark {
+  /** Names the time until the next shutdown. No two hosts use the same name. */
+  run: string;
+  /** How often the app had signed out. */
+  signOuts: number;
+}
+
 /** Inputs for {@link RaBackend.configureControlPlane}. Phase bytes are serialized
  * SdkInit{Phase1,Phase2}Request; `environment` is a rac_environment_t (0=dev, 2=prod).
  * With `restoring`, only the first window starts the host, and the others get its answer; when
@@ -206,8 +214,8 @@ export interface ControlPlaneRequest {
   phase2Bytes: Uint8Array;
   /** The start of an earlier host is run again, on the one that replaced it. */
   restoring?: boolean;
-  /** What {@link RaBackend.initialize} answered. */
-  hostRun?: number;
+  /** What {@link RaBackend.initialize} answered. A sign-out that came later is kept. */
+  begun?: HostMark;
 }
 
 /** What the auth manager and rac_state currently hold. All fields are reads,
@@ -226,11 +234,15 @@ export interface AuthState {
 export interface RaBackend {
   // ---- lifecycle ----
   version(): Promise<string>;
-  /** A host that several windows can share answers which run of it this start belongs to.
-   * Every shutdown ends one, also a shutdown that another window asks for. */
-  initialize(opts: { secureDir?: string; baseDir?: string }): Promise<number | void>;
+  /** A host that several windows can share answers where it stands. With `restoring`, it
+   * refuses once the app has shut it down: there is nothing to bring back then. */
+  initialize(opts: {
+    secureDir?: string;
+    baseDir?: string;
+    restoring?: boolean;
+  }): Promise<HostMark | void>;
   /** The run of such a host now. */
-  hostRun?(): Promise<number>;
+  hostRun?(): Promise<string>;
   shutdown(): Promise<void>;
   /** Physical RAM, straight from the platform adapter commons itself reads. */
   memoryInfo(): Promise<MemoryInfo>;
