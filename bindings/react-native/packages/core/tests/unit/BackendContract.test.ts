@@ -66,6 +66,10 @@ describe('RN backend contract', () => {
     );
   });
 
+  test('a device is registered only with an access token', () => {
+    expect(deviceCallback).toContain('(requiresAuth && accessToken.empty())');
+  });
+
   test('registration and telemetry use the backend URL commons resolved', () => {
     for (const callback of [deviceCallback, telemetryCallback]) {
       expect(callback).toContain('rac_state_get_base_url()');

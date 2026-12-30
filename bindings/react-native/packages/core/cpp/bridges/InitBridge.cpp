@@ -1947,11 +1947,10 @@ rac_result_t InitBridge::registerDeviceCallbacks() {
             apiKey.clear();
         }
         // Split-header model: apikey and the JWT access token travel
-        // independently (see postJsonViaRacHttpClient). At least one usable
-        // credential must exist for an auth-requiring call.
-        bool hasUsableCredential = !accessToken.empty() || !apiKey.empty();
+        // independently (see postJsonViaRacHttpClient). The key does not stand
+        // in for the token.
         if (!config::isUsableHttpUrl(baseURL) ||
-            (requiresAuth && !hasUsableCredential)) {
+            (requiresAuth && accessToken.empty())) {
             // Reported as a failure: a success would mark the device registered
             // and it would never register once the app has a key.
             LOGI("Skipping device registration: no usable backend config");
