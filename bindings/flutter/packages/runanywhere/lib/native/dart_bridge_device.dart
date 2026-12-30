@@ -629,9 +629,9 @@ void _setRegisteredCallback(int registered, Pointer<Void> userData) {
 /// Dart FFI callbacks cannot block for async work (unlike Swift's
 /// DispatchSemaphore or Kotlin's blocking HttpURLConnection).
 /// Instead, we capture the request and return immediate success.
-/// The real HTTP POST is executed asynchronously by
-/// DartBridgeDevice.flushPendingRegistrationPost() after commons Phase 2
-/// returns.
+/// The real HTTP POST follows as soon as the call into commons has returned.
+/// Phase 2 waits for it; a sign-in during a token renewal can ask for a
+/// registration as well, and nothing waits for that one.
 int _httpPostCallback(
   Pointer<Utf8> endpoint,
   Pointer<Utf8> jsonBody,
@@ -644,16 +644,17 @@ int _httpPostCallback(
   }
 
   try {
-    // Capture request for deferred async execution after commons Phase 2.
+    // Capture request for deferred async execution.
     // We must copy the strings now — C++ will free its buffers after we return
     DartBridgeDevice._pendingEndpoint = endpoint.toDartString();
     DartBridgeDevice._pendingBody = jsonBody != nullptr
         ? jsonBody.toDartString()
         : '';
     DartBridgeDevice._pendingRequiresAuth = requiresAuth != 0;
+    scheduleMicrotask(DartBridgeDevice.flushPendingRegistrationPost);
 
     // Return success so C++ proceeds with set_registered(true).
-    // The post-Phase-2 drain rolls back if the real HTTP fails.
+    // The real HTTP POST rolls back if it fails.
     outResponse.ref.result = RacResultCodes.success;
     outResponse.ref.statusCode = 200;
     outResponse.ref.responseBody = nullptr;

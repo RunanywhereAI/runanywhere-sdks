@@ -229,4 +229,17 @@ void main() {
     );
     expect(publicApi, contains("baseURL: baseURL ?? '',"));
   });
+
+  test('a registration outside of the start is sent too', () {
+    final device = File(
+      'lib/native/dart_bridge_device.dart',
+    ).readAsStringSync();
+    final callback = device.substring(device.indexOf('int _httpPostCallback('));
+    expect(
+      callback,
+      contains(
+        'scheduleMicrotask(DartBridgeDevice.flushPendingRegistrationPost);',
+      ),
+    );
+  });
 }
