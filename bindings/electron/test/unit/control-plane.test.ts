@@ -3,6 +3,7 @@
 // test/feature/telemetry-auth.feature.test.ts runs the real one.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { SdkInitPhase1Request, SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
@@ -14,8 +15,14 @@ import type { InitializeOptions, RunAnywhereApi } from '../../dist/api/facade';
 const BAKED_URL = 'https://baked.example.test';
 const KEY = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
 
+/** What the app does while the SDK starts. */
+interface DuringStart {
+  onNativeStart?: (sdk: RunAnywhereApi) => void;
+  onSignIn?: (sdk: RunAnywhereApi) => void;
+}
+
 /** Start the SDK over a backend that accepts everything, and keep what it was asked. */
-async function start(options?: InitializeOptions, bakedUrl = BAKED_URL, onSignIn?: (sdk: RunAnywhereApi) => void) {
+async function start(options?: InitializeOptions, bakedUrl = BAKED_URL, during: DuringStart = {}) {
   const requests: ControlPlaneRequest[] = [];
   let hasToken = false;
   const signIn = (): Uint8Array => {
@@ -28,7 +35,10 @@ async function start(options?: InitializeOptions, bakedUrl = BAKED_URL, onSignIn
     hasToken = false;
   };
   const backend = {
-    initialize: async () => undefined,
+    initialize: async () => {
+      await setImmediate(); // the real one runs on another thread
+      during.onNativeStart?.(sdk);
+    },
     version: async () => '0.0.0',
     secureGet: async () => null,
     devicePersistentId: async () => 'device-1',
@@ -36,7 +46,7 @@ async function start(options?: InitializeOptions, bakedUrl = BAKED_URL, onSignIn
     devStagingBaseUrl: async () => bakedUrl,
     configureControlPlane: async (request: ControlPlaneRequest) => {
       requests.push(request);
-      onSignIn?.(sdk);
+      during.onSignIn?.(sdk);
       return signIn();
     },
     retryControlPlane: async () => signIn(),
@@ -117,14 +127,34 @@ test('auth.clear() signs out until the app signs in again', async () => {
   assert.equal((await sdk.auth.retry()).status, 'authenticated');
 });
 
-test('auth.clear() during the first sign-in signs out after it', async () => {
-  let cleared: Promise<void> | undefined;
-  const { sdk } = await start(KEY, BAKED_URL, (starting) => {
-    cleared = starting.auth.clear();
+for (const [moment, hook] of [
+  ['the native start', 'onNativeStart'],
+  ['the first sign-in', 'onSignIn'],
+] as const) {
+  test(`auth.clear() during ${moment} signs out after the start`, async () => {
+    let cleared: Promise<void> | undefined;
+    const { sdk } = await start(KEY, BAKED_URL, {
+      [hook]: (starting: RunAnywhereApi) => {
+        cleared = starting.auth.clear();
+      },
+    });
+    await cleared;
+    const { authenticated, message } = await sdk.auth.state();
+    assert.deepEqual({ authenticated, message }, { authenticated: false, message: 'signed out' });
   });
+}
+
+test('auth.clear() without a start that worked is refused', async () => {
+  const sdk = createRunAnywhere({
+    initialize: async () => {
+      throw new Error('no native core');
+    },
+  } as unknown as RaBackend);
+  await assert.rejects(sdk.auth.clear());
+  const starting = sdk.initialize(KEY);
+  const cleared = assert.rejects(sdk.auth.clear());
+  await assert.rejects(starting, /no native core/);
   await cleared;
-  const { authenticated, message } = await sdk.auth.state();
-  assert.deepEqual({ authenticated, message }, { authenticated: false, message: 'signed out' });
 });
 
 test('auth.clear() without an account changes nothing', async () => {

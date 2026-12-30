@@ -792,9 +792,9 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
       return authInfo();
     },
     async clear() {
-      requireReady();
       // The sign-in of a start that is still running would undo it.
       await initializing?.catch(() => {});
+      requireReady();
       await backend.clearAuth();
       if (controlPlane && controlPlane.status !== 'disabled') {
         controlPlane = { ...controlPlane, ...SIGNED_OUT };
