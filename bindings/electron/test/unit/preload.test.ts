@@ -540,6 +540,59 @@ test('a host that dies late in its first start is replaced by one that is starte
   assert.equal(await queued, '9.9.9');
 });
 
+test('a retry after a host died early starts the next one once, and can fail and be repeated', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const start = api.initialize('/sec', '/base');
+  start.catch(() => {});
+  await tick();
+  assert.equal(first.last().method, 'v3.initialize');
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  await assert.rejects(() => start, /exited unexpectedly/);
+
+  const retry = api.initialize('/sec', '/base');
+  retry.catch(() => {});
+  const second = connect(state);
+  await tick();
+  assert.deepEqual(second.posts.map((m) => m.method), ['v3.initialize']);
+  second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
+  await assert.rejects(() => retry, /boom/);
+
+  second.posts.length = 0;
+  await Promise.all([api.initialize('/sec', '/other'), pump(second, HOST_REPLIES)]);
+  assert.deepEqual(second.posts[0].args, [{ baseDir: '/other', secureDir: '/sec' }]);
+  assert.equal(second.posts.filter((m) => m.method === 'v3.initialize').length, 1);
+});
+
+for (const starts of [true, false]) {
+  const outcome = starts ? 'goes on in the next one' : 'fails with it, and can be repeated';
+  test(`a start whose host died while it read the stored token ${outcome}`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const first = connect(state);
+    const start = api.initialize('/sec', '/base');
+    start.catch(() => {});
+    await pump(first, HOST_REPLIES, 'v3.secureGet');
+    assert.equal(first.last().method, 'v3.secureGet');
+
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    const second = connect(state);
+    await tick();
+    assert.deepEqual(second.posts.map((m) => m.method), ['v3.initialize'], 'the host is started first');
+    if (!starts) {
+      second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
+      await start.catch(() => {});
+      second.posts.length = 0;
+    }
+    await Promise.all([starts ? start : api.initialize('/sec', '/base'), pump(second, HOST_REPLIES)]);
+    assert.equal(second.posts.filter((m) => m.method === 'v3.initialize').length, 1);
+    const version = api.version();
+    await pump(second, HOST_REPLIES);
+    assert.equal(await version, '9.9.9');
+  });
+}
+
 test('a replacement host that does not start fails the calls until initialize() starts it', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;

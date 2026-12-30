@@ -70,13 +70,10 @@ function rejectAllPending(err: Error): void {
 // uninitialised: without this, one host crash leaves the app alive but every
 // feature failing "not initialized" until the user restarts it.
 let initOptions: InitializeOptions | null = null;
-let sawFirstPort = false;
 /** Where a replacement host stands that has to be started; null when none is due. */
 let restore: 'waiting' | 'running' | 'failed' | null = null;
 
 ipcRenderer.on('runanywhere-port', (event) => {
-  const isReplacement = sawFirstPort;
-  sawFirstPort = true;
   port = event.ports[0];
   port.onmessage = (ev: MessageEvent) => {
     const m = ev.data as RpcMessage;
@@ -109,7 +106,7 @@ ipcRenderer.on('runanywhere-port', (event) => {
   };
   port.onmessageerror = () => { /* ignore an undeserializable message rather than wedge the port */ };
   port.start();
-  if (isReplacement && initOptions) {
+  if (restore === 'waiting' && initOptions) {
     restoreHost(initOptions);
     return;
   }
@@ -120,7 +117,7 @@ ipcRenderer.on('runanywhere-port', (event) => {
 // outstanding calls and re-arm the gate so a subsequent connect() recovers.
 ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   port = null;
-  restore = initOptions && v3.isReady ? 'waiting' : null;
+  restore = initOptions ? 'waiting' : null;
   armReady();
   rejectAllPending(
     SDKException.unknown(
@@ -128,6 +125,12 @@ ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
     )
   );
 });
+
+/** Let calls through to a host that did not start. */
+function openGate(): void {
+  armReady();
+  markReady();
+}
 
 /** Post one request on the current port, whether or not the gate is open. */
 function post(method: string, args: unknown[], onToken?: (t: unknown) => unknown): Promise<unknown> {
@@ -234,10 +237,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
     // Wait for a start that is due or running, however it ends.
     if (restore) await ready.catch(() => {});
     // A host that did not start is still there, so it can be shut down.
-    if (restore === 'failed') {
-      armReady();
-      markReady();
-    }
+    if (restore === 'failed') openGate();
     await v3.reset();
     initOptions = null;
     restore = null;
@@ -305,7 +305,12 @@ contextBridge.exposeInMainWorld('runanywhere', {
     return v3.initialize(options).catch((error: unknown) => {
       // A host that died late in the start leaves `v3` started, so its
       // replacement still needs the options.
-      if (initOptions === options && !v3.isReady) initOptions = null;
+      if (initOptions === options && !v3.isReady) {
+        initOptions = null;
+        // The next call starts the host itself, so nothing is due any more.
+        if (restore === 'failed') openGate();
+        restore = null;
+      }
       throw error;
     });
   },
