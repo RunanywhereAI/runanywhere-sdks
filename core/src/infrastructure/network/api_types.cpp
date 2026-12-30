@@ -198,7 +198,7 @@ static int64_t json_extract_int(const char* json, const char* key, int64_t defau
 // =============================================================================
 
 char* rac_auth_request_to_json(const rac_auth_request_t* request) {
-    if (!request)
+    if (!request || !request->api_key)
         return nullptr;
 
     char buf[2048];

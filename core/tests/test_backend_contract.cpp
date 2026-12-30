@@ -2291,6 +2291,17 @@ void run_switch_during_a_renewal() {
     CHECK(token && std::strcmp(token, "another-token") == 0, "the next one gets the new account's");
 }
 
+void run_sign_in_request_without_a_key() {
+    rac_sdk_config_t config = {};
+    config.device_id = "a-device";
+    CHECK(rac_auth_build_authenticate_request(&config) == nullptr, "no sign-in without a key");
+    config.api_key = "a-key";
+    char* request = rac_auth_build_authenticate_request(&config);
+    CHECK(request && std::string(request) == R"({"api_key":"a-key","device_id":"a-device"})",
+          "a sign-in with a key is valid JSON");
+    std::free(request);
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -2301,6 +2312,7 @@ int main() {
     std::fprintf(stdout, "  skip: two-phase init requires the protobuf runtime\n");
     return 0;
 #else
+    run_sign_in_request_without_a_key();
     run_authenticated_session();
     run_shutdown();
     run_token_refresh(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION);
