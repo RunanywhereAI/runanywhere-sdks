@@ -20,13 +20,14 @@
 #include "rac/infrastructure/device/rac_device_manager.h"
 
 #include "../device/rac_device_live_state_internal.h"
+#include "auth_session_internal.h"
 
 // =============================================================================
 // Global State
 // =============================================================================
 
-// commons-005: every read/write of g_auth_state, g_storage, g_storage_available
-// must hold g_auth_mutex. Refresh fires asynchronously from a timer; sign-out
+// commons-005: every read/write of g_auth_state, g_storage, g_storage_available,
+// g_session must hold g_auth_mutex. Refresh fires asynchronously from a timer; sign-out
 // can happen from any UI thread; HTTP layer reads token on every request.
 // Without this lock, rac_auth_clear() can free strings still pointed at by
 // callers, and concurrent writes corrupt the state struct.
@@ -34,6 +35,7 @@ static std::mutex g_auth_mutex;
 static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
+static uint64_t g_session = 0;
 
 // =============================================================================
 // Helpers
@@ -58,6 +60,7 @@ static void free_auth_state_strings_locked() {
 static void reset_auth_state_locked() {
     free_auth_state_strings_locked();
     memset(&g_auth_state, 0, sizeof(g_auth_state));
+    ++g_session;
 }
 
 static int64_t current_time_seconds() {
@@ -356,7 +359,7 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
     return 0;
 }
 
-static int handle_auth_response(const char* json, bool refresh) {
+rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, uint64_t session) {
     if (!json) {
         publish_auth_failure_event("Authentication response body is missing", refresh);
         return -1;
@@ -383,6 +386,10 @@ static int handle_auth_response(const char* json, bool refresh) {
     int result;
     {
         std::lock_guard<std::mutex> lock(g_auth_mutex);
+        if (session != g_session) {
+            rac_auth_response_free(&response);
+            return RAC_ERROR_CANCELLED;
+        }
         result = update_auth_state_from_response_locked(&response);
 
         // Save to secure storage atomically while still holding the lock so
@@ -428,12 +435,12 @@ static int handle_auth_response(const char* json, bool refresh) {
 }
 
 int rac_auth_handle_authenticate_response(const char* json) {
-    return handle_auth_response(json, false);
+    return rac::auth::handle_token_response(json, false, rac::auth::current_session());
 }
 
 int rac_auth_handle_refresh_response(const char* json) {
     // Same response format as authenticate; event semantics are distinct.
-    return handle_auth_response(json, true);
+    return rac::auth::handle_token_response(json, true, rac::auth::current_session());
 }
 
 // =============================================================================
@@ -475,6 +482,21 @@ rac_result_t rac_auth_clear(void) {
     // Clear in-memory state
     reset_auth_state_locked();
 
+    return delete_stored_auth_locked();
+}
+
+uint64_t rac::auth::current_session() {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    return g_session;
+}
+
+rac_result_t rac::auth::drop_tokens(uint64_t& session) {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (session != g_session) {
+        return RAC_ERROR_CANCELLED;
+    }
+    reset_auth_state_locked();
+    session = g_session;
     return delete_stored_auth_locked();
 }
 

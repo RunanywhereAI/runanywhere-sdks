@@ -91,6 +91,7 @@ Answer g_authenticate_answer = Answer::kTokens;
 Answer g_refresh_answer = Answer::kTokens;
 // The bindings that send inside the telemetry callback read the token there.
 bool g_callback_reads_token = false;
+const char* g_sign_out_during = nullptr;  // the app signs out before this path is answered
 
 const SentRequest* find_http(const std::string& path) {
     for (const auto& request : g_http) {
@@ -127,6 +128,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         sent.body.assign(reinterpret_cast<const char*>(request->body_bytes), request->body_len);
     }
     g_http.push_back(sent);
+    if (g_sign_out_during && sent.url.find(g_sign_out_during) != std::string::npos)
+        rac_auth_clear();
 
     std::string body = "{\"models\":[]}";
     Answer answer = Answer::kTokens;
@@ -430,6 +433,8 @@ void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
     session.send_telemetry();
     CHECK(!g_telemetry.empty() && g_telemetry.back().token == expected_token,
           "telemetry goes out with the right token");
+    CHECK(!g_telemetry.empty() && g_telemetry.back().requires_auth,
+          "and says it needs one, so without a token the binding does not send it");
     CHECK(count_http("/api/v1/auth/sdk/refresh") == 1, "one refresh");
     CHECK(count_http("/api/v1/auth/sdk/authenticate") == expected_sign_ins,
           "signs in with the key only when the refresh is refused");
@@ -441,11 +446,39 @@ void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
     }
 }
 
+/** The app signs out while a renewal waits for its answer. */
+void run_sign_out_during_renewal(const char* label, Answer refresh, const char* during,
+                                 size_t expected_sign_ins) {
+    std::fprintf(stdout, "-- sign-out during a renewal: %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    CHECK(rac_auth_is_authenticated() && !g_secure_storage.empty(), "starts signed in");
+    g_http.clear();
+    g_refresh_answer = refresh;
+    g_authenticate_answer = Answer::kTokens;
+    g_sign_out_during = during;
+
+    CHECK(rac_sdk_get_fresh_access_token() == nullptr, "the late answer gives no token");
+    CHECK(count_http("/api/v1/auth/sdk/authenticate") == expected_sign_ins,
+          "sends nothing after the sign-out");
+    CHECK(!rac_auth_is_authenticated(), "the app stays signed out");
+    CHECK(g_secure_storage.empty(), "and no token is stored");
+
+    g_sign_out_during = nullptr;
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_sdk_retry_http_proto(&out);
+    rac_proto_buffer_free(&out);
+    CHECK(rac_auth_is_authenticated(), "until it asks to sign in again");
+}
+
 void run_catalog_refresh_with_an_expired_token() {
     std::fprintf(stdout, "-- catalog refresh after the token ran out --\n");
     g_secure_storage.clear();
     g_token_lifetime_seconds = 1;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    CHECK(count_http("/api/v1/auth/sdk/refresh") == 0, "the start leaves the old token");
     g_http.clear();
 
     ::runanywhere::v1::ModelRegistryRefreshRequest request;
@@ -470,7 +503,8 @@ void run_keyless_session() {
 
     CHECK(g_http.empty(), "no authenticate or assignments call");
     CHECK(g_device.empty(), "no device registration");
-    CHECK(!g_telemetry.empty(), "telemetry is still sent");
+    CHECK(!g_telemetry.empty() && !g_telemetry.back().requires_auth,
+          "telemetry is still sent, and needs no token");
     CHECK(!rac_auth_is_authenticated(), "there is no token to attach");
     CHECK(rac_sdk_get_fresh_access_token() == nullptr && g_http.empty(),
           "and asking for one sends nothing");
@@ -518,6 +552,10 @@ int main() {
     run_token_renewal("refresh refused", Answer::kRefused, Answer::kTokens, "access-token", 1);
     run_token_renewal("no usable answer", Answer::kMalformed, Answer::kRefused, "", 1);
     run_token_renewal("offline", Answer::kUnreachable, Answer::kTokens, "access-token", 0);
+    run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
+    run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);
+    run_sign_out_during_renewal("while signing in with the key", Answer::kRefused,
+                                "/auth/sdk/authenticate", 1);
     run_catalog_refresh_with_an_expired_token();
     run_keyless_session();
     run_keyless_session_after_an_account();

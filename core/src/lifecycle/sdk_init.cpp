@@ -47,6 +47,7 @@
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/lifecycle/rac_sdk_init.h"
 
+#include "infrastructure/network/auth_session_internal.h"
 #include "infrastructure/network/base_url.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -182,13 +183,18 @@ std::vector<rac_http_header_kv_t> control_plane_headers(const rac_sdk_config_t& 
     return headers;
 }
 
-rac_result_t post_auth_json(rac_environment_t env, const char* endpoint, const char* request_json,
-                            rac_result_t (*response_handler)(const char*)) {
-    if (!has_nonempty_string(endpoint) || !has_nonempty_string(request_json) ||
-        response_handler == nullptr) {
+/** Posts to the refresh or the authenticate endpoint and applies the answer for `session`. */
+rac_result_t request_tokens(rac_environment_t env, const char* request_json, bool refresh,
+                            uint64_t session) {
+    if (!has_nonempty_string(request_json)) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
+    if (session != rac::auth::current_session()) {
+        return RAC_ERROR_CANCELLED;
+    }
+
+    const char* endpoint = refresh ? RAC_ENDPOINT_REFRESH : RAC_ENDPOINT_AUTHENTICATE;
     const char* base_url = rac_state_get_base_url();
     if (!has_nonempty_string(base_url)) {
         return RAC_ERROR_INVALID_CONFIGURATION;
@@ -247,28 +253,21 @@ rac_result_t post_auth_json(rac_environment_t env, const char* endpoint, const c
     std::string body(reinterpret_cast<const char*>(response.body_bytes), response.body_len);
     rac_http_response_free(&response);
 
-    return response_handler(body.c_str());
-}
-
-rac_result_t handle_authenticate_response_for_init(const char* json) {
-    const int result = rac_auth_handle_authenticate_response(json);
-    if (result == RAC_SUCCESS || result == RAC_ERROR_SECURE_STORAGE_FAILED) {
-        return static_cast<rac_result_t>(result);
+    const rac_result_t result = rac::auth::handle_token_response(body.c_str(), refresh, session);
+    if (result == RAC_SUCCESS || result == RAC_ERROR_SECURE_STORAGE_FAILED ||
+        result == RAC_ERROR_CANCELLED) {
+        return result;
     }
     return RAC_ERROR_INVALID_RESPONSE;
 }
 
-rac_result_t handle_refresh_response_for_init(const char* json) {
-    const int result = rac_auth_handle_refresh_response(json);
-    if (result == RAC_SUCCESS || result == RAC_ERROR_SECURE_STORAGE_FAILED) {
-        return static_cast<rac_result_t>(result);
-    }
-    return RAC_ERROR_INVALID_RESPONSE;
-}
+rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session);
 
-rac_result_t perform_token_refresh(SdkInitResult* result);
-
-rac_result_t perform_authentication(SdkInitResult* result) {
+/**
+ * Signs in, or renews the token of the account that is signed in. A sign-out
+ * after `session` was taken wins over both.
+ */
+rac_result_t perform_authentication(SdkInitResult* result, uint64_t session) {
     if (result == nullptr) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -291,7 +290,7 @@ rac_result_t perform_authentication(SdkInitResult* result) {
         return RAC_SUCCESS;
     }
     if (rac_auth_is_authenticated()) {
-        const rac_result_t refresh_rc = perform_token_refresh(result);
+        const rac_result_t refresh_rc = perform_token_refresh(result, session);
         if (refresh_rc == RAC_SUCCESS) {
             return RAC_SUCCESS;
         }
@@ -310,10 +309,10 @@ rac_result_t perform_authentication(SdkInitResult* result) {
                         "Token refresh rejected (rc=%d), clearing auth state and "
                         "re-authenticating",
                         refresh_rc);
-        const rac_result_t clear_rc = rac_auth_clear();
-        if (clear_rc != RAC_SUCCESS) {
+        const rac_result_t drop_rc = rac::auth::drop_tokens(session);
+        if (drop_rc != RAC_SUCCESS) {
             result->set_has_completed_http_setup(false);
-            return clear_rc;
+            return drop_rc;
         }
     }
 
@@ -334,8 +333,7 @@ rac_result_t perform_authentication(SdkInitResult* result) {
         return RAC_ERROR_INVALID_CONFIGURATION;
     }
 
-    const rac_result_t rc = post_auth_json(env, RAC_ENDPOINT_AUTHENTICATE, request_json,
-                                           handle_authenticate_response_for_init);
+    const rac_result_t rc = request_tokens(env, request_json, /*refresh=*/false, session);
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
         result->set_has_completed_http_setup(false);
@@ -346,7 +344,7 @@ rac_result_t perform_authentication(SdkInitResult* result) {
     return RAC_SUCCESS;
 }
 
-rac_result_t perform_token_refresh(SdkInitResult* result) {
+rac_result_t perform_token_refresh(SdkInitResult* result, uint64_t session) {
     if (result == nullptr) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -358,8 +356,7 @@ rac_result_t perform_token_refresh(SdkInitResult* result) {
     }
 
     const rac_result_t rc =
-        post_auth_json(rac_state_get_environment(), RAC_ENDPOINT_REFRESH, request_json,
-                       handle_refresh_response_for_init);
+        request_tokens(rac_state_get_environment(), request_json, /*refresh=*/true, session);
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
         result->set_has_completed_http_setup(false);
@@ -646,7 +643,7 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
     // api_key/base_url from Phase 1. Failures stay non-fatal so cached/local
     // models remain available while offline.
     if (http_applicable) {
-        const rac_result_t auth_rc = perform_authentication(&result);
+        const rac_result_t auth_rc = perform_authentication(&result, rac::auth::current_session());
         if (auth_rc != RAC_SUCCESS) {
             append_warning(&result, warning_from_code("auth setup deferred", auth_rc));
         }
@@ -739,7 +736,7 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
     // perform_authentication() handles the refreshed/stale/unauthenticated
     // cases itself, including the rejected-refresh → clear + full re-auth
     // fallback — so the retry path must not short-circuit into a bare refresh.
-    const rac_result_t auth_rc = perform_authentication(&result);
+    const rac_result_t auth_rc = perform_authentication(&result, rac::auth::current_session());
     if (auth_rc != RAC_SUCCESS) {
         append_warning(&result, warning_from_code("auth retry deferred", auth_rc));
     } else if (!result.has_completed_http_setup() && result.warning().empty()) {
@@ -756,11 +753,12 @@ const char* rac_sdk_get_fresh_access_token(void) {
     // Renewing publishes auth events, and those can send telemetry on this
     // thread, which asks for a token again.
     static thread_local bool renewing = false;
+    const uint64_t session = rac::auth::current_session();
     if (!renewing && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
         const std::lock_guard<std::mutex> lock(renewal_mutex);
         renewing = true;
         SdkInitResult result;
-        const rac_result_t rc = perform_authentication(&result);
+        const rac_result_t rc = perform_authentication(&result, session);
         renewing = false;
         if (rc != RAC_SUCCESS) {
             RAC_LOG_WARNING("SDKInit", "Access token not renewed (rc=%d)", rc);
