@@ -3,6 +3,7 @@ jest.mock('../../../../src/Public/Api/Models', () => ({
 }));
 
 jest.mock('../../../../src/Public/Api/Bridge', () => ({
+  encode: jest.requireActual('../../../../src/services/ProtoWire').encodeProtoMessage,
   preflight: jest.fn(),
 }));
 
@@ -12,6 +13,7 @@ jest.mock('../../../../src/Public/Extensions/RAG/RunAnywhere+RAG', () => ({
   ragQuery: jest.fn(),
 }));
 
+import { RAGQueryOptions, VectorStore } from '@runanywhere/proto-ts/rag';
 import { SDKException } from '../../../../src/Foundation/Errors/SDKException';
 import { preflight } from '../../../../src/Public/Api/Bridge';
 import { rag } from '../../../../src/Public/Api/Rag';
@@ -48,8 +50,25 @@ describe('RAG vectorStore validation', () => {
     expect(ragQuery).not.toHaveBeenCalled();
   });
 
-  it('keeps a valid queryStream lazy until iteration', () => {
-    session.queryStream('question', { retrieval: { vectorStore: 'usearch' } });
+  it('starts a valid queryStream on the first iteration', async () => {
+    const ragQueryStreamProto = jest.fn().mockResolvedValue(undefined);
+    (preflight as jest.Mock).mockResolvedValueOnce({ ragQueryStreamProto });
+
+    const stream = session.queryStream('question', {
+      retrieval: { vectorStore: 'usearch' },
+    });
+    const iterator = stream[Symbol.asyncIterator]();
     expect(preflight).not.toHaveBeenCalled();
+    expect(ragQueryStreamProto).not.toHaveBeenCalled();
+
+    await expect(iterator.next()).resolves.toMatchObject({ done: true });
+    expect(preflight).toHaveBeenCalledTimes(1);
+    expect(ragQueryStreamProto).toHaveBeenCalledTimes(1);
+    const [bytes, onEvent] = ragQueryStreamProto.mock.calls[0];
+    expect(onEvent).toEqual(expect.any(Function));
+    expect(RAGQueryOptions.decode(new Uint8Array(bytes))).toMatchObject({
+      query: 'question',
+      retrieval: { vectorStore: VectorStore.VECTOR_STORE_USEARCH },
+    });
   });
 });
