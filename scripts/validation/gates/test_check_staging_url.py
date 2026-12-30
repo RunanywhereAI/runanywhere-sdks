@@ -97,6 +97,7 @@ class CheckStagingUrlTest(unittest.TestCase):
             "https://backend.example.test/base#part",
             "https://placeholder.example.test",
             "https://backend.example.test/REPLACE_ME",
+            "https://dev.runanywhere.local",
         ):
             with self.subTest(url=url):
                 self.assertEqual(self.check("librac_commons.so", core(url), url=url), 2)
