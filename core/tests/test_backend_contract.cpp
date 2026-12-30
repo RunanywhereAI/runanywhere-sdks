@@ -317,6 +317,7 @@ bool g_platform_storage_is_read_only = false;
 std::function<void()> g_on_platform_store;
 std::function<void()> g_on_platform_load;
 std::function<void()> g_on_full_queue;  // while the platform logs that it is full
+std::function<void()> g_on_assignments_requested;  // the same, before the request waits
 
 /** The core gets the same storage from the platform, which only keeps that the device is
  *  registered, and the backend says nothing about that. */
@@ -344,9 +345,12 @@ void use_platform_storage() {
         return RAC_SUCCESS;
     };
     adapter.log = [](rac_log_level_t, const char*, const char* message, void*) {
-        if (std::strstr(message, "Queue full") == nullptr)
-            return;
-        if (const auto hook = std::exchange(g_on_full_queue, nullptr))
+        std::function<void()> hook;
+        if (std::strstr(message, "Queue full"))
+            hook = std::exchange(g_on_full_queue, nullptr);
+        else if (std::strstr(message, "Model assignments requested"))
+            hook = std::exchange(g_on_assignments_requested, nullptr);
+        if (hook)
             hook();
     };
     rac_set_platform_adapter(&adapter);
@@ -1166,6 +1170,36 @@ void run_new_manager_after_shutdown() {
     session.send_telemetry();
     CHECK(g_telemetry.size() == 1 && !g_telemetry.back().requires_auth,
           "the new one sends at once, without an account");
+    rac_state_shutdown();
+    session.send_telemetry();
+    CHECK(g_telemetry.size() == 1, "also after a second shutdown");
+    rac_proto_buffer_t out = session.run_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "");
+    rac_proto_buffer_free(&out);
+    session.send_telemetry();
+    CHECK(g_telemetry.size() == 1, "and after a start that was refused");
+}
+
+/** An app that makes its manager anew when it hears that the SDK stops. */
+void run_new_manager_during_shutdown() {
+    std::fprintf(stdout, "-- a manager made in a shutdown with an account --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    static SdkSession* running = nullptr;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    running = &session;
+    const uint64_t subscription = rac_sdk_event_subscribe(
+        [](const uint8_t* bytes, size_t size, void*) {
+            ::runanywhere::v1::SDKEvent event;
+            if (running && event.ParseFromArray(bytes, static_cast<int>(size)) &&
+                event.initialization().stage() == ::runanywhere::v1::INITIALIZATION_STAGE_SHUTDOWN)
+                std::exchange(running, nullptr)->replace_manager();
+        },
+        nullptr);
+    g_telemetry.clear();
+    rac_state_shutdown();
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(running == nullptr && !g_telemetry.empty() && g_telemetry.back().requires_auth,
+          "the last event goes out with the account");
 }
 
 /** An app that starts again before phase 2 ran, with an event that waits for the sign-in. */
@@ -1552,13 +1586,11 @@ void run_switch_while_a_refresh_waits(const char* label, const std::function<boo
     g_http.clear();
     std::future<bool> waiting;
     g_on_assignments = [&] {
-        std::promise<void> begins;
-        waiting = std::async(std::launch::async, [&] {
-            begins.set_value();
-            return send();
-        });
-        begins.get_future().wait();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::promise<void> requested;
+        g_on_assignments_requested = [&] { requested.set_value(); };
+        waiting = std::async(std::launch::async, send);
+        CHECK(requested.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "the other one is asked for");
         rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
     };
     CHECK(!refresh_catalog(), "the first one says it was stopped");
@@ -1820,6 +1852,7 @@ int main() {
     run_switch_while_a_detached_manager_sends();
     run_unsent_event_of_a_detached_manager();
     run_new_manager_after_shutdown();
+    run_new_manager_during_shutdown();
     run_restart_before_phase_2("a start without a key", "", kBaseUrl, 0);
     run_restart_before_phase_2("a start with another key", "another-key", kBaseUrl, 0);
     run_restart_before_phase_2("a start with another backend", kApiKey,
@@ -1850,7 +1883,6 @@ int main() {
                                                   "Bearer refreshed-token", send);
         run_catalog_refresh_with_an_expired_token("the refresh is refused", Answer::kRefused,
                                                   "Bearer access-token", send);
-        run_switch_while_a_refresh_waits(label, send);
     }
     run_assignment_fetch_without_an_output();
     const auto use_another_backend = [] {
@@ -1907,6 +1939,8 @@ int main() {
     run_switch_while_the_registration_is_read();
     run_switch_while_an_older_registration_is_stored();
     run_switch_while_the_full_queue_is_logged();
+    for (const auto& [label, send] : refreshes)
+        run_switch_while_a_refresh_waits(label, send);
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif
