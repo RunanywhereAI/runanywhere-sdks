@@ -135,6 +135,17 @@ test('a window that comes back waits for the sign-out of another one', async () 
   await signedOut;
 });
 
+test('a window that comes back between a sign-out and a retry is told of the sign-out', async () => {
+  const { backend } = host();
+  await backend.configureControlPlane(RESTORE);
+  const signedOut = backend.clearAuth();
+  const restored = backend.configureControlPlane(RESTORE);
+  const retried = backend.retryControlPlane();
+  assert.equal(await messageOf(restored), 'signed out');
+  await signedOut;
+  assert.deepEqual(await backend.configureControlPlane(RESTORE), await retried);
+});
+
 test('a window that is being restored is told of the sign-out, another one of the retry', async () => {
   const { backend, calls } = host({ signedOut: true });
   const restored = backend.configureControlPlane(RESTORE);

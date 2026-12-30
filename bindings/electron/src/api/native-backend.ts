@@ -226,18 +226,19 @@ export class NativeBackend implements RaBackend {
       const start = () => this.startControlPlane(req, true);
       return hasAccount ? this.account.signIn(start) : this.account.start(start);
     }
-    const result = await this.account.restore((signIn) =>
-      this.startControlPlane(req, signIn || !hasAccount)
-    );
-    // Another window can have signed out since the host answered.
-    return hasAccount && this.account.isSignedOut ? signedOutResult(result) : result;
+    // An app that signed out stays signed out. A window that signs in after this has its turn later.
+    const wasSignedOut = hasAccount && this.account.isSignedOut;
+    const result = await this.account.restore(() => this.startControlPlane(req, !wasSignedOut));
+    // Another window can have signed out meanwhile.
+    const isSignedOut = wasSignedOut || (hasAccount && this.account.isSignedOut);
+    return isSignedOut ? signedOutResult(result) : result;
   }
 
   private async startControlPlane(req: ControlPlaneRequest, signIn: boolean): Promise<Uint8Array> {
     if (!this.addon.configureControlPlane) {
       throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
     }
-    const result = await this.addon.configureControlPlane(
+    return this.addon.configureControlPlane(
       req.environment,
       req.apiKey,
       req.baseUrl,
@@ -252,7 +253,6 @@ export class NativeBackend implements RaBackend {
       req.phase2Bytes,
       signIn
     );
-    return signIn ? result : signedOutResult(result);
   }
 
   async retryControlPlane(): Promise<Uint8Array> {

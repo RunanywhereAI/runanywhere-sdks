@@ -42,12 +42,10 @@ export class AccountSession {
 
   /**
    * Bring a host to where the last one was. The first window that comes back does it for all of
-   * them: another start would replace the account that is back already. An app that signed out
-   * stays signed out.
+   * them: another start would replace the account that is back already.
    */
-  restore(run: (signIn: boolean) => Promise<Uint8Array>): Promise<Uint8Array> {
-    const signIn = !this.signedOut;
-    return this.inTurn(async () => this.answer ?? this.remember(() => run(signIn)));
+  restore(run: () => Promise<Uint8Array>): Promise<Uint8Array> {
+    return this.inTurn(async () => this.answer ?? this.remember(run));
   }
 
   /** The host shuts down, and the next window starts it again. */
