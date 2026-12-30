@@ -28,6 +28,7 @@ import { createRunAnywhere, NativeBackend, registerCatalog, clearCatalog } from 
 import type { AuthInfo, SdkEvent } from '../../dist';
 import { AccountSession } from '../../dist/api/account-session';
 import { createFacade } from '../../dist/api/facade';
+import type { InitializeOptions } from '../../dist/api/facade';
 import { ModelInfo } from '@runanywhere/proto-ts/model_types';
 import { exists, nativeAddon } from './support';
 
@@ -580,6 +581,31 @@ test('a host that replaces one the app signed out of asks for no token until ret
       for (const batch of batches) assert.match(batch.headers.authorization ?? '', /^Bearer access-token-/);
     } finally {
       await sdk.reset();
+      await server.close();
+    }
+  }
+);
+
+test('windows that come back to a replaced host share one sign-in',
+  { timeout: 180000, ...SKIP },
+  async () => {
+    const server = await startControlPlane();
+    const backend = new NativeBackend(nativeAddon());
+    const windows = [0, 1].map(() => createFacade(backend, { restoring: true }).api);
+    const options: InitializeOptions = {
+      environment: 'development',
+      apiKey: API_KEY,
+      baseUrl: server.baseUrl,
+      baseDir: freshBaseDir('two-windows'),
+    };
+    try {
+      clearCatalog();
+      await Promise.all(windows.map((sdk) => sdk.initialize(options)));
+      for (const sdk of windows) assert.equal((await sdk.auth.state()).status, 'authenticated');
+      assert.equal(server.pathsHit('/api/v1/auth/sdk/authenticate').length, 1);
+      assert.equal(server.pathsHit('/api/v1/devices/register').length, 1);
+    } finally {
+      await windows[0].reset();
       await server.close();
     }
   }

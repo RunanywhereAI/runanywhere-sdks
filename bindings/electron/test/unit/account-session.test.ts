@@ -34,6 +34,7 @@ function host({ signedOut = false, started = SIGNED_IN } = {}) {
       run(args[12] ? 'sign-in' : 'start without a sign-in', started),
     retryControlPlane: () => run('retry', SIGNED_IN),
     clearAuth: () => run('sign-out', undefined),
+    shutdown: () => run('shutdown', undefined),
   } as unknown as NativeAddon;
   const account = new AccountSession(signedOut, (now) => reports.push(now));
   return { backend: new NativeBackend(addon, account), calls, reports };
@@ -44,20 +45,64 @@ async function messageOf(result: Promise<Uint8Array>): Promise<string> {
   return error?.message ?? warning;
 }
 
+/** All windows come back at once, and another one a moment later. */
+async function restoreWindows(backend: NativeBackend, request = RESTORE): Promise<string[]> {
+  const windows = [request, request].map((window) => backend.configureControlPlane(window));
+  const messages = await Promise.all(windows.map(messageOf));
+  return [...messages, await messageOf(backend.configureControlPlane(request))];
+}
+
+test('a host that replaces another one signs in once for all windows', async () => {
+  const { backend, calls, reports } = host();
+  assert.deepEqual(await restoreWindows(backend), ['', '', '']);
+  assert.deepEqual(calls, ['sign-in begins', 'sign-in ends']);
+  assert.deepEqual(reports, []);
+});
+
 test('a host that replaces one the app signed out of asks for no token, for any window', async () => {
   const { backend, calls, reports } = host({ signedOut: true });
-  const windows = [RESTORE, { ...RESTORE, apiKey: '' }, RESTORE];
-  const messages = windows.map((request) => messageOf(backend.configureControlPlane(request)));
-  assert.deepEqual(await Promise.all(messages), ['signed out', '', 'signed out']);
-  assert.deepEqual(calls, [
-    'start without a sign-in begins',
-    'start without a sign-in ends',
-    'sign-in begins', // without an account, which only sends telemetry
-    'sign-in ends',
-    'start without a sign-in begins',
-    'start without a sign-in ends',
-  ]);
+  assert.deepEqual(await restoreWindows(backend), ['signed out', 'signed out', 'signed out']);
+  assert.deepEqual(calls, ['start without a sign-in begins', 'start without a sign-in ends']);
   assert.deepEqual(reports, []);
+});
+
+test('without an account a host is started for its telemetry, also after a sign-out', async () => {
+  const { backend, calls } = host({ signedOut: true });
+  assert.deepEqual(await restoreWindows(backend, { ...RESTORE, apiKey: '' }), ['', '', '']);
+  assert.deepEqual(calls, ['sign-in begins', 'sign-in ends']);
+});
+
+test('a window that comes back late does not replace the account of a new start', async () => {
+  const { backend, calls } = host();
+  await backend.configureControlPlane({ ...START, apiKey: 'another key' });
+  assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
+  assert.deepEqual(calls, ['sign-in begins', 'sign-in ends']);
+});
+
+test('the next window tries again when the host could not be restored', async () => {
+  let attempts = 0;
+  const backend = new NativeBackend({
+    configureControlPlane: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('no transport');
+      return SIGNED_IN;
+    },
+  } as unknown as NativeAddon);
+  const first = backend.configureControlPlane(RESTORE);
+  await assert.rejects(first, /no transport/);
+  assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
+  assert.equal(attempts, 2);
+});
+
+test('a host that was shut down is started again', async () => {
+  const { backend, calls } = host();
+  await backend.configureControlPlane(RESTORE);
+  await backend.shutdown();
+  await backend.configureControlPlane(RESTORE);
+  assert.deepEqual(
+    calls.filter((call) => call.endsWith('begins')),
+    ['sign-in begins', 'shutdown begins', 'sign-in begins']
+  );
 });
 
 test('a sign-out in one window comes after a start that another one restores', async () => {
@@ -66,7 +111,7 @@ test('a sign-out in one window comes after a start that another one restores', a
   const signedOut = backend.clearAuth();
   const later = backend.configureControlPlane(RESTORE);
   assert.deepEqual(reports, [true], 'the main process knows before the host does it');
-  assert.equal(await messageOf(restored), '');
+  assert.equal(await messageOf(restored), 'signed out', 'which is what comes next');
   await signedOut;
   assert.equal(await messageOf(later), 'signed out');
   assert.deepEqual(calls, [
@@ -74,21 +119,32 @@ test('a sign-out in one window comes after a start that another one restores', a
     'sign-in ends',
     'sign-out begins',
     'sign-out ends',
-    'start without a sign-in begins',
-    'start without a sign-in ends',
   ]);
+});
+
+test('a window that is being restored is told of the sign-out, another one of the retry', async () => {
+  const { backend, calls } = host({ signedOut: true });
+  const restored = backend.configureControlPlane(RESTORE);
+  const retried = backend.retryControlPlane();
+  const later = backend.configureControlPlane(RESTORE);
+  assert.equal(await messageOf(restored), 'signed out');
+  assert.deepEqual(await later, await retried);
+  assert.deepEqual(
+    calls.filter((call) => call.endsWith('begins')),
+    ['start without a sign-in begins', 'retry begins']
+  );
 });
 
 for (const [name, signIn] of [
   ['auth.retry()', (backend: NativeBackend) => backend.retryControlPlane()],
   ['a start', (backend: NativeBackend) => backend.configureControlPlane(START)],
 ] as const) {
-  test(`${name} signs in again, and so does the next host`, async () => {
+  test(`${name} signs in again, also for the next host`, async () => {
     const { backend, calls, reports } = host({ signedOut: true });
     await signIn(backend);
     assert.deepEqual(reports, [false]);
-    await backend.configureControlPlane(RESTORE);
-    assert.equal(calls.at(-1), 'sign-in ends');
+    assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
+    assert.equal(calls.length, 2, 'the window that comes back shares that answer');
   });
 }
 

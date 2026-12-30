@@ -449,6 +449,9 @@ Napi::Value Initialize(const Napi::CallbackInfo& info) {
         (info.Length() > 1 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : secure;
 
     return RunNativeCall(env, "rac_init", [secure, base]() -> rac_result_t {
+        // After a crash all windows start the next host at once. One does it, the others wait.
+        static std::mutex mutex;
+        const std::lock_guard<std::mutex> lock(mutex);
         if (g_initialized.load())
             return RAC_SUCCESS;
 

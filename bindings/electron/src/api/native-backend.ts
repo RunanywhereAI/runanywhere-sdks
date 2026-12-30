@@ -133,8 +133,7 @@ function llmLoadConfig(
   };
 }
 
-/** In-process backend over the N-API addon. */
-/** A start without the sign-in only tells whether the core refused the options. */
+/** What a window is told whose app signed out, unless the core refused the options. */
 function signedOutResult(resultBytes: Uint8Array): Uint8Array {
   if (SdkInitResult.decode(resultBytes).error) return resultBytes;
   return SdkInitResult.encode(
@@ -142,6 +141,7 @@ function signedOutResult(resultBytes: Uint8Array): Uint8Array {
   ).finish();
 }
 
+/** In-process backend over the N-API addon. */
 export class NativeBackend implements RaBackend {
   private readonly slots = new Map<LoadSlot, Slot>();
   private vadHandle: number | null = null;
@@ -180,6 +180,7 @@ export class NativeBackend implements RaBackend {
     for (const session of [...this.voiceSessions.keys()]) {
       await this.voiceClose(session).catch(() => undefined);
     }
+    this.account.end();
     await this.addon.shutdown();
   }
 
@@ -219,21 +220,24 @@ export class NativeBackend implements RaBackend {
   }
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
-    const start = () => this.startControlPlane(req, true);
     // Without a key there is no account, and phase 2 sends the telemetry.
-    if (!req.apiKey) return this.account.inTurn(start);
-    if (!req.restoring) return this.account.signIn(start);
-    return this.account.restore(async (signIn) => {
-      const result = await this.startControlPlane(req, signIn);
-      return signIn ? result : signedOutResult(result);
-    });
+    const hasAccount = Boolean(req.apiKey);
+    if (!req.restoring) {
+      const start = () => this.startControlPlane(req, true);
+      return hasAccount ? this.account.signIn(start) : this.account.start(start);
+    }
+    const result = await this.account.restore((signIn) =>
+      this.startControlPlane(req, signIn || !hasAccount)
+    );
+    // Another window can have signed out since the host answered.
+    return hasAccount && this.account.isSignedOut ? signedOutResult(result) : result;
   }
 
   private async startControlPlane(req: ControlPlaneRequest, signIn: boolean): Promise<Uint8Array> {
     if (!this.addon.configureControlPlane) {
       throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
     }
-    return this.addon.configureControlPlane(
+    const result = await this.addon.configureControlPlane(
       req.environment,
       req.apiKey,
       req.baseUrl,
@@ -248,6 +252,7 @@ export class NativeBackend implements RaBackend {
       req.phase2Bytes,
       signIn
     );
+    return signIn ? result : signedOutResult(result);
   }
 
   async retryControlPlane(): Promise<Uint8Array> {

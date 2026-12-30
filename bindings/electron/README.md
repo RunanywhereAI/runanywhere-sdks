@@ -180,6 +180,9 @@ constraints shape how it does that:
 Tool executors passed from a renderer run in the renderer. They cannot reach the
 native addon directly.
 
+All windows share one utility process, and so one account: start them with the same
+options. After a crash of that process the first window that reconnects signs in for all.
+
 Renderers that bundle the SDK can import audio helpers:
 
 ```js
