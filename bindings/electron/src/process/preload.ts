@@ -303,9 +303,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
     // while the first is still running.
     initOptions ??= options;
     return v3.initialize(options).catch((error: unknown) => {
-      // A host that died late in the start leaves `v3` started, so its
-      // replacement still needs the options.
-      if (initOptions === options && !v3.isReady) {
+      if (initOptions === options) {
         initOptions = null;
         // The next call starts the host itself, so nothing is due any more.
         if (restore === 'failed') openGate();

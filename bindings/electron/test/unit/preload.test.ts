@@ -10,6 +10,7 @@ import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import { isSDKException, ErrorCodes } from '../../dist/errors';
 import { registerCatalog, clearCatalog } from '../../dist/catalog';
+import type { AuthNamespace } from '../../dist/api/facade';
 
 let electronPath: string | null = null;
 try {
@@ -524,20 +525,28 @@ test('a host that dies late in its first start is replaced by one that is starte
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
   const first = connect(state);
-  const start = api.initialize('/sec', '/base');
-  start.catch(() => {});
+  const start = api.initialize('/sec', '/base', { apiKey: 'key', baseUrl: 'https://backend.example.test' });
   await pump(first, HOST_REPLIES, 'v3.hasControlPlane');
   assert.equal(first.last().method, 'v3.hasControlPlane');
 
   state.ipcOn['runanywhere-host-exited']!({ ports: [] });
-  await assert.rejects(() => start, /exited unexpectedly/);
+  await start;
   const queued = api.version();
   const second = connect(state);
-  await pump(second, HOST_REPLIES);
+  const offline = SdkInitResult.encode(SdkInitResult.fromPartial({ httpApplicable: true })).finish();
+  await pump(second, { ...HOST_REPLIES, 'v3.configureControlPlane': offline });
 
   assert.deepEqual(second.posts[0].args, first.posts[0].args);
   assert.equal(second.posts[0].method, 'v3.initialize');
   assert.equal(await queued, '9.9.9');
+
+  // The replacement came up offline, so the app signs in later.
+  const signIn = (api.auth as AuthNamespace).retry();
+  await pump(second, {
+    'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
+    'v3.authState': { authenticated: true },
+  });
+  assert.equal((await signIn).status, 'authenticated');
 });
 
 test('a retry after a host died early starts the next one once, and can fail and be repeated', { skip: SKIP }, async () => {

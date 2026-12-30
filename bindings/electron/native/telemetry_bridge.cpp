@@ -161,12 +161,11 @@ class TelemetrySender {
 
     // Posts one batch. Returns why it was not accepted, or nullptr.
     const char* send(const Batch& batch) {
-        const milliseconds timeout = time_left();
-        if (timeout <= milliseconds::zero())
-            return "the SDK shut down first";
-
         std::string base_url = text(rac_state_get_base_url());
         std::string token = batch.requires_auth ? text(rac_sdk_get_fresh_access_token()) : "";
+        const milliseconds timeout = time_left();  // after a renewal, which can take a while
+        if (timeout <= milliseconds::zero())
+            return "the SDK shut down first";
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (base_url.empty())

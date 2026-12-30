@@ -433,44 +433,45 @@ async function runControlPlane(
   environment: Environment,
   version: string
 ): Promise<ControlPlaneOutcome> {
-  if (!(await backend.hasControlPlane())) {
-    return {
-      ...CONTROL_PLANE_DISABLED,
-      message:
-        options.apiKey || options.baseUrl
-          ? 'apiKey/baseUrl supplied but this build has no desktop control plane ' +
-            '(RAC_DESKTOP_ADAPTER=OFF): no auth or telemetry'
-          : '',
-    };
-  }
-  const isProd = environment === Environment.PRODUCTION;
-  let baseUrl = (options.baseUrl ?? '').trim();
-  if (!baseUrl && !isProd) baseUrl = await backend.devStagingBaseUrl();
-  const apiKey = (options.apiKey ?? '').trim();
-  if (!baseUrl) return { ...CONTROL_PLANE_DISABLED, message: 'no control-plane base URL' };
-  if (isProd && !apiKey) {
-    return { ...CONTROL_PLANE_DISABLED, message: 'production needs an apiKey' };
-  }
-
-  const deviceId = await backend.devicePersistentId();
-  const platform = osPlatform();
-  const protoEnv = isProd
-    ? SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
-    : SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
-  const phase1 = SdkInitPhase1Request.encode({
-    environment: protoEnv,
-    apiKey,
-    baseUrl,
-    deviceId,
-    platform,
-    sdkVersion: version,
-  }).finish();
-  // Commons only forwards the build token in development; elsewhere it sends
-  // nothing rather than an empty credential.
-  const phase2 = SdkInitPhase2Request.encode({
-    buildToken: options.buildToken ?? '',
-  }).finish();
+  let deviceId = '';
   try {
+    if (!(await backend.hasControlPlane())) {
+      return {
+        ...CONTROL_PLANE_DISABLED,
+        message:
+          options.apiKey || options.baseUrl
+            ? 'apiKey/baseUrl supplied but this build has no desktop control plane ' +
+              '(RAC_DESKTOP_ADAPTER=OFF): no auth or telemetry'
+            : '',
+      };
+    }
+    const isProd = environment === Environment.PRODUCTION;
+    let baseUrl = (options.baseUrl ?? '').trim();
+    if (!baseUrl && !isProd) baseUrl = await backend.devStagingBaseUrl();
+    const apiKey = (options.apiKey ?? '').trim();
+    if (!baseUrl) return { ...CONTROL_PLANE_DISABLED, message: 'no control-plane base URL' };
+    if (isProd && !apiKey) {
+      return { ...CONTROL_PLANE_DISABLED, message: 'production needs an apiKey' };
+    }
+
+    deviceId = await backend.devicePersistentId();
+    const platform = osPlatform();
+    const protoEnv = isProd
+      ? SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+      : SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
+    const phase1 = SdkInitPhase1Request.encode({
+      environment: protoEnv,
+      apiKey,
+      baseUrl,
+      deviceId,
+      platform,
+      sdkVersion: version,
+    }).finish();
+    // Commons only forwards the build token in development; elsewhere it sends
+    // nothing rather than an empty credential.
+    const phase2 = SdkInitPhase2Request.encode({
+      buildToken: options.buildToken ?? '',
+    }).finish();
     const resultBytes = await backend.configureControlPlane({
       environment: isProd ? 2 : 0,
       apiKey,
