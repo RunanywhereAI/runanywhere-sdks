@@ -125,9 +125,8 @@ function decodeSdkInitResultPayload(payload: ArrayBuffer): {
   httpConfigured: boolean;
   httpApplicable: boolean;
 } {
-  if (payload.byteLength === 0) {
-    throw SDKException.protoDecodeFailed('sdkInitResult');
-  }
+  // Zero bytes are a valid answer: every field has its default. A failure
+  // rejects the native call instead.
   const decoded = SdkInitResult.decode(new Uint8Array(payload));
   return {
     httpConfigured: decoded.hasCompletedHttpSetup,

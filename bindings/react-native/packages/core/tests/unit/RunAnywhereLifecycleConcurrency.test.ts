@@ -211,6 +211,18 @@ describe('RunAnywhere lifecycle serialization', () => {
     expect(RunAnywhere.isReady).toBe(false);
   });
 
+  test('a start without any backend completes with an empty answer', async () => {
+    mockNative.completeServicesInitialization.mockResolvedValueOnce(
+      new ArrayBuffer(0)
+    );
+
+    await RunAnywhere.initialize();
+    await expect(completeServicesInitialization()).resolves.toBeUndefined();
+
+    await completeServicesInitialization();
+    expect(mockNative.completeServicesInitialization).toHaveBeenCalledTimes(1);
+  });
+
   test('failed native destroy keeps initialization closed until reset retries', async () => {
     await RunAnywhere.initialize();
     await completeServicesInitialization();
