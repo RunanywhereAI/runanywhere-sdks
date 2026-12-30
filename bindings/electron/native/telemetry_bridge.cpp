@@ -67,8 +67,6 @@ class TelemetrySender {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = false;
             running_ = true;
-            held_url_.clear();
-            held_token_.clear();
         }
         thread_ = std::thread([this] { run(); });
         rac_events_set_telemetry_sink(manager_);
@@ -82,6 +80,9 @@ class TelemetrySender {
     }
 
     void hold_account() {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        if (!manager_)
+            return;
         std::string url = text(rac_state_get_base_url());
         std::string token = text(rac_auth_get_access_token());
         std::lock_guard<std::mutex> lock(mutex_);
@@ -103,6 +104,9 @@ class TelemetrySender {
         rac_events_set_telemetry_sink(nullptr);
         rac_telemetry_manager_destroy(manager_);
         manager_ = nullptr;
+        std::lock_guard<std::mutex> lock(mutex_);
+        held_url_.clear();
+        held_token_.clear();
     }
 
    private:
@@ -166,6 +170,9 @@ class TelemetrySender {
         const milliseconds timeout = time_left();  // after a renewal, which can take a while
         if (timeout <= milliseconds::zero())
             return "the SDK shut down first";
+        // Last: a start with another account closes it, so the URL and the token are its own.
+        if (rac_telemetry_manager_is_batch_open(manager_, batch.id) != RAC_TRUE)
+            return "the account changed";
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (base_url.empty())
