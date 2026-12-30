@@ -35,19 +35,26 @@ let nextId = 1;
 const pending = new Map<number, Pending>();
 let ready: Promise<void>;
 let markReady: () => void;
-let isOpen = true;
+let failReady: (error: Error) => void;
+let isWaiting = false;
 // Close the ready gate until a fresh port (initial connect OR a reconnect after
 // a host crash) re-enables send(). A gate that is still closed is kept: calls are
 // already waiting on it.
 function armReady(): void {
-  if (!isOpen) return;
-  isOpen = false;
-  ready = new Promise<void>((resolve) => {
+  if (isWaiting) return;
+  isWaiting = true;
+  ready = new Promise<void>((resolve, reject) => {
     markReady = () => {
-      isOpen = true;
+      isWaiting = false;
       resolve();
     };
+    failReady = (error) => {
+      isWaiting = false;
+      reject(error);
+    };
   });
+  // Every call that waits reports the failure; without one it is not an error.
+  ready.catch(() => {});
 }
 armReady();
 
@@ -64,12 +71,13 @@ function rejectAllPending(err: Error): void {
 // feature failing "not initialized" until the user restarts it.
 let initOptions: InitializeOptions | null = null;
 let sawFirstPort = false;
+/** Where the start of the current replacement host stands; null when none is due. */
+let restore: 'running' | 'failed' | null = null;
 
 ipcRenderer.on('runanywhere-port', (event) => {
   const isReplacement = sawFirstPort;
   sawFirstPort = true;
-  const connected = event.ports[0];
-  port = connected;
+  port = event.ports[0];
   port.onmessage = (ev: MessageEvent) => {
     const m = ev.data as RpcMessage;
     const p = pending.get(m.id);
@@ -102,13 +110,7 @@ ipcRenderer.on('runanywhere-port', (event) => {
   port.onmessageerror = () => { /* ignore an undeserializable message rather than wedge the port */ };
   port.start();
   if (isReplacement && initOptions) {
-    // Re-initialise BEFORE opening the gate, so calls queued behind `ready` do not
-    // race the init and fail. If it fails there is nothing further we can do here;
-    // the next call surfaces the error.
-    restoreHost(initOptions)
-      .catch(() => { /* surfaced by the caller's next request */ })
-      // A host that died meanwhile re-armed the gate for its own replacement.
-      .finally(() => { if (port === connected) markReady(); });
+    restoreHost(initOptions);
     return;
   }
   markReady();
@@ -118,6 +120,7 @@ ipcRenderer.on('runanywhere-port', (event) => {
 // outstanding calls and re-arm the gate so a subsequent connect() recovers.
 ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   port = null;
+  restore = null;
   armReady();
   rejectAllPending(
     SDKException.unknown(
@@ -148,12 +151,30 @@ function send(method: string, args: unknown[], onToken?: (t: unknown) => unknown
  * Hugging Face token, catalog, sign-in and telemetry. `v3` is already
  * initialized and waits for the gate, so a facade of its own does the work,
  * straight on the port.
+ *
+ * The gate opens only after that, so calls queued behind `ready` do not race the
+ * start. When it fails they fail with its error, and `initialize()` tries again.
  */
-function restoreHost(options: InitializeOptions): Promise<void> {
+function restoreHost(options: InitializeOptions): void {
+  const connected = port;
+  restore = 'running';
+  armReady();
   const replacement = createRunAnywhere(new RpcBackend(post));
   // Creating a facade points the audio helpers at its backend.
   bindAudioBackend(backend);
-  return replacement.initialize(options);
+  replacement.initialize(options).then(
+    () => {
+      // A host that died meanwhile left the gate to its own replacement.
+      if (port !== connected) return;
+      restore = null;
+      markReady();
+    },
+    (error: Error) => {
+      if (port !== connected) return;
+      restore = 'failed';
+      failReady(error);
+    }
+  );
 }
 
 /** Control-plane credentials for {@link initialize}. */
@@ -209,10 +230,17 @@ contextBridge.exposeInMainWorld('runanywhere', {
   ragDocument: v3.ragDocument,
 
   capabilities: () => v3.capabilities(),
-  reset: () =>
-    v3.reset().then(() => {
+  reset: () => {
+    // The host that did not start is still there, so it can be shut down.
+    if (restore === 'failed') {
+      armReady();
+      markReady();
+    }
+    return v3.reset().then(() => {
       initOptions = null;
-    }),
+      restore = null;
+    });
+  },
 
   // ---- core members, every one a FUNCTION ----
   // `isReady`, `deviceId`, `environment`, and `events` are GETTERS on the
@@ -259,6 +287,9 @@ contextBridge.exposeInMainWorld('runanywhere', {
    */
   events: () => v3.events,
   initialize: (secureDir?: string, baseDir?: string, controlPlane?: ControlPlaneOptions) => {
+    // `v3` counts as started, so it would not start a replacement host.
+    if (restore === 'failed' && initOptions) restoreHost(initOptions);
+    if (restore === 'running') return ready;
     const options: InitializeOptions = {
       secureDir,
       baseDir,
