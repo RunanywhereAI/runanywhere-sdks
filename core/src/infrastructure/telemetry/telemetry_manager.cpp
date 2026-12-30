@@ -1802,6 +1802,9 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         std::vector<rac_telemetry_manager::PendingBatch> due;
         {
             std::lock_guard<std::mutex> lock(manager->retry_mutex);
+            if (run != manager->run) {
+                return RAC_SUCCESS;  // the SDK started with another account: these are for that one
+            }
             const int64_t now = get_current_timestamp_ms();
             auto it = manager->retry_queue.begin();
             while (it != manager->retry_queue.end()) {
