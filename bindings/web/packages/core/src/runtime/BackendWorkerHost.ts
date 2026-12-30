@@ -130,6 +130,8 @@ export class BackendWorkerHost {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly activeStreamIds = new Set<string>();
   private waitingTelemetryBatches = 0;
+  /** The last `configureTelemetry` request: one per run of the SDK. */
+  private telemetryConfigurationId = '';
   private executionContext: 'main' | 'worker' = 'main';
   /** Last successful/requested init payload — reused after crash recovery. */
   private lastInitPayload: unknown = undefined;
@@ -216,9 +218,10 @@ export class BackendWorkerHost {
   /** Pass the current telemetry relay on. A worker still starting gets it once ready. */
   configureTelemetry(): void {
     if (this.executionContext !== 'worker') return;
+    this.telemetryConfigurationId = this.nextRequestId('telemetry');
     this.post({
       type: 'configureTelemetry',
-      requestId: this.nextRequestId('telemetry'),
+      requestId: this.telemetryConfigurationId,
       identity: getBackendTelemetryRelay()?.identity ?? null,
     });
   }
@@ -418,13 +421,21 @@ export class BackendWorkerHost {
     this.worker.postMessage(request, transfer);
   }
 
+  /** A batch belongs to the run it came from, not to the next one. */
+  private telemetryRelayOf(configurationId: string): BackendTelemetryRelay {
+    const relay = getBackendTelemetryRelay();
+    if (!relay || configurationId !== this.telemetryConfigurationId) {
+      throw new Error('telemetry is off');
+    }
+    return relay;
+  }
+
   /**
    * Waits for the sign-in. Only the main thread knows about it: the worker's core
    * would count a batch sent before as failed, and give up after three times.
    */
-  private async readyTelemetryRelay(): Promise<BackendTelemetryRelay> {
-    const relay = getBackendTelemetryRelay();
-    if (!relay) throw new Error('telemetry is off');
+  private async readyTelemetryRelay(configurationId: string): Promise<BackendTelemetryRelay> {
+    let relay = this.telemetryRelayOf(configurationId);
     if (relay.isReady()) return relay;
     if (this.waitingTelemetryBatches >= maxWaitingTelemetryBatches) {
       throw new Error('not signed in yet');
@@ -433,8 +444,7 @@ export class BackendWorkerHost {
     try {
       while (!relay.isReady()) {
         await new Promise((resolve) => setTimeout(resolve, signInCheckMs));
-        // The batch belongs to the run it came from, not to the next one.
-        if (getBackendTelemetryRelay() !== relay) throw new Error('telemetry is off');
+        relay = this.telemetryRelayOf(configurationId);
       }
       return relay;
     } finally {
@@ -443,12 +453,12 @@ export class BackendWorkerHost {
   }
 
   private async deliverTelemetry(
-    { requestId, batch }: BackendWorkerTelemetryBatchResponse,
+    { requestId, configurationId, batch }: BackendWorkerTelemetryBatchResponse,
   ): Promise<void> {
     const worker = this.worker;
     let error: string | undefined;
     try {
-      const relay = await this.readyTelemetryRelay();
+      const relay = await this.readyTelemetryRelay(configurationId);
       await relay.deliver(batch);
     } catch (reason) {
       error = reason instanceof Error ? reason.message : String(reason);

@@ -171,6 +171,8 @@ export interface BackendWorkerHealthResponse {
 export interface BackendWorkerTelemetryBatchResponse {
   type: 'telemetryBatch';
   requestId: string;
+  /** The `configureTelemetry` request that was in force when the batch was made. */
+  configurationId: string;
   batch: TelemetryBatch;
 }
 

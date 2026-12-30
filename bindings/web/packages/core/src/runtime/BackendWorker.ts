@@ -69,7 +69,9 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
   let telemetry: TelemetryAdapter | null = null;
   let batchCounter = 0;
   const undeliveredBatches = new Map<string, (error?: string) => void>();
-  const deliverThroughHost: TelemetryDelivery = (batch) => new Promise((resolve, reject) => {
+  const deliverThroughHost = (
+    configurationId: string,
+  ): TelemetryDelivery => (batch) => new Promise((resolve, reject) => {
     batchCounter += 1;
     const requestId = `telemetry-${batchCounter}`;
     undeliveredBatches.set(requestId, (error) => {
@@ -77,14 +79,16 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
       if (error === undefined) resolve();
       else reject(new Error(error));
     });
-    scope.postMessage({ type: 'telemetryBatch', requestId, batch });
+    scope.postMessage({ type: 'telemetryBatch', requestId, configurationId, batch });
   });
-  const configureTelemetry = (identity: TelemetryIdentity | null): void => {
+  const configureTelemetry = (configurationId: string, identity: TelemetryIdentity | null): void => {
     telemetry?.uninstall();
     telemetry = null;
     const module = identity && handlers.telemetryModule?.();
     // Only the main thread knows the account, so the worker hands every event over at once.
-    if (module) telemetry = TelemetryAdapter.install(module, identity, false, deliverThroughHost);
+    if (module) {
+      telemetry = TelemetryAdapter.install(module, identity, false, deliverThroughHost(configurationId));
+    }
   };
 
   const postError = (message: string, requestId?: string): void => {
@@ -136,7 +140,7 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
             return;
           }
           case 'teardown':
-            configureTelemetry(null);
+            configureTelemetry(request.requestId, null);
             await handlers.teardown?.();
             initialized = false;
             scope.postMessage({ type: 'complete', requestId: request.requestId });
@@ -152,7 +156,7 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
 
         switch (request.type) {
           case 'configureTelemetry':
-            configureTelemetry(request.identity);
+            configureTelemetry(request.requestId, request.identity);
             scope.postMessage({ type: 'complete', requestId: request.requestId });
             return;
           case 'loadModel':

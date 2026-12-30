@@ -6,6 +6,7 @@ import { BackendWorkerHost, type BackendWorkerLike } from '../../../src/runtime/
 import {
   clearAllBackendWorkerHosts,
   setBackendTelemetryRelay,
+  setBackendWorkerHost,
 } from '../../../src/runtime/BackendWorkerHostRegistry';
 import type {
   BackendWorkerRequest,
@@ -101,15 +102,45 @@ describe('telemetry from a backend worker', () => {
     vi.useFakeTimers();
     const fake = createFakeTelemetryModule();
     const deliver = vi.fn(async () => undefined);
-    setBackendTelemetryRelay({ identity, isReady: () => false, deliver });
+    const signedIn = vi.fn(() => false);
+    setBackendTelemetryRelay({ identity, isReady: signedIn, deliver });
     await new BackendWorkerHost(() => createWorker(fake)).init();
     fake.send();
 
     setBackendTelemetryRelay(null);
     setBackendTelemetryRelay({ identity, isReady, deliver });
     await vi.advanceTimersByTimeAsync(2_000);
+    signedIn.mockClear();
+    await vi.advanceTimersByTimeAsync(10_000);
 
+    expect(signedIn).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('does not send a batch of an ended run with the account of the next one', async () => {
+    const fake = createFakeTelemetryModule();
+    const worker = createWorker(fake);
+    const host = new BackendWorkerHost(() => worker);
+    setBackendWorkerHost('llamacpp', host);
+    const deliver = vi.fn(async () => undefined);
+    setBackendTelemetryRelay({ identity, isReady, deliver });
+    await host.init();
+    // The message is still on its way while the SDK stops and starts again.
+    const receive = worker.onmessage;
+    const onTheWay: Array<MessageEvent<BackendWorkerResponse>> = [];
+    worker.onmessage = (event) => { onTheWay.push(event); };
+    fake.send();
+    worker.onmessage = receive;
+    setBackendTelemetryRelay(null);
+    const deliverNext = vi.fn(async () => undefined);
+    setBackendTelemetryRelay({ identity, isReady, deliver: deliverNext });
+
+    for (const event of onTheWay) worker.onmessage?.(event);
+    fake.send();
+
+    await vi.waitFor(() => expect(deliverNext).toHaveBeenCalledOnce());
+    expect(deliver).not.toHaveBeenCalled();
+    expect(onTheWay).toHaveLength(1);
   });
 
   it('sends the queued events when the worker is torn down', async () => {
