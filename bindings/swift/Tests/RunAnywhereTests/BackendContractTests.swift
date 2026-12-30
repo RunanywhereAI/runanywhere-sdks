@@ -102,6 +102,17 @@ final class BackendContractTests: XCTestCase {
         XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer held-token")
     }
 
+    func testARepeatedShutdownKeepsTheHeldToken() async {
+        for token in ["held-token", nil, ""] {
+            CppBridge.Telemetry.holdToken(token)
+            XCTAssertEqual(CppBridge.Telemetry.tokenHeldByShutdown, "held-token")
+        }
+
+        await CppBridge.Telemetry.shutdown()
+
+        XCTAssertNil(CppBridge.Telemetry.tokenHeldByShutdown)
+    }
+
     func testACurrentTokenReplacesTheHeldOne() async throws {
         let signIn = """
         {"access_token":"jwt-token","refresh_token":"refresh","device_id":"device",\

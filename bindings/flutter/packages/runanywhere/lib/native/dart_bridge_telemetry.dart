@@ -6,6 +6,7 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/core/native/rac_native.dart';
@@ -236,8 +237,14 @@ class DartBridgeTelemetry {
     }
   }
 
-  /// Keep [token] for the batches that [shutdown] still sends.
-  static void holdToken(String? token) => _heldToken = token;
+  /// Keep [token] for the batches that [shutdown] still sends. A repeated
+  /// shutdown has no token any more and keeps the one held before.
+  static void holdToken(String? token) {
+    if (token != null && token.isNotEmpty) _heldToken = token;
+  }
+
+  @visibleForTesting
+  static String? get heldToken => _heldToken;
 
   /// Shutdown telemetry manager
   static Future<void> shutdown() async {

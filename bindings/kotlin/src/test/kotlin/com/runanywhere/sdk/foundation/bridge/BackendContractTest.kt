@@ -11,6 +11,7 @@
 package com.runanywhere.sdk.foundation.bridge
 
 import ai.runanywhere.proto.v1.ErrorCategory
+import com.runanywhere.sdk.foundation.bridge.extensions.CppBridgeTelemetry
 import com.runanywhere.sdk.foundation.errors.SDKException
 import com.runanywhere.sdk.public.RunAnywhere
 import com.runanywhere.sdk.public.configuration.SDKEnvironment
@@ -119,6 +120,15 @@ class BackendContractTest {
 
             assertEquals("Bearer held-token", sent.single().headers["Authorization"])
         }
+
+    @Test
+    fun `a repeated shutdown keeps the held token`() {
+        for (token in listOf("held-token", null, "")) {
+            CppBridgeTelemetry.holdToken(token)
+
+            assertEquals("held-token", CppBridgeTelemetry.heldToken)
+        }
+    }
 
     @Test
     fun `a current token replaces the held one`() =

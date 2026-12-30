@@ -79,7 +79,8 @@ internal object CppBridgeTelemetry {
     private var callbackLifetime: CallbackLifetime? = null
 
     @Volatile
-    private var heldToken: String? = null
+    internal var heldToken: String? = null
+        private set
 
     // Lifecycle (parity with Swift `CppBridge.Events.register/unregister`
     // and `CppBridge.Telemetry.initialize/shutdown`)
@@ -177,9 +178,12 @@ internal object CppBridgeTelemetry {
         }
     }
 
-    /** Keep the access token for the batches that a shutdown still sends. */
-    fun holdToken() {
-        heldToken = RunAnywhereBridge.racAuthGetAccessToken()
+    /**
+     * Keep the access token for the batches that a shutdown still sends. A
+     * repeated shutdown has no token any more and keeps the one held before.
+     */
+    fun holdToken(token: String? = RunAnywhereBridge.racAuthGetAccessToken()) {
+        if (!token.isNullOrEmpty()) heldToken = token
     }
 
     /**

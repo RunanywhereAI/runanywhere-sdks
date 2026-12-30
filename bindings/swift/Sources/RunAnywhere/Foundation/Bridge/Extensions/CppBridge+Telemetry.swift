@@ -224,12 +224,13 @@ extension CppBridge {
         }
 
         /// Keep the access token for the batches that a shutdown still sends.
-        static func holdToken() {
-            let token = rac_auth_get_access_token().map { String(cString: $0) }
+        /// A repeated shutdown has no token any more and keeps the one held before.
+        static func holdToken(_ token: String? = rac_auth_get_access_token().map { String(cString: $0) }) {
+            guard let token, !token.isEmpty else { return }
             heldToken.withLock { $0 = token }
         }
 
-        fileprivate static var tokenHeldByShutdown: String? { // swiftlint:disable:this strict_fileprivate
+        static var tokenHeldByShutdown: String? {
             heldToken.withLock { $0 }
         }
 

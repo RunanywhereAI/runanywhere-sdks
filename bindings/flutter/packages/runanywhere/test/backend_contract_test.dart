@@ -13,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/constants/sdk_constants.dart';
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
+import 'package:runanywhere/native/dart_bridge_telemetry.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
 import 'package:runanywhere/public/runanywhere.dart';
 
@@ -120,7 +121,7 @@ void main() {
   test('a held token is used only when there is no current one', () async {
     adapter.configure(baseURL: 'https://backend.test', apiKey: 'test-key');
 
-    for (final current in <String?>[null, 'jwt']) {
+    for (final current in <String?>[null, '', 'jwt']) {
       adapter.setTokenResolver(({required bool requiresAuth}) async => current);
       await adapter.send(
         method: 'POST',
@@ -139,8 +140,19 @@ void main() {
 
     expect(
       requests.map((request) => request.headers['Authorization']),
-      <String?>['Bearer held', 'Bearer jwt', null],
+      <String?>['Bearer held', 'Bearer held', 'Bearer jwt', null],
     );
+  });
+
+  test('a repeated shutdown keeps the held token', () async {
+    for (final token in <String?>['held', null, '']) {
+      DartBridgeTelemetry.holdToken(token);
+      expect(DartBridgeTelemetry.heldToken, 'held');
+    }
+
+    await DartBridgeTelemetry.shutdown();
+
+    expect(DartBridgeTelemetry.heldToken, isNull);
   });
 
   // `DartBridge.shutdown` needs the native library as well.
@@ -149,7 +161,10 @@ void main() {
     final hold = bridge.indexOf('DartBridgeTelemetry.holdToken(');
 
     expect(hold, isNonNegative);
-    expect(hold, lessThan(bridge.indexOf('DartBridgeState.instance.shutdown(')));
+    expect(
+      hold,
+      lessThan(bridge.indexOf('DartBridgeState.instance.shutdown(')),
+    );
   });
 
   test('a 401 is retried once with the refreshed token', () async {
