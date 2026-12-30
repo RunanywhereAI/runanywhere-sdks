@@ -30,6 +30,10 @@
 #include <string>
 #include <vector>
 
+#include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/model_management/model_assignment_internal.h"
+#include "infrastructure/network/auth_session_internal.h"
+#include "infrastructure/network/base_url.h"
 #include "rac/core/rac_benchmark.h"  // rac_monotonic_now_ms
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
@@ -40,17 +44,12 @@
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/http/rac_http_client.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
-#include "rac/infrastructure/model_management/rac_model_assignment.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
 #include "rac/infrastructure/network/rac_dev_config.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/lifecycle/rac_sdk_init.h"
-
-#include "infrastructure/events/sdk_event_publish.h"
-#include "infrastructure/network/auth_session_internal.h"
-#include "infrastructure/network/base_url.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include "errors.pb.h"
@@ -685,7 +684,8 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
     // api_key/base_url from Phase 1. Failures stay non-fatal so cached/local
     // models remain available while offline.
     if (http_applicable) {
-        const rac_result_t auth_rc = perform_authentication(&result, rac::auth::start_session());
+        const rac::auth::Session session = rac::auth::start_session();
+        const rac_result_t auth_rc = perform_authentication(&result, session);
         if (auth_rc != RAC_SUCCESS) {
             append_warning(&result, warning_from_code("auth setup deferred", auth_rc));
         }
@@ -707,11 +707,11 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
 
             // Step 3: Fetch model assignments (cached). force_refresh_assignments
             // was deleted from SdkInitPhase2Request; commons no longer takes a
-            // per-call force hint here.
+            // per-call force hint here. The token is as fresh as step 1 could make it.
             rac_model_info_t** assigned_models = nullptr;
             size_t assigned_count = 0;
-            const rac_result_t fetch_rc =
-                rac_model_assignment_fetch(RAC_FALSE, &assigned_models, &assigned_count);
+            const rac_result_t fetch_rc = rac::infra::model_assignment::fetch(
+                session, RAC_FALSE, &assigned_models, &assigned_count);
             if (fetch_rc == RAC_SUCCESS && assigned_models != nullptr) {
                 result.set_linked_models_count(static_cast<uint32_t>(assigned_count));
                 rac_model_info_array_free(assigned_models, assigned_count);

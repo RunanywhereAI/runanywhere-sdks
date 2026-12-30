@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "infrastructure/model_management/model_assignment_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_logger.h"
@@ -29,6 +30,7 @@
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
+#include "rac/lifecycle/rac_sdk_init.h"
 
 #ifdef RAC_HAVE_PROTOBUF
 #include "model_types.pb.h"
@@ -86,6 +88,31 @@ static bool is_cache_valid() {
     auto elapsed =
         std::chrono::duration_cast<std::chrono::seconds>(now - g_last_fetch_time).count();
     return std::cmp_less(elapsed, g_cache_timeout_seconds);
+}
+
+// Caller must hold g_mutex, and may have waited for it while another request was running. False
+// when `session` ended meanwhile; otherwise the cache is that of its account.
+static bool continue_session_locked(const rac::auth::Session& session) {
+    if (session != rac::auth::current_session()) {
+        return false;
+    }
+    drop_cache_of_another_account_locked(session);
+    return true;
+}
+
+// The account that a request is for, taken before it waits for g_mutex. Renews an access token
+// that has run out when the backend will be asked; not under g_mutex, because that publishes
+// events.
+static rac::auth::Session begin_request(bool asks_backend, bool force_refresh) {
+    const rac::auth::Session session = rac::auth::start_session();
+    if (asks_backend && !force_refresh) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        asks_backend = continue_session_locked(session) && !is_cache_valid();
+    }
+    if (asks_backend) {
+        (void)rac_sdk_get_fresh_access_token();
+    }
+    return session;
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +1367,15 @@ rac_result_t rac_model_assignment_set_callbacks(const rac_assignment_callbacks_t
 
 rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info_t*** out_models,
                                         size_t* out_count) {
+    const rac::auth::Session session =
+        begin_request(/*asks_backend=*/true, force_refresh == RAC_TRUE);
+    return rac::infra::model_assignment::fetch(session, force_refresh, out_models, out_count);
+}
+
+rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& session,
+                                                 rac_bool_t force_refresh,
+                                                 rac_model_info_t*** out_models,
+                                                 size_t* out_count) {
     RAC_LOG_INFO(LOG_CAT, ">>> rac_model_assignment_fetch called");
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1350,8 +1386,9 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
         return RAC_ERROR_NULL_POINTER;
     }
 
-    const rac::auth::Session session = rac::auth::start_session();
-    drop_cache_of_another_account_locked(session);
+    if (!continue_session_locked(session)) {
+        return RAC_ERROR_CANCELLED;
+    }
     snprintf(msg, sizeof(msg), "force_refresh=%d, cache_valid=%d, cached_count=%zu", force_refresh,
              is_cache_valid() ? 1 : 0, g_cached_models.size());
     RAC_LOG_INFO(LOG_CAT, msg);
@@ -1518,18 +1555,25 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         return parse_rc;
     }
 
+    const bool include_remote = request.include_remote_catalog();
+    const bool force_refresh = request.force_refresh();
+    const rac::auth::Session session = begin_request(include_remote, force_refresh);
+
+    const auto cancelled = [out_result] {
+        ModelRegistryRefreshResult result;
+        rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_CANCELLED);
+        return serialize_assignment_proto(result, out_result);
+    };
     std::lock_guard<std::mutex> lock(g_mutex);
-    const rac::auth::Session session = rac::auth::start_session();
-    drop_cache_of_another_account_locked(session);
+    if (!continue_session_locked(session)) {
+        return cancelled();
+    }
 
     std::vector<std::string> warnings;
     std::vector<ModelInfo> models;
     std::string error_message;
     int32_t updated_count = 0;
     bool success = true;
-
-    const bool include_remote = request.include_remote_catalog();
-    const bool force_refresh = request.force_refresh();
 
     if (!include_remote) {
         models = cached_proto_models_locked();
@@ -1571,9 +1615,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
     rac_result_t transport_rc = assignment_http_get_locked(session, endpoint, RAC_TRUE, &response);
 
     if (transport_rc == RAC_ERROR_CANCELLED) {
-        ModelRegistryRefreshResult result;
-        rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_CANCELLED);
-        return serialize_assignment_proto(result, out_result);
+        return cancelled();
     }
 
     if (transport_rc != RAC_SUCCESS) {
