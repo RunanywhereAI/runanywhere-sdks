@@ -11,7 +11,7 @@ const AUTHENTICATE_ENDPOINT = '/api/v1/auth/sdk/authenticate';
 
 // The core reports every answer as an event, and its flush timer sends that a few
 // seconds later. When the new token is about to run out as well, that batch must not
-// ask for the next one. Shorter than a token lives, so none is used after its end.
+// ask for the next one. A token that ends sooner ends the pause as well.
 const PAUSE_AFTER_ANSWER_MS = 20_000;
 
 /** The core exports that hold the account. */
@@ -48,6 +48,16 @@ export function backendError(status: number): Error {
   return isTemporary ? new Error(`HTTP ${status}`) : new BackendRefusal(status);
 }
 
+/** How long the token in a backend answer lives, or Infinity when it does not say. */
+function tokenLifetimeMs(answer: string): number {
+  try {
+    const { expires_in: seconds } = JSON.parse(answer) as { expires_in?: unknown };
+    return typeof seconds === 'number' ? seconds * 1000 : Infinity;
+  } catch {
+    return Infinity;
+  }
+}
+
 /**
  * `send` posts a body and returns the answer. It throws `BackendRefusal` when the
  * backend says no, and anything else when it could not be reached or cannot answer now.
@@ -75,7 +85,7 @@ export function createTokenRenewal(
   };
   /** Whether the core took the tokens out of a backend answer. */
   const accepts = (handler: ((jsonPtr: number) => number) | undefined, answer: string): boolean => {
-    pausedUntil = Date.now() + PAUSE_AFTER_ANSWER_MS;
+    pausedUntil = Date.now() + Math.min(tokenLifetimeMs(answer), PAUSE_AFTER_ANSWER_MS);
     const size = module.lengthBytesUTF8(answer) + 1;
     const answerPtr = module._malloc(size);
     try {

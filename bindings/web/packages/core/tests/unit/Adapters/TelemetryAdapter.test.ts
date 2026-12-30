@@ -237,11 +237,14 @@ describe('TelemetryAdapter backend contract', () => {
       expect(bearers()).toEqual(['Bearer new-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
     });
 
-    it('does not renew a token that is about to run out again at once, but before it has', async () => {
+    it.each([
+      [30, 23_000],
+      [10, 3_000],
+    ])('renews a token that lives %d seconds before it is used after its end, but not at once', async (lifetime, later) => {
       vi.useFakeTimers({ toFake: ['Date'] });
       try {
         const fake = signedIn();
-        answer({ [REFRESH]: tokens('short-jwt', 'refresh-2', 30) });
+        answer({ [REFRESH]: tokens('short-jwt', 'refresh-2', lifetime) });
         fake.send();
         await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
 
@@ -253,7 +256,7 @@ describe('TelemetryAdapter backend contract', () => {
         expect(new Set(bearers())).toEqual(new Set(['Bearer short-jwt']));
 
         answer({ [REFRESH]: tokens('new-jwt', 'refresh-3') });
-        vi.setSystemTime(Date.now() + 23_000);
+        vi.setSystemTime(Date.now() + later);
         fake.send();
         await vi.waitFor(() => expect(fake.completions).toHaveLength(5));
         expect(sent(REFRESH)).toHaveLength(2);
