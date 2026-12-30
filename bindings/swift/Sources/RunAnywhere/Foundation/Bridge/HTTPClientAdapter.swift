@@ -180,9 +180,9 @@ public actor HTTPClientAdapter {
     /// bearer substitute — it already travels in the `apikey` header, and
     /// putting it in `Authorization: Bearer` turns a missing-token failure
     /// into the backend's misleading "Invalid JWT token: Not enough
-    /// segments". `nil` means there is no token: auth was not required, no
-    /// JWT is available yet, or the refresh failed. `execute` does not send
-    /// a request that requires auth then.
+    /// segments". `nil` means there is no token: auth was not required, or
+    /// nobody is signed in. `execute` does not send a request that requires
+    /// auth then. After a renewal that failed it is the token from before.
     ///
     /// Not `private` so `@testable import` can characterize this contract
     /// directly against the real native auth state.
@@ -192,18 +192,18 @@ public actor HTTPClientAdapter {
         // → signal refresh" handshake in one call.
         var tokenPtr: UnsafePointer<CChar>?
         var needsRefresh = false
-        var status = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
-        if status == 1 || needsRefresh {
+        _ = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
+        if needsRefresh {
             // Off this actor: a renewal can register the device, and that request
             // goes through the actor while the renewal waits for it.
             try await Self.runBlocking { _ = try CppBridge.SdkInit.retryHTTP() }
-            status = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
+            // `rac_auth_get_valid_token` would ask for another renewal when the new
+            // token lives for less than a minute.
+            tokenPtr = rac_auth_get_access_token()
         }
-        if status == 0, let ptr = tokenPtr {
-            let token = String(cString: ptr)
-            return token.isEmpty ? nil : token
-        }
-        return nil
+        guard let tokenPtr else { return nil }
+        let token = String(cString: tokenPtr)
+        return token.isEmpty ? nil : token
     }
 
     /// Split-header auth overlay, pure and FFI-free so it is unit-testable

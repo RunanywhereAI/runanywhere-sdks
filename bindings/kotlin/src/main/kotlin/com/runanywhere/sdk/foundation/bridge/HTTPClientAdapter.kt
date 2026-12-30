@@ -502,8 +502,9 @@ internal suspend fun platformResolveAuthToken(): String? =
         }
 
         runCatching { CppBridgeSdkInit.retryHTTP() }
-        val refreshed = RunAnywhereBridge.racAuthGetValidToken() ?: return@withContext token
-        refreshed.getOrNull(0) ?: token
+        // racAuthGetValidToken() would ask for another renewal when the new token
+        // lives for less than a minute.
+        RunAnywhereBridge.racAuthGetAccessToken()
     }
 
 // Private helpers

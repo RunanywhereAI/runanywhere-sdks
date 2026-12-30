@@ -140,16 +140,8 @@ final class BackendContractTests: XCTestCase {
 
     /// A renewal can register the device, and that request goes through the adapter too.
     func testATokenRenewalLeavesTheAdapterFree() async throws {
-        let answer = { (token: String, lifetime: Int) in
-            """
-            {"access_token":"\(token)","refresh_token":"refresh","device_id":"device",\
-            "organization_id":"org","token_type":"bearer","expires_in":\(lifetime)}
-            """
-        }
-        XCTAssertEqual(rac_auth_handle_authenticate_response(answer("old-token", 1)), 0)
-        XCTAssertEqual(rac_state_initialize(RAC_ENV_PRODUCTION, Self.apiKey, Self.baseURL, "device"), RAC_SUCCESS)
+        await signInWithAnExpiringToken()
         defer { rac_state_shutdown() }
-        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
 
         let sent = self.sent
         let renewing = expectation(description: "the renewal is sent")
@@ -163,7 +155,7 @@ final class BackendContractTests: XCTestCase {
             renewing.fulfill()
             let free = adapterAnswered.wait(timeout: .now() + 5) == .success
             wasFree.withLock { $0 = free }
-            return StubResponse(statusCode: 200, headers: [:], body: Data(answer("new-token", 3600).utf8))
+            return StubResponse(statusCode: 200, headers: [:], body: Data(Self.tokenAnswer("new-token", lifetime: 3600).utf8))
         }
 
         async let posted = HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: true)
@@ -174,6 +166,25 @@ final class BackendContractTests: XCTestCase {
 
         XCTAssertTrue(wasFree.withLock { $0 })
         XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer new-token")
+    }
+
+    /// Such a token is due again as soon as it arrives.
+    func testARenewedTokenIsUsedWhenItLivesForLessThanAMinute() async throws {
+        await signInWithAnExpiringToken()
+        defer { rac_state_shutdown() }
+        let sent = self.sent
+        StubURLProtocol.responder = { request in
+            guard request.url?.path.hasSuffix("/auth/sdk/refresh") == true else {
+                sent.withLock { $0.append(request) }
+                return StubResponse(statusCode: 200, headers: [:], body: Data("{}".utf8))
+            }
+            let answer = Self.tokenAnswer("short-token", lifetime: 30)
+            return StubResponse(statusCode: 200, headers: [:], body: Data(answer.utf8))
+        }
+
+        _ = try await HTTPClientAdapter.shared.post(Self.telemetryPath, json: "{}", requiresAuth: true)
+
+        XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer short-token")
     }
 
     func testNoKeyAndNoURLMeansKeylessDevelopment() throws {
@@ -194,6 +205,19 @@ final class BackendContractTests: XCTestCase {
 
         XCTAssertEqual(params.environment, .development)
         XCTAssertEqual(params.baseURL.absoluteString, "http://192.168.1.20:8000")
+    }
+
+    private static func tokenAnswer(_ token: String, lifetime: Int) -> String {
+        """
+        {"access_token":"\(token)","refresh_token":"refresh","device_id":"device",\
+        "organization_id":"org","token_type":"bearer","expires_in":\(lifetime)}
+        """
+    }
+
+    private func signInWithAnExpiringToken() async {
+        XCTAssertEqual(rac_auth_handle_authenticate_response(Self.tokenAnswer("old-token", lifetime: 1)), 0)
+        XCTAssertEqual(rac_state_initialize(RAC_ENV_PRODUCTION, Self.apiKey, Self.baseURL, "device"), RAC_SUCCESS)
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
     }
 
     private func onlyRequest() throws -> URLRequest {
