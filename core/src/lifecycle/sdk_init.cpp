@@ -34,6 +34,7 @@
 #include "infrastructure/model_management/model_assignment_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "infrastructure/network/base_url.h"
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
 #include "rac/core/rac_benchmark.h"  // rac_monotonic_now_ms
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
@@ -555,7 +556,8 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     // Single source of SDK lifecycle events (platform SDKs no longer hand-emit
     // duplicates): STARTED, then FAILED on every failure path or COMPLETED +
     // duration_ms on success. STARTED waits until the account of this run is
-    // set, because telemetry sends it for that account.
+    // set, because telemetry sends it for that account, and until everything
+    // else is stored, because an app can start again when it hears of it.
     const auto refuse = [out_RASdkInitResult](rac_result_t code, const char* message) {
         rac::events::publish_initialization_refused(code, message);
         return phase1_failure(code, message, out_RASdkInitResult);
@@ -611,7 +613,6 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     if (state_rc != RAC_SUCCESS) {
         return refuse(state_rc, "rac_state_initialize failed");
     }
-    rac::events::publish_initialization_started();
 
     rac_sdk_config_t sdk_config = {};
     sdk_config.environment = env;
@@ -622,6 +623,8 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     sdk_config.sdk_version = sdk_version.c_str();
 
     const rac_validation_result_t sdk_config_rc = rac_sdk_init(&sdk_config);
+    const uint32_t run = rac::telemetry::current_run();
+    rac::events::publish_initialization_started();
     if (sdk_config_rc != RAC_VALIDATION_OK) {
         const char* message = rac_validation_error_message(sdk_config_rc);
         rac::events::publish_initialization_failed(RAC_ERROR_INVALID_CONFIGURATION, message);
@@ -631,8 +634,10 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     // Phase 1 complete. The INITIALIZATION_COMPLETED event still carries its
     // own duration_ms property (rac::events::publish_initialization_completed
     // takes it as a properties-map entry, independent of SdkInitResult).
-    const int64_t duration_ms = rac_monotonic_now_ms() - start_ms;
-    rac::events::publish_initialization_completed(duration_ms);
+    // A start with another account meanwhile has reported its own.
+    if (run == rac::telemetry::current_run()) {
+        rac::events::publish_initialization_completed(rac_monotonic_now_ms() - start_ms);
+    }
     SdkInitResult result;
     return serialize_result(result, out_RASdkInitResult);
 #endif  // RAC_HAVE_PROTOBUF

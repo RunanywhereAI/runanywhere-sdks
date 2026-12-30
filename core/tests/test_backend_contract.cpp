@@ -13,6 +13,7 @@
  *   POST /api/v2/sdk/telemetry/{modality}    bearer with a key, open without
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1495,6 +1496,37 @@ void run_refused_start() {
     CHECK(count_telemetry("sdk.init.started") == 1, "only its own start");
 }
 
+/** An app that starts with another key when it hears that the SDK starts. */
+void run_switch_inside_a_start() {
+    std::fprintf(stdout, "-- another key inside a start --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    static SdkSession* running = nullptr;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    rac_state_shutdown();
+    rac_sdk_event_clear_queue();
+    running = &session;
+    const uint64_t subscription = rac_sdk_event_subscribe(
+        [](const uint8_t* bytes, size_t size, void*) {
+            ::runanywhere::v1::SDKEvent event;
+            if (running && event.ParseFromArray(bytes, static_cast<int>(size)) &&
+                event.initialization().stage() == ::runanywhere::v1::INITIALIZATION_STAGE_STARTED)
+                std::exchange(running, nullptr)
+                    ->start_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+        },
+        nullptr);
+    session.start_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(running == nullptr, "the app starts again in between");
+    CHECK(std::string(rac_state_get_api_key()) == "another-key", "the SDK runs with the new key");
+    const rac_sdk_config_t* config = rac_sdk_get_config();
+    CHECK(config && std::string(config->api_key) == "another-key", "and so says its configuration");
+    const std::vector<int> stages = poll_init_stages();
+    CHECK(std::count(stages.begin(), stages.end(),
+                     ::runanywhere::v1::INITIALIZATION_STAGE_COMPLETED) == 1,
+          "only the new start is reported as completed");
+}
+
 /** The same with a manager made after the state is set, as in React Native, Electron and Python. */
 void run_restart_before_phase_2_with_a_late_manager() {
     std::fprintf(stdout, "-- a start without a key before phase 2, late manager --\n");
@@ -2050,6 +2082,7 @@ int main() {
     run_new_manager_during_a_start();
     run_new_manager_during_a_start_and_a_shutdown();
     run_refused_start();
+    run_switch_inside_a_start();
     run_restart_without_a_key("the same backend", kBaseUrl, 1);
     run_restart_without_a_key("another backend", "https://other.contract.test", 0);
     run_restart_during_the_shutdown("a start without a key", kApiKey, "");
