@@ -699,9 +699,22 @@ void run_unsent_events_after_shutdown() {
     session.send_telemetry();
     CHECK(g_telemetry.empty(), "they wait for a sign-in");
 
+    // React Native makes its manager after phase 1.
+    rac_telemetry_manager_t* late =
+        rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "contract-device", "ios", "0.0.0");
+    rac_telemetry_manager_set_http_callback(late, fake_telemetry_post, late);
+    rac_telemetry_payload_t event = rac_telemetry_payload_default();
+    event.id = "late-event";
+    event.event_type = "contract.event";
+    rac_telemetry_manager_track(late, &event);
+    rac_telemetry_manager_flush(late);
+    CHECK(g_telemetry.empty(), "so do those of a manager made after phase 1");
+
     rac_state_shutdown();
     session.flush_telemetry();
-    CHECK(g_telemetry.empty(), "and do not go out without the account");
+    rac_telemetry_manager_flush(late);
+    rac_telemetry_manager_destroy(late);
+    CHECK(g_telemetry.empty(), "and none goes out without the account");
 }
 
 /** The app signs out while a renewal waits for its answer. */

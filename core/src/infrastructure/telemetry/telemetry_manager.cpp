@@ -1710,7 +1710,7 @@ AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
         manager->account_need = AccountNeed::kYes;
     } else if (was_running && rac_state_is_initialized()) {
         manager->account_need = AccountNeed::kNo;
-    } else if (!manager->waits_for_start) {
+    } else if (!manager->waits_for_start && manager->account_need == AccountNeed::kUnknown) {
         return AccountNeed::kNo;
     }
     return manager->account_need;
