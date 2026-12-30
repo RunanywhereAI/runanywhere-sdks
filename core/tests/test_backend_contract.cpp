@@ -2134,6 +2134,8 @@ void run_start_with_credentials_of_two_accounts() {
         CHECK(find_http("/api/v1/auth/sdk/refresh") == nullptr, key);
         CHECK(find_http("/api/v1/auth/sdk/authenticate") != nullptr, "it signs in instead");
         CHECK(g_secure_storage.at(RAC_KEY_ACCESS_TOKEN) != kForeign, "and stores its own");
+        const auto stored = g_secure_storage.find(key);  // the answer does not have all of them
+        CHECK(stored == g_secure_storage.end() || stored->second != kForeign, "in its place");
     }
 }
 
@@ -2365,6 +2367,8 @@ void run_sign_in_request_without_a_key() {
     rac_sdk_config_t config = {};
     config.device_id = "a-device";
     CHECK(rac_auth_build_authenticate_request(&config) == nullptr, "no sign-in without a key");
+    config.api_key = "";
+    CHECK(rac_auth_build_authenticate_request(&config) == nullptr, "nor with an empty one");
     config.api_key = "a-key";
     char* request = rac_auth_build_authenticate_request(&config);
     CHECK(request && std::string(request) == R"({"api_key":"a-key","device_id":"a-device"})",

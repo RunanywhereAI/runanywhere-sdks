@@ -285,7 +285,7 @@ LOAD_A_MODEL = (
     + """
 try:
     core.load_vad_model(detector, "no-such-model.onnx")
-except Exception:
+except ra.SDKException:
     done.append("not loaded")
 go_on.set()
 core.vad_stream_feed(session, noise)
