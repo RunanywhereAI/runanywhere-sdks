@@ -572,6 +572,56 @@ test('a host that dies late in its first start is replaced by one that is starte
   assert.equal((await signIn).status, 'authenticated');
 });
 
+test('a start whose host died while the catalog was read fails when the next host does not start', { skip: SKIP }, async () => {
+  registerCatalog({
+    'fixture-llm': {
+      type: 'llm',
+      files: [{ url: 'https://example.com/model.gguf', as: 'model.gguf' }],
+      primary: 'model.gguf',
+    },
+  });
+  try {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const first = connect(state);
+    const start = api.initialize('/sec', '/base');
+    start.catch(() => {});
+    await pump(first, HOST_REPLIES, 'v3.modelRegistryRegister');
+    assert.equal(first.last().method, 'v3.modelRegistryRegister');
+
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    const second = connect(state);
+    await tick();
+    second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
+    await assert.rejects(() => start, /boom/);
+
+    second.posts.length = 0;
+    await Promise.all([api.initialize('/sec', '/base'), pump(second, HOST_REPLIES)]);
+    assert.equal(second.posts[0].method, 'v3.initialize', 'the next call starts the host');
+  } finally {
+    clearCatalog();
+  }
+});
+
+test('without an account, a sign-in that is asked for again still means none', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const start = api.initialize('/sec', '/base');
+  await pump(first, HOST_REPLIES, 'v3.configureControlPlane');
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  await start;
+  const second = connect(state);
+  await pump(second, HOST_REPLIES);
+
+  const signIn = (api.auth as AuthNamespace).retry();
+  await pump(second, {
+    'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
+    'v3.authState': { authenticated: false },
+  });
+  assert.equal((await signIn).status, 'disabled');
+});
+
 test('a retry after a host died early starts the next one once, and can fail and be repeated', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;

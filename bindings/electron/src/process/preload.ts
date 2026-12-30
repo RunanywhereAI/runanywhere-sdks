@@ -316,7 +316,9 @@ contextBridge.exposeInMainWorld('runanywhere', {
       }
       throw error;
     });
-    return start;
+    // `v3` also counts as started when its host died late in the start. Then the start
+    // has succeeded only if the next host did.
+    return start.then(() => (restore === 'failed' ? ready : undefined));
   },
 
   // ---- audio helpers (commons DSP via utility-host RPC) ----

@@ -404,7 +404,11 @@ function resolveEnvironment(options: InitializeOptions): Environment {
 /** Read an SdkInitResult the way commons means it: `httpApplicable` says whether
  * a control plane was reachable in principle, `hasCompletedHttpSetup` whether the
  * handshake actually landed, and a populated `error` means the backend refused. */
-function outcomeOf(resultBytes: Uint8Array, deviceId: string): ControlPlaneOutcome {
+function outcomeOf(
+  resultBytes: Uint8Array,
+  deviceId: string,
+  hasAccount: boolean
+): ControlPlaneOutcome {
   const result = SdkInitResult.decode(resultBytes);
   if (result.error) {
     const failure = SDKException.fromProto(result.error);
@@ -416,6 +420,15 @@ function outcomeOf(resultBytes: Uint8Array, deviceId: string): ControlPlaneOutco
   }
   if (!result.httpApplicable) {
     return { status: 'disabled', message: result.warning, deviceId: deviceId || null };
+  }
+  if (result.hasCompletedHttpSetup && !hasAccount) {
+    // Commons reports keyless development as set up, but there is no account and
+    // so no token that could be called live.
+    return {
+      status: 'disabled',
+      message: 'no apiKey: telemetry is sent without an account',
+      deviceId: deviceId || null,
+    };
   }
   return {
     status: result.hasCompletedHttpSetup ? 'authenticated' : 'offline',
@@ -486,12 +499,7 @@ async function runControlPlane(
       phase1Bytes: phase1,
       phase2Bytes: phase2,
     });
-    const outcome = outcomeOf(resultBytes, deviceId);
-    // Commons reports keyless development as set up, but there is no account and
-    // so no token that could be called live.
-    return apiKey || outcome.status !== 'authenticated'
-      ? outcome
-      : { ...outcome, status: 'disabled', message: 'no apiKey: telemetry is sent without an account' };
+    return outcomeOf(resultBytes, deviceId, apiKey !== '');
   } catch (error) {
     const failure = asSDKException(error);
     return {
@@ -555,6 +563,7 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   let initializing: Promise<void> | null = null;
   let controlPlane: ControlPlaneOutcome = CONTROL_PLANE_DISABLED;
   let baseDir: string | undefined;
+  let hasAccount = false;
 
   const requireReady = (): void => {
     if (!ready) throw SDKException.notInitialized('RunAnywhere');
@@ -603,6 +612,7 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
     if (initializing) return initializing;
     environment = resolveEnvironment(options);
     baseDir = options.baseDir;
+    hasAccount = Boolean(options.apiKey?.trim());
     initializing = (async () => {
       await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });
       version = await backend.version();
@@ -717,7 +727,7 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
       requireReady();
       if (controlPlane.status === 'disabled') return authInfo();
       try {
-        controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId);
+        controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId, hasAccount);
       } catch (error) {
         const failure = asSDKException(error);
         controlPlane = {
