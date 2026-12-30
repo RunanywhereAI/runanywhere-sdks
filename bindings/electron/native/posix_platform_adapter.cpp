@@ -262,8 +262,9 @@ rac_result_t posix_secure_delete(const char* key, void*) {
     if (!key) return RAC_ERROR_INVALID_ARGUMENT;
     if (!secure_key_ok(key)) return RAC_ERROR_INVALID_ARGUMENT;
     std::error_code ec;
+    // remove() sets no error for a missing file, so a clean miss stays a success.
     fs::remove(secure_path(key), ec);
-    return RAC_SUCCESS;  // a clean miss is success
+    return ec ? RAC_ERROR_SECURE_STORAGE_FAILED : RAC_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------

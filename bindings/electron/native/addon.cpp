@@ -2861,8 +2861,7 @@ Napi::Value SecureDelete(const Napi::CallbackInfo& info) {
     }
     std::string key = info[0].As<Napi::String>().Utf8Value();
     return RunNativeCall(env, "secure_delete", [key]() {
-        g_adapter.secure_delete(key.c_str(), g_adapter.user_data);
-        return RAC_SUCCESS;
+        return g_adapter.secure_delete(key.c_str(), g_adapter.user_data);
     });
 }
 

@@ -1,5 +1,6 @@
-// Hermetic checks for how posix_secure_get reports a missing key and a key that
-// exists but cannot be opened. Standalone: links the adapter and rac_alloc only.
+// Hermetic checks for how posix_secure_get and posix_secure_delete report a missing
+// key and a key that exists but cannot be opened or removed. Standalone: links the
+// adapter and rac_alloc only.
 
 #include "posix_platform_adapter.h"
 
@@ -92,13 +93,41 @@ void test_unopenable(rac_platform_adapter_t* adapter) {
     rac_free(value);
 }
 
+void test_delete_missing(rac_platform_adapter_t* adapter) {
+    const rac_result_t rc = adapter->secure_delete("no-such-key", nullptr);
+    check(rc == RAC_SUCCESS, "delete-missing", rc_text(rc));
+}
+
+void test_delete_round_trip(rac_platform_adapter_t* adapter) {
+    const rac_result_t set_rc = adapter->secure_set("delete-key", "value", nullptr);
+    const rac_result_t del_rc = adapter->secure_delete("delete-key", nullptr);
+    char* value = nullptr;
+    const rac_result_t get_rc = adapter->secure_get("delete-key", &value, nullptr);
+    check(set_rc == RAC_SUCCESS && del_rc == RAC_SUCCESS && get_rc == RAC_ERROR_FILE_NOT_FOUND,
+          "delete", "set " + rc_text(set_rc) + " delete " + rc_text(del_rc) + " get " +
+                        rc_text(get_rc));
+    rac_free(value);
+}
+
+// A non-empty directory at the key's path cannot be removed, even by root.
+void test_delete_unremovable(rac_platform_adapter_t* adapter, const fs::path& store) {
+    std::error_code ec;
+    fs::create_directories(store / "stuck-key" / "child", ec);
+    if (ec) {
+        check(false, "delete-unremovable", "setup failed: " + ec.message());
+        return;
+    }
+    const rac_result_t rc = adapter->secure_delete("stuck-key", nullptr);
+    check(rc == RAC_ERROR_SECURE_STORAGE_FAILED, "delete-unremovable", rc_text(rc));
+}
+
 }  // namespace
 
 int main() {
     TempDir tmp("rac-posix-secure-get");
     rac_platform_adapter_t adapter{};
     rac_electron_fill_posix_adapter(&adapter, (tmp.path / "secure").c_str());
-    if (!adapter.secure_get || !adapter.secure_set) {
+    if (!adapter.secure_get || !adapter.secure_set || !adapter.secure_delete) {
         std::cerr << "adapter slots missing\n";
         return 2;
     }
@@ -109,6 +138,9 @@ int main() {
     test_round_trip(&adapter, "round-trip-empty", "");
     test_missing(&adapter, "missing");
     test_unopenable(&adapter);
+    test_delete_missing(&adapter);
+    test_delete_round_trip(&adapter);
+    test_delete_unremovable(&adapter, tmp.path / "secure");
 
     std::cout << "passed=" << g_passed << " failed=" << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;
