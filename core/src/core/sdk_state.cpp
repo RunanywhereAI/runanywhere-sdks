@@ -56,9 +56,14 @@ class SDKState {
         const std::string url = rac::network::resolve_base_url(environment, base_url);
         const std::string account = rac::auth::account_id(url, key);
 
-        expectStart();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++pending_starts_;
+        }
         rac::auth::change_account(url, key, [&] {
             std::lock_guard<std::mutex> lock(mutex_);
+            --pending_starts_;
+            ++start_count_;
             if (!account_.empty() && account_ != account) {
                 // Nothing of the last account may be sent with the new key and URL.
                 rac::events::drop_unsent_telemetry();
@@ -70,7 +75,7 @@ class SDKState {
             base_url_ = url;
             device_id_ = device_id ? device_id : "";
             is_initialized_ = true;
-            is_active_ = true;  // a shutdown can have ended since expectStart()
+            is_active_ = true;
             account_need_ = rac_env_auth_expected(environment, key.c_str())
                                 ? rac::state::AccountNeed::kYes
                                 : rac::state::AccountNeed::kNo;
@@ -100,8 +105,10 @@ class SDKState {
     void shutdown() {
         bool was_initialized = false;
         bool emit_device_unregistered = false;
+        uint32_t run = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            run = start_count_;
             was_initialized = is_initialized_;
             emit_device_unregistered = is_device_registered_;
 
@@ -120,8 +127,8 @@ class SDKState {
         (void)rac::events::flush_telemetry_with_failed_batches();
 
         std::lock_guard<std::mutex> lock(mutex_);
-        if (is_initialized_) {
-            return;  // Started again meanwhile: the configuration is the new one.
+        if (start_count_ != run) {
+            return;  // Started again meanwhile, and that run has its own shutdown.
         }
         environment_ = RAC_ENV_DEVELOPMENT;
         api_key_.clear();
@@ -175,8 +182,16 @@ class SDKState {
 
     rac::state::AccountNeed accountNeed(uint32_t since) const {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!is_active_ && pending_starts_ > 0) {
+            return rac::state::AccountNeed::kStarting;
+        }
         return is_active_ || shutdown_count_ != since ? account_need_
                                                       : rac::state::AccountNeed::kNoRun;
+    }
+
+    rac::state::Backend backend() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {base_url_, api_key_};
     }
 
     // ==========================================================================
@@ -203,19 +218,15 @@ class SDKState {
     SDKState() = default;
     ~SDKState() = default;
 
-    // The key is stored only when the tokens of the last account are gone, which can take a while.
-    void expectStart() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!is_active_) {
-            is_active_ = true;
-            account_need_ = rac::state::AccountNeed::kStarting;
-        }
-    }
-
     // State
     mutable std::mutex mutex_;
     bool is_initialized_ = false;
-    bool is_active_ = false;  // from when a start begins until a shutdown has sent the last batch
+    bool is_active_ = false;  // until a shutdown has sent the last batch
+    // Starts that have not stored their key yet. They wait until the tokens of the last account
+    // are gone, and the last run can end meanwhile.
+    uint32_t pending_starts_ = 0;
+    uint32_t start_count_ = 0;
+    uint32_t shutdown_count_ = 0;
 
     // Environment
     rac_environment_t environment_ = RAC_ENV_DEVELOPMENT;
@@ -225,7 +236,6 @@ class SDKState {
     // Of the last start, see rac::auth::account_id(). Both outlive a shutdown.
     std::string account_;
     rac::state::AccountNeed account_need_ = rac::state::AccountNeed::kNoRun;
-    uint32_t shutdown_count_ = 0;
 
     // Device
     bool is_device_registered_ = false;
@@ -237,6 +247,10 @@ uint32_t rac::state::shutdown_count() {
 
 rac::state::AccountNeed rac::state::account_need(uint32_t since) {
     return SDKState::instance().accountNeed(since);
+}
+
+rac::state::Backend rac::state::backend() {
+    return SDKState::instance().backend();
 }
 
 // =============================================================================

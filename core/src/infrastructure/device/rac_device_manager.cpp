@@ -394,10 +394,13 @@ rac_bool_t rac_device_manager_is_registered(void) {
         return RAC_FALSE;
     }
 
-    // Another account can start while the platform reads its storage.
+    // Another account can start while the platform reads its storage, both times.
     const std::string account = rac::auth::current_backend();
-    return registration_is_for(state, account) && account == rac::auth::current_backend()
-               ? state.callbacks.is_registered(state.callbacks.user_data)
+    const auto is_current = [&account] { return account == rac::auth::current_backend(); };
+    return registration_is_for(state, account) && is_current() &&
+                   state.callbacks.is_registered(state.callbacks.user_data) == RAC_TRUE &&
+                   is_current()
+               ? RAC_TRUE
                : RAC_FALSE;
 }
 

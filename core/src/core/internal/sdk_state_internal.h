@@ -7,6 +7,7 @@
 #define RAC_CORE_INTERNAL_SDK_STATE_INTERNAL_H
 
 #include <cstdint>
+#include <string>
 
 namespace rac::state {
 
@@ -25,6 +26,14 @@ uint32_t shutdown_count();
  * before. kNoRun when the SDK does not run and has not since shutdown_count() was `since`.
  */
 AccountNeed account_need(uint32_t since);
+
+struct Backend {
+    std::string base_url;
+    std::string api_key;
+};
+
+/** The URL together with its key, also while the SDK starts with others. */
+Backend backend();
 
 }  // namespace rac::state
 

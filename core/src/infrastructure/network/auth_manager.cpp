@@ -3,25 +3,25 @@
  * @brief Authentication state management implementation
  */
 
+#include "auth_session_internal.h"
+
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
 #include <string>
 
+#include "../device/rac_device_live_state_internal.h"
+#include "core/internal/sdk_state_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/core/rac_types.h"
 #include "rac/foundation/rac_sha256.h"
+#include "rac/infrastructure/device/rac_device_manager.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/network/rac_api_types.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
-
-#include "rac/core/rac_sdk_state.h"
-#include "rac/infrastructure/device/rac_device_manager.h"
-
-#include "../device/rac_device_live_state_internal.h"
-#include "auth_session_internal.h"
 
 // =============================================================================
 // Global State
@@ -72,13 +72,15 @@ std::string rac::auth::account_id(const std::string& base_url, const std::string
 }
 
 std::string rac::auth::current_backend() {
-    return account_id(rac_state_get_base_url(), rac_state_get_api_key());
+    const rac::state::Backend backend = rac::state::backend();
+    return account_id(backend.base_url, backend.api_key);
 }
 
 // The account this run signs in to. Tokens of one account must never reach another backend.
 // Empty when the SDK runs without a key.
 static std::string current_account() {
-    return rac_state_get_api_key()[0] == '\0' ? "" : rac::auth::current_backend();
+    const rac::state::Backend backend = rac::state::backend();
+    return backend.api_key.empty() ? "" : rac::auth::account_id(backend.base_url, backend.api_key);
 }
 
 // Caller must hold g_auth_mutex.
