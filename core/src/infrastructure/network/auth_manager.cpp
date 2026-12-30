@@ -520,15 +520,6 @@ rac_result_t rac_auth_clear(void) {
     return delete_stored_auth_locked();
 }
 
-// Caller must hold g_auth_mutex.
-static void drop_tokens_of_another_account_locked() {
-    const std::string account = current_account();
-    if (!account.empty() && is_authenticated_locked() && g_account != account) {
-        reset_auth_state_locked();
-        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
-    }
-}
-
 rac::auth::Session rac::auth::current_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
     return current_session_locked();
@@ -536,8 +527,17 @@ rac::auth::Session rac::auth::current_session() {
 
 rac::auth::Session rac::auth::start_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
-    drop_tokens_of_another_account_locked();
-    return current_session_locked();
+    const std::string account = current_account();
+    // Before the state is set there is no account yet, and loaded tokens wait for it.
+    const bool other_account = account.empty() ? rac_state_is_initialized() : g_account != account;
+    if (is_authenticated_locked() && other_account) {
+        reset_auth_state_locked();
+        // A run without a key is anonymous, and leaves the stored tokens to the next one with it.
+        if (!account.empty()) {
+            (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+        }
+    }
+    return {g_session, account};
 }
 
 const char* rac::auth::access_token(const Session& session) {
@@ -557,11 +557,6 @@ rac_result_t rac::auth::drop_tokens(const Session& session) {
     }
     reset_auth_state_locked();
     return delete_stored_auth_locked();
-}
-
-void rac::auth::drop_tokens_of_another_account() {
-    std::lock_guard<std::mutex> lock(g_auth_mutex);
-    drop_tokens_of_another_account_locked();
 }
 
 // =============================================================================

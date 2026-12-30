@@ -31,8 +31,12 @@ struct Session {
 Session current_session();
 
 /**
- * The session for a request that begins now. Forgets tokens of another account first: the
- * app may have set a new key or URL and not reached phase 1 yet.
+ * The session for a request or a start that begins now. Forgets tokens of another account
+ * first, so they are neither returned nor sent. Some platforms restore the stored tokens
+ * before the key and URL are known, and some set those before phase 1.
+ *
+ * Tokens stored by a version that did not note their account count as another one. A run
+ * without a key has no account, and keeps what is stored.
  */
 Session start_session();
 
@@ -61,14 +65,6 @@ rac_result_t handle_token_response(const char* json, bool refresh, const Session
  * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
  */
 rac_result_t drop_tokens(const Session& session);
-
-/**
- * Forgets tokens that belong to another backend or API key than the SDK runs with now.
- *
- * Some platforms restore the stored tokens before phase 1, when neither is known. Tokens
- * stored by a version that did not note their account count as another one.
- */
-void drop_tokens_of_another_account();
 
 }  // namespace rac::auth
 

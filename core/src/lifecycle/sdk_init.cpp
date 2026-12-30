@@ -620,14 +620,8 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
         return phase1_failure(state_rc, "rac_state_initialize failed",
                               out_RASdkInitResult);
     }
-    if (!rac_env_auth_expected(env, api_key.c_str())) {
-        // Keyless development is anonymous. Some platforms restore the stored
-        // account before phase 1; without this its token would go out with
-        // PUBLIC-org telemetry. The stored tokens stay for the next signed-in run.
-        rac_auth_reset();
-    } else {
-        rac::auth::drop_tokens_of_another_account();
-    }
+    // Before anything reads the token of an earlier account.
+    (void)rac::auth::start_session();
 
     rac_sdk_config_t sdk_config = {};
     sdk_config.environment = env;
@@ -807,6 +801,9 @@ const char* rac_sdk_get_fresh_access_token(void) {
     // expect that. The Web SDK renews the token itself.
 #if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
     const rac::auth::Session session = rac::auth::start_session();
+    if (session.account.empty()) {
+        return nullptr;  // a run without a key is anonymous
+    }
     if (!t_authenticating && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
         SdkInitResult result;
         const rac_result_t rc = perform_authentication(&result, session);
