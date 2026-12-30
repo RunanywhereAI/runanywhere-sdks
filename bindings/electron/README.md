@@ -80,7 +80,8 @@ bundled libcurl transport. On an inference-only build they are accepted and igno
 Without either of them `initialize` starts in development and sends usage telemetry
 without an account: model names, timings, token counts, error messages and device
 details, not prompts, responses, audio or images. Pass `environment: 'production'`
-without an `apiKey` to send nothing. A build made without `STAGING_BASE_URL` has no
+without an `apiKey` to send nothing. Production accepts only an `https://` `baseUrl`;
+use development for a local backend. A build made without `STAGING_BASE_URL` has no
 development backend and sends nothing either.
 `deviceId` is the persistent id commons mints once the control plane runs, otherwise a
 locally-minted fallback.
