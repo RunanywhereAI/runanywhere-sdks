@@ -17,6 +17,9 @@ const RESTORE = { ...START, restoring: true };
 const SIGNED_IN = SdkInitResult.encode(
   SdkInitResult.fromPartial({ httpApplicable: true, hasCompletedHttpSetup: true })
 ).finish();
+const REFUSED = SdkInitResult.encode(
+  SdkInitResult.fromPartial({ error: SDKError.fromPartial({ message: 'not https' }) })
+).finish();
 
 /** A backend over a stand-in addon, and what that was asked to do, in order. */
 function host({ signedOut = false, started = SIGNED_IN } = {}) {
@@ -79,20 +82,21 @@ test('a window that comes back late does not replace the account of a new start'
   assert.deepEqual(calls, ['sign-in begins', 'sign-in ends']);
 });
 
-test('the next window tries again when the host could not be restored', async () => {
-  let attempts = 0;
-  const backend = new NativeBackend({
-    configureControlPlane: async () => {
-      attempts += 1;
-      if (attempts === 1) throw new Error('no transport');
-      return SIGNED_IN;
-    },
-  } as unknown as NativeAddon);
-  const first = backend.configureControlPlane(RESTORE);
-  await assert.rejects(first, /no transport/);
-  assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
-  assert.equal(attempts, 2);
-});
+for (const [name, failure, message] of [
+  ['could not be restored', () => Promise.reject(new Error('no transport')), 'no transport'],
+  ['was refused by the core', async () => REFUSED, 'not https'],
+] as const) {
+  test(`the next window tries again when the host ${name}`, async () => {
+    const answers = [failure, async () => SIGNED_IN];
+    const backend = new NativeBackend({
+      configureControlPlane: () => answers.shift()?.(),
+    } as unknown as NativeAddon);
+    const first = messageOf(backend.configureControlPlane(RESTORE));
+    assert.equal(await first.catch((error: Error) => error.message), message);
+    assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
+    assert.equal(answers.length, 0);
+  });
+}
 
 test('a host that was shut down is started again', async () => {
   const { backend, calls } = host();
@@ -122,6 +126,15 @@ test('a sign-out in one window comes after a start that another one restores', a
   ]);
 });
 
+test('a window that comes back waits for the sign-out of another one', async () => {
+  const { backend, calls } = host();
+  await backend.configureControlPlane(RESTORE);
+  const signedOut = backend.clearAuth();
+  assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), 'signed out');
+  assert.equal(calls.at(-1), 'sign-out ends');
+  await signedOut;
+});
+
 test('a window that is being restored is told of the sign-out, another one of the retry', async () => {
   const { backend, calls } = host({ signedOut: true });
   const restored = backend.configureControlPlane(RESTORE);
@@ -149,10 +162,7 @@ for (const [name, signIn] of [
 }
 
 test('options that the core refuses are reported, also when the app signed out', async () => {
-  const refused = SdkInitResult.encode(
-    SdkInitResult.fromPartial({ error: SDKError.fromPartial({ message: 'not https' }) })
-  ).finish();
-  const { backend } = host({ signedOut: true, started: refused });
+  const { backend } = host({ signedOut: true, started: REFUSED });
   assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), 'not https');
 });
 
