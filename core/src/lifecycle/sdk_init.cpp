@@ -559,6 +559,7 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     // Single source of SDK lifecycle events: STARTED at entry (before
     // validation, matching Swift's old hand-emit timing), FAILED on every
     // failure path, COMPLETED + duration_ms on success.
+    rac::events::hold_telemetry_until_started();
     rac::events::publish_initialization_started();
 
     const rac_result_t validate = rac_proto_bytes_validate(in_request_bytes, in_size);

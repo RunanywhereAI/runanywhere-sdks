@@ -83,7 +83,8 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
     telemetry?.uninstall();
     telemetry = null;
     const module = identity && handlers.telemetryModule?.();
-    if (module) telemetry = TelemetryAdapter.installInWorker(module, identity, deliverThroughHost);
+    // Only the main thread knows the account, so the worker hands every event over at once.
+    if (module) telemetry = TelemetryAdapter.install(module, identity, false, deliverThroughHost);
   };
 
   const postError = (message: string, requestId?: string): void => {

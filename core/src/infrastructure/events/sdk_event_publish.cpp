@@ -249,6 +249,13 @@ rac_result_t publish_with_session(runanywhere::v1::SDKComponent component,
     return publish(event, component, category);
 }
 
+void hold_telemetry_until_started() {
+    auto sink = acquire_telemetry_sink();
+    if (sink) {
+        rac::telemetry::wait_for_start(sink.get());
+    }
+}
+
 rac_result_t flush_telemetry_with_failed_batches() {
     auto sink = acquire_telemetry_sink();
     if (!sink) {
@@ -276,9 +283,6 @@ extern "C" void rac_events_set_telemetry_sink(void* telemetry_manager) {
     // the old borrowed manager.
     state.sink = nullptr;
     state.quiesced.wait(state_lock, [&state] { return state.in_flight == 0; });
-    if (replacement != nullptr) {
-        rac::telemetry::wait_for_start(replacement);
-    }
     state.sink = replacement;
 }
 

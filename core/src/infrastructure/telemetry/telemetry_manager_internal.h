@@ -10,7 +10,7 @@
 
 namespace rac::telemetry {
 
-/** This manager gets the events of the SDK, so it sends nothing before the SDK started. */
+/** The SDK is starting: send nothing until it is known whether the run has an account. */
 void wait_for_start(rac_telemetry_manager_t* manager);
 
 /** rac_telemetry_manager_flush() that also sends failed batches whose next try is not due yet. */

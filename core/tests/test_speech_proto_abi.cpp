@@ -18,7 +18,6 @@
 
 #include "features/voice_agent/voice_agent_internal.h"
 #include "rac/core/rac_error.h"
-#include "rac/core/rac_sdk_state.h"
 #include "rac/features/llm/rac_llm_component.h"
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/stt/rac_stt_component.h"
@@ -871,8 +870,7 @@ int test_vad_reconfigure_after_initialize() {
               rac_vad_component_is_speech_active(vad) == RAC_TRUE && counts.ended == 0,
           "a rejected config leaves the running detector alone");
 
-    // Development managers send each event as soon as the SDK runs and a callback exists.
-    rac_state_initialize(RAC_ENV_DEVELOPMENT, "", "https://example.invalid", "vad-device");
+    // Development managers send each event as soon as a callback exists.
     std::string telemetry;
     auto on_telemetry = [](void* user_data, const char*, const char* body, size_t size,
                            rac_bool_t) {
@@ -889,7 +887,6 @@ int test_vad_reconfigure_after_initialize() {
           "configure rebuilds an initialized detector");
     rac_events_set_telemetry_sink(nullptr);
     rac_telemetry_manager_destroy(manager);
-    rac_state_shutdown();
     CHECK(counts.ended == 1 && rac_vad_component_is_speech_active(vad) == RAC_FALSE,
           "the replaced detector ends its open utterance once");
     CHECK(telemetry.find("\"sample_rate\":16000") != std::string::npos &&

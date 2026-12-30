@@ -298,6 +298,12 @@ int main() {
 
     // --- HTTP retry: exactly the failed batches re-send after backoff --------
     {
+        const rac_telemetry_payload_t untyped = rac_telemetry_payload_default();
+        CHECK(rac_telemetry_manager_track(mgr, &untyped) == RAC_ERROR_INVALID_ARGUMENT,
+              "an event without a type is refused");
+    }
+
+    {
         // Three batches open at once, finished in another order than they were
         // sent: the last fails inside its callback, the second is accepted, and
         // the first fails last.

@@ -523,7 +523,8 @@ void stamp_live_device_state(rac_telemetry_manager_t* manager, rac_telemetry_pay
 
 rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                                          const rac_telemetry_payload_t* payload) {
-    if (!manager || !payload) {
+    // The backend refuses a whole batch for one event without a type.
+    if (!manager || !payload || !payload->event_type) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
@@ -1697,8 +1698,8 @@ using AccountNeed = rac_telemetry_manager::AccountNeed;
 
 /**
  * A development run has an account only with a key, and the key is there only
- * while the SDK runs. Before the start the answer is unknown, unless the manager
- * is used without the SDK. After shutdown the last answer stands, so unsent
+ * while the SDK runs. During a start the answer is unknown; a manager that is
+ * used without the SDK has none. After shutdown the last answer stands, so unsent
  * events of an account never go out without it.
  */
 AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
