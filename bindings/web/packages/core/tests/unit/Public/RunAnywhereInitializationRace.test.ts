@@ -99,7 +99,7 @@ describe('RunAnywhere initialization lifetime', () => {
     expect(configurations).toHaveLength(2);
     expect(configurations[0]).toMatchObject({
       apiKey: 'first-key',
-      deviceId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      deviceId: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
     });
     expect(configurations[1]).toMatchObject({
       apiKey: 'second-key',

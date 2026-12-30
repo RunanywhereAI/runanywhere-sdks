@@ -10,14 +10,14 @@ export function resolveControlPlaneURL(baseURL: string, endpoint: string): strin
   while (baseEnd > 0 && trimmedBase[baseEnd - 1] === '/') baseEnd -= 1;
   const normalizedBase = trimmedBase.slice(0, baseEnd);
   if (!normalizedBase || !endpoint.startsWith('/') || endpoint.startsWith('//')) return null;
+  // Even an empty query or fragment would swallow the endpoint path.
+  if (/[?#]/.test(normalizedBase)) return null;
   try {
     const base = new URL(normalizedBase);
     if (
       (base.protocol !== 'https:' && base.protocol !== 'http:')
       || base.username.length > 0
       || base.password.length > 0
-      || base.search.length > 0
-      || base.hash.length > 0
     ) {
       return null;
     }

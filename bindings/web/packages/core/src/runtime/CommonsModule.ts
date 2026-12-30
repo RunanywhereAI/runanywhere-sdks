@@ -23,6 +23,8 @@
  * `registerWasmModule(...)` so the proto-byte adapters can reach it.
  */
 
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
+
 import { SDKLogger } from '../Foundation/SDKLogger.js';
 import { ProtoErrorCode, SDKException } from '../Foundation/SDKException.js';
 import { redactResourceURL } from '../Foundation/BackendContract.js';

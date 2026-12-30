@@ -168,8 +168,8 @@ export class BackendWorkerHost {
         this.initResolve = null;
         this.initReject = null;
         this.executionContext = 'worker';
-        this.configureTelemetry();
         resolve();
+        this.configureTelemetry();
       };
       this.initReject = (error: unknown) => {
         clearTimeout(timeout);

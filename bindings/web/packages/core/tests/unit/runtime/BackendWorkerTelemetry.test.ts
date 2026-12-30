@@ -52,7 +52,7 @@ describe('telemetry from a backend worker', () => {
     expect(fake.createdWith).toEqual(['0', 'web-device-id', 'web', '1.2.3']);
     fake.send(true);
 
-    await vi.waitFor(() => expect(fake.completions).toEqual([{ success: true, error: '' }]));
+    await vi.waitFor(() => expect(fake.completions).toEqual([{ batchId: 1, success: true, error: '' }]));
     expect(delivered).toEqual([{ endpoint: ENDPOINT, body: BODY, requiresAuth: true }]);
   });
 
@@ -66,7 +66,7 @@ describe('telemetry from a backend worker', () => {
     fake.send(false);
 
     await vi.waitFor(() => {
-      expect(fake.completions).toEqual([{ success: false, error: 'HTTP 503' }]);
+      expect(fake.completions).toEqual([{ batchId: 1, success: false, error: 'HTTP 503' }]);
     });
   });
 

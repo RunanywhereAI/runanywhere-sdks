@@ -45,9 +45,10 @@ export function createTelemetryDelivery(
     // one for keyless development) and renews the token while the app runs.
     const url = resolveControlPlaneURL(readString(module._rac_state_get_base_url), endpoint);
     if (!url) throw new Error('telemetry base URL unavailable');
-    const accessToken = requiresAuth ? readString(module._rac_auth_get_access_token) : '';
+    const needsToken = requiresAuth && needsAccount;
+    const accessToken = needsToken ? readString(module._rac_auth_get_access_token) : '';
     // The backend would answer 401. Failing here leaves the batch to the core's retry.
-    if (requiresAuth && needsAccount && !accessToken) throw new Error('not signed in yet');
+    if (needsToken && !accessToken) throw new Error('not signed in yet');
 
     // Not AbortSignal.timeout: the SDK supports browsers that lack it.
     const controller = new AbortController();
