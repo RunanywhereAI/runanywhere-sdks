@@ -153,8 +153,8 @@ export class NativeBackend implements RaBackend {
   private voiceCounter = 0;
   private readonly storageAbi = new StorageAbi(this);
   private downloadWatchDone: (() => void) | null = null;
-  /** Models that the core is loading. Its shutdown does not wait for them. */
-  private readonly modelLoads = new Set<Promise<Uint8Array>>();
+  /** What the core is loading or opening. Its shutdown does not wait for that. */
+  private readonly openings = new Set<Promise<unknown>>();
   private loggingWatchDone: (() => void) | null = null;
   /** Changes when a shutdown is asked for: a start that is older is undone. */
   private run: string = randomUUID();
@@ -204,16 +204,30 @@ export class NativeBackend implements RaBackend {
     }
   }
 
-  /** The handle that is being opened, or an error when `run` ended first: then it is released. */
+  /** The result of `opening`. A shutdown waits for it. */
+  private async open<T>(opening: Promise<T>): Promise<T> {
+    this.openings.add(opening);
+    try {
+      return await opening;
+    } finally {
+      this.openings.delete(opening);
+    }
+  }
+
+  /**
+   * Stores the handle that is being opened. When `run` ended first it is released, and the call
+   * fails. The check and the store are one step: a shutdown finds the handle or its release.
+   */
   private async keep(
     run: string,
     opening: Promise<number>,
+    store: (handle: number) => void,
     release: (handle: number) => Promise<void> | void
-  ): Promise<number> {
-    const handle = await opening;
-    if (run !== this.run) await release(handle);
+  ): Promise<void> {
+    await this.open(
+      opening.then((handle) => (run === this.run ? store(handle) : release(handle)))
+    );
     this.requireRun(run);
-    return handle;
   }
 
   shutdown(): Promise<void> {
@@ -238,7 +252,7 @@ export class NativeBackend implements RaBackend {
     }
     this.downloadWatchDone?.(); // the addon drops the callback itself
     this.downloadWatchDone = null;
-    await Promise.allSettled(this.modelLoads); // else the model stays loaded in the next run
+    await Promise.allSettled(this.openings); // else a model stays loaded in the next run
     await this.addon.shutdown();
   }
 
@@ -528,11 +542,13 @@ export class NativeBackend implements RaBackend {
     // load so two multi-GB models are never resident at once.
     if (current) await this.unload(slot);
     this.requireRun(run);
-    const handle = await this.keep(run, this.load(slot, source, resolved, options), (late) =>
-      this.unloadHandle(slot, late)
-    );
     const model: LoadedModel = { id: source, path: resolved.primary };
-    this.slots.set(slot, { handle, model });
+    await this.keep(
+      run,
+      this.load(slot, source, resolved, options),
+      (handle) => this.slots.set(slot, { handle, model }),
+      (handle) => this.unloadHandle(slot, handle)
+    );
     return model;
   }
 
@@ -719,12 +735,14 @@ export class NativeBackend implements RaBackend {
 
   async voiceOpen(configBytes: Uint8Array): Promise<string> {
     const { run } = this;
-    const handle = await this.keep(run, this.addon.voiceCreateProto(configBytes), (late) =>
-      this.addon.voiceDestroyProto(late)
-    );
     this.voiceCounter += 1;
     const id = `voice_${this.voiceCounter}`;
-    this.voiceSessions.set(id, handle);
+    await this.keep(
+      run,
+      this.addon.voiceCreateProto(configBytes),
+      (handle) => this.voiceSessions.set(id, handle),
+      (handle) => this.addon.voiceDestroyProto(handle)
+    );
     return id;
   }
 
@@ -820,8 +838,11 @@ export class NativeBackend implements RaBackend {
     const { run } = this;
     if (this.vadHandle != null) await this.addon.unloadVad(this.vadHandle);
     this.requireRun(run);
-    this.vadHandle = await this.keep(run, this.addon.createVad(config), (late) =>
-      this.addon.unloadVad(late)
+    await this.keep(
+      run,
+      this.addon.createVad(config),
+      (handle) => (this.vadHandle = handle),
+      (handle) => this.addon.unloadVad(handle)
     );
   }
 
@@ -965,13 +986,7 @@ export class NativeBackend implements RaBackend {
   // ---- model lifecycle and registry ----
 
   async modelLoad(requestBytes: Uint8Array): Promise<Uint8Array> {
-    const load = this.addon.modelLoad(requestBytes);
-    this.modelLoads.add(load);
-    try {
-      return await load;
-    } finally {
-      this.modelLoads.delete(load);
-    }
+    return this.open(this.addon.modelLoad(requestBytes));
   }
 
   modelResolvePaths(requestBytes: Uint8Array): Promise<Uint8Array> {
@@ -1080,12 +1095,14 @@ export class NativeBackend implements RaBackend {
 
   async ragOpen(configBytes: Uint8Array): Promise<string> {
     const { run } = this;
-    const handle = await this.keep(run, this.addon.ragCreateSession(configBytes), (late) =>
-      this.addon.ragDestroySession(late)
-    );
     this.ragCounter += 1;
     const id = `rag_${this.ragCounter}`;
-    this.ragSessions.set(id, handle);
+    await this.keep(
+      run,
+      this.addon.ragCreateSession(configBytes),
+      (handle) => this.ragSessions.set(id, handle),
+      (handle) => this.addon.ragDestroySession(handle)
+    );
     return id;
   }
 

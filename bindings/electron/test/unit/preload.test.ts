@@ -1177,6 +1177,7 @@ test('each request names the run of the host that it belongs to', { skip: SKIP }
 });
 
 const NOTHING = new Uint8Array(); // an answer without a model in it
+const REGISTERED = ModelInfo.encode(ModelInfo.fromPartial({ id: 'model' })).finish();
 
 /** Calls of several requests: the first one, and the last, which changes what is stored. */
 const CALLS_IN_STEPS = [
@@ -1242,9 +1243,10 @@ test('models changes nothing in a window that has not started the SDK', { skip: 
       category: ModelCategory.LANGUAGE,
       url: 'https://models.example.test/a.gguf',
     };
-    models.register(registration).catch(() => {}); // its answer is not looked at
+    const registered = models.register(registration);
     await tick();
     assert.deepEqual(port.posts.map(({ method }) => method), ['v3.modelRegisterFromUrl']);
+    await Promise.all([registered, pump(port, { 'v3.modelRegisterFromUrl': REGISTERED })]);
   };
   await refuseAll();
   await registerOne();

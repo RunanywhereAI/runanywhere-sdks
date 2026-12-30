@@ -465,21 +465,53 @@ const OPENED = [
 const SHUT_DOWN = /was shut down: call initialize\(\) again/;
 
 for (const { name, open, opens, releases } of OPENED) {
-  test(`${name} that opens during a shutdown is released`, async () => {
-    const released: number[] = [];
+  test(`a shutdown waits for ${name} that is being opened, and releases it`, async () => {
+    const calls: string[] = [];
+    let begin = () => {};
+    let finish = (_handle: number) => {};
+    const begun = new Promise<void>((resolve) => (begin = resolve));
+    const opened = new Promise<number>((resolve) => (finish = resolve));
     const { backend } = host({
       others: {
-        [opens]: async () => {
-          await backend.shutdown();
-          return 7;
+        [opens]: () => {
+          begin();
+          return opened;
         },
-        [releases]: async (handle: number) => void released.push(handle),
+        [releases]: async (handle: number) => {
+          await setImmediate();
+          calls.push(`release ${handle}`);
+        },
+        shutdown: async () => void calls.push('shutdown'),
       },
     });
-    await assert.rejects(open(backend, '/model'), SHUT_DOWN);
-    assert.deepEqual(released, [7]);
+    const refused = assert.rejects(open(backend, '/model'), SHUT_DOWN);
+    await begun;
+    const shutdown = backend.shutdown();
+    for (let i = 0; i < 4; i++) await setImmediate();
+    assert.deepEqual(calls, []);
+    finish(7);
+    await Promise.all([refused, shutdown]);
+    assert.deepEqual(calls, ['release 7', 'shutdown']);
   });
 }
+
+// The core drops the rest itself, but a voice session only when it is closed.
+test('a voice session that opens as a shutdown begins is closed by it', async () => {
+  for (let steps = 0; steps < 9; steps++) {
+    const calls: string[] = [];
+    const { backend } = host({
+      others: {
+        voiceCreateProto: async () => 7,
+        voiceDestroyProto: async (handle: number) => void calls.push(`release ${handle}`),
+        shutdown: async () => void calls.push('shutdown'),
+      },
+    });
+    const opened = backend.voiceOpen(new Uint8Array()).catch(() => undefined);
+    for (let i = 0; i < steps; i++) await Promise.resolve();
+    await Promise.all([opened, backend.shutdown()]);
+    assert.deepEqual(calls, ['release 7', 'shutdown'], `${steps} steps after the call`);
+  }
+});
 
 for (const { name, open, opens, releases } of OPENED.slice(0, 2)) {
   test(`${name} that replaces another one does not open after a shutdown`, async () => {
