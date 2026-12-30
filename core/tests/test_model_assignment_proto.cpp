@@ -236,6 +236,29 @@ int test_an_answer_for_an_ended_session_is_dropped() {
     return 0;
 }
 
+// A platform can report the end of its request in the result of the call or in the answer.
+int test_a_cancelled_request_does_not_return_the_stored_list() {
+    for (const bool in_answer : {false, true}) {
+        reset_assignment_state();
+        FakeAssignmentTransport fake;
+        fake.payloads.push_back(make_model_list_payload({make_assignment_model("kept", "Kept")}));
+        ASSERT_TRUE(install_fake_transport(&fake));
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
+        ASSERT_EQ(result.models().models_size(), 1);
+
+        (in_answer ? fake.response_result : fake.callback_result) = RAC_ERROR_CANCELLED;
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
+        ASSERT_EQ(result.error().c_abi_code(), RAC_ERROR_CANCELLED);
+        ASSERT_EQ(result.models().models_size(), 0);
+        rac_model_info_t** models = nullptr;
+        size_t count = 0;
+        ASSERT_EQ(rac_model_assignment_fetch(RAC_TRUE, &models, &count), RAC_ERROR_CANCELLED);
+    }
+    reset_assignment_state();
+    return 0;
+}
+
 int test_invalid_request_returns_typed_error() {
     reset_assignment_state();
 
@@ -373,6 +396,7 @@ int main() {
 
         RUN_TEST(test_cache_refresh_policy);
         RUN_TEST(test_an_answer_for_an_ended_session_is_dropped);
+        RUN_TEST(test_a_cancelled_request_does_not_return_the_stored_list);
         RUN_TEST(test_invalid_request_returns_typed_error);
         RUN_TEST(test_metadata_normalization_into_model_info);
         RUN_TEST(test_json_diarization_and_segmentation_categories);

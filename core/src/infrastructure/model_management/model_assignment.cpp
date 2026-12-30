@@ -431,15 +431,22 @@ static bool assignment_transport_available_locked() {
     return g_callbacks.http_get != nullptr || rac_http_transport_is_registered() == RAC_TRUE;
 }
 
-// RAC_ERROR_CANCELLED when `session` ended before the answer came.
+// The result of the call, or the one in the answer. RAC_ERROR_CANCELLED when `session` ended
+// before the answer came.
 static rac_result_t assignment_http_get_locked(const rac::auth::Session& session,
                                                const char* endpoint, rac_bool_t requires_auth,
                                                rac_assignment_http_response_t* out_response) {
+    if (session != rac::auth::current_session()) {
+        return RAC_ERROR_CANCELLED;
+    }
     const rac_result_t result =
         g_callbacks.http_get != nullptr
             ? g_callbacks.http_get(endpoint, requires_auth, out_response, g_callbacks.user_data)
             : assignment_default_http_get(session, endpoint, requires_auth, out_response);
-    return session == rac::auth::current_session() ? result : RAC_ERROR_CANCELLED;
+    if (session != rac::auth::current_session()) {
+        return RAC_ERROR_CANCELLED;
+    }
+    return result != RAC_SUCCESS ? result : out_response->result;
 }
 
 // Pure C-enum predicate: a model format "needs inference" when it is the
@@ -1385,7 +1392,7 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
              result, response.result, response.status_code, response.response_length);
     RAC_LOG_INFO(LOG_CAT, msg);
 
-    if (result != RAC_SUCCESS || response.result != RAC_SUCCESS) {
+    if (result != RAC_SUCCESS) {
         snprintf(msg, sizeof(msg), "HTTP request failed: result=%d, response.result=%d, error=%s",
                  result, response.result,
                  response.error_message ? response.error_message : "unknown error");
@@ -1397,7 +1404,7 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
             return copy_models_to_output(g_cached_models, out_models, out_count);
         }
 
-        return result != RAC_SUCCESS ? result : response.result;
+        return result;
     }
 
     if (response.status_code != 200) {
@@ -1569,12 +1576,10 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         return serialize_assignment_proto(result, out_result);
     }
 
-    if (transport_rc != RAC_SUCCESS || response.result != RAC_SUCCESS) {
-        const rac_result_t error_code =
-            transport_rc != RAC_SUCCESS ? transport_rc : response.result;
+    if (transport_rc != RAC_SUCCESS) {
         error_message = response.error_message && response.error_message[0] != '\0'
                             ? response.error_message
-                            : rac_error_message(error_code);
+                            : rac_error_message(transport_rc);
         if (!g_cached_models.empty() || !g_cached_model_proto_bytes.empty()) {
             warnings.emplace_back("remote assignment refresh failed; returning cached assignments");
             warnings.push_back(error_message);
