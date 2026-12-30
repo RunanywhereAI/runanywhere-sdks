@@ -293,6 +293,7 @@ describe('TelemetryAdapter backend contract', () => {
 
       fake.send();
       await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
+      expect(sent(AUTHENTICATE)).toHaveLength(1);
       expect(bearers()).toEqual(['Bearer old-jwt']);
     });
 

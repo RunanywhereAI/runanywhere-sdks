@@ -90,7 +90,7 @@ export function createFakeTelemetryModule() {
     _rac_auth_handle_refresh_response: acceptTokens,
     _rac_auth_handle_authenticate_response: acceptTokens,
     _rac_auth_clear: () => {
-      Object.assign(state, { accessToken: '', refreshToken: '', expiring: false });
+      Object.assign(state, { accessToken: '', refreshToken: '', deviceId: '', expiring: false });
       return 0;
     },
   };
