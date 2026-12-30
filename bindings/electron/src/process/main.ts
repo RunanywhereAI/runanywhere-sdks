@@ -74,8 +74,23 @@ export class RunAnywhereMain {
 
   /** Kill the utility (e.g. to exercise crash recovery); it re-forks on connect(). */
   kill(): void {
-    this.child?.kill();
-    this.child = undefined;
+    const child = this.child;
+    if (!child) return;
+    child.kill();
+    this.retire(child);
+  }
+
+  /**
+   * Forget a host and tell every connected renderer, so its preload rejects the
+   * calls in flight instead of waiting for a reply that never comes. A killed host
+   * exits later, when a replacement can be there already: each is reported once.
+   */
+  private retire(child: UtilityProcess, code?: number): void {
+    if (this.child !== child) return;
+    this.child = undefined; // the next connect() forks a new one
+    for (const wc of this.connected) {
+      if (!wc.isDestroyed()) wc.send('runanywhere-host-exited', code);
+    }
   }
 
   private ensureChild(): UtilityProcess {
@@ -90,15 +105,7 @@ export class RunAnywhereMain {
     if (pluginPaths) env[RUNANYWHERE_PLUGIN_PATHS_ENV] = pluginPaths;
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
     child.on('exit', (code) => {
-      // Only clear if THIS child is still current — a kill() + connect() may have
-      // already forked a replacement, and a late exit from the old child must not
-      // drop the new one.
-      if (this.child === child) this.child = undefined; // lazily re-fork on the next connect()
-      // Tell every connected renderer so its preload rejects in-flight calls
-      // instead of hanging forever waiting on a reply that will never come.
-      for (const wc of this.connected) {
-        if (!wc.isDestroyed()) wc.send('runanywhere-host-exited', code);
-      }
+      this.retire(child, code);
       this.onExit?.(code);
     });
     this.child = child;

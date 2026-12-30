@@ -234,6 +234,22 @@ test('kill() kills the child and the next connect() re-forks', { skip: SKIP }, (
   assert.equal(state.forks.length, 2, 're-forked after kill');
 });
 
+test('the late exit of a killed host does not reach the renderer of the next one', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const exitCodes: number[] = [];
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js', onExit: (c) => exitCodes.push(c) });
+  const wc = fakeWebContents();
+  m.connect(asWebContents(wc));
+  m.kill();
+  assert.equal(wc.sent.length, 1, 'the renderer knows before it gets the next port');
+  m.connect(asWebContents(wc));
+  state.forks[0].child.emit('exit', 0);
+  assert.equal(wc.sent.length, 1);
+  assert.deepEqual(exitCodes, [0]);
+  m.connect(asWebContents(wc));
+  assert.equal(state.forks.length, 2, 'the replacement is kept');
+});
+
 test('child exit clears the child, notifies onExit, and re-forks on reconnect', { skip: SKIP }, () => {
   const { RunAnywhereMain, state } = freshMain();
   let exitCode: number | null = null;
