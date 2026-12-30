@@ -147,7 +147,7 @@ RAC_API void rac_telemetry_manager_set_http_callback(rac_telemetry_manager_t* ma
  * @brief Track a telemetry payload directly
  *
  * Queues the payload for batching and sending. RAC_ERROR_INVALID_ARGUMENT when
- * its event_type is NULL.
+ * its event_type is NULL or empty.
  */
 RAC_API rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                                                  const rac_telemetry_payload_t* payload);

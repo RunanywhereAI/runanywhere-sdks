@@ -524,7 +524,7 @@ void stamp_live_device_state(rac_telemetry_manager_t* manager, rac_telemetry_pay
 rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                                          const rac_telemetry_payload_t* payload) {
     // The backend refuses a whole batch for one event without a type.
-    if (!manager || !payload || !payload->event_type) {
+    if (!manager || !payload || !payload->event_type || payload->event_type[0] == '\0') {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 

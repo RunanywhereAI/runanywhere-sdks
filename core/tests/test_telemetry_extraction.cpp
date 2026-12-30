@@ -298,9 +298,12 @@ int main() {
 
     // --- HTTP retry: exactly the failed batches re-send after backoff --------
     {
-        const rac_telemetry_payload_t untyped = rac_telemetry_payload_default();
+        rac_telemetry_payload_t untyped = rac_telemetry_payload_default();
         CHECK(rac_telemetry_manager_track(mgr, &untyped) == RAC_ERROR_INVALID_ARGUMENT,
               "an event without a type is refused");
+        untyped.event_type = "";
+        CHECK(rac_telemetry_manager_track(mgr, &untyped) == RAC_ERROR_INVALID_ARGUMENT,
+              "an event with an empty type is refused");
     }
 
     {
