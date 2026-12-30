@@ -13,7 +13,11 @@ import {
 import { FinishReason as ProtoFinishReason } from '@runanywhere/proto-ts/finish_reason';
 import { ReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
 import { ToolChoiceMode } from '@runanywhere/proto-ts/tool_calling';
-import type { StructuredOutputOptions, StructuredOutputResult } from '@runanywhere/proto-ts/structured_output';
+import {
+  StructuredOutputMode as ProtoStructuredOutputMode,
+  type StructuredOutputOptions,
+  type StructuredOutputResult,
+} from '@runanywhere/proto-ts/structured_output';
 import type { STTOptions, STTOutput } from '@runanywhere/proto-ts/stt_options';
 import type { TTSOptions, TTSOutput, TTSVoiceInfo } from '@runanywhere/proto-ts/tts_options';
 import type { VADOptions, VADResult as ProtoVadResult } from '@runanywhere/proto-ts/vad_options';
@@ -60,6 +64,7 @@ import type {
   RagStats,
   RankedResult,
   SegmentationResult,
+  StructuredExtraction,
   StructuredResult,
   Transcription,
   VadResult,
@@ -306,32 +311,37 @@ export function vlmToGenerationResult(result: VLMResult, requestId = ''): Genera
 
 /**
  * Build the proto structured-output request options for one
- * `llm.generateStructured` call. `CONSTRAINED` is not wired on Web (no
- * grammar-constrained decoding hook) — callers must preflight-reject it
- * before reaching this helper. `StructuredOutputOptions` no longer carries a
- * `mode`/`strictMode`/`repairJson` knob: it is just
- * `includeSchemaInPrompt`/`schema`/`grammar`/`regex` now, so `mode` is kept
- * only as the caller-facing enforcement level threaded through to
- * `toStructuredResult` — commons always validates+extracts on the result.
+ * `llm.generateStructured` call.
  */
 export function toProtoStructuredOutputOptions(
   json: string,
-  _mode: Exclude<StructuredOutputMode, 'constrained'>,
+  mode?: StructuredOutputMode,
 ): StructuredOutputOptions {
+  let protoMode: ProtoStructuredOutputMode | undefined;
+  if (mode === 'constrained') {
+    protoMode = ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_CONSTRAINED;
+  } else if (mode === 'validationOnly') {
+    protoMode = ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY;
+  } else if (mode === 'repair') {
+    protoMode = ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_REPAIR;
+  }
   return {
     includeSchemaInPrompt: true,
     schema: json,
+    ...(protoMode !== undefined ? { mode: protoMode } : {}),
   };
 }
 
-/** Convert a proto structured-output result to the public shape. */
-export function toStructuredResult(
+/**
+ * Read the value, raw text, and validity out of a proto structured-output
+ * result. `fallbackText` stands in when commons returns no `rawText`.
+ */
+export function toStructuredExtraction(
   parsed: StructuredOutputResult,
-  generation: GenerationResult,
-  mode: StructuredOutputMode,
+  fallbackText: string,
   parse?: (text: string) => unknown,
-): StructuredResult {
-  const raw = parsed.rawText ?? generation.text;
+): StructuredExtraction {
+  const raw = parsed.rawText ?? fallbackText;
   let value: unknown;
   try {
     value = parse ? parse(raw) : JSON.parse(parsed.json || raw);
@@ -342,6 +352,18 @@ export function toStructuredResult(
     value,
     raw,
     valid: parsed.validation?.isValid ?? value !== undefined,
+  };
+}
+
+/** Convert a proto structured-output result to the public shape. */
+export function toStructuredResult(
+  parsed: StructuredOutputResult,
+  generation: GenerationResult,
+  mode: StructuredOutputMode,
+  parse?: (text: string) => unknown,
+): StructuredResult {
+  return {
+    ...toStructuredExtraction(parsed, generation.text, parse),
     mode,
     inputTokens: generation.inputTokens,
     outputTokens: generation.outputTokens,
@@ -565,6 +587,7 @@ export function toSegmentationResult(result: ProtoSegmentationResult): Segmentat
     width: result.width,
     height: result.height,
     diagnosticImage: result.diagnosticRgba,
+    ...(result.confidenceMaskU8?.byteLength ? { confidenceMask: result.confidenceMaskU8 } : {}),
     classes: result.classSummaries.map((summary) => ({
       id: summary.classId,
       label: summary.label,

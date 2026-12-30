@@ -50,7 +50,11 @@ namespace rac::core::model_lifecycle::detail {
 // defined here exactly once.
 std::mutex g_lifecycle_mutex;
 std::condition_variable g_lifecycle_cv;
-std::map<runanywhere::v1::SDKComponent, std::shared_ptr<LoadedModel>> g_loaded;
+std::map<runanywhere::v1::SDKComponent, std::shared_ptr<LoadedModel>> g_loaded = [] {
+    // Model leases must be released before the plugin registry's static teardown.
+    (void)rac_plugin_count();
+    return std::map<runanywhere::v1::SDKComponent, std::shared_ptr<LoadedModel>>{};
+}();
 
 // Backend creation is intentionally performed outside g_lifecycle_mutex, but
 // the complete check/create/install sequence still has to be single-filed.
@@ -115,6 +119,7 @@ void destroy_loaded_model(const std::shared_ptr<LoadedModel>& model) {
     model->diffusion_ops = nullptr;
     model->diarization_ops = nullptr;
     model->segmentation_ops = nullptr;
+    model->segmentation_provider.reset();
     model->ocr_ops = nullptr;
 }
 
@@ -551,6 +556,43 @@ bool is_lora_adapter_artifact(const runanywhere::v1::ModelInfo& model) {
     }
     return false;
 }
+
+// The reuse fast path reports the resident model's placement, but the fallback
+// reason must describe the current request rather than the one that first
+// loaded the model.
+std::string fallback_reason_for_resident(
+    const runanywhere::v1::ModelLoadRequest& request,
+    runanywhere::v1::InferenceFramework framework,
+    const rac::core::model_lifecycle::detail::LoadedModel& resident) {
+    namespace detail = rac::core::model_lifecycle::detail;
+    using runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED;
+    if (framework == INFERENCE_FRAMEWORK_UNSPECIFIED ||
+        (!request.has_framework() && request.backend_preferences_size() == 0)) {
+        return {};
+    }
+    const std::string& engine = resident.actual_device_id;
+    if (engine.empty()) {
+        return {};
+    }
+    const char* requested_engine = detail::engine_name_for_framework(framework);
+    if (requested_engine && engine == requested_engine) {
+        return {};
+    }
+    for (int i = 0; i < request.backend_preferences_size(); ++i) {
+        const char* pref_engine =
+            detail::engine_name_for_framework(request.backend_preferences(i));
+        if (pref_engine && engine == pref_engine) {
+            return "requested framework '" +
+                   runanywhere::v1::InferenceFramework_Name(framework) +
+                   "' is not served by the resident engine '" + engine +
+                   "'; the resident engine matches backend_preferences[" + std::to_string(i) +
+                   "] instead";
+        }
+    }
+    return "requested framework '" + runanywhere::v1::InferenceFramework_Name(framework) +
+           "' is not served by the resident engine '" + engine +
+           "'; reusing the resident backend";
+}
 #endif  // RAC_HAVE_PROTOBUF
 }  // namespace
 
@@ -838,6 +880,11 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
                 existing->second->requested_context_length != requested_context_length &&
                 !effective_matches;
             if (!request.force_reload() && same_ready_model && !context_length_changed) {
+                detail::LoadPlacement placement =
+                    detail::placement_from_loaded(*existing->second);
+                placement.requested_backend = framework;
+                placement.fallback_reason =
+                    fallback_reason_for_resident(request, framework, *existing->second);
                 // Repeating a previously requested positive context must not
                 // silently claim success if the backend reported a different
                 // window or cannot report it. Another reload with identical
@@ -854,14 +901,14 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
                         false, existing->second->model_id, existing->second->category,
                         existing->second->framework, existing->second->resolved_path,
                         existing->second->resolved_artifacts, existing->second->loaded_at_ms,
-                        message, detail::placement_from_loaded(*existing->second));
+                        message, placement);
                     return detail::copy_proto(result, out_result);
                 }
                 ModelLoadResult result = detail::make_load_result(
                     true, existing->second->model_id, existing->second->category,
                     existing->second->framework, existing->second->resolved_path,
                     existing->second->resolved_artifacts, existing->second->loaded_at_ms, "",
-                    detail::placement_from_loaded(*existing->second));
+                    placement);
                 return detail::copy_proto(result, out_result);
             }
             previous_state = existing->second->state;
@@ -947,6 +994,20 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
         vt = rac_plugin_find(primitive);
     }
 
+    // Pin before reading plugin metadata or invoking create. This admission
+    // compares pointer identity under the registry lock, so a stale selection
+    // fails without dereferencing an unloaded vtable.
+    std::shared_ptr<rac::segmentation::ProviderContext> segmentation_provider;
+    rac_result_t provider_rc = RAC_SUCCESS;
+    if (vt && primitive == RAC_PRIMITIVE_SEGMENT) {
+        provider_rc = rac::segmentation::acquire_provider(vt, &segmentation_provider);
+        if (provider_rc != RAC_SUCCESS) {
+            // A stale selection follows normal failed-load state/event handling.
+            // Do not dereference the vtable after admission has failed.
+            vt = nullptr;
+        }
+    }
+
     // v4 placement truth, filled in below once an engine is known. Populated
     // even on the "no backend found"/"create failed" error paths (minus the
     // device_* fields, since no device ever ran) so callers can see what was
@@ -994,7 +1055,14 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
     }
 
     if (!vt) {
-        std::string error = "no registered backend serves the requested primitive";
+        std::string error = provider_rc == RAC_SUCCESS
+                                ? "no registered backend serves the requested primitive"
+                                : "segmentation provider unavailable";
+        if (provider_rc != RAC_SUCCESS) {
+            if (const char* reason = rac_error_message(provider_rc)) {
+                error.append(": ").append(reason);
+            }
+        }
         ModelLoadResult result =
             detail::make_load_result(false, request.model_id(), category, framework, resolved_path,
                                      artifact_resolution.artifacts, 0, error, placement);
@@ -1182,6 +1250,7 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
         loaded->diarization_ops = vt->diarization_ops;
     } else if (primitive == RAC_PRIMITIVE_SEGMENT) {
         loaded->segmentation_ops = vt->segmentation_ops;
+        loaded->segmentation_provider = std::move(segmentation_provider);
     } else if (primitive == RAC_PRIMITIVE_OCR) {
         loaded->ocr_ops = vt->ocr_ops;
     } else if (primitive == RAC_PRIMITIVE_DECIDE) {

@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 
 #include "rac/core/rac_error.h"
@@ -32,6 +34,7 @@
 #include "rac/plugin/rac_engine_manifest.h"
 #include "rac/plugin/rac_plugin_entry.h"
 #include "rac/plugin/rac_plugin_loader.h"
+#include "rac/plugin/rac_plugin_registration.h"
 
 #if !defined(RAC_PLUGIN_MODE_STATIC) || !RAC_PLUGIN_MODE_STATIC
 #if defined(_WIN32)
@@ -119,7 +122,7 @@ constexpr const char* LOG_CAT = "PluginLoader";
  * is called on the final success branch. Replaces the prior manual
  * `rac_dl_close(handle)` on every error path: a future maintainer who adds a
  * new validation step between the dlopen and the final
- * `rac_plugin_registry_set_dl_handle` no longer needs to remember to balance
+ * `rac_plugin_registry_register_dynamic` no longer needs to remember to balance
  * the open — the destructor handles it. Linux `dlopen` refcounts the mapping,
  * so any leaked handle would persist for the whole process lifetime. */
 struct DlGuard {
@@ -146,6 +149,32 @@ struct DlGuard {
         auto r = h;
         h = nullptr;
         return r;
+    }
+};
+
+/* Tracks one in-flight loader call so a failed load cannot discard the pending
+ * manifest of a concurrent load of the same library. The registry only
+ * discards unpublished manifests when the last in-flight call for this mapping
+ * finishes, including when an entry throws before returning its vtable. */
+struct PendingLoadGuard {
+    rac_plugin_load_context_t& context;
+    const rac_engine_vtable_t* vtable = nullptr;
+    bool active = true;
+
+    // Construct only after begin_load succeeds, and after the library guard.
+    explicit PendingLoadGuard(rac_plugin_load_context_t& load_context) noexcept
+        : context(load_context) {}
+    ~PendingLoadGuard() {
+        if (active) {
+            (void)rac_plugin_registry_finish_load(&context, vtable);
+        }
+    }
+    PendingLoadGuard(const PendingLoadGuard&) = delete;
+    PendingLoadGuard& operator=(const PendingLoadGuard&) = delete;
+
+    rac_bool_t finish() noexcept {
+        active = false;
+        return rac_plugin_registry_finish_load(&context, vtable);
     }
 };
 
@@ -206,7 +235,9 @@ uint32_t rac_plugin_api_version(void) {
 
 #if defined(RAC_PLUGIN_MODE_STATIC) && RAC_PLUGIN_MODE_STATIC
 
-rac_result_t rac_registry_load_plugin(const char* path) {
+static rac_result_t load_plugin_impl(const char* path, char** out_name) {
+    if (out_name != nullptr)
+        *out_name = nullptr;
     if (path == nullptr)
         return RAC_ERROR_NULL_POINTER;
     RAC_LOG_DEBUG(LOG_CAT,
@@ -219,7 +250,9 @@ rac_result_t rac_registry_load_plugin(const char* path) {
 
 #else /* RAC_PLUGIN_MODE_SHARED — real dlopen path */
 
-rac_result_t rac_registry_load_plugin(const char* path) {
+static rac_result_t load_plugin_impl(const char* path, char** out_name) {
+    if (out_name != nullptr)
+        *out_name = nullptr;
     if (path == nullptr)
         return RAC_ERROR_NULL_POINTER;
 
@@ -235,6 +268,13 @@ rac_result_t rac_registry_load_plugin(const char* path) {
         rac_registry_record_plugin_unavailable(blame.c_str(), path, RAC_ERROR_PLUGIN_LOAD_FAILED);
         return RAC_ERROR_PLUGIN_LOAD_FAILED;
     }
+
+    rac_plugin_load_context_t context{guard.h, nullptr};
+    const rac_result_t tracking_rc = rac_plugin_registry_begin_load(&context);
+    if (tracking_rc != RAC_SUCCESS) {
+        return tracking_rc;
+    }
+    PendingLoadGuard load_guard(context);
 
     const std::string sym = entry_symbol_from_path(path);
     void* entry_sym = rac_dl_sym(guard.h, sym.c_str());
@@ -254,50 +294,110 @@ rac_result_t rac_registry_load_plugin(const char* path) {
         rac_registry_record_plugin_unavailable(blame.c_str(), path, RAC_ERROR_PLUGIN_LOAD_FAILED);
         return RAC_ERROR_PLUGIN_LOAD_FAILED;
     }
+    load_guard.vtable = vt;
 
+    // Copy before publishing: a concurrent unload may unmap vt on success.
+    const std::string name(vt->metadata.name);
+    /* The named entry point must return a caller-owned copy that outlives the
+     * plugin mapping. Allocate it BEFORE registration publishes the entry so an
+     * allocation failure cannot turn an already-successful load into a failure
+     * the caller cannot retry safely. */
+    std::unique_ptr<char, decltype(&rac_free)> name_copy(nullptr, &rac_free);
+    if (out_name != nullptr) {
+        name_copy.reset(rac_strdup(name.c_str()));
+        if (name_copy == nullptr) {
+            RAC_LOG_ERROR(LOG_CAT, "rac_registry_load_plugin('%s'): out of memory copying name",
+                          path);
+            /* A repeat load returns the already-registered vtable. Do not
+             * detach its manifest or put the serving backend on the
+             * unavailability ledger just because the caller's name copy could
+             * not be allocated. */
+            if (load_guard.finish() == RAC_TRUE) {
+                rac_registry_record_plugin_unavailable(name.c_str(), path, RAC_ERROR_OUT_OF_MEMORY);
+            }
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
+    }
+
+    void* prior = nullptr;
     /* Registry centralizes ABI + capability + dedup checks. The single log
      * line on ABI mismatch is emitted from there (see
      * rac_plugin_registry.cpp). We do NOT (void)-cast the result here. */
-    rac_result_t rc = rac_plugin_register(vt);
+    rac_result_t rc = rac_plugin_registry_register_dynamic(vt, guard.h, &prior);
     if (rc != RAC_SUCCESS) {
-        RAC_LOG_ERROR(LOG_CAT, "rac_registry_load_plugin('%s'): rac_plugin_register('%s') -> %d",
-                      path, vt->metadata.name, static_cast<int>(rc));
-        (void)rac_engine_manifest_detach_vtable(vt);
+        if (!rac_plugin_registration_succeeded(rc)) {
+            RAC_LOG_ERROR(LOG_CAT,
+                          "rac_registry_load_plugin('%s'): rac_plugin_register('%s') -> %d", path,
+                          vt->metadata.name, static_cast<int>(rc));
+        }
+        /* Only the last in-flight load for this handle may discard a pending
+         * manifest, and only if the vtable was never published. */
+        const rac_bool_t last_load = load_guard.finish();
         /* The registry recorded the reason under the vtable's own name; add
          * the path, which only the loader knows and which is what makes a
          * "wrong/stale library staged" diagnosis possible. */
-        if (rc != RAC_ERROR_PLUGIN_DUPLICATE)
-            rac_registry_record_plugin_unavailable(vt->metadata.name, path, rc);
+        if (!rac_plugin_registration_succeeded(rc)) {
+            if (last_load == RAC_TRUE) {
+                rac_registry_record_plugin_unavailable(vt->metadata.name, path, rc);
+            }
+            return rc;
+        }
+        /* DUPLICATE/BUSY/MODULE_ALREADY_REGISTERED: an entry with this key is
+         * already registered. Keep it, discard the redundant mapping (DlGuard)
+         * and hand the caller the key it already serves. */
+        if (out_name != nullptr) {
+            *out_name = name_copy.release();
+        }
         return rc;
     }
 
-    /* Replacement load: the registry accepts equal-priority duplicates by
-     * overwriting the by-name entry. Any previously tracked OS handle must be
-     * dlclosed here — `rac_plugin_registry_set_dl_handle` overwrites the
-     * stored handle unconditionally and the registry itself has no ownership
-     * of the OS library mapping (see plugin_registry_internal.h). Without
-     * this we leak one shared-library mapping per same-name reload from a
-     * different path, and on POSIX the extra refcount from a same-path
-     * re-dlopen is never balanced. Taking before setting also avoids a race
-     * window where a concurrent unload could see the new handle before we
-     * drop the old one. Note `prior` may equal `guard.h` on POSIX when the
-     * same path is reopened (dlopen returns the same handle and bumps the
-     * refcount); the matching dlclose still has to happen so the OS refcount
-     * returns to 1 after the redundant load. */
-    if (void* prior = rac_plugin_registry_take_dl_handle(vt->metadata.name); prior != nullptr) {
+    // Registration already transferred ownership under the registry lock.
+    // Do not touch vt again: unload may have removed and unmapped it meanwhile.
+    (void)guard.release();
+    // The replaced mapping stayed alive through its final on_unload callback.
+    // Same-path dlopen returns the same handle with an extra reference, which
+    // still needs this balancing close.
+    if (prior != nullptr) {
         rac_dl_close(static_cast<rac_lib_handle_t>(prior));
     }
-
-    /* Track the handle so unload can dlclose it exactly once. Ownership of the
-     * dlopen mapping transfers from `guard` to the registry here — `release()`
-     * suppresses the destructor's close so we don't double-free. */
-    rac_plugin_registry_set_dl_handle(vt->metadata.name, guard.release());
+    (void)load_guard.finish();
+    if (out_name != nullptr) {
+        *out_name = name_copy.release();
+    }
     RAC_LOG_DEBUG(LOG_CAT, "rac_registry_load_plugin('%s'): registered '%s' from '%s'", path,
-                  vt->metadata.name, sym.c_str());
+                  name.c_str(), sym.c_str());
     return RAC_SUCCESS;
 }
 
 #endif /* RAC_PLUGIN_MODE_STATIC */
+
+static rac_result_t load_plugin(const char* path, char** out_name) {
+    try {
+        return load_plugin_impl(path, out_name);
+    } catch (const std::bad_alloc&) {
+        return RAC_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return RAC_ERROR_INTERNAL;
+    }
+}
+
+rac_result_t rac_registry_load_plugin(const char* path) {
+    /* Raw contract: DUPLICATE/BUSY stay visible to low-level callers. Use
+     * rac_registry_load_plugin_named() for the SDK-facing normalized result. */
+    return load_plugin(path, nullptr);
+}
+
+rac_result_t rac_registry_load_plugin_named(const char* path, char** out_name) {
+    rac_result_t rc = load_plugin(path, out_name);
+    if (rac_plugin_registration_succeeded(rc)) {
+        return RAC_SUCCESS;
+    }
+    if (out_name != nullptr && *out_name != nullptr) {
+        rac_free(*out_name);
+        *out_name = nullptr;
+    }
+    return rc;
+}
 
 rac_result_t rac_registry_load_plugins(const char* const* paths, size_t count, size_t* out_loaded) {
     if (out_loaded != nullptr)
@@ -313,10 +413,10 @@ rac_result_t rac_registry_load_plugins(const char* const* paths, size_t count, s
         if (path == nullptr || path[0] == '\0')
             continue;
         rac_result_t rc = rac_registry_load_plugin(path);
-        /* DUPLICATE means the plugin is already in the registry — the host
+        /* DUPLICATE/BUSY mean a plugin is already serving — the host
          * pre-loaded it, or initialize() is replaying the same env list. The
          * caller asked for it to be available and it is. */
-        if (rc == RAC_SUCCESS || rc == RAC_ERROR_PLUGIN_DUPLICATE) {
+        if (rac_plugin_registration_succeeded(rc)) {
             ++loaded;
             continue;
         }
@@ -336,16 +436,13 @@ rac_result_t rac_registry_unload_plugin(const char* name) {
     if (name == nullptr)
         return RAC_ERROR_NULL_POINTER;
 
-#if !defined(RAC_PLUGIN_MODE_STATIC) || !RAC_PLUGIN_MODE_STATIC
-    /* Take the handle BEFORE unregister so we don't lose track of it on the
-     * race window where another thread re-registers the same name. */
-    void* handle = rac_plugin_registry_take_dl_handle(name);
-#endif
-
-    rac_result_t rc = rac_plugin_unregister(name);
+    void* handle = nullptr;
+    // Removal and handle transfer share the registry lock. Busy model leases
+    // leave both the plugin and its library mapping intact.
+    rac_result_t rc = rac_plugin_registry_unregister(name, &handle);
 
 #if !defined(RAC_PLUGIN_MODE_STATIC) || !RAC_PLUGIN_MODE_STATIC
-    if (handle != nullptr) {
+    if (rc == RAC_SUCCESS && handle != nullptr) {
         /* The plugin is now unregistered (removed from every primitive bucket
          * under the registry lock), so no caller can obtain its vtable. Close
          * the dynamic library to unmap the plugin's code and `.rodata`. */

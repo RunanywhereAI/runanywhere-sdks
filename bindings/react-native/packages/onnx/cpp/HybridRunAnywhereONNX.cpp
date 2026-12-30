@@ -8,6 +8,8 @@
 
 #include "HybridRunAnywhereONNX.hpp"
 
+#include "rac/plugin/rac_plugin_registration.h"
+
 // Backend registration header - always available
 extern "C" {
 #include "rac_plugin_entry_onnx.h"
@@ -34,12 +36,6 @@ static const char* LOG_CATEGORY = "ONNX";
 namespace margelo::nitro::runanywhere::onnx {
 
 namespace {
-
-bool isRegistrationSuccess(rac_result_t result) {
-  return result == RAC_SUCCESS ||
-         result == RAC_ERROR_MODULE_ALREADY_REGISTERED ||
-         result == RAC_ERROR_PLUGIN_DUPLICATE;
-}
 
 std::string describeError(rac_result_t result) {
   const char* message = rac_error_message(result);
@@ -72,7 +68,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::registerBackend() {
     RAC_LOG_INFO(LOG_CATEGORY, "Registering ONNX backend with C++ registry...");
 
     rac_result_t result = rac_backend_onnx_register();
-    if (!isRegistrationSuccess(result)) {
+    if (!rac_plugin_registration_succeeded(result) && result != RAC_ERROR_MODULE_ALREADY_REGISTERED) {
       RAC_LOG_ERROR(LOG_CATEGORY, "ONNX registration failed with code: %d", result);
       throw std::runtime_error("ONNX registration failed with error: " + describeError(result));
     }
@@ -88,7 +84,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::registerBackend() {
     // genuine install failure, not something a redundant rac_plugin_register
     // could recover.
     rac_result_t sherpaResult = rac_backend_sherpa_register();
-    if (isRegistrationSuccess(sherpaResult)) {
+    if (rac_plugin_registration_succeeded(sherpaResult) || sherpaResult == RAC_ERROR_MODULE_ALREADY_REGISTERED) {
       isSherpaRegistered_ = true;
       RAC_LOG_INFO(LOG_CATEGORY, "Sherpa engine plugin registered (STT + TTS + VAD)");
     } else {
@@ -113,31 +109,54 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::unregisterBackend() {
   return Promise<bool>::async([this]() {
     RAC_LOG_INFO(LOG_CATEGORY, "Unregistering ONNX backend...");
 
+    // Local registration state is cleared only when the native side confirms
+    // the backend is gone. RAC_ERROR_MODULE_NOT_FOUND means it was already
+    // unregistered, so it is just as good. RAC_ERROR_PLUGIN_BUSY means the
+    // plugin is still registered because a loaded model leases it: retryable,
+    // so report it through the return value instead of throwing.
+    bool fullyUnregistered = true;
+
 #if RAC_RN_HAS_SHERPA_REGISTRATION
     if (isSherpaRegistered_) {
       rac_result_t sherpaResult = rac_backend_sherpa_unregister();
       if (sherpaResult == RAC_SUCCESS || sherpaResult == RAC_ERROR_MODULE_NOT_FOUND) {
         isSherpaRegistered_ = false;
         RAC_LOG_INFO(LOG_CATEGORY, "Sherpa backend unregistered");
+      } else if (sherpaResult == RAC_ERROR_PLUGIN_BUSY) {
+        fullyUnregistered = false;
+        RAC_LOG_WARNING(LOG_CATEGORY,
+                        "Sherpa backend still leased by a loaded model; "
+                        "unload it and retry unregistration");
       } else {
-        RAC_LOG_WARNING(LOG_CATEGORY, "Sherpa unregistration failed with code: %d", sherpaResult);
+        fullyUnregistered = false;
+        RAC_LOG_WARNING(LOG_CATEGORY, "Sherpa unregistration failed with code: %d; keeping Sherpa registered flag so re-register can retry", sherpaResult);
       }
     }
 #endif
 
     rac_result_t result = rac_backend_onnx_unregister();
-    isRegistered_ = false;
-    if (result != RAC_SUCCESS) {
-      RAC_LOG_ERROR(LOG_CATEGORY, "ONNX unregistration failed with code: %d", result);
+    if (result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND) {
+      isRegistered_ = false;
+      RAC_LOG_INFO(LOG_CATEGORY, "ONNX backend unregistered");
+    } else if (result == RAC_ERROR_PLUGIN_BUSY) {
+      fullyUnregistered = false;
+      RAC_LOG_WARNING(LOG_CATEGORY,
+                      "ONNX backend still leased by a loaded model; "
+                      "unload it and retry unregistration");
+    } else {
+      RAC_LOG_ERROR(LOG_CATEGORY, "ONNX unregistration failed with code: %d; keeping ONNX registered flag so re-register can retry", result);
       throw std::runtime_error("ONNX unregistration failed with error: " + describeError(result));
     }
-    return true;
+    return fullyUnregistered;
   });
 }
 
 std::shared_ptr<Promise<bool>> HybridRunAnywhereONNX::isBackendRegistered() {
   return Promise<bool>::async([this]() {
-    return isRegistered_;
+    // A teardown refused with RAC_ERROR_PLUGIN_BUSY can release one backend
+    // while the leased one stays registered, so report registered if either
+    // vtable this module owns is still installed.
+    return isRegistered_ || isSherpaRegistered_;
   });
 }
 

@@ -10,6 +10,7 @@
  * route through `rac_plugin_find` + `vt->ops->create`.
  */
 
+#include "infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "plugin_registry_internal.h"
 
 #include <algorithm>
@@ -49,6 +50,13 @@ struct Entry {
     const rac_engine_vtable_t* vtable;  ///< plugin-owned .rodata pointer
 };
 
+struct AttachedManifest {
+    const rac_engine_manifest_t* manifest;
+    void* load_handle;
+};
+
+thread_local rac_plugin_load_context_t* current_load_context = nullptr;
+
 struct State {
     std::mutex mu;
     /** Primitive → descending-priority list of plugins. */
@@ -60,10 +68,13 @@ struct State {
      *  entry here. Populated by the loader, drained by `rac_plugin_unregister`. */
     std::unordered_map<std::string, void*> dl_handles;
     /** Manifest attached by an engine entry before the vtable is registered. */
-    std::unordered_map<const rac_engine_vtable_t*, const rac_engine_manifest_t*>
-        manifests_by_vtable;
+    std::unordered_map<const rac_engine_vtable_t*, AttachedManifest> manifests_by_vtable;
     /** Accepted manifest by engine name. Values are plugin-owned .rodata. */
     std::unordered_map<std::string, const rac_engine_manifest_t*> manifests_by_name;
+    std::unordered_map<const rac_engine_vtable_t*, size_t> model_leases;
+    /** In-flight loader calls keyed by OS handle, so aliases of the same
+     *  mapped library share ownership of its pending manifest. */
+    std::unordered_map<void*, size_t> pending_loads;
 };
 
 State& state() {
@@ -134,13 +145,24 @@ bool valid_manifest_availability(rac_engine_availability_t availability) {
 const rac_engine_manifest_t* attached_manifest_locked(const State& s,
                                                       const rac_engine_vtable_t* vtable) {
     auto it = s.manifests_by_vtable.find(vtable);
-    return it == s.manifests_by_vtable.end() ? nullptr : it->second;
+    return it == s.manifests_by_vtable.end() ? nullptr : it->second.manifest;
 }
 
+bool published_or_leased_locked(const State& s, const rac_engine_vtable_t* vtable) {
+    return s.model_leases.contains(vtable) ||
+           std::ranges::any_of(s.by_name,
+                               [vtable](const auto& entry) { return entry.second == vtable; });
+}
+
+/* Drop an unpublished pending attachment. An attachment shared with an active
+ * (published or leased) vtable is preserved so a rejected reload of the same
+ * library cannot erase the active plugin's manifest state. */
 void detach_pending_manifest(const rac_engine_vtable_t* vtable) {
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    s.manifests_by_vtable.erase(vtable);
+    if (!published_or_leased_locked(s, vtable)) {
+        s.manifests_by_vtable.erase(vtable);
+    }
 }
 
 /** Erase `name` from every `by_primitive` bucket. Caller must hold `s.mu`. */
@@ -154,9 +176,7 @@ void erase_from_buckets_locked(State& s, const std::string& name) {
 }
 
 /** Pop the dl_handle (if any) associated with `name` from `s.dl_handles`.
- *  Caller must hold `s.mu`. Returns the popped handle or `nullptr`. Mirrors
- *  `rac_plugin_registry_take_dl_handle` but skips the public-API lock since
- *  the caller already holds it. */
+ *  Caller must hold `s.mu`. Returns the popped handle or `nullptr`. */
 void* take_dl_handle_locked(State& s, const std::string& name) {
     auto it = s.dl_handles.find(name);
     if (it == s.dl_handles.end()) {
@@ -174,6 +194,104 @@ void* take_dl_handle_locked(State& s, const std::string& name) {
 // =============================================================================
 
 extern "C" {
+
+rac_result_t rac_plugin_registry_acquire(const rac_engine_vtable_t* vtable,
+                                         const rac_engine_manifest_t** out_manifest) noexcept {
+    if (!vtable || !out_manifest) {
+        return RAC_ERROR_NULL_POINTER;
+    }
+    *out_manifest = nullptr;
+    try {
+        auto& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        const auto accepted = std::ranges::find_if(
+            s.by_name, [vtable](const auto& entry) { return entry.second == vtable; });
+        if (accepted == s.by_name.end()) {
+            return RAC_ERROR_BACKEND_NOT_READY;
+        }
+        ++s.model_leases[vtable];
+        const auto manifest = s.manifests_by_name.find(accepted->first);
+        *out_manifest = manifest == s.manifests_by_name.end() ? nullptr : manifest->second;
+        return RAC_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return RAC_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return RAC_ERROR_INTERNAL;
+    }
+}
+
+rac_result_t rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) noexcept {
+    if (context == nullptr || context->handle == nullptr) {
+        return RAC_ERROR_NULL_POINTER;
+    }
+    try {
+        auto& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        ++s.pending_loads[context->handle];
+        context->previous = current_load_context;
+        current_load_context = context;
+        return RAC_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return RAC_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return RAC_ERROR_INTERNAL;
+    }
+}
+
+const rac_plugin_load_context_t* rac_plugin_registry_current_load(void) noexcept {
+    return current_load_context;
+}
+
+rac_bool_t rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
+                                           const rac_engine_vtable_t* vtable) noexcept {
+    if (context == nullptr || current_load_context != context) {
+        return RAC_FALSE;
+    }
+    current_load_context = context->previous;
+    try {
+        auto& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+
+        rac::infra::bundle_policy::end_load(context);
+
+        const auto inflight = s.pending_loads.find(context->handle);
+        if (inflight == s.pending_loads.end()) {
+            return RAC_FALSE;
+        }
+        if (inflight->second > 1) {
+            --inflight->second;
+            return RAC_FALSE;
+        }
+        s.pending_loads.erase(inflight);
+
+        /* Attachment records its owner before entry returns. Only compare
+         * host-owned keys here: a successful publication may already have
+         * transferred and closed the library through a concurrent unload. */
+        for (auto pending = s.manifests_by_vtable.begin();
+             pending != s.manifests_by_vtable.end();) {
+            if (pending->second.load_handle == context->handle &&
+                !published_or_leased_locked(s, pending->first)) {
+                pending = s.manifests_by_vtable.erase(pending);
+            } else {
+                ++pending;
+            }
+        }
+        return vtable == nullptr || !published_or_leased_locked(s, vtable) ? RAC_TRUE : RAC_FALSE;
+    } catch (...) {
+        return RAC_FALSE;
+    }
+}
+
+void rac_plugin_registry_release(const rac_engine_vtable_t* vtable) noexcept {
+    try {
+        auto& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.model_leases.find(vtable);
+        if (it != s.model_leases.end() && --it->second == 0) {
+            s.model_leases.erase(it);
+        }
+    } catch (...) {}
+}
 
 const char* rac_engine_availability_name(rac_engine_availability_t availability) {
     switch (availability) {
@@ -260,7 +378,8 @@ rac_result_t rac_engine_manifest_attach_vtable(const rac_engine_manifest_t* mani
 
         auto& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
-        s.manifests_by_vtable[vtable] = manifest;
+        s.manifests_by_vtable[vtable] = AttachedManifest{
+            manifest, current_load_context != nullptr ? current_load_context->handle : nullptr};
         return RAC_SUCCESS;
     } catch (const std::bad_alloc&) {
         return RAC_ERROR_OUT_OF_MEMORY;
@@ -278,9 +397,12 @@ rac_result_t rac_engine_manifest_detach_vtable(const rac_engine_vtable_t* vtable
         auto& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
         const rac_engine_manifest_t* manifest = nullptr;
+        if (s.model_leases.contains(vtable)) {
+            return RAC_ERROR_PLUGIN_BUSY;
+        }
         auto it = s.manifests_by_vtable.find(vtable);
         if (it != s.manifests_by_vtable.end()) {
-            manifest = it->second;
+            manifest = it->second.manifest;
             s.manifests_by_vtable.erase(it);
         }
         if (manifest != nullptr && vtable->metadata.name != nullptr) {
@@ -322,14 +444,30 @@ size_t rac_engine_manifest_count(void) noexcept {
     }
 }
 
-rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
-    /* C ABI boundary: noexcept. Propagating a C++ exception past this
-     * boundary is undefined behavior per ISO C++ [except.handle]/9 — every
-     * SDK (Swift, Kotlin/JNI, Dart/FFI, NitroModules, WASM) calls this from
-     * a non-C++ stack unwinder. std::string / std::unordered_map /
-     * std::vector ops below can throw std::bad_alloc, and the third-party
-     * `capability_check` callback can throw anything; both are coerced to
-     * structured rac_result_t error codes. */
+/**
+ * register_plugin: admit a plugin into the engine registry.
+ *
+ * Admits `vtable` under `vtable->metadata.name`. Refusal results: NULL/invalid
+ * input, ABI mismatch, failed capability_check or manifest validation, an incoming
+ * plugin with lower priority than the same-name active plugin
+ * (RAC_ERROR_PLUGIN_DUPLICATE), or a same-name plugin still
+ * serving a leased model (RAC_ERROR_PLUGIN_BUSY) — the busy path also removes
+ * the pending manifest of a genuinely-new replacement while leaving the active
+ * plugin's own manifest intact. An incoming plugin with equal or higher priority
+ * replaces the idle existing plugin. On success, dynamic registration returns the
+ * previous OS handle (if any) through `out_previous_handle` for the loader to close
+ * after the unload callback. Static registration has no output handle.
+ *
+ * C ABI boundary: noexcept. Propagating a C++ exception past this
+ * boundary is undefined behavior per ISO C++ [except.handle]/9 — every
+ * SDK (Swift, Kotlin/JNI, Dart/FFI, NitroModules, WASM) calls this from
+ * a non-C++ stack unwinder. std::string / std::unordered_map /
+ * std::vector ops below can throw std::bad_alloc, and the third-party
+ * `capability_check` callback can throw anything; both are coerced to
+ * structured rac_result_t error codes.
+ */
+static rac_result_t register_plugin(const rac_engine_vtable_t* vtable, void* dl_handle,
+                                    void** out_previous_handle) noexcept {
     try {
         if (vtable == nullptr) {
             RAC_LOG_ERROR(LOG_CAT, "rac_plugin_register: NULL vtable");
@@ -383,6 +521,9 @@ rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
         }
 
         auto& s = state();
+        // A concurrent unload may unmap the newly published vtable after the
+        // registry lock is released. Keep all subsequent diagnostics host-owned.
+        const std::string name(vtable->metadata.name);
 
         /* Eviction + manifest lookup + manifest validate + insertion are a
          * SINGLE critical section, mirroring rac_runtime_registry.cpp lines
@@ -403,17 +544,25 @@ rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
                     RAC_LOG_ERROR(LOG_CAT,
                                   "rac_plugin_register: '%s' manifest validation failed (%d)",
                                   vtable->metadata.name, (int)manifest_rc);
-                    s.manifests_by_vtable.erase(vtable);
+                    if (!published_or_leased_locked(s, vtable)) {
+                        s.manifests_by_vtable.erase(vtable);
+                    }
                     rac_registry_record_plugin_unavailable(vtable->metadata.name, nullptr,
                                                            manifest_rc);
                     return manifest_rc;
                 }
             }
 
-            std::string name(vtable->metadata.name);
             auto dup = s.by_name.find(name);
             const bool replacing_existing = dup != s.by_name.end();
             if (replacing_existing) {
+                if (s.model_leases.contains(dup->second)) {
+                    // An identical vtable is still the active plugin, not a pending replacement.
+                    if (vtable != dup->second) {
+                        s.manifests_by_vtable.erase(vtable);
+                    }
+                    return RAC_ERROR_PLUGIN_BUSY;
+                }
                 // Duplicate by name: replace only if incoming priority >= existing.
                 int32_t existing_prio = dup->second->metadata.priority;
                 if (vtable->metadata.priority < existing_prio) {
@@ -423,36 +572,106 @@ rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
                     s.manifests_by_vtable.erase(vtable);
                     return RAC_ERROR_PLUGIN_DUPLICATE;
                 }
+            }
+
+            /* Prepare every allocation before publishing anything, so a
+             * bad_alloc cannot leave a half-registered vtable whose library
+             * the loader will unload. All of these may throw while the
+             * registry still has no entry for the incoming vtable. */
+            struct PreparedEntry {
+                rac_primitive_t primitive;
+                Entry entry;
+            };
+            std::vector<PreparedEntry> prepared;
+            prepared.reserve(16);
+            each_served_primitive(vtable, [&](rac_primitive_t p) {
+                prepared.push_back(PreparedEntry{
+                    p,
+                    Entry{.name = name, .priority = vtable->metadata.priority, .vtable = vtable}});
+            });
+            for (auto& item : prepared) {
+                auto& bucket = s.by_primitive[item.primitive];
+                bucket.reserve(bucket.size() + 1);
+            }
+            if (!replacing_existing) {
+                s.by_name.reserve(s.by_name.size() + 1);
+            }
+            s.manifests_by_name.reserve(s.manifests_by_name.size() + 1);
+
+            bool manifest_entry_inserted = false;
+            auto manifest_entry = s.manifests_by_name.end();
+            bool dl_entry_inserted = false;
+            auto dl_entry = s.dl_handles.end();
+            try {
+                if (manifest != nullptr) {
+                    auto [it, inserted] = s.manifests_by_name.try_emplace(name, nullptr);
+                    manifest_entry = it;
+                    manifest_entry_inserted = inserted;
+                }
+                if (dl_handle) {
+                    auto [it, inserted] = s.dl_handles.try_emplace(name, nullptr);
+                    dl_entry = it;
+                    dl_entry_inserted = inserted;
+                }
+                if (!replacing_existing) {
+                    (void)s.by_name.try_emplace(name, vtable);
+                }
+            } catch (...) {
+                if (manifest_entry_inserted) {
+                    s.manifests_by_name.erase(manifest_entry);
+                }
+                if (dl_entry_inserted) {
+                    s.dl_handles.erase(dl_entry);
+                }
+                throw;
+            }
+
+            if (replacing_existing) {
                 // Steal the evicted vtable into a local so `on_unload` runs
                 // AFTER the lock is released: the evicted plugin's teardown
                 // is then free to call back into rac_plugin_find /
                 // rac_plugin_count without self-deadlock, AND engine-global
                 // resources owned by the previous instance finally get
                 // their teardown notification (no more silent leak on
-                // duplicate-replace). NOTE: `dl_handles` is deliberately
-                // NOT touched here — the loader's rac_registry_load_plugin
-                // takes the prior handle and dlcloses it AFTER this
-                // function returns (plugin_loader.cpp:188), balancing its
-                // own redundant dlopen of the same library. Disturbing the
-                // dl_handles entry here would break that balance and leak
-                // the OS mapping (regression covered by
-                // test_plugin_loader_double_load).
+                // duplicate-replace). Dynamic registration returns the old OS
+                // handle to the loader, keeping this callback mapped until it
+                // completes, including when a concurrent unload removes the
+                // newly published plugin.
                 evicted_vtable = dup->second;
-                s.manifests_by_vtable.erase(evicted_vtable);
+                // A same-library reload shares the incoming vtable pointer;
+                // keep its attachment rather than erasing the active one.
+                if (evicted_vtable != vtable) {
+                    s.manifests_by_vtable.erase(evicted_vtable);
+                }
                 erase_from_buckets_locked(s, name);
+                s.by_name[name] = vtable;
             }
 
-            s.by_name[name] = vtable;
             if (manifest != nullptr) {
-                s.manifests_by_name[name] = manifest;
+                manifest_entry->second = manifest;
             } else if (replacing_existing) {
                 s.manifests_by_name.erase(name);
             }
 
-            each_served_primitive(vtable, [&](rac_primitive_t p) {
-                Entry e{.name = name, .priority = vtable->metadata.priority, .vtable = vtable};
-                insert_by_priority(s.by_primitive[p], std::move(e));
-            });
+            for (auto& item : prepared) {
+                insert_by_priority(s.by_primitive[item.primitive], std::move(item.entry));
+            }
+
+            if (dl_handle) {
+                *out_previous_handle = dl_entry->second;
+                dl_entry->second = dl_handle;
+                if (current_load_context != nullptr) {
+                    rac::infra::bundle_policy::accept_load(current_load_context);
+                }
+                if (*out_previous_handle != nullptr && *out_previous_handle != dl_handle) {
+                    rac::infra::bundle_policy::forget_library(*out_previous_handle);
+                }
+            } else if (evicted_vtable != nullptr && evicted_vtable != vtable) {
+                // A static engine replaces a loaded plugin, whose library stays mapped.
+                if (const auto owner = s.dl_handles.find(name); owner != s.dl_handles.end()) {
+                    rac::infra::bundle_policy::forget_library(owner->second);
+                }
+            }
 
             RAC_LOG_DEBUG(LOG_CAT, "rac_plugin_register: '%s' ok", name.c_str());
         }
@@ -461,7 +680,7 @@ rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
         // the same backend (a stale plugin path retried with a good one, a
         // capability_check that declined before the hardware was ready) must
         // stop being reported as unavailable.
-        rac_plugin_availability_forget(vtable->metadata.name);
+        rac_plugin_availability_forget(name.c_str());
 
         // Tear down the evicted entry (only if we replaced one). The evicted
         // vtable is no longer reachable from the registry so on_unload races
@@ -471,7 +690,7 @@ rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
                 evicted_vtable->on_unload();
             } catch (...) {
                 RAC_LOG_ERROR(LOG_CAT, "rac_plugin_register: evicted '%s' on_unload threw",
-                              vtable->metadata.name);
+                              name.c_str());
             }
         }
 
@@ -485,11 +704,31 @@ rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
     }
 }
 
+rac_result_t rac_plugin_register(const rac_engine_vtable_t* vtable) noexcept {
+    return register_plugin(vtable, nullptr, nullptr);
+}
+
+rac_result_t rac_plugin_registry_register_dynamic(const rac_engine_vtable_t* vtable, void* handle,
+                                                  void** out_previous_handle) noexcept {
+    if (!handle || !out_previous_handle) {
+        return RAC_ERROR_NULL_POINTER;
+    }
+    *out_previous_handle = nullptr;
+    return register_plugin(vtable, handle, out_previous_handle);
+}
+
 rac_result_t rac_plugin_unregister(const char* name) noexcept {
+    return rac_plugin_registry_unregister(name, nullptr);
+}
+
+rac_result_t rac_plugin_registry_unregister(const char* name, void** out_dl_handle) noexcept {
     /* C ABI boundary: noexcept. std::string / unordered_map ops may throw
      * std::bad_alloc, and the plugin-supplied `on_unload` is third-party
      * code that may also throw. */
     try {
+        if (out_dl_handle) {
+            *out_dl_handle = nullptr;
+        }
         if (name == nullptr) {
             return RAC_ERROR_NULL_POINTER;
         }
@@ -503,10 +742,9 @@ rac_result_t rac_plugin_unregister(const char* name) noexcept {
          *
          * Also drains `dl_handles`, honouring the contract documented in
          * plugin_registry_internal.h ("drained by rac_plugin_unregister").
-         * The loader's `rac_registry_unload_plugin` takes the handle
-         * BEFORE calling this function (plugin_loader.cpp:209), so for the
-         * loader path our take returns nullptr and no behavioural change
-         * occurs. For direct callers that bypass the loader (tests, future
+         * The loader receives the handle through out_dl_handle in the same
+         * critical section that removes the idle plugin. Busy model leases
+         * leave both entries intact. For direct callers that bypass the loader (tests, future
          * Kotlin/Swift hot-swap helpers) draining here prevents the stale
          * `void*` from haunting a later same-name reload via
          * `rac_registry_load_plugin` → `take_dl_handle` → dlclose-on-
@@ -525,7 +763,13 @@ rac_result_t rac_plugin_unregister(const char* name) noexcept {
                 return RAC_ERROR_NOT_FOUND;
             }
             v = it->second;
+            if (s.model_leases.contains(v)) {
+                return RAC_ERROR_PLUGIN_BUSY;
+            }
             stale_dl_handle = take_dl_handle_locked(s, key);
+            if (stale_dl_handle != nullptr) {
+                rac::infra::bundle_policy::forget_library(stale_dl_handle);
+            }
 
             s.by_name.erase(it);
             s.manifests_by_name.erase(key);
@@ -540,7 +784,9 @@ rac_result_t rac_plugin_unregister(const char* name) noexcept {
                 RAC_LOG_ERROR(LOG_CAT, "rac_plugin_unregister: '%s' on_unload threw", name);
             }
         }
-        if (stale_dl_handle != nullptr) {
+        if (out_dl_handle != nullptr) {
+            *out_dl_handle = stale_dl_handle;
+        } else if (stale_dl_handle != nullptr) {
             RAC_LOG_WARNING(LOG_CAT,
                             "rac_plugin_unregister: '%s' had a tracked dlopen handle but the "
                             "caller bypassed rac_registry_unload_plugin; OS handle leaked.",
@@ -640,44 +886,8 @@ size_t rac_plugin_count(void) noexcept {
 }
 
 // =============================================================================
-// Internal: dl_handle bookkeeping (plugin_registry_internal.h)
+// Internal: registry snapshots (plugin_registry_internal.h)
 // =============================================================================
-
-void rac_plugin_registry_set_dl_handle(const char* name, void* handle) noexcept {
-    /* C ABI boundary: noexcept. */
-    try {
-        if (name == nullptr)
-            return;
-        auto& s = state();
-        std::lock_guard<std::mutex> lock(s.mu);
-        if (handle == nullptr) {
-            s.dl_handles.erase(name);
-        } else {
-            s.dl_handles[name] = handle;
-        }
-    } catch (...) {
-        // Best-effort bookkeeping; swallow allocator failures to keep the
-        // C ABI exception-safe.
-    }
-}
-
-void* rac_plugin_registry_take_dl_handle(const char* name) noexcept {
-    /* C ABI boundary: noexcept. */
-    try {
-        if (name == nullptr)
-            return nullptr;
-        auto& s = state();
-        std::lock_guard<std::mutex> lock(s.mu);
-        auto it = s.dl_handles.find(name);
-        if (it == s.dl_handles.end())
-            return nullptr;
-        void* h = it->second;
-        s.dl_handles.erase(it);
-        return h;
-    } catch (...) {
-        return nullptr;
-    }
-}
 
 size_t rac_plugin_registry_snapshot_names(const char*** out_names) noexcept {
     /* C ABI boundary: noexcept. Guards against a leak on partial allocation

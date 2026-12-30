@@ -4,16 +4,16 @@
  *        dynamic loader.
  *
  * The PUBLIC ABI lives in `rac/plugin/rac_plugin_loader.h`. This header is
- * intentionally not installed; only the two internal TUs
- * (`rac_plugin_registry.cpp`, `plugin_loader.cpp`) include it. Keeps the
- * `dlopen` handle map private to commons while letting both files agree on
- * the bookkeeping signatures.
+ * intentionally not installed. The registry, loader and segmentation service
+ * use it to keep library bookkeeping and model leases private to commons.
  */
 
 #ifndef RAC_PLUGIN_REGISTRY_INTERNAL_H
 #define RAC_PLUGIN_REGISTRY_INTERNAL_H
 
 #include <stddef.h>
+
+#include "rac/plugin/rac_engine_manifest.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,22 +32,57 @@ extern "C" {
 #endif
 
 /**
- * Associate a `dlopen` handle with a registered plugin name. Called by the
- * loader immediately after `rac_plugin_register` succeeds. Replaces any
- * previously-stored handle for the same name (the previous one's `dlclose`
- * is the caller's responsibility).
- *
- * Pass `handle = NULL` to clear the association without unregistering.
+ * Register a dynamic plugin and transfer its OS handle under the registry lock.
+ * On success, the registry owns `handle` and returns the replaced handle (if any)
+ * through `out_previous_handle`; the loader closes it after the unload callback.
+ * On failure, the caller retains `handle` and no handle ownership is transferred.
  */
-void rac_plugin_registry_set_dl_handle(const char* name, void* handle) RAC_PLUGIN_REGISTRY_NOEXCEPT;
+rac_result_t
+rac_plugin_registry_register_dynamic(const rac_engine_vtable_t* vtable, void* handle,
+                                     void** out_previous_handle) RAC_PLUGIN_REGISTRY_NOEXCEPT;
 
-/**
- * Pop the dlopen handle associated with `name` (returns `NULL` if there is
- * none, e.g. for statically-registered plugins). Called by `rac_plugin_unregister`
- * so the loader can `dlclose` the right handle exactly once. After this call
- * the registry no longer tracks the handle.
+/** Atomically remove an idle plugin and return its OS handle to the loader.
+ * A model lease returns RAC_ERROR_PLUGIN_BUSY without removing any state.
  */
-void* rac_plugin_registry_take_dl_handle(const char* name) RAC_PLUGIN_REGISTRY_NOEXCEPT;
+rac_result_t rac_plugin_registry_unregister(const char* name,
+                                            void** out_dl_handle) RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
+/** Pin an accepted vtable by pointer identity without dereferencing stale data.
+ * The returned manifest remains valid until the matching release. */
+rac_result_t rac_plugin_registry_acquire(const rac_engine_vtable_t* vtable,
+                                         const rac_engine_manifest_t** out_manifest)
+    RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
+/** Stack-owned context for synchronous manifest attachments during a load.
+ * The previous link lets nested loads restore the outer attachment owner. */
+typedef struct rac_plugin_load_context {
+    void* handle;
+    struct rac_plugin_load_context* previous;
+} rac_plugin_load_context_t;
+
+/** Mark an in-flight loader call before calling its entry function and make
+ * `context` the current thread's attachment owner until finish_load.
+ * Aliased paths share the same mapped handle. Keep `context` alive until finish.
+ * Pair a successful call with rac_plugin_registry_finish_load(); on failure,
+ * close the handle without entering the plugin or finishing an untracked load. */
+rac_result_t
+rac_plugin_registry_begin_load(rac_plugin_load_context_t* context) RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
+/** The load whose entry runs on this thread, or null outside a load. */
+const rac_plugin_load_context_t* rac_plugin_registry_current_load(void)
+    RAC_PLUGIN_REGISTRY_NOEXCEPT;
+
+/** Restore the previous attachment context and finish this load. The final
+ * load for a mapping removes all of its unpublished manifests, even when an
+ * entry threw before returning its vtable, and the bundle policies of a refused
+ * plugin. Published/leased entries are kept.
+ * Returns RAC_FALSE when another load for this mapping is still in flight or
+ * `vtable` is published/leased; otherwise RAC_TRUE. Cleanup never dereferences
+ * plugin memory and also runs when the last concurrent load succeeds. */
+rac_bool_t
+rac_plugin_registry_finish_load(rac_plugin_load_context_t* context,
+                                const rac_engine_vtable_t* vtable) RAC_PLUGIN_REGISTRY_NOEXCEPT;
+void rac_plugin_registry_release(const rac_engine_vtable_t* vtable) RAC_PLUGIN_REGISTRY_NOEXCEPT;
 
 /**
  * Snapshot the names of every currently-registered plugin into `out_names`

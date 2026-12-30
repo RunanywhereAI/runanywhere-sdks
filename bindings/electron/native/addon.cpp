@@ -40,6 +40,7 @@
 // "C2064: term does not evaluate to a function taking 4 arguments".
 #include "rac/core/rac_logger.h"
 #include "rac/plugin/rac_plugin_loader.h"
+#include "rac/plugin/rac_plugin_registration.h"
 #ifdef RAC_HAVE_BACKEND_NEURT
 #include "rac/plugin/rac_plugin_entry.h"
 #include "rac/plugin/rac_plugin_entry_neurt.h"
@@ -58,6 +59,7 @@
 #include "voice_bridge.h"
 
 #include "rac/core/rac_types.h"
+#include "rac/core/rac_error_proto.h"
 #include "rac/features/diarization/rac_diarization_service.h"
 #include "rac/features/diarization/rac_diarization_types.h"
 #include "rac/features/embeddings/rac_embeddings_service.h"
@@ -66,6 +68,7 @@
 #include "rac/features/rag/rac_rag.h"
 #include "rac/features/rerank/rac_rerank_service.h"
 #include "rac/features/rerank/rac_rerank_types.h"
+#include "rac/features/segmentation/rac_segmentation_confidence.h"
 #include "rac/features/segmentation/rac_segmentation_service.h"
 #include "rac/features/segmentation/rac_segmentation_types.h"
 #include "rac/features/stt/rac_stt_component.h"
@@ -261,18 +264,50 @@ rac_handle_t take_handle_when_idle(std::unordered_map<int32_t, rac_handle_t>& ma
     return h;
 }
 
-int rac_code_abs(rac_result_t code) {
-    int value = static_cast<int>(code);
+/** Return a code magnitude without overflowing for INT32_MIN. */
+int64_t rac_code_abs(rac_result_t code) {
+    int64_t value = static_cast<int64_t>(code);
     return value < 0 ? -value : value;
 }
 
-// Build a structured JS Error for a rac_result_t so the TS layer can recover a
-// typed SDKException without depending on string parsing alone.
-Napi::Error make_rac_error(Napi::Env env, rac_result_t code, const std::string& message) {
+std::string current_rac_error_details() {
+    const char* details = rac_error_get_details();
+    return details ? details : "";
+}
+
+// The native error detail string lives in a thread-local that survives the call
+// that set it. Worker `Execute`s run on reused libuv pool threads and the sync
+// exports run on the long-lived JS main thread, so without a clear, a failure
+// that sets no detail of its own would attach a previous call's detail to its
+// sdkError. Every worker `Execute` and every sync export whose failure
+// serializes an sdkError therefore calls
+// rac_error_clear_details() before its native call, and paths that build an
+// error without any native call clear before building it. (Per-call stream
+// lambdas run on a fresh std::thread, so their thread-local starts empty.)
+
+/** Build a native error with canonical proto details and the operation message. */
+Napi::Error make_rac_error(Napi::Env env, rac_result_t code, const std::string& message,
+                           const std::string* worker_details = nullptr) {
     Napi::Error error = Napi::Error::New(env, message);
     Napi::Object value = error.Value();
     value.Set("code", Napi::Number::New(env, rac_code_abs(code)));  // canonical positive ErrorCode
     value.Set("cAbiCode", Napi::Number::New(env, static_cast<int>(code)));  // raw rac_result_t
+    rac_proto_buffer_t buffer;
+    rac_proto_buffer_init(&buffer);
+    const std::string previous_details = worker_details ? current_rac_error_details() : "";
+    if (worker_details)
+        rac_error_set_details(worker_details->empty() ? nullptr : worker_details->c_str());
+    // Only attach sdkError for genuine failures; rac_result_to_proto_error serializes a
+    // success proto when code == RAC_SUCCESS (no skip-on-success branch in commons), which
+    // would make asSDKException() see a success payload and misreport the error category.
+    if (code != RAC_SUCCESS &&
+        rac_result_to_proto_error(code, &buffer) == RAC_SUCCESS && buffer.data != nullptr &&
+        buffer.size > 0) {
+        value.Set("sdkError", Napi::Buffer<uint8_t>::Copy(env, buffer.data, buffer.size));
+    }
+    if (worker_details)
+        rac_error_set_details(previous_details.empty() ? nullptr : previous_details.c_str());
+    rac_proto_buffer_free(&buffer);
     return error;
 }
 
@@ -290,7 +325,7 @@ rac_result_t load_plugin_path(const char* path) {
     if (path == nullptr || path[0] == '\0')
         return RAC_ERROR_NULL_POINTER;
     rac_result_t rc = rac_registry_load_plugin(path);
-    if (rc == RAC_ERROR_PLUGIN_DUPLICATE)
+    if (rac_plugin_registration_succeeded(rc))
         return RAC_SUCCESS;
     return rc;
 }
@@ -362,6 +397,7 @@ Napi::Value ListPlugins(const Napi::CallbackInfo& info) {
     (void)info;
     const char** names = nullptr;
     size_t count = 0;
+    rac_error_clear_details();
     rac_result_t rc = rac_registry_list_plugins(&names, &count);
     if (rc != RAC_SUCCESS) {
         throw_rac_error(env, rc, "rac_registry_list_plugins");
@@ -384,6 +420,7 @@ Napi::Value ListUnavailablePlugins(const Napi::CallbackInfo& info) {
     (void)info;
     rac_plugin_unavailable_t* items = nullptr;
     size_t count = 0;
+    rac_error_clear_details();
     rac_result_t rc = rac_registry_list_unavailable_plugins(&items, &count);
     if (rc != RAC_SUCCESS) {
         throw_rac_error(env, rc, "rac_registry_list_unavailable_plugins");
@@ -495,9 +532,17 @@ Napi::Value Initialize(const Napi::CallbackInfo& info) {
             // (rac_registry_load_plugins), so recording either here would put a
             // working backend on the unavailability ledger and make
             // capabilities() report it as missing.
+            // BUSY also means an existing plugin is serving a leased model.
+            /**
+             * try_register: handle one backend's registration result from the
+             * Electron addon bootstrap. SUCCESS, PLUGIN_DUPLICATE,
+             * PLUGIN_BUSY and MODULE_ALREADY_REGISTERED all leave the backend
+             * registered and serving (the active plugin owns any leased
+             * model), so none is recorded as unavailability; every other
+             * result is logged onto the availability ledger under `name`.
+             */
             const auto try_register = [](const char* name, rac_result_t result) {
-                if (result == RAC_SUCCESS || result == RAC_ERROR_PLUGIN_DUPLICATE ||
-                    result == RAC_ERROR_MODULE_ALREADY_REGISTERED)
+                if (rac_plugin_registration_succeeded(result))
                     return;
                 rac_registry_record_plugin_unavailable(name, nullptr, result);
             };
@@ -843,10 +888,13 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        // Reused libuv worker thread: no inherited thread-local error detail.
+        rac_error_clear_details();
         const auto env = static_cast<rac_environment_t>(env_);
         const rac_result_t transport_rc = rac_desktop_http_transport_register();
         if (transport_rc != RAC_SUCCESS) {
             code_ = transport_rc;
+            details_ = current_rac_error_details();
             err_ = "desktop HTTP/device bootstrap failed: " + std::to_string(transport_rc);
             return;
         }
@@ -904,6 +952,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
         rac_proto_buffer_free(&p1out);
         if (rc != RAC_SUCCESS) {
             code_ = rc;
+            details_ = current_rac_error_details();
             err_ = "sdk_init_phase1 failed: " + std::to_string(rc);
             return;
         }
@@ -914,6 +963,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
         if (rc != RAC_SUCCESS) {
             rac_proto_buffer_free(&p2out);
             code_ = rc;
+            details_ = current_rac_error_details();
             err_ = "sdk_init_phase2 failed: " + std::to_string(rc);
             return;
         }
@@ -929,7 +979,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
         if (ok_) {
             deferred_.Resolve(Napi::Buffer<uint8_t>::Copy(Env(), result_.data(), result_.size()));
         } else {
-            deferred_.Reject(make_rac_error(Env(), code_, err_).Value());
+            deferred_.Reject(make_rac_error(Env(), code_, err_, &details_).Value());
         }
     }
 
@@ -945,6 +995,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
     std::string app_identifier_, app_name_, app_version_;
     std::vector<uint8_t> phase1_, phase2_, result_;
     std::string err_;
+    std::string details_;
     bool ok_ = false;
     rac_result_t code_ = RAC_SUCCESS;
 };
@@ -1067,6 +1118,7 @@ struct StreamCtx {
     Napi::Promise::Deferred deferred;
     rac_result_t result = RAC_SUCCESS;
     std::string error_msg;
+    std::string error_details;
     std::function<rac_result_t(StreamCtx*)> run;  // performs the rac streaming call
     int32_t lease_id = 0;                         // begin_op id; end_op when the worker finishes
     bool leased = false;
@@ -1177,7 +1229,7 @@ Napi::Promise start_stream(Napi::Env env, Napi::Function on_token,
                     std::string msg = c->error_msg.empty()
                                           ? ("stream failed: " + std::to_string(c->result))
                                           : c->error_msg;
-                    c->deferred.Reject(make_rac_error(env, c->result, msg).Value());
+                    c->deferred.Reject(make_rac_error(env, c->result, msg, &c->error_details).Value());
                 }
                 delete c;
             },
@@ -1193,6 +1245,8 @@ Napi::Promise start_stream(Napi::Env env, Napi::Function on_token,
             }
             if (rc != RAC_SUCCESS && ctx->result == RAC_SUCCESS)
                 ctx->result = rc;
+            if (ctx->result != RAC_SUCCESS)
+                ctx->error_details = current_rac_error_details();
             if (ctx->leased) {
                 end_op(ctx->lease_id);
                 ctx->leased = false;
@@ -2214,6 +2268,7 @@ struct SttStreamCtx {
     std::thread worker;
     Napi::Promise::Deferred deferred;
     rac_result_t result = RAC_SUCCESS;
+    std::string error_details;
     int32_t lease_id = 0;
     bool leased = false;
     std::shared_ptr<std::mutex> gate;
@@ -2278,7 +2333,8 @@ Napi::Value TranscribeStream(const Napi::CallbackInfo& info) {
                 } else {
                     c->deferred.Reject(
                         make_rac_error(env, c->result,
-                                       "transcribe stream failed: " + std::to_string(c->result))
+                                       "transcribe stream failed: " + std::to_string(c->result),
+                                       &c->error_details)
                             .Value());
                 }
                 delete c;
@@ -2290,6 +2346,8 @@ Napi::Value TranscribeStream(const Napi::CallbackInfo& info) {
                 ctx->result = rac_stt_component_transcribe_stream(
                     ctx->handle, ctx->audio.data(), ctx->audio.size(), &ctx->opts.opts,
                     stt_stream_cb, ctx);
+                if (ctx->result != RAC_SUCCESS)
+                    ctx->error_details = current_rac_error_details();
             }
             if (ctx->leased) {
                 end_op(ctx->lease_id);
@@ -2496,6 +2554,7 @@ struct TtsStreamCtx {
     std::thread worker;
     Napi::Promise::Deferred deferred;
     rac_result_t result = RAC_SUCCESS;
+    std::string error_details;
     int32_t lease_id = 0;
     bool leased = false;
     std::shared_ptr<std::mutex> gate;
@@ -2561,7 +2620,8 @@ Napi::Value SynthesizeStream(const Napi::CallbackInfo& info) {
                 } else {
                     c->deferred.Reject(
                         make_rac_error(env, c->result,
-                                       "synthesize stream failed: " + std::to_string(c->result))
+                                       "synthesize stream failed: " + std::to_string(c->result),
+                                       &c->error_details)
                             .Value());
                 }
                 delete c;
@@ -2572,6 +2632,8 @@ Napi::Value SynthesizeStream(const Napi::CallbackInfo& info) {
                 std::lock_guard<std::mutex> serialize(*ctx->gate);
                 ctx->result = rac_tts_component_synthesize_stream(
                     ctx->handle, ctx->text.c_str(), &ctx->opts.opts, tts_stream_cb, ctx);
+                if (ctx->result != RAC_SUCCESS)
+                    ctx->error_details = current_rac_error_details();
             }
             if (ctx->leased) {
                 end_op(ctx->lease_id);
@@ -2764,8 +2826,8 @@ Napi::Value SecureGet(const Napi::CallbackInfo& info) {
     if (!g_adapter.secure_get)
         return env.Null();
     std::string key = info[0].As<Napi::String>().Utf8Value();
-    // A miss is not a failure: resolve null rather than reject, which is what the
-    // synchronous version returned and what every caller still expects.
+    // A miss is not a failure: resolve null rather than reject. Any other error
+    // rejects, so a key that could not be read is never taken for an absent one.
     auto value = std::make_shared<std::string>();
     auto found = std::make_shared<bool>(false);
     return RunNativeCall(
@@ -2779,7 +2841,7 @@ Napi::Value SecureGet(const Napi::CallbackInfo& info) {
             }
             if (out)
                 rac_free(out);
-            return RAC_SUCCESS;
+            return rc == RAC_ERROR_FILE_NOT_FOUND ? RAC_SUCCESS : rc;
         },
         [value, found](Napi::Env e) -> Napi::Value {
             if (!*found)
@@ -2903,6 +2965,7 @@ Napi::Value VadProcess(const Napi::CallbackInfo& info) {
     OpScope op(hid);
     Napi::Float32Array arr = ta.As<Napi::Float32Array>();
     rac_bool_t is_speech = RAC_FALSE;
+    rac_error_clear_details();
     rac_result_t rc = rac_vad_component_process(h, arr.Data(), arr.ElementLength(), &is_speech);
     if (rc != RAC_SUCCESS) {
         throw_rac_error(env, rc, "vad process");
@@ -3038,6 +3101,7 @@ Napi::Value VadSetStreamCallback(const Napi::CallbackInfo& info) {
         std::lock_guard<std::mutex> lock(VadStreamMutex());
         VadStreamSlots()[hid] = ctx;
     }
+    rac_error_clear_details();
     const rac_result_t rc = rac_vad_set_stream_proto_callback(h, ForwardVadStreamEvent, ctx);
     if (rc != RAC_SUCCESS) {
         ClearVadStreamSlot(hid, h);
@@ -3456,12 +3520,12 @@ Napi::Value LoadSegmentationModel(const Napi::CallbackInfo& info) {
 
 struct SegmentationResultBox {
     rac_segmentation_result_t value;
-    bool filled = false;
+    rac_segmentation_confidence_mask_v1_t confidence = RAC_SEGMENTATION_CONFIDENCE_MASK_DEFAULT;
 
     SegmentationResultBox() { std::memset(&value, 0, sizeof(value)); }
     ~SegmentationResultBox() {
-        if (filled)
-            rac_segmentation_result_free(&value);
+        rac_segmentation_result_free(&value);
+        rac_segmentation_confidence_mask_free(&confidence);
     }
     SegmentationResultBox(const SegmentationResultBox&) = delete;
     SegmentationResultBox& operator=(const SegmentationResultBox&) = delete;
@@ -3469,7 +3533,7 @@ struct SegmentationResultBox {
 
 // segment(handleId, { data, width, height, pixelFormat, strideBytes },
 // options?) ->
-//   { width, height, classMask: Uint16Array, classes, diagnosticRgba? }.
+//   { width, height, classMask: Uint16Array, classes, diagnosticRgba?, confidenceMask? }.
 Napi::Value Segment(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsObject()) {
@@ -3502,18 +3566,23 @@ Napi::Value Segment(const Napi::CallbackInfo& info) {
         return env.Undefined();
     }
     rac_segmentation_options_t opts = RAC_SEGMENTATION_OPTIONS_DEFAULT;
+    bool include_confidence = false;
     if (info.Length() > 2 && info[2].IsObject()) {
         Napi::Object o = info[2].As<Napi::Object>();
         if (o.Has("includeDiagnosticImage")) {
             opts.include_diagnostic_rgba =
                 o.Get("includeDiagnosticImage").ToBoolean().Value() ? RAC_TRUE : RAC_FALSE;
         }
+        if (o.Has("includeConfidence")) {
+            include_confidence = o.Get("includeConfidence").ToBoolean().Value();
+        }
     }
     auto pixels = std::make_shared<std::vector<uint8_t>>(data, data + data_size);
     auto box = std::make_shared<SegmentationResultBox>();
     return RunNativeCall(
         env, "segment",
-        [h, gate, pixels, width, height, pixel_format, stride_bytes, opts, box]() {
+        [h, gate, pixels, width, height, pixel_format, stride_bytes, opts, include_confidence,
+         box]() {
             std::lock_guard<std::mutex> serialize(*gate);
             rac_segmentation_image_t image;
             std::memset(&image, 0, sizeof(image));
@@ -3524,8 +3593,10 @@ Napi::Value Segment(const Napi::CallbackInfo& info) {
             image.pixel_format = pixel_format;
             image.stride_bytes = stride_bytes;
             rac_segmentation_options_t local = opts;
-            const rac_result_t rc = rac_segmentation_segment(h, &image, &local, &box->value);
-            box->filled = rc == RAC_SUCCESS;
+            const rac_result_t rc = include_confidence
+                                        ? rac_segmentation_segment_with_confidence(
+                                              h, &image, &local, &box->value, &box->confidence)
+                                        : rac_segmentation_segment(h, &image, &local, &box->value);
             return rc;
         },
         [box](Napi::Env e) {
@@ -3557,6 +3628,10 @@ Napi::Value Segment(const Napi::CallbackInfo& info) {
                 out.Set("diagnosticRgba", Napi::Buffer<uint8_t>::Copy(e, result.diagnostic_rgba,
                                                                       result.diagnostic_rgba_size));
             }
+            if (box->confidence.data && box->confidence.size) {
+                out.Set("confidenceMask",
+                        Napi::Buffer<uint8_t>::Copy(e, box->confidence.data, box->confidence.size));
+            }
             return out;
         },
         [hid]() { end_op(hid); });
@@ -3585,18 +3660,21 @@ Napi::Value UnloadSegmentationModel(const Napi::CallbackInfo& info) {
 // RAGResult/RAGStatistics in an owned rac_proto_buffer_t that we copy into a
 // Napi::Buffer and free.
 
-// Copy an owned proto-out buffer to a JS Buffer (throwing on failure), always
-// releasing the native buffer.
+/** Copy an owned proto buffer to JS, preserving failure status before freeing it. */
 static Napi::Value rag_out_to_js(Napi::Env env, rac_proto_buffer_t* buf, const char* what) {
     if (buf->status != RAC_SUCCESS || buf->data == nullptr) {
-        std::string msg = std::string(what) + " failed: " + std::to_string(buf->status);
+        // Capture status and message before freeing: rac_proto_buffer_free resets
+        // buf->status to RAC_SUCCESS via release_fields/reset_fields, so reading
+        // buf->status after the free would always report success.
+        rac_result_t status = buf->status;
+        std::string msg = std::string(what) + " failed: " + std::to_string(status);
         if (buf->error_message) {
             msg += " (";
             msg += buf->error_message;
             msg += ")";
         }
         rac_proto_buffer_free(buf);
-        make_rac_error(env, buf->status, msg).ThrowAsJavaScriptException();
+        make_rac_error(env, status, msg).ThrowAsJavaScriptException();
         return env.Undefined();
     }
     Napi::Buffer<uint8_t> out = Napi::Buffer<uint8_t>::Copy(env, buf->data, buf->size);
@@ -3656,9 +3734,18 @@ class RagProtoWorker : public Napi::AsyncWorker {
 
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
+        // Reused libuv worker thread: no inherited thread-local error detail.
+        rac_error_clear_details();
         rac_result_t rc = op_(session_, input_.data(), input_.size(), &out);
         if (rc != RAC_SUCCESS && out.status == RAC_SUCCESS)
             out.status = rc;
+        if (out.status != RAC_SUCCESS) {
+            if (out.error_message && out.error_message[0] != '\0') {
+                details_ = out.error_message;
+            } else {
+                details_ = current_rac_error_details();
+            }
+        }
         if (out.status == RAC_SUCCESS && out.data != nullptr) {
             result_.assign(out.data, out.data + out.size);
             ok_ = true;
@@ -3679,7 +3766,7 @@ class RagProtoWorker : public Napi::AsyncWorker {
         if (ok_) {
             deferred_.Resolve(Napi::Buffer<uint8_t>::Copy(Env(), result_.data(), result_.size()));
         } else {
-            deferred_.Reject(make_rac_error(Env(), code_, err_).Value());
+            deferred_.Reject(make_rac_error(Env(), code_, err_, &details_).Value());
         }
     }
 
@@ -3707,6 +3794,7 @@ class RagProtoWorker : public Napi::AsyncWorker {
     std::string what_;
     std::vector<uint8_t> result_;
     std::string err_;
+    std::string details_;
     bool ok_ = false;
     rac_result_t code_ = RAC_SUCCESS;
 };
@@ -3779,6 +3867,7 @@ Napi::Value RegisterModel(const Napi::CallbackInfo& info) {
     mi->local_path = rag_dup_cstr(path);
     mi->category = static_cast<rac_model_category_t>(category);
     mi->framework = static_cast<rac_inference_framework_t>(framework);
+    rac_error_clear_details();
     rac_result_t rc = rac_register_model(mi);
     rac_model_info_free(mi);
     if (rc != RAC_SUCCESS) {
@@ -3803,9 +3892,12 @@ class RagCreateSessionWorker : public Napi::AsyncWorker {
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        // Reused libuv worker thread: no inherited thread-local error detail.
+        rac_error_clear_details();
         rac_result_t rc = rac_rag_session_create_proto(config_.data(), config_.size(), &session_);
         code_ = rc;
         if (rc != RAC_SUCCESS || session_ == nullptr) {
+            details_ = current_rac_error_details();
             err_ = "rag session create failed: " + std::to_string(rc);
             session_ = nullptr;
             ok_ = false;
@@ -3817,7 +3909,7 @@ class RagCreateSessionWorker : public Napi::AsyncWorker {
     void OnOK() override {
         Napi::HandleScope scope(Env());
         if (!ok_ || session_ == nullptr) {
-            deferred_.Reject(make_rac_error(Env(), code_, err_).Value());
+            deferred_.Reject(make_rac_error(Env(), code_, err_, &details_).Value());
             return;
         }
         int32_t hid;
@@ -3828,8 +3920,12 @@ class RagCreateSessionWorker : public Napi::AsyncWorker {
             if (!g_initialized.load()) {
                 rac_rag_session_destroy_proto(session_);
                 session_ = nullptr;
+                // Locally generated error: no native call produced a detail here, so
+                // pass explicit empty details rather than this thread's ambient value.
+                static const std::string kNoDetails;
                 deferred_.Reject(make_rac_error(Env(), RAC_ERROR_NOT_INITIALIZED,
-                                                "rag session create aborted: SDK shut down")
+                                                "rag session create aborted: SDK shut down",
+                                                &kNoDetails)
                                      .Value());
                 return;
             }
@@ -3859,6 +3955,7 @@ class RagCreateSessionWorker : public Napi::AsyncWorker {
     std::vector<uint8_t> config_;
     rac_handle_t session_ = nullptr;
     std::string err_;
+    std::string details_;
     bool ok_ = false;
     rac_result_t code_ = RAC_SUCCESS;
 };
@@ -3903,6 +4000,7 @@ struct RagStreamCtx {
     std::thread worker;
     Napi::Promise::Deferred deferred;
     rac_result_t result = RAC_SUCCESS;
+    std::string error_details;
     int32_t lease_id = 0;
     bool leased = false;
     rac_handle_t session = nullptr;
@@ -3954,7 +4052,8 @@ Napi::Value RagQueryStream(const Napi::CallbackInfo& info) {
                 } else {
                     c->deferred.Reject(
                         make_rac_error(env, c->result,
-                                       "rag query stream failed: " + std::to_string(c->result))
+                                       "rag query stream failed: " + std::to_string(c->result),
+                                       &c->error_details)
                             .Value());
                 }
                 delete c;
@@ -3963,6 +4062,8 @@ Napi::Value RagQueryStream(const Napi::CallbackInfo& info) {
         ctx->worker = std::thread([ctx]() {
             ctx->result = rac_rag_query_stream_proto(ctx->session, ctx->query.data(),
                                                      ctx->query.size(), rag_stream_cb, ctx);
+            if (ctx->result != RAC_SUCCESS)
+                ctx->error_details = current_rac_error_details();
             if (ctx->leased) {
                 end_op(ctx->lease_id);
                 ctx->leased = false;
@@ -4003,6 +4104,7 @@ Napi::Value RagClear(const Napi::CallbackInfo& info) {
     OpScope op(hid);
     rac_proto_buffer_t out;
     rac_proto_buffer_init(&out);
+    rac_error_clear_details();
     rac_result_t rc = rac_rag_clear_proto(h, &out);
     if (rc != RAC_SUCCESS && out.status == RAC_SUCCESS)
         out.status = rc;
@@ -4024,6 +4126,7 @@ Napi::Value RagStats(const Napi::CallbackInfo& info) {
     OpScope op(hid);
     rac_proto_buffer_t out;
     rac_proto_buffer_init(&out);
+    rac_error_clear_details();
     rac_result_t rc = rac_rag_stats_proto(h, &out);
     if (rc != RAC_SUCCESS && out.status == RAC_SUCCESS)
         out.status = rc;
@@ -4048,6 +4151,9 @@ Napi::Value RagDestroySession(const Napi::CallbackInfo& info) {
 // of a bare TypeError from calling an undefined method).
 Napi::Value RagUnavailable(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    // No native call produces a detail here; clear so the structured error
+    // cannot pick up a stale one from an earlier failure on the main thread.
+    rac_error_clear_details();
     throw_rac_error(env, RAC_ERROR_FEATURE_NOT_AVAILABLE, "rag (this build has no RAG pipeline)");
     return env.Undefined();
 }

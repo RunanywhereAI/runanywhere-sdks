@@ -65,6 +65,7 @@ object RunAnywhereBridge {
                 // C ABI so Kotlin SDKLogger and the C++ logger share one
                 // sensitive-substring list (mirrors Swift's SDKLogger).
                 Logging.shouldRedactPolicy = { key -> racLogMetadataShouldRedact(key) }
+                Logging.syncCommonsLogLevel()
                 logger.debug("Native library loaded successfully")
                 return true
             } catch (e: UnsatisfiedLinkError) {
@@ -113,6 +114,12 @@ object RunAnywhereBridge {
 
     @JvmStatic
     external fun racLog(level: Int, tag: String, message: String)
+
+    @JvmStatic
+    external fun racLoggerSetMinLevel(level: Int)
+
+    @JvmStatic
+    external fun racLoggerGetMinLevel(): Int
 
     /**
      * Determine whether a metadata key should be redacted in logs, delegating
@@ -1583,6 +1590,15 @@ object RunAnywhereBridge {
     /** Load a plugin shared library at runtime. Returns rac_result_t. */
     @JvmStatic external fun racRegistryLoadPlugin(path: String): Int
 
+    /**
+     * Load a plugin and return the normalized result plus the exact registry
+     * key. `RAC_ERROR_PLUGIN_DUPLICATE`, `RAC_ERROR_PLUGIN_BUSY`, and
+     * `RAC_ERROR_MODULE_ALREADY_REGISTERED` are reported as success by commons.
+     * Returns null only when the JNI bridge cannot build its result object.
+     */
+    @JvmStatic
+    external fun racRegistryLoadPluginNamed(path: String): NativePluginLoadResult?
+
     /** Unload a registered plugin by name. Returns rac_result_t. */
     @JvmStatic external fun racRegistryUnloadPlugin(name: String): Int
 
@@ -2284,6 +2300,7 @@ object RunAnywhereBridge {
     val RAC_ERROR_SERVICE_NOT_FOUND = -ErrorCode.ERROR_CODE_SERVICE_NOT_FOUND.value
     val RAC_ERROR_NOT_FOUND = -ErrorCode.ERROR_CODE_NOT_FOUND.value
     val RAC_ERROR_FEATURE_NOT_AVAILABLE = -ErrorCode.ERROR_CODE_FEATURE_NOT_AVAILABLE.value
+    val RAC_ERROR_PLUGIN_BUSY = -ErrorCode.ERROR_CODE_PLUGIN_BUSY.value
 
     // Lifecycle states
     const val RAC_LIFECYCLE_IDLE = 0

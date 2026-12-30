@@ -110,6 +110,7 @@ class SolutionRunner {
    private:
     runanywhere::v1::PipelineSpec spec_;
     rac_result_t init_status_{RAC_SUCCESS};
+    std::string init_details_;  // why init_status_ is a failure; start() reports both
 
     mutable std::mutex mu_;
     std::unique_ptr<PipelineExecutor> executor_;

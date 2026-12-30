@@ -21,6 +21,7 @@ from .options import (
     PoolingMode,
     ReasoningMode,
     SttOptions,
+    StructuredOutputMode,
     TtsOptions,
 )
 
@@ -92,6 +93,11 @@ def llm_kwargs(options: Optional[LlmOptions], *, vlm: bool = False) -> dict:
             raise SDKException.not_implemented(
                 "structured_output on vlm: the bridge's generate_vlm() has no "
                 "StructuredOutputOptions parameter"
+            )
+        if structured.mode not in (None, StructuredOutputMode.CONSTRAINED):
+            raise SDKException.not_implemented(
+                f"structured_output.mode={structured.mode!r}: only constrained decoding "
+                "(StructuredOutputMode.CONSTRAINED) is exposed on this bridge"
             )
         if not structured.strict:
             raise SDKException.not_implemented(
@@ -165,12 +171,7 @@ def check_embed_options(options: Optional[EmbedOptions]) -> None:
     """
     if options is None:
         return
-    if not options.normalize:
+    if options.pooling is not None and options.pooling != PoolingMode.MEAN:
         raise SDKException.not_implemented(
-            "EmbedOptions.normalize: the bridge's embed() returns L2-normalized vectors and "
-            "binds no rac_embeddings_options_t"
-        )
-    if options.pooling != PoolingMode.MEAN:
-        raise SDKException.not_implemented(
-            "EmbedOptions.pooling: the bridge binds no rac_embeddings_options_t"
+            "EmbedOptions.pooling: only PoolingMode.MEAN is currently supported"
         )

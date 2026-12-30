@@ -9,7 +9,9 @@
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
             "cacheVariables": {
-                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "CMAKE_EP_GIT_CLONE_RETRY_COUNT": "4",
+                "CMAKE_EP_GIT_CLONE_RETRY_DELAY": "20"
             }
         },
         {
@@ -108,6 +110,7 @@
                 "RAC_BUILD_SHARED": "OFF",
                 "RAC_BUILD_PLATFORM": "ON",
                 "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "14.5",
                 "GGML_METAL": "ON"
             },
             "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
@@ -272,9 +275,11 @@
         {
             "name": "ios-device",
             "displayName": "iOS arm64 device (cross-compile)",
-            "generator": "Xcode",
+            "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
             "cacheVariables": {
+                "CMAKE_EP_GIT_CLONE_RETRY_COUNT": "4",
+                "CMAKE_EP_GIT_CLONE_RETRY_DELAY": "20",
                 "CMAKE_SYSTEM_NAME": "iOS",
                 "CMAKE_OSX_ARCHITECTURES": "arm64",
                 "CMAKE_OSX_DEPLOYMENT_TARGET": "17.5",

@@ -14,6 +14,9 @@ export {
 } from './Models/LoggingConfiguration';
 export {
   LoggingManager,
+  setCommonsLogLevelSink,
+  whenCommonsLogLevelSynced,
+  type CommonsLogLevelSink,
   type LogDestination,
   type LogEntry,
 } from './Services/LoggingManager';

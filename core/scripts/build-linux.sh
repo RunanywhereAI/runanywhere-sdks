@@ -49,6 +49,16 @@ if [ -n "${duplicate_libraries}" ]; then
 fi
 find "${BUILD_DIR}" -maxdepth 6 -name "*.so" -print -exec cp {} "${DIST_DIR}/lib/" \;
 
+# The search above misses two libraries the engines are linked against: ONNX Runtime is
+# loaded by its versioned name, and sherpa-onnx is a prebuilt outside the build tree.
+if [ -f "${DIST_DIR}/lib/libonnxruntime.so" ]; then
+    ln -s libonnxruntime.so "${DIST_DIR}/lib/libonnxruntime.so.1"
+fi
+SHERPA_LIBRARY="${COMMONS_ROOT}/third_party/sherpa-onnx-linux/lib/libsherpa-onnx-c-api.so"
+if [ -f "${SHERPA_LIBRARY}" ]; then
+    cp "${SHERPA_LIBRARY}" "${DIST_DIR}/lib/"
+fi
+
 if find "${DIST_DIR}/lib" -type f \( -iname '*qhexrt*' -o -iname '*qnn*' \) -print -quit \
     | grep -q .; then
     echo "error: private QHexRT/QNN library reached the public Linux staging tree" >&2
@@ -71,6 +81,21 @@ if [ "${SO_COUNT}" -lt 1 ]; then
     echo "error: no .so files in linux-release build — refusing to package empty tarball" >&2
     exit 1
 fi
+
+# A library that needs one we did not stage loads on the build machine only, where the build
+# folders in its RUNPATH still exist.
+missing_dependencies=0
+for library in "${DIST_DIR}"/lib/*.so; do
+    dynamic_section="$(readelf -d "${library}")"
+    while read -r needed; do
+        if [ ! -e "${DIST_DIR}/lib/${needed}" ]; then
+            echo "error: $(basename "${library}") needs ${needed}, which is not in the Linux archive" >&2
+            missing_dependencies=1
+        fi
+    done < <(sed -nE 's/.*\(NEEDED\).*\[(lib(rac_|runanywhere_|onnxruntime|sherpa-onnx)[^]]*)\].*/\1/p' \
+        <<< "${dynamic_section}")
+done
+[ "${missing_dependencies}" -eq 0 ] || exit 1
 
 # Pack the staged tree into the versioned release tarball + .sha256 under dist/.
 # Version: RAC_RELEASE_VERSION (the release tag) or PROJECT_VERSION standalone.

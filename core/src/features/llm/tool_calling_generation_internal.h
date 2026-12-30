@@ -9,6 +9,8 @@
 #include "features/llm/llm_thinking_directive_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
+#include "features/llm/tool_calling_key_repair_internal.h"
+#include "features/llm/utf8_internal.h"
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/llm/rac_llm_thinking.h"
 #include "rac/features/llm/rac_llm_types.h"
@@ -92,7 +94,8 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
 inline GenerationState generation_for_tool_step(const GenerationState& base, uint32_t iteration,
                                                 bool has_tool_choice,
                                                 runanywhere::v1::ToolChoiceMode tool_choice,
-                                                runanywhere::v1::ToolCallFormatName format) {
+                                                runanywhere::v1::ToolCallFormatName format,
+                                                bool parallel = false) {
     GenerationState step = base;
     // Grammar lifetime is owned by the run-loop / session via
     // tool_grammar_constrained_this_turn (clear when tools are not live,
@@ -104,12 +107,17 @@ inline GenerationState generation_for_tool_step(const GenerationState& base, uin
     if (!forced_decision) {
         return step;
     }
-    step.max_tokens = 192;
     step.temperature = 0.0f;
     step.top_p = 1.0f;
     step.disable_thinking = true;
-    step.stop_sequence = format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2 ? "<|tool_call_end|>"
-                                                                               : "</tool_call>";
+    // A parallel turn can emit several calls, so the single-call token cap and
+    // the first closing-tag stop would truncate the rest of the batch.
+    if (!parallel) {
+        step.max_tokens = 192;
+        step.stop_sequence = format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2
+                                 ? "<|tool_call_end|>"
+                                 : "</tool_call>";
+    }
     return step;
 }
 
@@ -249,15 +257,16 @@ struct ToolLoopTelemetryScope {
 // Whether this turn's decoding should be grammar-constrained to the live tool set.
 // Returns false — leave decoding unconstrained — when tool calls are forbidden
 // this turn (@p none_veto = tool_choice==NONE) or this is a pure synthesis turn
-// (@p a_call_was_made and tools are not kept available). The run loop and the
-// session are parallel implementations, so both derive their grammar-clearing
-// decision from this ONE predicate to stay in lockstep.
+// (@p a_call_was_made and no further call is allowed: tools were removed or the
+// max_tool_calls budget is used up). The run loop and the session are parallel
+// implementations, so both derive their grammar-clearing decision from this ONE
+// predicate to stay in lockstep.
 inline bool tool_grammar_constrained_this_turn(bool none_veto, bool a_call_was_made,
-                                               bool keep_tools_available) {
+                                               bool more_tools_allowed) {
     if (none_veto) {
         return false;
     }
-    if (a_call_was_made && !keep_tools_available) {
+    if (a_call_was_made && !more_tools_allowed) {
         return false;
     }
     return true;
@@ -317,6 +326,24 @@ inline runanywhere::v1::FinishReason finish_reason_from_raw(const rac_llm_result
 }
 #endif
 
+/**
+ * @brief Runs one constrained generation step for the tool-calling loop.
+ *
+ * Applies the per-step sampling, grammar dialect, and history overrides on
+ * @p generation, drives the loaded engine, and either copies the sanitized
+ * output into @p out_response or reports the failure code through @p out_rc.
+ * Ambiguous repaired-key collisions are rejected here, before the output is
+ * copied or measured, so they can never reach a parser or an executor.
+ *
+ * @param generation Step options and cached thinking-tag state (in/out).
+ * @param cancel_binding Handles exposed to rac_*_cancel while generating.
+ * @param prompt Fully formatted prompt for this step.
+ * @param out_response Sanitized model output on success (may be null).
+ * @param out_rc Receives RAC_SUCCESS or the failure code.
+ * @param agg Optional telemetry accumulator for this loop.
+ * @param out_finish_reason Optional finish-reason output (protobuf builds).
+ * @return true on success; false when the step failed (see @p out_rc).
+ */
 inline bool run_generate_once(GenerationState& generation,
                               const GenerationCancelBinding& cancel_binding,
                               const std::string& prompt, std::string* out_response,
@@ -459,8 +486,33 @@ inline bool run_generate_once(GenerationState& generation,
         return false;
     }
 
+    if (raw.text) {
+        // Grammar backends strip closed thinking blocks before parsing, so a
+        // collision that only exists inside a think block can never reach a
+        // parser or an executor. Every other backend parses the whole raw
+        // output, so it keeps the full check.
+        std::string body;
+        const std::string full(raw.text);
+        const std::string* check_text = &full;
+        if (ref.supports_grammar) {
+            std::string thinking;
+            split_display_text_and_thinking(full, &body, &thinking, generation);
+            check_text = &body;
+        }
+        if (default_call_has_repaired_key_collision(*check_text)) {
+            rac_llm_result_free(&raw);
+            release_lifecycle_llm(&ref);
+            if (out_rc) {
+                *out_rc = RAC_ERROR_INVALID_ARGUMENT;
+            }
+            return false;
+        }
+    }
+
     if (out_response) {
-        *out_response = raw.text ? raw.text : "";
+        // Both orchestration paths serialize model output into ToolParseRequest
+        // string fields before parsing; repair bytes before that strict boundary.
+        *out_response = rac::llm::sanitize_utf8(raw.text ? raw.text : "");
     }
 #if defined(RAC_HAVE_PROTOBUF)
     if (out_finish_reason) {

@@ -12,8 +12,9 @@ covers what's specific to the TS output.
 
 ## Most of `src/` does not exist in a fresh clone
 
-`git ls-files` on this directory returns exactly these 12 tracked files: `package.json`,
-`package-lock.json`, `tsconfig.json`, `LICENSE`, `.gitignore`, and seven `.ts` files —
+`git ls-files` on this directory returns three groups of tracked files: the package files
+(`package.json`, `package-lock.json`, `tsconfig.json`, `LICENSE`, `.gitignore`, this guide
+and its `CLAUDE.md` symlink), the tests under `tests/`, and the hand-written `.ts` files —
 `src/index.ts`, `src/lifecycle_service.ts`, `src/convenience/_errors.ts`,
 `src/convenience/errors_category.ts`, `src/events/public_events.ts`,
 `src/streams/_streamFactory.ts`, `src/streams/push.ts`. Every other file you see under
@@ -21,9 +22,9 @@ covers what's specific to the TS output.
 helpers, `defaults/pool.ts`, the generated `streams/*_service_stream.ts` wrappers) is
 codegen output, gitignored by `../../.gitignore` (search `Shared TypeScript proto
 package`), and present in this working copy only because codegen already ran here. On a
-fresh clone `src/` has 7 files, not the 60+ generated files a checkout that's already run
-codegen accumulates, and `dist/` (also gitignored, ~130-140 files) does not exist at all
-until a build runs.
+fresh clone `src/` has only the hand-written files, not the 60+ generated files a checkout
+that's already run codegen accumulates, and `dist/` (also gitignored, ~130-140 files) does
+not exist at all until a build runs.
 
 Regenerate everything with:
 
@@ -39,18 +40,22 @@ Regenerate everything with:
 from `rac_*` field-option annotations, see `idl/codegen/CONVENIENCE_CODEGEN_DESIGN.md`)
 both write into `src/`; `idl/codegen/generate_streams.sh` writes `src/streams/*_service_stream.ts`.
 Never hand-edit a file any of these three scripts own — the next codegen run silently
-overwrites it. The 7 tracked files above are the *only* ones safe to hand-edit.
+overwrites it. In `src/`, the hand-written files above are the *only* ones safe to hand-edit.
 
 ## Commands
 
 ```bash
 npm run build       # tsc -> dist/ (the only thing the published npm package ships)
 npm run typecheck   # tsc --noEmit
+npm run test        # node --experimental-strip-types --test tests/*.test.mjs
 npm run clean       # rm -rf dist + remove stray .js/.d.ts that ended up under src/
 ```
 
-There is no test script and no lint script in this package; verification is
-`typecheck` plus whatever consumes the types downstream (Web/RN/Electron `typecheck`).
+There is no lint script in this package. `npm run test` runs the files in `tests/` on
+Node's built-in test runner. They cover the hand-written stream helpers in `src/streams/`
+(`push.ts` and `_streamFactory.ts`), so a change to those should pass `npm run test` as
+well as `npm run typecheck`; the `web-typecheck` CI job runs both. The rest of
+verification is whatever consumes the types downstream (Web/RN/Electron `typecheck`).
 
 ## Why `tsconfig.json` uses `node16`/`node16`, not `node`
 
@@ -84,7 +89,7 @@ adding the matching `exports` entry, or `moduleResolution: node16` consumers get
 | File | Why it's hand-written |
 |---|---|
 | `convenience/_errors.ts` | Defines `ValidationError`, the typed exception the *generated* `validate<Msg>()` helpers throw. Its shape (`code`/`category`/`fieldPath`/`message`) is byte-isomorphic with the proto-backed `SDKException` Swift/Kotlin/Dart throw — see `idl/codegen/CONVENIENCE_CODEGEN_DESIGN.md §9.1`. |
-| `convenience/errors_category.ts` | The `ErrorCode` → `ErrorCategory` numeric-range table. The fold exists only as C++ control flow (`rac::foundation::rac_result_to_proto_category` in `core/src/foundation/rac_proto_adapters.cpp`), not as proto annotations, so there is nothing for codegen to read. This TS table intentionally covers more ranges (up to 999) than commons currently maps (100–329, falls through to INTERNAL) — do not "fix" it down to match commons; that's a known, deliberately deferred commons gap. |
+| `convenience/errors_category.ts` | The shared `ErrorCode` → `ErrorCategory` numeric-range table. It mirrors the 18 canonical ranges declared in `core/include/rac/core/rac_error_categories.def`, which commons compiles into `rac::foundation::rac_result_to_proto_category`; non-negative and unmapped codes return `UNSPECIFIED`. This TypeScript file is hand-written and no TS generator consumes the manifest: update this table manually alongside the manifest whenever ranges change, then regenerate generated consumers such as Python's category helper. Web, React Native, and Electron all consume this table. |
 | `events/public_events.ts` | The v4 public streaming-event discriminated unions (`GenerationEvent`, `TranscriptionEvent`, `VoiceEvent`, `DownloadEvent`, etc.) shared by Web/RN/Electron. Payload slots are generic type parameters so each SDK binds its own local result/match/segment types without forking the discriminant arms. Deprecated RN-only arms live in separate `*WithDeprecated` aliases — new SDKs must not re-export those. |
 | `streams/_streamFactory.ts` | `streamFactory<TReq,TRsp>()`: adapts a subscribe-based transport into a lazy `AsyncIterable`. Generated `streams/*_service_stream.ts` wrappers import this; `idl/codegen/generate_streams.sh` only ever writes the `*_service_stream.ts` files, never this one. |
 | `streams/push.ts` | Push→`AsyncIterable` adapters (`pushStream`, `iterableFromSubscription`, `mapStream`, `deferStream`, `forEachStream`, `AsyncQueue`, ...) used across Web/RN/Electron. Three constraints are load-bearing and apply to any addition here: lazy start (producer runs on first `next()`, not construction); cancel-on-`return()`; and Electron `contextBridge`-safety — iterators must be plain object literals with `next`/`return`/`throw`/`Symbol.asyncIterator` as **own** properties, because `contextBridge` strips prototype methods (`AsyncQueue`'s `[Symbol.asyncIterator]` is a class field for the same reason). Also Hermes-safe: nothing here requires `for await...of` (RN/Hermes can't do that over a Nitro-backed iterable — consumers use `forEachStream`/manual `iterator.next()` loops instead). |

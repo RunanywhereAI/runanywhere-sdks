@@ -12,6 +12,7 @@ import ai.runanywhere.proto.v1.DownloadPlanResult
 import ai.runanywhere.proto.v1.DownloadProgress
 import ai.runanywhere.proto.v1.DownloadStartRequest
 import ai.runanywhere.proto.v1.DownloadStartResult
+import com.runanywhere.sdk.foundation.bridge.withNativeProtoFailure
 import com.runanywhere.sdk.native.bridge.NativeProtoProgressListener
 import com.runanywhere.sdk.native.bridge.RunAnywhereBridge
 import com.squareup.wire.Message
@@ -36,16 +37,43 @@ private fun <M : Message<M, *>> decodeOrNull(
 }
 
 /**
+ * Runs a caller-supplied listener from a native callback. Such callbacks often run on a
+ * native thread with no Java caller to receive an exception, so log it and return [fallback].
+ */
+internal inline fun <T> invokeListener(
+    operation: String,
+    fallback: T,
+    block: () -> T,
+): T =
+    try {
+        block()
+    } catch (e: Exception) {
+        CppBridgePlatformAdapter.logCallback(
+            CppBridgePlatformAdapter.LogLevel.ERROR,
+            "CppBridgeListener",
+            "$operation listener threw ${e::class.java.name}: ${e.message}",
+        )
+        fallback
+    }
+
+/**
  * Thin generated-proto facade over the canonical download workflow ABI.
  *
  * Mirrors iOS [CppBridge+Download.swift](../../../../../../../../../../../../bindings/swift/Sources/RunAnywhere/Foundation/Bridge/Extensions/CppBridge+Download.swift).
  */
 object CppBridgeDownload {
+    /**
+     * Registers the process-wide download progress listener, or clears it when [onProgress] is null.
+     *
+     * [onProgress] runs on a native download thread. An exception it throws is logged and
+     * dropped, and later progress updates still arrive.
+     */
     fun setProgressCallback(onProgress: ((DownloadProgress) -> Boolean)?): Int {
         val listener =
             onProgress?.let {
                 NativeProtoProgressListener { bytes ->
-                    decodeOrNull(DownloadProgress.ADAPTER, bytes, "downloadProgressCallback")?.let(it) ?: false
+                    val progress = decodeOrNull(DownloadProgress.ADAPTER, bytes, "downloadProgressCallback")
+                    progress != null && invokeListener("downloadProgressCallback", false) { it(progress) }
                 }
             }
         return RunAnywhereBridge.racDownloadSetProgressProtoCallback(listener)
@@ -54,21 +82,21 @@ object CppBridgeDownload {
     fun plan(request: DownloadPlanRequest): DownloadPlanResult? =
         decodeOrNull(
             DownloadPlanResult.ADAPTER,
-            RunAnywhereBridge.racDownloadPlanProto(DownloadPlanRequest.ADAPTER.encode(request)),
+            withNativeProtoFailure { RunAnywhereBridge.racDownloadPlanProto(DownloadPlanRequest.ADAPTER.encode(request)) },
             "downloadPlan",
         )
 
     fun start(request: DownloadStartRequest): DownloadStartResult? =
         decodeOrNull(
             DownloadStartResult.ADAPTER,
-            RunAnywhereBridge.racDownloadStartProto(DownloadStartRequest.ADAPTER.encode(request)),
+            withNativeProtoFailure { RunAnywhereBridge.racDownloadStartProto(DownloadStartRequest.ADAPTER.encode(request)) },
             "downloadStart",
         )
 
     fun cancel(request: DownloadCancelRequest): DownloadCancelResult? =
         decodeOrNull(
             DownloadCancelResult.ADAPTER,
-            RunAnywhereBridge.racDownloadCancelProto(DownloadCancelRequest.ADAPTER.encode(request)),
+            withNativeProtoFailure { RunAnywhereBridge.racDownloadCancelProto(DownloadCancelRequest.ADAPTER.encode(request)) },
             "downloadCancel",
         )
 
@@ -80,10 +108,12 @@ object CppBridgeDownload {
     fun pollProgress(request: ai.runanywhere.proto.v1.DownloadSubscribeRequest): DownloadProgress? =
         decodeOrNull(
             DownloadProgress.ADAPTER,
-            RunAnywhereBridge.racDownloadProgressPollProto(
-                ai.runanywhere.proto.v1.DownloadSubscribeRequest.ADAPTER
-                    .encode(request),
-            ),
+            withNativeProtoFailure {
+                RunAnywhereBridge.racDownloadProgressPollProto(
+                    ai.runanywhere.proto.v1.DownloadSubscribeRequest.ADAPTER
+                        .encode(request),
+                )
+            },
             "downloadProgressPoll",
         )
 }

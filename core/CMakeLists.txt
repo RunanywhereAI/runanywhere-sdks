@@ -37,9 +37,15 @@ option(
     "Compile the ignored local development_config.cpp (may contain credentials; local development only)"
     OFF
 )
-# Consumed by the root CMakeLists + engines/ (per-engine compilation); this file
-# does not branch on it — RAG is folded into rac_commons independently (see below).
 option(RAC_BUILD_BACKENDS "Build ML backends (LlamaCPP, ONNX, RAG)" OFF)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND RAC_BUILD_BACKENDS)
+    message(WARNING
+        "RAC_BUILD_BACKENDS=ON builds no engines here: engines/ is added by the "
+        "repo-root CMakeLists.txt, not by core/, so this configure only gains the "
+        "RAG test suites. To build llamacpp/onnx/sherpa, configure the repo root "
+        "(from core/: cmake -S .. -B ../build/backends).")
+endif()
 
 # Ensure EMSCRIPTEN is always defined so
 # generator-expression references like $<BOOL:${EMSCRIPTEN}> below do not trip
@@ -330,12 +336,13 @@ endif()
 
 if(NOT BZIP2_FOUND)
     message(STATUS "System BZip2 not found — bundling from source for cross-compilation...")
-    # sourceware.org is frequently unreachable from CI/dev networks; use a
-    # byte-identical GitHub-release mirror (SHA256 still validates it). Prefetch
-    # over HTTP/1.1 — FetchContent's HTTP/2 path REFUSED_STREAMs on CI.
+    # sourceware.org is frequently unreachable from CI/dev networks; use the
+    # kernel.org mirror of it, which serves the byte-identical archive (SHA256
+    # still validates it). Prefetch over HTTP/1.1 — FetchContent's HTTP/2 path
+    # REFUSED_STREAMs on CI.
     rac_fetchcontent_archive(
         bzip2_src
-        https://github.com/Siddhesh2377/runanywhere-build-mirrors/releases/download/bzip2-1.0.8/bzip2-1.0.8.tar.gz
+        https://mirrors.kernel.org/sourceware/bzip2/bzip2-1.0.8.tar.gz
         URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
     )
 
@@ -397,6 +404,7 @@ FetchContent_Declare(
 # Disable everything except the static library and the formats we need
 set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
 set(ENABLE_NETTLE OFF CACHE BOOL "" FORCE)
+set(ENABLE_MD OFF CACHE BOOL "" FORCE)
 set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
 set(ENABLE_LIBB2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_LZ4 OFF CACHE BOOL "" FORCE)
@@ -407,6 +415,7 @@ set(ENABLE_ZLIB ON CACHE BOOL "" FORCE)      # Needed for tar.gz and zip
 set(ENABLE_BZip2 ON CACHE BOOL "" FORCE)     # Needed for tar.bz2 (k2-fsa models)
 set(ENABLE_LIBXML2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_EXPAT OFF CACHE BOOL "" FORCE)
+set(ENABLE_BSDXML OFF CACHE BOOL "" FORCE)
 set(ENABLE_PCREPOSIX OFF CACHE BOOL "" FORCE)
 set(ENABLE_PCRE2POSIX OFF CACHE BOOL "" FORCE)
 # MSVC has no libc regcomp, so libarchive's POSIX_REGEX_LIB=AUTO falls through to
@@ -556,14 +565,14 @@ endif()
 # archive to a known directory and add it to the linker search path so the
 # `-l` lookup succeeds.
 if(MSVC)
-    # zlib's own CMake gives the static target OUTPUT_NAME `zs` on Windows, but
+    # zlib's own CMake gives the static target ARCHIVE_OUTPUT_NAME `libzs` on Windows, but
     # commons + libarchive reference it by the bare string `zlibstatic`
     # (ZLIB_LIBRARIES=zlibstatic), so the link line looks for `zlibstatic.lib` —
     # which never exists, producing LNK1181 the first time an executable links the
     # chain. We build static-only (no shared zlib.lib to disambiguate from), so
     # force the output name back to match the reference.
     if(TARGET zlibstatic)
-        set_target_properties(zlibstatic PROPERTIES OUTPUT_NAME zlibstatic)
+        set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlibstatic)
     endif()
     foreach(_cfg Release Debug RelWithDebInfo MinSizeRel)
         string(TOUPPER "${_cfg}" _CFG)
@@ -801,6 +810,7 @@ set(RAC_INFRASTRUCTURE_SOURCES
     src/infrastructure/storage/storage_analyzer.cpp
     src/infrastructure/storage/storage_event_publisher.cpp
     src/infrastructure/file_management/file_manager.cpp
+    src/infrastructure/file_management/directory_probe.cpp
     src/infrastructure/network/environment.cpp
     src/infrastructure/network/rac_dev_config_usability.cpp
     src/infrastructure/network/endpoints.cpp
@@ -1504,7 +1514,7 @@ set(_RAC_PROTO_GENERATED_SOURCES
 )
 
 # =============================================================================
-# Generate the C/C++ IDL output if it is not there yet
+# Generate the C/C++ IDL output if it is missing or from another protoc
 # =============================================================================
 # `src/generated/proto/*.pb.{cc,h}` and `include/rac/rac_defaults_generated.h`
 # are protoc output and are NOT tracked (see .gitignore + generated_trees.txt).
@@ -1540,35 +1550,50 @@ set(_RAC_PROTO_GENERATED_SOURCES
 # (a packaging job that generated once up front and configures five times).
 # =============================================================================
 option(RAC_ENSURE_GENERATED_PROTO
-       "Run idl/codegen at configure time when the generated C/C++ output is missing" ON)
+       "Run idl/codegen at configure time when the generated C/C++ output is missing or out of date" ON)
 
 set(_RAC_DEFAULTS_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/rac/rac_defaults_generated.h)
 get_filename_component(_RAC_REPO_ROOT_FOR_IDL "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(_RAC_GENERATE_ALL_SH "${_RAC_REPO_ROOT_FOR_IDL}/idl/codegen/generate_all.sh")
 
-set(_RAC_GENERATED_MISSING "")
-if(NOT EXISTS "${_RAC_DEFAULTS_HEADER}")
-    set(_RAC_GENERATED_MISSING "${_RAC_DEFAULTS_HEADER}")
-else()
-    foreach(_rac_pb IN LISTS _RAC_PROTO_GENERATED_SOURCES)
-        if(NOT EXISTS "${_rac_pb}")
-            set(_RAC_GENERATED_MISSING "${_rac_pb}")
-            break()
-        endif()
+# Sets `out_var` to the first generated file that is missing, or whose header was
+# written by a protoc other than the pinned one, and to "" when all are usable.
+# The tree is untracked, so a checkout that predates a protobuf bump still holds
+# the old output, and the new runtime refuses to compile it.
+function(_rac_find_unusable_generated out_var)
+    set(_generated "${_RAC_DEFAULTS_HEADER}")
+    foreach(_pb_cc IN LISTS _RAC_PROTO_GENERATED_SOURCES)
         # protoc writes the .cc and its .h together, but a half-finished or
         # hand-deleted tree can have one without the other.
-        string(REGEX REPLACE "\\.pb\\.cc$" ".pb.h" _rac_pb_h "${_rac_pb}")
-        if(NOT EXISTS "${_rac_pb_h}")
-            set(_RAC_GENERATED_MISSING "${_rac_pb_h}")
-            break()
+        string(REGEX REPLACE "\\.pb\\.cc$" ".pb.h" _pb_h "${_pb_cc}")
+        list(APPEND _generated "${_pb_cc}" "${_pb_h}")
+    endforeach()
+
+    foreach(_file IN LISTS _generated)
+        if(NOT EXISTS "${_file}")
+            set(${out_var} "${_file}" PARENT_SCOPE)
+            return()
+        endif()
+        if(_file MATCHES "\\.pb\\.h$")
+            # C++ runtime versions carry a major the release tag leaves out:
+            # tag v37.1 is "Protobuf C++ Version: 7.37.1".
+            file(STRINGS "${_file}" _stamp LIMIT_COUNT 1
+                 REGEX "^// Protobuf C\\+\\+ Version: ")
+            string(REGEX REPLACE "^.*: [0-9]+\\." "" _stamp "${_stamp}")
+            if(NOT _stamp STREQUAL RAC_PROTOBUF_VERSION)
+                set(${out_var} "${_file}" PARENT_SCOPE)
+                return()
+            endif()
         endif()
     endforeach()
-endif()
+    set(${out_var} "" PARENT_SCOPE)
+endfunction()
 
-if(_RAC_GENERATED_MISSING)
+_rac_find_unusable_generated(_RAC_GENERATED_UNUSABLE)
+if(_RAC_GENERATED_UNUSABLE)
     if(NOT RAC_ENSURE_GENERATED_PROTO)
         message(FATAL_ERROR
-            "Generated IDL output is missing (${_RAC_GENERATED_MISSING}) and "
+            "Generated IDL output is missing or out of date (${_RAC_GENERATED_UNUSABLE}) and "
             "RAC_ENSURE_GENERATED_PROTO=OFF.\n"
             "Run:  ./idl/codegen/generate_all.sh --only cpp")
     endif()
@@ -1586,7 +1611,7 @@ if(_RAC_GENERATED_MISSING)
         DOC "bash used to run idl/codegen/generate_all.sh")
     if(NOT RAC_IDL_BASH)
         message(FATAL_ERROR
-            "Generated IDL output is missing (${_RAC_GENERATED_MISSING}) and no "
+            "Generated IDL output is missing or out of date (${_RAC_GENERATED_UNUSABLE}) and no "
             "bash was found to run idl/codegen/generate_all.sh.\n"
             "On Windows install Git for Windows (Git Bash), then reconfigure. "
             "Or generate elsewhere and configure with "
@@ -1594,7 +1619,7 @@ if(_RAC_GENERATED_MISSING)
     endif()
     if(NOT EXISTS "${_RAC_GENERATE_ALL_SH}")
         message(FATAL_ERROR
-            "Generated IDL output is missing (${_RAC_GENERATED_MISSING}) and "
+            "Generated IDL output is missing or out of date (${_RAC_GENERATED_UNUSABLE}) and "
             "${_RAC_GENERATE_ALL_SH} does not exist — this looks like a partial "
             "checkout. A source archive must ship the generated tree instead.")
     endif()
@@ -1618,10 +1643,11 @@ if(_RAC_GENERATED_MISSING)
                        "proceeding — generate_all.sh serializes internally")
     endif()
 
-    if(EXISTS "${_RAC_DEFAULTS_HEADER}" AND EXISTS "${_RAC_GENERATED_MISSING}")
+    _rac_find_unusable_generated(_RAC_GENERATED_UNUSABLE)
+    if(NOT _RAC_GENERATED_UNUSABLE)
         message(STATUS "IDL: another configure generated the C/C++ bindings while we waited")
     else()
-        message(STATUS "IDL: generating C/C++ bindings (missing ${_RAC_GENERATED_MISSING})")
+        message(STATUS "IDL: generating C/C++ bindings (missing or out of date: ${_RAC_GENERATED_UNUSABLE})")
         execute_process(
             COMMAND "${RAC_IDL_BASH}" "${_RAC_GENERATE_ALL_SH}" --only cpp
             WORKING_DIRECTORY "${_RAC_REPO_ROOT_FOR_IDL}"
@@ -1636,23 +1662,13 @@ if(_RAC_GENERATED_MISSING)
 
     # generate_all.sh can succeed while writing nothing that this build needs;
     # re-assert rather than trust the exit code.
-    # Each .pb.cc has a .pb.h that the rest of the tree #includes; a generator
-    # that emitted the sources and not the headers would pass this loop and fail
-    # much later at the first #include. Derive and assert both.
-    set(_rac_required_generated "${_RAC_DEFAULTS_HEADER}")
-    foreach(_rac_pb_cc IN LISTS _RAC_PROTO_GENERATED_SOURCES)
-        list(APPEND _rac_required_generated "${_rac_pb_cc}")
-        string(REGEX REPLACE "\\.pb\\.cc$" ".pb.h" _rac_pb_hdr "${_rac_pb_cc}")
-        list(APPEND _rac_required_generated "${_rac_pb_hdr}")
-    endforeach()
-    foreach(_rac_required IN LISTS _rac_required_generated)
-        if(NOT EXISTS "${_rac_required}")
-            message(FATAL_ERROR
-                "idl codegen reported success but ${_rac_required} is still "
-                "missing. Run ./idl/codegen/generate_all.sh --only cpp by hand "
-                "and read its output.")
-        endif()
-    endforeach()
+    _rac_find_unusable_generated(_RAC_GENERATED_UNUSABLE)
+    if(_RAC_GENERATED_UNUSABLE)
+        message(FATAL_ERROR
+            "idl codegen reported success but ${_RAC_GENERATED_UNUSABLE} is still "
+            "missing or out of date. Run ./idl/codegen/generate_all.sh --only cpp "
+            "by hand and read its output.")
+    endif()
     message(STATUS "IDL: C/C++ bindings generated")
 endif()
 
@@ -2018,8 +2034,8 @@ endif()
 # rac_commons below.
 # =============================================================================
 
-# Decouple RAG from RAC_BUILD_BACKENDS so the proto C ABI symbols
-# (`rac_rag_query_proto` etc.) referenced from src/solutions/operators/
+# Decouple RAG from RAC_BUILD_BACKENDS so the RAG symbols
+# (`runanywhere::rag::search_context`) referenced from src/solutions/operators/
 # op_engine_backed.cpp are always resolvable inside librac_commons. RAG
 # only depends on USearch + nlohmann_json (header-only) — no llama.cpp /
 # ONNX runtime pull-in — so it is safe to enable on every host preset

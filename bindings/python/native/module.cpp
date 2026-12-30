@@ -48,22 +48,23 @@
 #ifdef RAC_HAVE_BACKEND_NEURT
 #include "rac/plugin/rac_plugin_entry_neurt.h"
 #endif
-#include "rac/plugin/rac_plugin_entry_sherpa.h"
+#include "rac/core/rac_audio_utils.h"
+#include "rac/features/diarization/rac_diarization_service.h"
+#include "rac/features/diarization/rac_diarization_types.h"
+#include "rac/features/llm/rac_llm_service.h"
+#include "rac/features/lora/rac_lora_service.h"
+#include "rac/features/segmentation/rac_segmentation_confidence.h"
+#include "rac/features/segmentation/rac_segmentation_service.h"
+#include "rac/features/segmentation/rac_segmentation_types.h"
 #include "rac/features/stt/rac_stt_component.h"
 #include "rac/features/stt/rac_stt_types.h"
 #include "rac/features/tts/rac_tts_component.h"
 #include "rac/features/tts/rac_tts_types.h"
-#include "rac/core/rac_audio_utils.h"
-#include "rac/features/llm/rac_llm_service.h"
-#include "rac/features/lora/rac_lora_service.h"
 #include "rac/features/vad/rac_vad_component.h"
 #include "rac/features/vad/rac_vad_stream.h"
 #include "rac/features/vad/rac_vad_types.h"
-#include "rac/features/diarization/rac_diarization_service.h"
-#include "rac/features/diarization/rac_diarization_types.h"
-#include "rac/features/segmentation/rac_segmentation_service.h"
-#include "rac/features/segmentation/rac_segmentation_types.h"
 #include "rac/features/voice_agent/rac_voice_agent.h"
+#include "rac/plugin/rac_plugin_entry_sherpa.h"
 #if defined(RAC_HAVE_BACKEND_NEURT)
 #include "rac/features/diffusion/rac_diffusion_service.h"
 #include "rac/features/diffusion/rac_diffusion_types.h"
@@ -143,6 +144,7 @@ rac_result_t rac_backend_cloud_register(void);  // Cloud STT provider
 // rac_registry_record_plugin_unavailable — the ledger a refused backend lands
 // in, so one engine declining does not have to fail initialize() to be noticed.
 #include "rac/plugin/rac_plugin_loader.h"
+#include "rac/plugin/rac_plugin_registration.h"
 
 namespace {
 
@@ -403,9 +405,17 @@ void initialize(const std::string& secure_dir, std::optional<std::string> base_d
         // simply got there first. Commons' own batch loader counts DUPLICATE as
         // loaded (rac_registry_load_plugins), so recording either here would put
         // a working backend on the unavailability ledger.
+        // BUSY also means an existing plugin is serving a leased model.
+        /**
+         * try_register: handle one backend's registration result from the
+         * Python module bootstrap. SUCCESS, PLUGIN_DUPLICATE, PLUGIN_BUSY and
+         * MODULE_ALREADY_REGISTERED all leave the backend registered and
+         * serving (the active plugin owns any leased model), so none is
+         * recorded as unavailability; every other result is logged onto the
+         * availability ledger under `name`.
+         */
         const auto try_register = [](const char* name, rac_result_t result) {
-            if (result == RAC_SUCCESS || result == RAC_ERROR_PLUGIN_DUPLICATE ||
-                result == RAC_ERROR_MODULE_ALREADY_REGISTERED)
+            if (rac_plugin_registration_succeeded(result))
                 return;
             rac_registry_record_plugin_unavailable(name, nullptr, result);
         };
@@ -951,17 +961,30 @@ int32_t load_embedding_model(const std::string& path) {
     return register_handle(g_embed_handles, h);
 }
 
-py::array_t<float> embed(int32_t handle, const std::string& text) {
+py::array_t<float> embed(int32_t handle, const std::string& text,
+                        std::optional<bool> normalize = std::nullopt,
+                        std::optional<int32_t> pooling = std::nullopt) {
     rac_handle_t h = begin_op(g_embed_handles, handle);
     if (!h) throw std::runtime_error("invalid embedding handle");
     OpScope op(handle);  // keep the handle alive vs a concurrent unload/shutdown
+
+    rac_embeddings_options_t opts = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    bool has_opts = false;
+    if (normalize.has_value()) {
+        opts.normalize = *normalize ? RAC_EMBEDDINGS_NORMALIZE_L2 : RAC_EMBEDDINGS_NORMALIZE_NONE;
+        has_opts = true;
+    }
+    if (pooling.has_value()) {
+        opts.pooling = *pooling;
+        has_opts = true;
+    }
 
     rac_embeddings_result_t result;
     std::memset(&result, 0, sizeof(result));
     rac_result_t rc;
     {
         py::gil_scoped_release release;
-        rc = rac_embeddings_embed(h, text.c_str(), nullptr, &result);
+        rc = rac_embeddings_embed(h, text.c_str(), has_opts ? &opts : nullptr, &result);
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "embed");
     if (result.num_embeddings == 0 || result.embeddings == nullptr ||
@@ -977,7 +1000,9 @@ py::array_t<float> embed(int32_t handle, const std::string& text) {
 }
 
 
-py::list embed_batch(int32_t handle, const std::vector<std::string>& texts) {
+py::list embed_batch(int32_t handle, const std::vector<std::string>& texts,
+                     std::optional<bool> normalize = std::nullopt,
+                     std::optional<int32_t> pooling = std::nullopt) {
     rac_handle_t h = begin_op(g_embed_handles, handle);
     if (!h) throw std::runtime_error("invalid embedding handle");
     OpScope op(handle);
@@ -986,12 +1011,23 @@ py::list embed_batch(int32_t handle, const std::vector<std::string>& texts) {
     ptrs.reserve(texts.size());
     for (const auto& t : texts) ptrs.push_back(t.c_str());
 
+    rac_embeddings_options_t opts = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    bool has_opts = false;
+    if (normalize.has_value()) {
+        opts.normalize = *normalize ? RAC_EMBEDDINGS_NORMALIZE_L2 : RAC_EMBEDDINGS_NORMALIZE_NONE;
+        has_opts = true;
+    }
+    if (pooling.has_value()) {
+        opts.pooling = *pooling;
+        has_opts = true;
+    }
+
     rac_embeddings_result_t result;
     std::memset(&result, 0, sizeof(result));
     rac_result_t rc;
     {
         py::gil_scoped_release release;
-        rc = rac_embeddings_embed_batch(h, ptrs.data(), ptrs.size(), nullptr, &result);
+        rc = rac_embeddings_embed_batch(h, ptrs.data(), ptrs.size(), has_opts ? &opts : nullptr, &result);
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "embed_batch");
 
@@ -1925,11 +1961,13 @@ int32_t load_segmentation_model(const std::string& model_path, std::optional<std
 }
 
 // segment(handle, data, width, height, pixel_format=1, stride_bytes=0,
-//         include_diagnostic_rgba=False) ->
-//   {width, height, class_mask: uint16 ndarray, classes: [...], diagnostic_rgba?: bytes}.
+//         include_diagnostic_rgba=False, include_confidence=False) ->
+//   {width, height, class_mask: uint16 ndarray, classes: [...], diagnostic_rgba?: bytes,
+//    confidence_mask?: bytes}.
 py::dict segment(int32_t handle, const py::buffer& data, int32_t width, int32_t height,
                  std::optional<int32_t> pixel_format, std::optional<int64_t> stride_bytes,
-                 std::optional<bool> include_diagnostic_rgba) {
+                 std::optional<bool> include_diagnostic_rgba,
+                 std::optional<bool> include_confidence) {
     rac_handle_t h = begin_op(g_seg_handles, handle);
     if (!h) throw std::runtime_error("invalid segmentation handle");
     OpScope op(handle);
@@ -1956,10 +1994,19 @@ py::dict segment(int32_t handle, const py::buffer& data, int32_t width, int32_t 
 
     rac_segmentation_result_t result;
     std::memset(&result, 0, sizeof(result));
+    auto confidence = RAC_SEGMENTATION_CONFIDENCE_MASK_DEFAULT;
+    const auto free_result =
+        std::unique_ptr<rac_segmentation_result_t, decltype(&rac_segmentation_result_free)>(
+            &result, rac_segmentation_result_free);
+    const auto free_confidence = std::unique_ptr<rac_segmentation_confidence_mask_v1_t,
+                                                 decltype(&rac_segmentation_confidence_mask_free)>(
+        &confidence, rac_segmentation_confidence_mask_free);
     rac_result_t rc;
     {
         py::gil_scoped_release release;
-        rc = rac_segmentation_segment(h, &image, &opts, &result);
+        rc = include_confidence.value_or(false)
+                 ? rac_segmentation_segment_with_confidence(h, &image, &opts, &result, &confidence)
+                 : rac_segmentation_segment(h, &image, &opts, &result);
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "segment");
 
@@ -1987,7 +2034,10 @@ py::dict segment(int32_t handle, const py::buffer& data, int32_t width, int32_t 
             py::bytes(reinterpret_cast<const char*>(result.diagnostic_rgba),
                       result.diagnostic_rgba_size);
     }
-    rac_segmentation_result_free(&result);
+    if (confidence.data && confidence.size) {
+        out["confidence_mask"] =
+            py::bytes(reinterpret_cast<const char*>(confidence.data), confidence.size);
+    }
     return out;
 }
 
@@ -2382,7 +2432,9 @@ py::object secure_get(const std::string& key) {
     rac_result_t rc = g_adapter.secure_get(key.c_str(), &out, g_adapter.user_data);
     if (rc != RAC_SUCCESS || !out) {
         if (out) rac_free(out);
-        return py::none();  // clean miss
+        // Only an absent key is a clean miss; any other error is a failed read.
+        if (rc != RAC_SUCCESS && rc != RAC_ERROR_FILE_NOT_FOUND) raise_rac_error(rc, "secure_get");
+        return py::none();
     }
     std::string val(out);
     rac_free(out);
@@ -2516,8 +2568,10 @@ PYBIND11_MODULE(_core, m) {
     m.def("load_embedding_model", &load_embedding_model, py::arg("path"),
           "Load an embedding model (ONNX); returns an integer handle.");
     m.def("embed", &embed, py::arg("handle"), py::arg("text"),
+          py::arg("normalize") = py::none(), py::arg("pooling") = py::none(),
           "Embed text; returns a float32 numpy array.");
     m.def("embed_batch", &embed_batch, py::arg("handle"), py::arg("texts"),
+          py::arg("normalize") = py::none(), py::arg("pooling") = py::none(),
           "Embed a batch of texts; returns a list of float32 numpy arrays.");
     m.def("unload_embedding_model", &unload_embedding_model, py::arg("handle"),
           "Unload an embedding handle.");
@@ -2632,7 +2686,10 @@ PYBIND11_MODULE(_core, m) {
     m.def("segment", &segment, py::arg("handle"), py::arg("data"), py::arg("width"),
           py::arg("height"), py::arg("pixel_format") = py::none(),
           py::arg("stride_bytes") = py::none(), py::arg("include_diagnostic_rgba") = py::none(),
-          "Segment raw image pixels; returns {width, height, class_mask, classes}.");
+          py::arg("include_confidence") = py::none(),
+          "Segment raw image pixels; returns {width, height, class_mask, classes}, with optional "
+          "diagnostic_rgba and confidence_mask outputs when requested. confidence_mask contains "
+          "width * height bytes (0..255), one per source pixel, row-major like class_mask.");
     m.def("unload_segmentation_model", &unload_segmentation_model, py::arg("handle"),
           "Unload a segmentation handle.");
 
@@ -2668,6 +2725,6 @@ PYBIND11_MODULE(_core, m) {
     m.def("secure_set", &secure_set, py::arg("key"), py::arg("value"),
           "Store a key/value pair in the platform secure store (DPAPI on Windows; plaintext 0600 on POSIX).");
     m.def("secure_get", &secure_get, py::arg("key"),
-          "Read a secure value; returns str or None on a miss.");
+          "Read a secure value; returns None for a missing key and raises if it cannot be read.");
     m.def("secure_delete", &secure_delete, py::arg("key"), "Delete a secure key.");
 }

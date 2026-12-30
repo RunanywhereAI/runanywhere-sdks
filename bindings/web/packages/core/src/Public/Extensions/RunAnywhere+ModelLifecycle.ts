@@ -23,7 +23,14 @@ import type {
 } from '@runanywhere/proto-ts/sdk_events';
 import { ComponentLifecycleState } from '@runanywhere/proto-ts/component_types';
 import { ModelLifecycleAdapter } from '../../Adapters/ModelLifecycleAdapter.js';
-import { prepareModelLoad, recoverModelLoadFailure } from '../../Foundation/RuntimeConfig.js';
+import {
+  Runtime,
+  awaitInFlightAccelerationSwitch,
+  hasInFlightAccelerationSwitch,
+  prepareModelLoad,
+  recoverModelLoadFailure,
+  setActiveAccelerationMode,
+} from '../../Foundation/RuntimeConfig.js';
 import { ProtoErrorCode, SDKException } from '../../Foundation/SDKException.js';
 import { ModelRegistry } from './RunAnywhere+ModelRegistry.js';
 import { OPFSBridge } from '../../Infrastructure/OPFSBridge.js';
@@ -34,13 +41,18 @@ import {
 } from '../../Infrastructure/FrameworkOPFSPaths.js';
 import {
   getAllRegisteredModules,
+  getCapabilityOwnerModules,
   getModuleForModel,
+  getWasmModuleRecord,
   recordModelLifecycle,
 } from '../../runtime/EmscriptenModule.js';
-import type { EmscriptenRunanywhereModule } from '../../runtime/EmscriptenModule.js';
+import type { EmscriptenRunanywhereModule, WasmCapability } from '../../runtime/EmscriptenModule.js';
 import { getActiveBackendWorkerHost } from '../../runtime/BackendWorkerHost.js';
+import { getBackendWorkerHost } from '../../runtime/BackendWorkerHostRegistry.js';
+import type { BackendWorkerModality } from '../../runtime/BackendWorkerProtocol.js';
 import {
   clearModelOwnedByBackendWorker,
+  getBackendWorkerOwner,
   isModelOwnedByBackendWorker,
   listBackendWorkerOwnedModels,
   markModelOwnedByBackendWorker,
@@ -76,21 +88,96 @@ function requireAdapter(
   return adapter;
 }
 
+interface ModelLoadRoute {
+  adapter: ModelLifecycleAdapter;
+  framework?: InferenceFramework;
+}
+
+function isConcreteFramework(
+  framework: InferenceFramework | null | undefined,
+): framework is InferenceFramework {
+  return framework !== undefined
+    && framework !== null
+    && framework !== InferenceFramework.INFERENCE_FRAMEWORK_UNSPECIFIED
+    && framework !== InferenceFramework.INFERENCE_FRAMEWORK_UNKNOWN;
+}
+
+/** Map model categories to the primitive capabilities advertised by Web backends. */
+function modelLoadCapability(category?: ModelCategory): WasmCapability | undefined {
+  switch (category) {
+    case ModelCategoryEnum.MODEL_CATEGORY_LANGUAGE: return 'llm';
+    case ModelCategoryEnum.MODEL_CATEGORY_VISION:
+    case ModelCategoryEnum.MODEL_CATEGORY_MULTIMODAL: return 'vlm';
+    case ModelCategoryEnum.MODEL_CATEGORY_SPEECH_RECOGNITION: return 'stt';
+    case ModelCategoryEnum.MODEL_CATEGORY_SPEECH_SYNTHESIS: return 'tts';
+    case ModelCategoryEnum.MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION: return 'vad';
+    case ModelCategoryEnum.MODEL_CATEGORY_EMBEDDING: return 'embedding';
+    case ModelCategoryEnum.MODEL_CATEGORY_IMAGE_GENERATION: return 'diffusion';
+    case ModelCategoryEnum.MODEL_CATEGORY_SPEAKER_DIARIZATION: return 'diarization';
+    case ModelCategoryEnum.MODEL_CATEGORY_SEMANTIC_SEGMENTATION: return 'segmentation';
+    case ModelCategoryEnum.MODEL_CATEGORY_RERANK: return 'rerank';
+    default: return undefined;
+  }
+}
+
+/** Select the first registered Web WASM that supports this ordered load request. */
+function selectModelLoadRoute(
+  request: ModelLoadRequest,
+  model: ModelInfo | null,
+): ModelLoadRoute {
+  const capability = modelLoadCapability(model?.category ?? request.category);
+  const candidates = [
+    request.framework,
+    ...(request.backendPreferences ?? []),
+    model?.framework,
+  ];
+  const visited = new Set<InferenceFramework>();
+  for (const framework of candidates) {
+    if (!isConcreteFramework(framework) || visited.has(framework)) continue;
+    visited.add(framework);
+    const module = ModelLifecycleAdapter.moduleForFramework(framework);
+    if (module) {
+      const adapter = ModelLifecycleAdapter.fromModule(module);
+      // Consult the candidate's own registration: a last-writer capability
+      // slot can point at a sibling that implements the same primitive.
+      const record = getWasmModuleRecord(lifecycleModuleAsEmscripten(adapter));
+      if (capability && !record?.capabilities.includes(capability)) continue;
+      return {
+        adapter,
+        framework,
+      };
+    }
+  }
+
+  const fallbackFramework = model?.framework ?? request.framework;
+  const adapter = requireAdapter(fallbackFramework);
+  const record = getWasmModuleRecord(lifecycleModuleAsEmscripten(adapter));
+  if (capability && record && !record.capabilities.includes(capability)) {
+    throw SDKException.backendNotAvailable(
+      'ModelLifecycle',
+      `No requested or catalog backend supports the '${capability}' capability. Register a compatible backend before loading this model.`,
+    );
+  }
+  return {
+    adapter,
+    framework: isConcreteFramework(fallbackFramework) ? fallbackFramework : undefined,
+  };
+}
+
 function lifecycleModuleAsEmscripten(
   adapter: ModelLifecycleAdapter,
 ): EmscriptenRunanywhereModule {
   return adapter.boundModule as unknown as EmscriptenRunanywhereModule;
 }
 
-function isBackendWorkerEligibleLLM(
+function isLlamaWorkerEligible(
   model: ModelInfo | null,
   request: ModelLoadRequest,
+  loadFramework?: InferenceFramework,
 ): boolean {
-  const framework = model?.framework ?? request.framework;
+  const framework = loadFramework ?? request.framework ?? model?.framework;
   if (
-    framework !== undefined
-    && framework !== null
-    && framework !== InferenceFramework.INFERENCE_FRAMEWORK_UNKNOWN
+    isConcreteFramework(framework)
     && framework !== InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP
   ) {
     return false;
@@ -100,6 +187,7 @@ function isBackendWorkerEligibleLLM(
     category === ModelCategoryEnum.MODEL_CATEGORY_LANGUAGE
     || category === ModelCategoryEnum.MODEL_CATEGORY_VISION
     || category === ModelCategoryEnum.MODEL_CATEGORY_MULTIMODAL
+    || category === ModelCategoryEnum.MODEL_CATEGORY_EMBEDDING
     || category === undefined
   );
 }
@@ -107,7 +195,17 @@ function isBackendWorkerEligibleLLM(
 function onnxWorkerModality(
   model: ModelInfo | null,
   request: ModelLoadRequest,
+  loadFramework?: InferenceFramework,
 ): 'stt' | 'tts' | 'vad' | 'embeddings' | null {
+  const framework = loadFramework ?? request.framework ?? model?.framework;
+  if (
+    isConcreteFramework(framework)
+    && framework !== InferenceFramework.INFERENCE_FRAMEWORK_ONNX
+    && framework !== InferenceFramework.INFERENCE_FRAMEWORK_SHERPA
+    && framework !== InferenceFramework.INFERENCE_FRAMEWORK_PIPER_TTS
+  ) {
+    return null;
+  }
   const category = model?.category ?? request.category;
   switch (category) {
     case ModelCategoryEnum.MODEL_CATEGORY_SPEECH_RECOGNITION:
@@ -121,6 +219,218 @@ function onnxWorkerModality(
     default:
       return null;
   }
+}
+
+interface BackendWorkerLoadRoute {
+  backendId: 'llamacpp' | 'onnx';
+  modality: BackendWorkerModality;
+}
+
+function backendWorkerLoadRoute(
+  model: ModelInfo | null,
+  request: ModelLoadRequest,
+  loadFramework?: InferenceFramework,
+): BackendWorkerLoadRoute | null {
+  const onnxModality = onnxWorkerModality(model, request, loadFramework);
+  if (onnxModality) return { backendId: 'onnx', modality: onnxModality };
+  if (isLlamaWorkerEligible(model, request, loadFramework)) {
+    const category = model?.category ?? request.category;
+    return {
+      backendId: 'llamacpp',
+      modality: category === ModelCategoryEnum.MODEL_CATEGORY_EMBEDDING
+        ? 'embeddings'
+        : 'llm',
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolved route snapshot for one load — the same id space
+ * `BackendWorkerLoadRoute` uses, or `null` when no registered backend serves it.
+ */
+export interface ModelLoadBackendRoute {
+  /** Owning backend id, or `null` when unknown/unregistered. */
+  backendId: 'llamacpp' | 'onnx' | null;
+  /** Serving framework the router picked, when resolvable. */
+  framework?: InferenceFramework;
+}
+
+function backendIdForFramework(
+  framework: InferenceFramework | null | undefined,
+): ModelLoadBackendRoute['backendId'] {
+  if (framework === InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP) return 'llamacpp';
+  if (
+    framework === InferenceFramework.INFERENCE_FRAMEWORK_ONNX
+    || framework === InferenceFramework.INFERENCE_FRAMEWORK_SHERPA
+    || framework === InferenceFramework.INFERENCE_FRAMEWORK_PIPER_TTS
+  ) {
+    return 'onnx';
+  }
+  return null;
+}
+
+/**
+ * Which backend a load will execute through, without running it.
+ *
+ * Reuses the exact routing machinery the load itself uses
+ * (`selectModelLoadRoute` + `backendWorkerLoadRoute` + the serving module's
+ * recorded backend kind) — mirroring the ordered preferences/capability
+ * selection here would drift and misname the owner. Public API callers use
+ * this to scope per-load settings (e.g. the llama.cpp-only acceleration
+ * switcher) to the backend that will actually serve the request.
+ */
+export function describeModelLoadBackend(
+  request: ModelLoadRequest,
+  model: ModelInfo | null,
+): ModelLoadBackendRoute {
+  let route: ModelLoadRoute | null;
+  try {
+    route = selectModelLoadRoute(request, model);
+  } catch {
+    route = null;
+  }
+  if (route) {
+    const workerRoute = backendWorkerLoadRoute(model, request, route.framework);
+    // Mirror `loadModelViaBackendWorker` dispatch exactly: when a live host
+    // exists for the worker route, the load executes there, so describe that
+    // backend — even if the last-writer module record would name a sibling.
+    if (workerRoute && getActiveBackendWorkerHost(workerRoute.backendId)) {
+      return { backendId: workerRoute.backendId, framework: route.framework };
+    }
+    // No live worker for that route: fall back to the module that will
+    // execute the load — a health fallback can resolve a framework to a
+    // module outside that framework's owner (e.g. an ONNX framework falling
+    // back to the llama module), and only llama.cpp must ever receive
+    // `Runtime.setAcceleration`. Falls back through the worker route and the
+    // framework when the record is not a backend kind.
+    const record = getWasmModuleRecord(lifecycleModuleAsEmscripten(route.adapter));
+    const recordBackend = record?.backend === 'llamacpp'
+      ? 'llamacpp'
+      : record?.backend === 'onnx-sherpa'
+        ? 'onnx'
+        : null;
+    return {
+      backendId: recordBackend ?? workerRoute?.backendId ?? null,
+      framework: route.framework,
+    };
+  }
+  const fallbackFramework = request.framework ?? model?.framework;
+  const fallbackBackend = backendIdForFramework(fallbackFramework);
+  // Route selection failed. Suppress speculative switching only while a
+  // llama.cpp module is still registered (a resident session must not be
+  // disturbed before a doomed load). If no llama module remains, allow the
+  // explicit accelerator request through so a direct-mode CPU retry can
+  // rebuild it. ONNX/Sherpa/Piper keep their fallback routing.
+  const llamaRegistered = ModelLifecycleAdapter.moduleForFramework(
+    InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+  ) !== null;
+  return {
+    backendId: fallbackBackend === 'llamacpp' && llamaRegistered ? null : fallbackBackend,
+    framework: fallbackFramework,
+  };
+}
+
+/** Where a successfully loaded model actually runs, as its owner reports it. */
+export interface LoadedModelPlacement {
+  /** Owning backend id, or `null` when the owner cannot be determined. */
+  backendId: ModelLoadBackendRoute['backendId'];
+  /**
+   * Device the owner reports (`'cpu'` | `'webgpu'`), or `null` when it
+   * publishes no device diagnostics — never a fabricated default.
+   */
+  device: 'cpu' | 'webgpu' | null;
+  /**
+   * Execution context of the recorded model **owner**: `'worker'` when a
+   * BackendWorker owns the model (Web-specific metadata about which module
+   * records residency, not a health guarantee), `'main'` for a main-thread
+   * WASM module, and `null` when the owner cannot be determined. The
+   * owner's device (and any health caveat) travels separately in `device`.
+   */
+  executionContext: 'worker' | 'main' | null;
+}
+
+/** Deliberately narrow a health `details` blob to a validated device value. */
+function deviceFromHealthDetails(details: unknown): 'cpu' | 'webgpu' | null {
+  if (typeof details !== 'object' || details === null) return null;
+  const acceleration = (details as { acceleration?: unknown }).acceleration;
+  return acceleration === 'webgpu' || acceleration === 'cpu' ? acceleration : null;
+}
+
+/** Deliberately narrow a module-registration acceleration string. */
+function deviceFromModuleRecord(acceleration: string | null | undefined): 'cpu' | 'webgpu' | null {
+  return acceleration === 'webgpu' || acceleration === 'cpu' ? acceleration : null;
+}
+
+/**
+ * Report where `modelId` runs right now, from the runtime that owns it.
+ *
+ * Worker-owned models are asked via `host.health()` — `Runtime.active` tracks
+ * the main-thread llama bridge and drifts from the worker's device after a
+ * bridge-side acceleration switch; ownership resolves to a `'worker'`
+ * context even when that health probe is absent or unhealthy (device becomes
+ * unknown, not a substitute mode). A main-thread llama model prefers the
+ * owning module's validated registration acceleration — a llama BackendWorker
+ * may share the backend with a direct-only model, so the global badge can lie
+ * — and falls back to `Runtime.active` only when no llama worker exists.
+ * Main-thread ONNX/Sherpa reads `Runtime.speech.acceleration`, fixed at
+ * `ONNX.register()`. Everything else reports `null` so callers say "unknown"
+ * instead of a fake CPU claim.
+ */
+export async function resolveLoadedModelPlacement(
+  modelId: string,
+  framework: InferenceFramework | null | undefined,
+): Promise<LoadedModelPlacement> {
+  for (const backendId of ['llamacpp', 'onnx'] as const) {
+    if (isModelOwnedByBackendWorker(modelId, backendId)) {
+      // Worker ownership stays authoritative even when its host or its
+      // diagnostics are unavailable: never substitute the main bridge's
+      // mode for a worker-owned model.
+      const host = getActiveBackendWorkerHost(backendId);
+      if (!host) return { backendId, device: null, executionContext: 'worker' };
+      try {
+        const health = await host.health();
+        // Accept CPU/WebGPU only from a healthy response with a shaped
+        // details object; anything else is unknown, never a fabricated mode.
+        if (!health.healthy) return { backendId, device: null, executionContext: 'worker' };
+        return {
+          backendId,
+          device: deviceFromHealthDetails(health.details),
+          executionContext: 'worker',
+        };
+      } catch {
+        // Device is a diagnostic, not a load contract: a failed health probe
+        // reports unknown rather than a stale mode.
+        return { backendId, device: null, executionContext: 'worker' };
+      }
+    }
+  }
+  const backendId = backendIdForFramework(framework);
+  if (backendId === 'llamacpp') {
+    // Direct llama: prefer the actual model-owning main module's validated
+    // registration acceleration. A llama BackendWorker may still be
+    // configured beside it (its CPU companion bridge shares the backend),
+    // so the global `Runtime.active` badge — which can describe the
+    // worker — must not stand in for a direct-only model. A model without
+    // a recorded main owner keeps the `Runtime.active` fallback only when
+    // no llama worker exists at all; otherwise the device is unknown.
+    const owningModule = getModuleForModel(modelId);
+    if (owningModule) {
+      return {
+        backendId,
+        device: deviceFromModuleRecord(getWasmModuleRecord(owningModule)?.acceleration),
+        executionContext: 'main',
+      };
+    }
+    if (getBackendWorkerHost('llamacpp') === null) {
+      return { backendId, device: Runtime.active, executionContext: 'main' };
+    }
+    return { backendId, device: null, executionContext: 'main' };
+  }
+  if (backendId === 'onnx') {
+    return { backendId, device: Runtime.speech.acceleration, executionContext: 'main' };
+  }
+  return { backendId: null, device: null, executionContext: null };
 }
 
 function hydratePathsForModel(model: ModelInfo | null): string[] {
@@ -141,8 +451,11 @@ function currentModelFromBackendWorker(
   if (owned.length === 0) return null;
 
   for (const entry of owned) {
-    const model = safeGetModelSnapshot(entry.modelId);
-    if (!model) continue;
+    const snapshot = safeGetModelSnapshot(entry.modelId);
+    if (!snapshot) continue;
+    const model = entry.framework !== undefined
+      ? { ...snapshot, framework: entry.framework }
+      : snapshot;
     if (
       request.category !== undefined
       && request.category !== null
@@ -174,21 +487,57 @@ function currentModelFromBackendWorker(
   return null;
 }
 
+/**
+ * Release the copy of `modelId` held by its previous owner after it loaded
+ * successfully elsewhere. `nextBackendId` names the BackendWorker that now
+ * owns it (undefined = main thread), and `nextModule` the main-thread WASM
+ * that now owns it (undefined = a worker). Ownership bookkeeping is updated
+ * synchronously, so callers start this without awaiting and record the new
+ * owner immediately afterwards; the unload itself completes in the background.
+ */
+async function releasePreviousModelOwner(
+  modelId: string,
+  nextBackendId?: 'llamacpp' | 'onnx',
+  nextModule?: EmscriptenRunanywhereModule,
+): Promise<void> {
+  if (!modelId) return;
+  const request: ModelUnloadRequest = { modelId, unloadAll: false };
+  const workerOwner = getBackendWorkerOwner(modelId);
+  const previousModule = workerOwner ? null : getModuleForModel(modelId);
+  if (workerOwner === nextBackendId || (!workerOwner && previousModule === nextModule)) return;
+  if (workerOwner) clearModelOwnedByBackendWorker(modelId, workerOwner);
+  if (previousModule) recordModelLifecycle(modelId, previousModule, false);
+  // Best effort: the new load already succeeded, so a failed release must not fail it.
+  try {
+    if (workerOwner) {
+      const host = getActiveBackendWorkerHost(workerOwner);
+      const requestBytes = ModelUnloadRequestCodec.encode(request).finish();
+      await host?.unloadModel(workerOwner === 'onnx' ? 'stt' : 'llm', { requestBytes });
+    } else if (previousModule) {
+      await ModelLifecycleAdapter.fromModule(
+        previousModule as unknown as Parameters<typeof ModelLifecycleAdapter.fromModule>[0],
+      ).unloadAsync(request);
+    }
+  } catch { /* ignore */ }
+}
+
 async function loadModelViaBackendWorker(
   request: ModelLoadRequest,
   model: ModelInfo | null,
   adapter: ModelLifecycleAdapter,
+  workerRoute: BackendWorkerLoadRoute | null,
 ): Promise<ModelLoadResult | null> {
-  // Prefer an explicit snapshot, else the live registry entry. Derive backend
-  // from the resolved model so a null snapshot cannot force ONNX STT onto the
-  // llamacpp worker.
+  // Prefer an explicit snapshot, else the live registry entry. The worker
+  // route was resolved from the same ordered framework candidates as the
+  // main-thread adapter so hydration and execution cannot choose different
+  // WASM owners.
   const resolved = model ?? (
     request.modelId ? ModelRegistry.getModel(request.modelId) : null
   );
-  const modality = onnxWorkerModality(resolved, request);
-  const backendId = modality ? 'onnx' : 'llamacpp';
+  if (!workerRoute) return null;
+  const { backendId, modality } = workerRoute;
   const host = getActiveBackendWorkerHost(backendId);
-  if (!host || (!modality && !isBackendWorkerEligibleLLM(resolved, request))) return null;
+  if (!host) return null;
   if (!resolved) {
     throw SDKException.fromCode(
       -ProtoErrorCode.ERROR_CODE_MODEL_NOT_FOUND,
@@ -200,7 +549,7 @@ async function loadModelViaBackendWorker(
   const requestBytes = ModelLoadRequestCodec.encode(request).finish();
   const modelInfoBytes = ModelInfoCodec.encode(resolved).finish();
   const response = await host.loadModel(
-    modality ?? 'llm',
+    modality,
     {
       requestBytes,
       modelInfoBytes,
@@ -216,10 +565,39 @@ async function loadModelViaBackendWorker(
   }
   const result = ModelLoadResultCodec.decode(response.resultBytes);
   if (!result.error) {
-    markModelOwnedByBackendWorker(request.modelId, backendId);
+    void releasePreviousModelOwner(request.modelId, backendId);
+    markModelOwnedByBackendWorker(
+      request.modelId,
+      backendId,
+      isConcreteFramework(result.framework) ? result.framework : undefined,
+    );
     recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(adapter), true);
+    await publishBackendWorkerAcceleration(backendId, host);
   }
   return result;
+}
+
+/**
+ * Republish the device a worker actually runs on after a successful load.
+ *
+ * A WebGPU worker that Abort()ed restarts on CPU on the next init without
+ * registering again, so the mode published at registration would otherwise
+ * keep reporting WebGPU for CPU inference. Diagnostics only: a failed probe
+ * must never fail the load that already succeeded.
+ */
+async function publishBackendWorkerAcceleration(
+  backendId: 'llamacpp' | 'onnx',
+  host: { health: () => Promise<{ healthy: boolean; details?: unknown }> },
+): Promise<void> {
+  if (backendId !== 'llamacpp') return;
+  try {
+    const health = await host.health();
+    const device = health.healthy ? deviceFromHealthDetails(health.details) : null;
+    if (device) setActiveAccelerationMode(device);
+  } catch {
+    // Keep the last known mode: the load already succeeded, and a crashed
+    // worker clears the published mode through `handleCrash`.
+  }
 }
 
 function registeredLifecycleAdapters(): ModelLifecycleAdapter[] {
@@ -469,6 +847,89 @@ function isIncompleteDownloadError(err: unknown): boolean {
   );
 }
 
+function modelArtifactPaths(modelSnapshot: ModelInfo): string[] {
+  if (!modelSnapshot.localPath) return [];
+  const files = modelSnapshot.multiFile?.files ?? [];
+  if (files.length > 1) {
+    return files
+      .filter((file) => Boolean(file.filename))
+      .map((file) => `${modelSnapshot.localPath}/${file.filename}`);
+  }
+  return [modelSnapshot.localPath];
+}
+
+function releaseModelArtifactsFromMEMFS(
+  modelSnapshot: ModelInfo | null,
+  adapter: ModelLifecycleAdapter,
+): void {
+  if (!modelSnapshot?.localPath) return;
+  const modules = [lifecycleModuleAsEmscripten(adapter)];
+  for (const filePath of modelArtifactPaths(modelSnapshot)) {
+    OPFSBridge.removeFromMEMFS(modules, filePath);
+  }
+}
+
+async function ensureModelArtifactsReadyForLoad(
+  modelSnapshot: ModelInfo | null,
+  adapter: ModelLifecycleAdapter,
+  workerEligible: boolean,
+): Promise<void> {
+  if (!modelSnapshot?.localPath) return;
+  try {
+    await assertDownloadedArtifactReady(modelSnapshot);
+  } catch (err) {
+    // Incomplete OPFS after a mid-download refresh: clear the registry
+    // flag so the UI swaps "Use" back to "Retry".
+    if (modelSnapshot.id && isIncompleteDownloadError(err)) {
+      try {
+        ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
+      } catch { /* ignore */ }
+    }
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+      err instanceof Error ? err.message : String(err),
+      'loadModel',
+    );
+  }
+  if (workerEligible) return;
+  const loadModule = lifecycleModuleAsEmscripten(adapter);
+  const modules = [loadModule];
+  try {
+    // Multi-file models (VLM = primary GGUF + mmproj sidecar,
+    // embeddings = model.onnx + vocab.txt) store every file inside the
+    // model folder; `localPath` is the folder. OPFS `getFileHandle` on
+    // a directory throws DOMException, so restoring the path as a
+    // single file silently produces zero bytes — the C++ engine then
+    // fails with "No such file or directory" (e.g. SmolVLM2 load).
+    // Iterate each file under the folder and restore individually.
+    for (const filePath of modelArtifactPaths(modelSnapshot)) {
+      await OPFSBridge.ensureModelPathReadyForLoad(modules, filePath);
+    }
+  } catch (err) {
+    // Only clear downloaded status if OPFS is actually missing/incomplete.
+    // Memory-pressure failures from ensureModelPathReadyForLoad mention
+    // "incomplete" even when the persisted artifact is intact.
+    if (modelSnapshot.id) {
+      let artifactStillComplete = true;
+      try {
+        await assertDownloadedArtifactReady(modelSnapshot);
+      } catch {
+        artifactStillComplete = false;
+      }
+      if (!artifactStillComplete) {
+        try {
+          ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
+        } catch { /* ignore */ }
+      }
+    }
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+      err instanceof Error ? err.message : String(err),
+      'loadModel',
+    );
+  }
+}
+
 // Web-internal lifecycle namespace. The cross-SDK canonical contract lives on
 // `RunAnywhere.{loadModel,unloadModel,currentModel,componentLifecycleSnapshot}`
 // (top-level, mirroring Swift's source-of-truth surface). The extras exposed
@@ -486,13 +947,25 @@ export const WebModelLifecycle = {
 
   loadModel(request: ModelLoadRequest): ModelLoadResult | null {
     const snapshot = request.modelId ? safeGetModelSnapshot(request.modelId) : null;
-    const adapter = requireAdapter(snapshot?.framework);
+    const { adapter } = selectModelLoadRoute(request, snapshot);
     const result = adapter.load(request);
-    if (result && !result.error) recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(adapter), true);
+    if (result && !result.error) {
+      void releasePreviousModelOwner(
+        request.modelId,
+        undefined,
+        lifecycleModuleAsEmscripten(adapter),
+      );
+      recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(adapter), true);
+    }
     return result;
   },
 
   async loadModelAsync(request: ModelLoadRequest): Promise<ModelLoadResult | null> {
+    // Await any in-flight acceleration switch before route resolution so a
+    // load racing `runtime.setAcceleration()` observes the new adapter instead
+    // of a torn-down WASM module and `backendNotAvailable`.
+    await awaitInFlightAccelerationSwitch();
+
     let modelSnapshot = request.modelId ? safeGetModelSnapshot(request.modelId) : null;
     if (modelSnapshot && !modelSnapshot.localPath) {
       const resolvedPath = await resolveLocalPathFromOpfs(modelSnapshot);
@@ -526,77 +999,53 @@ export const WebModelLifecycle = {
     // When the BackendWorker owns LLM load/inference, skip main-thread
     // hydration so we do not keep a second copy of the GGUF in UI-thread
     // MEMFS. The worker hydrates its own MEMFS during loadModel RPC.
-    const adapter = requireAdapter(modelSnapshot?.framework);
-    const workerEligible = Boolean(
-      (onnxWorkerModality(modelSnapshot, request)
-        ? getActiveBackendWorkerHost('onnx')
-        : getActiveBackendWorkerHost('llamacpp'))
-      && (onnxWorkerModality(modelSnapshot, request) || isBackendWorkerEligibleLLM(modelSnapshot, request)),
-    );
-    if (modelSnapshot?.localPath && !workerEligible) {
-      const loadModule = lifecycleModuleAsEmscripten(adapter);
-      const modules = [loadModule];
-      try {
-        await assertDownloadedArtifactReady(modelSnapshot);
-        // Multi-file models (VLM = primary GGUF + mmproj sidecar,
-        // embeddings = model.onnx + vocab.txt) store every file inside the
-        // model folder; `localPath` is the folder. OPFS `getFileHandle` on
-        // a directory throws DOMException, so restoring the path as a
-        // single file silently produces zero bytes — the C++ engine then
-        // fails with "No such file or directory" (e.g. SmolVLM2 load).
-        // Iterate each file under the folder and restore individually.
-        const files = modelSnapshot.multiFile?.files ?? [];
-        if (files.length > 1) {
-          for (const file of files) {
-            if (!file.filename) continue;
-            const filePath = `${modelSnapshot.localPath}/${file.filename}`;
-            await OPFSBridge.ensureModelPathReadyForLoad(modules, filePath);
-          }
-        } else {
-          await OPFSBridge.ensureModelPathReadyForLoad(modules, modelSnapshot.localPath);
-        }
-      } catch (err) {
-        // Incomplete OPFS after a mid-download refresh: clear the registry
-        // flag so the UI swaps "Use" back to "Retry".
-        if (modelSnapshot.id && isIncompleteDownloadError(err)) {
-          try {
-            ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
-          } catch { /* ignore */ }
-        }
-        throw SDKException.fromCode(
-          -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
-          err instanceof Error ? err.message : String(err),
-          'loadModel',
-        );
-      }
-    } else if (modelSnapshot?.localPath && workerEligible) {
-      try {
-        await assertDownloadedArtifactReady(modelSnapshot);
-      } catch (err) {
-        if (modelSnapshot.id && isIncompleteDownloadError(err)) {
-          try {
-            ModelRegistry.updateDownloadStatus(modelSnapshot.id, null);
-          } catch { /* ignore */ }
-        }
-        throw SDKException.fromCode(
-          -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
-          err instanceof Error ? err.message : String(err),
-          'loadModel',
-        );
-      }
+    // Re-await any acceleration switch that started during the async steps
+    // above, so route selection sees the post-switch adapter. Keep the check
+    // and the selection free of awaits in between, or a switch can slip in.
+    while (hasInFlightAccelerationSwitch()) {
+      await awaitInFlightAccelerationSwitch();
     }
+    let adapter: ModelLifecycleAdapter | null;
+    let workerRoute: BackendWorkerLoadRoute | null;
+    {
+      const loadRoute = selectModelLoadRoute(request, modelSnapshot);
+      adapter = loadRoute.adapter;
+      workerRoute = backendWorkerLoadRoute(modelSnapshot, request, loadRoute.framework);
+    }
+    const workerEligible = Boolean(
+      workerRoute && getActiveBackendWorkerHost(workerRoute.backendId),
+    );
+    await ensureModelArtifactsReadyForLoad(modelSnapshot, adapter, workerEligible);
 
     try {
-      const workerResult = await loadModelViaBackendWorker(request, modelSnapshot, adapter);
+      const workerResult = await loadModelViaBackendWorker(
+        request,
+        modelSnapshot,
+        adapter,
+        workerRoute,
+      );
       if (workerResult) return workerResult;
+      if (workerEligible) {
+        // The worker host disappeared between eligibility check and dispatch;
+        // hydrate the main-thread module before falling back to it.
+        await ensureModelArtifactsReadyForLoad(modelSnapshot, adapter, false);
+      }
 
       const result = await adapter.loadAsync(request);
       if (result && !result.error) {
-        clearModelOwnedByBackendWorker(request.modelId);
+        void releasePreviousModelOwner(
+          request.modelId,
+          undefined,
+          lifecycleModuleAsEmscripten(adapter),
+        );
         recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(adapter), true);
       }
       return result;
     } catch (error) {
+      // Capture and clear the original adapter binding so this frame does not
+      // retain the failed WASM module once recovery switches modules.
+      let failedAdapter: ModelLifecycleAdapter | null = adapter;
+      adapter = null;
       const recovered = await recoverModelLoadFailure({
         request,
         model: modelSnapshot,
@@ -606,12 +1055,50 @@ export const WebModelLifecycle = {
       if (modelSnapshot) {
         ModelRegistry.registerModel(modelSnapshot);
       }
-      const retryAdapter = requireAdapter(modelSnapshot?.framework);
-      const workerResult = await loadModelViaBackendWorker(request, modelSnapshot, retryAdapter);
+      // Re-await any acceleration switch that may have started during recovery,
+      // so the retry route resolves against the post-switch adapter.
+      while (hasInFlightAccelerationSwitch()) {
+        await awaitInFlightAccelerationSwitch();
+      }
+      const retryRoute = selectModelLoadRoute(request, modelSnapshot);
+      const retryAdapter = retryRoute.adapter;
+      if (
+        failedAdapter
+        && lifecycleModuleAsEmscripten(failedAdapter) !== lifecycleModuleAsEmscripten(retryAdapter)
+      ) {
+        // Release the failed module's MEMFS model files without touching OPFS
+        // before hydrating the replacement module.
+        releaseModelArtifactsFromMEMFS(modelSnapshot, failedAdapter);
+      }
+      failedAdapter = null;
+      const retryWorkerRoute = backendWorkerLoadRoute(
+        modelSnapshot,
+        request,
+        retryRoute.framework,
+      );
+      const retryWorkerEligible = Boolean(
+        retryWorkerRoute && getActiveBackendWorkerHost(retryWorkerRoute.backendId),
+      );
+      await ensureModelArtifactsReadyForLoad(modelSnapshot, retryAdapter, retryWorkerEligible);
+      const workerResult = await loadModelViaBackendWorker(
+        request,
+        modelSnapshot,
+        retryAdapter,
+        retryWorkerRoute,
+      );
       if (workerResult) return workerResult;
+      if (retryWorkerEligible) {
+        // The worker host disappeared between eligibility check and dispatch;
+        // hydrate the main-thread retry module before falling back to it.
+        await ensureModelArtifactsReadyForLoad(modelSnapshot, retryAdapter, false);
+      }
       const result = await retryAdapter.loadAsync(request);
       if (result && !result.error) {
-        clearModelOwnedByBackendWorker(request.modelId);
+        void releasePreviousModelOwner(
+          request.modelId,
+          undefined,
+          lifecycleModuleAsEmscripten(retryAdapter),
+        );
         recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(retryAdapter), true);
       }
       return result;
@@ -677,11 +1164,13 @@ export const WebModelLifecycle = {
     ) {
       return requireAdapter(request.framework).currentModel(request);
     }
-    // Aggregate across all registered WASM modules: LlamaCPP holds LLM/VLM
-    // state in its g_loaded map; ONNX holds STT/TTS/VAD/Embedding state in
-    // its own map. The default adapter only sees one — return the first
-    // module that reports a non-empty current model.
-    const modules = getAllRegisteredModules();
+    // Aggregate across the capability-owning WASM modules: LlamaCPP holds
+    // LLM/VLM state in its g_loaded map; ONNX holds STT/TTS/VAD/Embedding
+    // state in its own map. The default adapter only sees one — return the
+    // first module that reports a non-empty current model. A module that lost
+    // every capability slot is left out: requests never reach it, so reporting
+    // its model would let callers skip a load the owner still needs.
+    const modules = getCapabilityOwnerModules();
     if (modules.length === 0) return requireAdapter().currentModel(request);
     let fallback: CurrentModelResult | null = null;
     for (const mod of modules) {
@@ -713,10 +1202,11 @@ export const WebModelLifecycle = {
   componentLifecycleSnapshot(component: SDKComponent): ComponentLifecycleSnapshot | null {
     // Each WASM module has its own static `g_loaded` map — a model loaded
     // against the LlamaCPP WASM is invisible to ONNX's snapshot and vice
-    // versa. Walk every registered module and prefer any READY result over
+    // versa. Walk every capability-owning module and prefer any READY result over
     // NOT_LOADED so the Voice tab can correctly see LLM (loaded in
-    // LlamaCPP) + STT/TTS (loaded in ONNX) simultaneously.
-    const modules = getAllRegisteredModules();
+    // LlamaCPP) + STT/TTS (loaded in ONNX) simultaneously. Like
+    // `currentModel`, a module that lost every capability slot is left out.
+    const modules = getCapabilityOwnerModules();
     if (modules.length === 0) return requireAdapter().componentSnapshot(component);
     let best: ComponentLifecycleSnapshot | null = null;
     for (const mod of modules) {

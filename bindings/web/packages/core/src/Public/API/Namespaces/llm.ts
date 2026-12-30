@@ -16,10 +16,11 @@ import { LLMProtoAdapter, StructuredOutputProtoAdapter } from '../../../Adapters
 import { SDKException } from '../../../Foundation/SDKException.js';
 import { ToolCalling, type ToolExecutor } from '../../Extensions/RunAnywhere+ToolCalling.js';
 import { WebModelLifecycle } from '../../Extensions/RunAnywhere+ModelLifecycle.js';
+import { extractStructuredOutputAsync } from '../../Extensions/RunAnywhere+TextGeneration.js';
 import type { ChatMessage } from '../Inputs.js';
 import type { JsonSchema, LlmOptions, StructuredOutputMode } from '../Options.js';
 import type { GenerationEvent } from '../Events.js';
-import type { GenerationResult, StructuredResult } from '../Results.js';
+import type { GenerationResult, StructuredExtraction, StructuredResult } from '../Results.js';
 import {
   currentDevicePlacement,
   finishReasonFrom,
@@ -29,6 +30,7 @@ import {
   toProtoHistory,
   toProtoLlmOptions,
   toProtoStructuredOutputOptions,
+  toStructuredExtraction,
   toStructuredResult,
 } from '../Mapping.js';
 import { ensureModelForCategory, ensureReady } from '../Runtime/Prerequisites.js';
@@ -289,25 +291,20 @@ export const llm = {
    * Generate JSON that satisfies a schema, returning the parsed value with
    * the raw text alongside it.
    *
-   * @param mode `'validationOnly'` (default) parses and validates after
-   *   generation; `'repair'` additionally attempts to fix malformed JSON.
-   *   `'constrained'` fails preflight — Web has no grammar-constrained
-   *   decoding hook.
-   * @throws SDKException when the backend cannot parse structured output,
-   *   or `mode` is `'constrained'`.
+   * @param mode `'constrained'` (default) asks commons to compile the schema
+   *   into a grammar for constrained decoding. Only grammar-capable engines
+   *   enforce it; other Web backends generate freely and rely on validation.
+   *   `'validationOnly'` generates freely then validates. `'repair'` validates
+   *   and, when the first response is invalid, parses it and retries once with
+   *   a repair instruction.
+   * @throws SDKException when the backend cannot parse structured output.
    */
   async generateStructured(
     prompt: string,
     schema: JsonSchema,
-    mode: StructuredOutputMode = 'validationOnly',
+    mode: StructuredOutputMode = 'constrained',
     options?: LlmOptions,
   ): Promise<StructuredResult> {
-    if (mode === 'constrained') {
-      throw SDKException.unsupportedCapability(
-        "llm.generateStructured(mode: 'constrained')",
-        'The Web SDK has no grammar-constrained decoding hook; use "validationOnly" or "repair".',
-      );
-    }
     const structuredOutput = toProtoStructuredOutputOptions(schema.json, mode);
     const generation = await generateCore(prompt, options, structuredOutput);
     const adapter = StructuredOutputProtoAdapter.tryDefault();
@@ -317,7 +314,7 @@ export const llm = {
         'This Web WASM build does not export rac_structured_output_parse_proto.',
       );
     }
-    const parsed = adapter.parse({
+    const parsed = await adapter.parseAsync({
       requestId: generation.requestId,
       text: generation.text,
       options: structuredOutput,
@@ -327,6 +324,27 @@ export const llm = {
       throw SDKException.processingFailed('Structured-output parsing returned no result.');
     }
     return toStructuredResult(parsed, generation, mode, schema.parse);
+  },
+
+  /**
+   * Parse and validate text you already have against a schema, without
+   * generating anything. Use it on output from `generate`/`generateStream`,
+   * or on text from elsewhere.
+   *
+   * Runs on the Llama BackendWorker when it owns the language model, and on
+   * the main thread otherwise.
+   *
+   * @throws SDKException when no registered backend can parse structured output.
+   *
+   * @example
+   * const schema = { json: '{"type":"object","properties":{"city":{"type":"string"}}}' };
+   * const result = await RunAnywhere.llm.generate('Where is the Eiffel Tower? Reply as JSON.');
+   * const { value, valid } = await RunAnywhere.llm.extractStructured(result.text, schema);
+   */
+  async extractStructured(text: string, schema: JsonSchema): Promise<StructuredExtraction> {
+    await ensureReady();
+    const parsed = await extractStructuredOutputAsync(text, { jsonSchema: schema.json });
+    return toStructuredExtraction(parsed, text, schema.parse);
   },
 
   /** Tools the model may call during generation. */

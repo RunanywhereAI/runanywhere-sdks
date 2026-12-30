@@ -28,12 +28,14 @@ import ai.runanywhere.proto.v1.ToolChoiceMode
 import ai.runanywhere.proto.v1.VADOptions
 import ai.runanywhere.proto.v1.VLMGenerationRequest
 import ai.runanywhere.proto.v1.VLMImage
+import ai.runanywhere.proto.v1.VectorStore
 import com.runanywhere.sdk.generated.convenience.defaults
 import ai.runanywhere.proto.v1.ChatMessage as ProtoChatMessage
 import ai.runanywhere.proto.v1.DiarizationOptions as ProtoDiarizationOptions
 import ai.runanywhere.proto.v1.ReasoningMode as ProtoReasoningMode
 import ai.runanywhere.proto.v1.ReasoningOptions as ProtoReasoningOptions
 import ai.runanywhere.proto.v1.SegmentationOptions as ProtoSegmentationOptions
+import ai.runanywhere.proto.v1.StructuredOutputMode as ProtoStructuredOutputMode
 
 /** The IDL's neutral repetition penalty, used when the caller leaves it unset. */
 private val NEUTRAL_REPETITION_PENALTY = LLMGenerationOptions.defaults().repeat_penalty
@@ -41,16 +43,18 @@ private val NEUTRAL_REPETITION_PENALTY = LLMGenerationOptions.defaults().repeat_
 internal fun LlmOptions?.orDefault(): LlmOptions = this ?: LlmOptions()
 
 /**
- * [structuredOutput] is never populated from a public [LlmOptions] field —
- * only `llm.generateStructured` supplies it, through its own internal call path.
+ * [structuredOutput] is supplied by `llm.generateStructured`, which merges the
+ * caller's [LlmOptions.structuredOutput] overrides with its schema.
  */
 internal fun LlmOptions.toProto(structuredOutput: StructuredOutput? = null): LLMGenerationOptions =
     LLMGenerationOptions(
         max_output_tokens = maxOutputTokens,
         temperature = temperature,
         top_p = topP,
-        top_k = topK ?: 0,
-        min_p = minP ?: 0f,
+        top_k = topK ?: LLMGenerationOptions.defaults().top_k ?: 40,
+        // Left absent when unset: an explicit 0.0 reads as "min-p sampling off",
+        // while absent lets commons apply the IDL default (0.05).
+        min_p = minP,
         frequency_penalty = frequencyPenalty ?: 0f,
         presence_penalty = presencePenalty ?: 0f,
         repeat_penalty = repetitionPenalty ?: NEUTRAL_REPETITION_PENALTY,
@@ -112,17 +116,18 @@ internal fun ReasoningOptions.toProto(): ProtoReasoningOptions =
     )
 
 /**
- * `StructuredOutputOptions.strict_mode`/`.mode`/`.repair_json` are all
- * deleted (idl/structured_output.proto): the message shrank to
- * `include_schema_in_prompt` plus a `oneof constraint { schema | grammar |
- * regex }`. [StructuredOutput.strict] has no wire home any more — retry
- * behaviour for an invalid first pass is owned entirely by the Kotlin-side
- * `llm.generateStructured(mode = REPAIR)` loop, not by a commons flag.
+ * Build the proto structured-output options for [StructuredOutput].
  */
 internal fun StructuredOutput.toProto(): StructuredOutputOptions =
     StructuredOutputOptions(
         schema = schema.rawJson,
         include_schema_in_prompt = true,
+        mode =
+            when (mode) {
+                StructuredOutputMode.CONSTRAINED -> ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_CONSTRAINED
+                StructuredOutputMode.VALIDATION_ONLY -> ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY
+                StructuredOutputMode.REPAIR -> ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_REPAIR
+            },
     )
 
 internal fun SttOptions?.orDefault(): SttOptions = this ?: SttOptions()
@@ -159,7 +164,7 @@ internal fun VadOptions.toProto(
     sampleRate: Int = AudioFormatSpec.DEFAULT_SAMPLE_RATE,
 ): VADOptions =
     VADOptions(
-        activation_threshold = activationThreshold ?: 0f,
+        activation_threshold = activationThreshold,
         min_speech_duration_ms = minSpeechMs,
         min_silence_duration_ms = minSilenceMs,
         prefix_padding_ms = prefixPaddingMs,
@@ -193,7 +198,10 @@ internal fun DiarizationOptions.toProto(): ProtoDiarizationOptions =
 internal fun SegmentationOptions?.orDefault(): SegmentationOptions = this ?: SegmentationOptions()
 
 internal fun SegmentationOptions.toProto(): ProtoSegmentationOptions =
-    ProtoSegmentationOptions(include_diagnostic_rgba = includeDiagnosticImage)
+    ProtoSegmentationOptions(
+        include_diagnostic_rgba = includeDiagnosticImage,
+        include_confidence = includeConfidence,
+    )
 
 internal fun ImageOptions?.orDefault(): ImageOptions = this ?: ImageOptions()
 
@@ -252,6 +260,14 @@ internal fun ragQueryProto(
                 top_k = options?.retrieval?.topK ?: config.topK,
                 score_threshold = options?.retrieval?.similarityThreshold ?: config.similarityThreshold,
                 enable_multi_query = config.multiQuery,
+                bm25_k1 = options?.retrieval?.bm25K1,
+                bm25_b = options?.retrieval?.bm25B,
+                rrf_k = options?.retrieval?.rrfK,
+                vector_store =
+                    when (options?.retrieval?.vectorStore) {
+                        RagVectorStore.USEARCH -> VectorStore.VECTOR_STORE_USEARCH
+                        null -> null
+                    },
             ),
         generation = options?.generation?.toProto(),
     )

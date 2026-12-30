@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,7 @@
 
 #include "features/common/rac_component_lifecycle_internal.h"
 #include "features/common/special_token_filter.h"
+#include "features/common/utf8_stream_boundary.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
 // BUG-STREAMING-001: the canonical 13-field LLM stream emitter shared with the
@@ -50,6 +52,7 @@
 #include "features/llm/llm_thinking_stream_internal.h"
 #include "features/llm/rac_llm_stream_internal.h"
 #include "features/llm/structured_output_internal.h"
+#include "features/llm/utf8_internal.h"
 #include "rac/core/capabilities/rac_lifecycle.h"
 #include "rac/core/rac_benchmark.h"
 #include "rac/core/rac_logger.h"
@@ -716,6 +719,7 @@ struct llm_stream_context {
     // `<|im_end|>` across two callbacks, and neither half is recognisable on
     // its own.
     rac::tokens::StreamFilter filter;
+    rac::tokens::Utf8Assembler utf8;
 
     // Analytics event data
     std::string generation_id;
@@ -780,6 +784,8 @@ static rac_bool_t llm_stream_token_callback(const char* token, rac_bool_t is_fin
     if (is_final) {
         cleaned += ctx->filter.flush();
     }
+    const bool filtered_empty = cleaned.empty();
+    cleaned = rac::tokens::feed_valid_utf8(ctx->utf8, cleaned);
     const bool cleaned_empty = cleaned.empty();
 
     // Track first token time and emit first token event only for the first
@@ -804,11 +810,11 @@ static rac_bool_t llm_stream_token_callback(const char* token, rac_bool_t is_fin
     // Accumulate text and engine-reported delta counts. Only cleaned text
     // reaches ctx->full_text. tokens_in_delta may be >1 when the backend
     // coalesces; 0 means the engine could not count this callback.
+    if (!filtered_empty && tokens_in_delta > 0) {
+        ctx->token_count += tokens_in_delta;
+    }
     if (!cleaned_empty) {
         ctx->full_text += cleaned;
-        if (tokens_in_delta > 0) {
-            ctx->token_count += tokens_in_delta;
-        }
 
         // Emit streaming update event (every 10 tokens to avoid spam)
         if (ctx->token_count > 0 && ctx->token_count % 10 == 0) {
@@ -1344,11 +1350,7 @@ using runanywhere::v1::LLMGenerationResult;
 using runanywhere::v1::SDKEvent;
 using runanywhere::v1::TokenKind;
 
-// Defined below; replaces invalid UTF-8 with U+FFFD so model output is safe to
-// store in proto `string` fields (llama.cpp can cut a multibyte char at
-// max_tokens). Forward-declared so the emit helpers above its definition can
-// use it.
-std::string sanitize_utf8(const std::string& in);
+using rac::llm::sanitize_utf8;
 
 int64_t now_ms() {
     using namespace std::chrono;
@@ -1469,6 +1471,15 @@ void publish_generation_event(GenerationEventKind kind, const char* prompt, cons
     }
     generation->set_is_streaming(is_streaming);
     (void)publish_sdk_event(event);
+}
+
+// Ends a request whose structured-output schema was rejected. STARTED is
+// already out at that point, so it needs a matching FAILED event.
+void fail_rejected_schema(rac::llm::LifecycleLlmRef* ref, const std::string& prompt,
+                          const std::string& error) {
+    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(), nullptr,
+                             nullptr, error.c_str(), ref->model_id, 0, 0, 0, ref->framework_name);
+    rac::llm::release_lifecycle_llm(ref);
 }
 
 // Best-effort context-length lookup for the handle-less proto path (the
@@ -1594,42 +1605,53 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     const bool has_options = request.has_options();
     const auto& opts = request.options();
 
-    // max_output_tokens proto3 zero means "unset → engine default".
+    // max_output_tokens: 0 means the default, the same as an absent field
+    // (idl/llm_options.proto). A zero-token budget is not a usable request.
     if (has_options && opts.max_output_tokens() > 0) {
         options.max_tokens = opts.max_output_tokens();
     }
 
-    // temperature: when the canonical LLMGenerationOptions is set, pass its value through
-    // unconditionally so the documented greedy-decoding sentinel (0.0) reaches the engine
-    // (idl/llm_options.proto:49).
-    if (has_options) {
+    // temperature is `optional` (idl/llm_options.proto): an absent field keeps the
+    // RAC_LLM_OPTIONS_DEFAULT value (0.7), while an explicit 0.0 still reaches the engine
+    // as the documented greedy-decoding request.
+    if (has_options && opts.has_temperature()) {
         options.temperature = std::clamp(opts.temperature(), 0.0f, 2.0f);
     }
 
-    // top_p: proto3 zero is the unset sentinel, 1.0 means no truncation
-    // (idl/llm_options.proto:53). Gate the canonical field so an options
-    // envelope carrying only another knob does not override top_p with zero.
-    if (has_options && opts.top_p() > 0.0f) {
-        options.top_p = opts.top_p();
+    // top_p is `optional`: an absent field keeps the default (1.0, no
+    // truncation), while an explicit 0 is honoured and keeps only the most
+    // likely token. Clamped to [0, 1] as the RAG adapter does; a non-finite
+    // value keeps the default.
+    if (has_options && opts.has_top_p() && std::isfinite(opts.top_p())) {
+        options.top_p = std::clamp(opts.top_p(), 0.0f, 1.0f);
     }
 
     // Thread the remaining sampling knobs the proto exposes
     // (idl/llm_options.proto) into the C ABI so they reach the engine vtable.
     // repetition_penalty was renamed repeat_penalty (same tag, mechanical
-    // rename). For every field except repeat_penalty the proto3 zero IS the
-    // documented "disabled" sentinel, so passing it through is identical to the
-    // struct default. repeat_penalty uses 1.0 = "no penalty"; proto3 zero
-    // means unset, so only override when positive (mirrors Swift's
-    // RALLMTypes+CppBridge defaults, which carry repeatPenalty=1.0).
-    options.top_k = has_options ? opts.top_k() : 0;
+    // rename). For every field except repeat_penalty, top_k and min_p the
+    // proto3 zero IS the documented "disabled" sentinel, so passing it through
+    // is identical to the struct default. repeat_penalty uses 1.0 = "no
+    // penalty"; the penalty divides logits, so 0 is not a usable value and
+    // means the default, the same as an absent field (idl/llm_options.proto).
+    // top_k and min_p are `optional` with IDL defaults (40 / 0.05) that are ON,
+    // so an absent field keeps RAC_LLM_OPTIONS_DEFAULT while an explicit 0 still
+    // disables the sampler (matches the RAG and VLM adapters).
+    if (has_options && opts.has_top_k()) {
+        options.top_k = opts.top_k();
+    }
     const float repeat_penalty = has_options ? opts.repeat_penalty() : 0.0f;
     if (repeat_penalty > 0.0f) {
         options.repetition_penalty = repeat_penalty;
     }
     options.frequency_penalty = has_options ? opts.frequency_penalty() : 0.0f;
     options.presence_penalty = has_options ? opts.presence_penalty() : 0.0f;
-    options.min_p = has_options ? opts.min_p() : 0.0f;
-    options.seed = has_options ? opts.seed() : 0;
+    if (has_options && opts.has_min_p()) {
+        options.min_p = opts.min_p();
+    }
+    if (has_options && opts.has_seed()) {
+        options.seed = opts.seed();
+    }
     // n_threads was deleted from LLMGenerationOptions (idl/llm_options.proto):
     // thread count is now a load-time-only decision the engine makes when it
     // builds its thread pool at model load, not a per-request override.
@@ -1737,46 +1759,6 @@ options_from_request(const LLMGenerateRequest& request, const std::string& syste
     return options;
 }
 
-// Replace any invalid UTF-8 byte sequence with U+FFFD so the value is safe to
-// store in a proto `string` field. llama.cpp can emit an incomplete trailing
-// multibyte sequence when generation is cut at max_tokens; without this,
-// protobuf serialization of LLMGenerationResult.text fails and the whole
-// unary result is unparseable by the caller.
-std::string sanitize_utf8(const std::string& in) {
-    std::string out;
-    out.reserve(in.size());
-    const size_t n = in.size();
-    size_t i = 0;
-    auto is_cont = [&](size_t k) {
-        return k < n && (static_cast<unsigned char>(in[k]) & 0xC0) == 0x80;
-    };
-    while (i < n) {
-        const unsigned char c = static_cast<unsigned char>(in[i]);
-        size_t len = 0;
-        if (c < 0x80) {
-            len = 1;
-        } else if ((c & 0xE0) == 0xC0 && c >= 0xC2) {
-            len = 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            len = 3;
-        } else if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
-            len = 4;
-        }
-        bool ok = len > 0;
-        for (size_t k = 1; ok && k < len; ++k) {
-            ok = is_cont(i + k);
-        }
-        if (ok) {
-            out.append(in, i, len);
-            i += len;
-        } else {
-            out.append("\xEF\xBF\xBD");  // U+FFFD replacement character
-            i += 1;
-        }
-    }
-    return out;
-}
-
 void set_result_from_raw(const rac::llm::LifecycleLlmRef& ref, const rac_llm_result_t& raw,
                          const char* response, size_t response_len, const char* thinking,
                          size_t thinking_len, int32_t thinking_tokens, int32_t response_tokens,
@@ -1871,6 +1853,7 @@ struct ProtoStreamContext {
     // Flutter FFI, React Native) — so without it `<|im_end|>` reached chat
     // bubbles and TTS on four platforms while iOS was clean.
     rac::tokens::StreamFilter filter;
+    rac::tokens::Utf8Assembler utf8;
     uint64_t seq = 0;
     bool terminal_sent = false;
     bool first_token_sent = false;
@@ -1923,7 +1906,8 @@ struct ProtoStreamContext {
 void dispatch_stream_event(ProtoStreamContext* ctx, const char* token, bool is_final,
                            TokenKind kind, const char* finish_reason, const char* error_message,
                            const LLMGenerationResult* result = nullptr,
-                           const runanywhere::v1::ToolCall* tool_call = nullptr) {
+                           const runanywhere::v1::ToolCall* tool_call = nullptr,
+                           rac_result_t error_code = RAC_SUCCESS) {
     if (!ctx || !ctx->callback) {
         return;
     }
@@ -1934,6 +1918,7 @@ void dispatch_stream_event(ProtoStreamContext* ctx, const char* token, bool is_f
     params.kind = static_cast<int>(kind);
     params.finish_reason = finish_reason;
     params.error_message = error_message;
+    params.error_code = error_code;
     params.request_id = ctx->request_id.empty() ? nullptr : ctx->request_id.c_str();
     params.conversation_id = ctx->conversation_id.empty() ? nullptr : ctx->conversation_id.c_str();
     params.completion_tokens_generated = ctx->token_count;
@@ -2105,7 +2090,7 @@ void flush_pending_stream_text(ProtoStreamContext* ctx) {
 }
 
 void dispatch_terminal_once(ProtoStreamContext* ctx, const char* finish_reason,
-                            const char* error_message) {
+                            const char* error_message, rac_result_t error_code = RAC_SUCCESS) {
     if (!ctx || ctx->terminal_sent) {
         return;
     }
@@ -2227,13 +2212,14 @@ void dispatch_terminal_once(ProtoStreamContext* ctx, const char* finish_reason,
         static_cast<runanywhere::v1::FinishReason>(rac::llm::finish_reason_from_string(
             (finish_reason != nullptr) && finish_reason[0] != '\0' ? finish_reason : "stop")));
     if ((error_message != nullptr) && error_message[0] != '\0') {
-        rac::foundation::populate_sdk_error(final_result.mutable_error(),
-                                            RAC_ERROR_GENERATION_FAILED);
+        rac::foundation::populate_sdk_error(
+            final_result.mutable_error(),
+            error_code != RAC_SUCCESS ? error_code : RAC_ERROR_GENERATION_FAILED);
         final_result.mutable_error()->set_message(error_message);
     }
 
     dispatch_stream_event(ctx, "", true, runanywhere::v1::TOKEN_KIND_ANSWER, finish_reason,
-                          error_message, &final_result);
+                          error_message, &final_result, /*tool_call=*/nullptr, error_code);
 }
 
 rac_bool_t stream_token_callback(const char* token, rac_bool_t is_final, const char* finish_reason,
@@ -2279,6 +2265,11 @@ rac_bool_t stream_token_callback(const char* token, rac_bool_t is_final, const c
     if (tokens_in_delta > 0) {
         ctx->timing.total_tokens += tokens_in_delta;
         ctx->token_count = ctx->timing.total_tokens;
+    }
+
+    cleaned = rac::tokens::feed_valid_utf8(ctx->utf8, cleaned);
+    if (cleaned.empty()) {
+        return RAC_TRUE;
     }
 
     consume_thinking_aware_text(ctx, cleaned.c_str(), produced_ms);
@@ -2359,7 +2350,7 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
     if (!structured_error.empty()) {
-        rac::llm::release_lifecycle_llm(&ref);
+        fail_rejected_schema(&ref, prompt, structured_error);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }
@@ -2577,10 +2568,6 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     rac_llm_options_t options =
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
-    if (!structured_error.empty()) {
-        rac::llm::release_lifecycle_llm(&ref);
-        return RAC_ERROR_INVALID_ARGUMENT;
-    }
     options.streaming_enabled = RAC_TRUE;
 
     ProtoStreamContext ctx;
@@ -2594,6 +2581,14 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
                         request.options().reasoning().include_in_output();
     ctx.request_id = request.request_id();
     ctx.conversation_id = request.conversation_id();
+    if (!structured_error.empty()) {
+        // The terminal event copies the thread's last error details, which can
+        // still hold the details of an earlier failure.
+        rac_error_clear_details();
+        dispatch_terminal_once(&ctx, "error", structured_error.c_str(), RAC_ERROR_INVALID_ARGUMENT);
+        fail_rejected_schema(&ref, prompt, structured_error);
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
     bool template_prefills_open_tag = false;
     thinking_tags_from_request_or_model(request, ref, &ctx.thinking_open_tag,
                                         &ctx.thinking_close_tag, &template_prefills_open_tag);
@@ -2834,7 +2829,7 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
     if (!structured_error.empty()) {
-        rac::llm::release_lifecycle_llm(&ref);
+        fail_rejected_schema(&ref, query, structured_error);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           structured_error.c_str());
     }

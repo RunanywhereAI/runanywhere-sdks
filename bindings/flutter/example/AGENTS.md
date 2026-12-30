@@ -76,7 +76,7 @@ runanywhere_onnx      → ../../../bindings/flutter/packages/runanywhere_onnx
 These packages wrap pre-built native C++ libraries via Dart FFI (`dart:ffi`), not method channels. AI inference calls go directly from Dart → native `.so`/xcframework without any platform channel hop.
 
 - **Android**: `.so` files live in each SDK package's `android/src/main/jniLibs/` dirs. The Gradle property `runanywhere.useLocalNatives=true` (in `android/gradle.properties`) tells the build to use these local files instead of downloading from GitHub releases.
-- **iOS**: xcframeworks (`RACommons`, `RABackendLLAMACPP`, `RABackendMLX`, `RunAnywhereMLXRuntime`, `RunAnywhereMLXMetal`, `RABackendONNX`, `RABackendSherpa`) are staged in each SDK package's `ios/<package>/Frameworks/` directory. MLX intentionally uses CocoaPods so Hub/Crypto are app-root bundles; the other plugins can use SwiftPM. CocoaPods statically links the MLX core/backend archives and embeds the tiny dynamic `RunAnywhereMLXMetal` framework carrying the selected `default.metallib`. The loader uses `DynamicLibrary.process()` with `executable()` fallback. MLX executes only on a physical iOS device; its arm64 simulator slices support package, compile, link, and startup validation.
+- **iOS**: xcframeworks (`RACommons`, `RABackendLLAMACPP`, `RABackendMLX`, `RunAnywhereMLXRuntime`, `RunAnywhereMLXMetal`, `RABackendONNX`, `RABackendSherpa`) are staged in each SDK package's `ios/<package>/Frameworks/` directory. MLX intentionally uses CocoaPods so Audio/Crypto/Hub are app-root bundles; the other plugins can use SwiftPM. CocoaPods statically links the MLX core/backend archives and embeds the tiny dynamic `RunAnywhereMLXMetal` framework carrying the selected `default.metallib`. The loader uses `DynamicLibrary.process()` with `executable()` fallback. MLX executes only on a physical iOS device; its arm64 simulator slices support package, compile, link, and startup validation.
 
 If native binaries are missing (fresh clone), they must be staged first — see README's "Setup" section (step 2, "Build and stage native artifacts") or use `scripts/verify.sh` with `REFRESH_ANDROID_NATIVE=1` / `REFRESH_IOS_NATIVE=1`.
 
@@ -88,7 +88,7 @@ App startup runs `_initializeSDK()` from `initState` via `addPostFrameCallback`.
 
 1. **Backend registration** (`_registerBackends()`) — guarded by a static flag to survive hot-reload. Registers LlamaCpp, physical-device-only Apple MLX, ONNX/Sherpa, then QHexRT NPU (`QHexRT.isAvailable` guards Android/Snapdragon only; a no-op elsewhere); MLX reports unavailable in the iOS Simulator
 2. **SDK init** — reads API key / base URL from secure storage (`KeychainHelper`); calls `RunAnywhere.initialize(...)` with or without credentials
-3. **Catalog registration** (`ModelCatalogBootstrap.registerAll(mlxRegistered:)`) — seeds the curated model catalog on every cold launch (safe to re-run; commons merges runtime fields). Only the Apple MLX catalog section is gated on `mlxRegistered`; ONNX and QHexRT catalog entries register unconditionally regardless of whether those backends actually registered
+3. **Catalog registration** (`ModelCatalogBootstrap.registerAll(mlxRegistered:, qhexrtRegistered:)`) — seeds the curated model catalog on every cold launch (safe to re-run; commons merges runtime fields). Apple MLX entries are gated on `mlxRegistered`; QHexRT entries require `qhexrtRegistered` and a supported device capability probe. ONNX entries register unconditionally
 
 ### State Management
 

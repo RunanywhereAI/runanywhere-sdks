@@ -50,7 +50,7 @@ public data class StructuredResult(
     val value: String,
     val raw: String,
     val valid: Boolean,
-    val mode: StructuredOutputMode = StructuredOutputMode.VALIDATION_ONLY,
+    val mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
     val timeToFirstTokenMs: Long = 0L,
@@ -162,6 +162,12 @@ public class SegmentationResult internal constructor(
     public val classes: List<ClassInfo>,
     /** RGBA overlay, present only when `includeDiagnosticImage` was requested. */
     public val diagnosticImage: ByteArray?,
+    /**
+     * Chosen-class probabilities as one byte per source pixel (unsigned 0..255),
+     * row-major like [classMask], with `width * height` bytes when provided.
+     * Null when confidence was not requested.
+     */
+    public val confidenceMask: ByteArray? = null,
 )
 
 /** One retrieved chunk with its similarity score. */

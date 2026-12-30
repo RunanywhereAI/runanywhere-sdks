@@ -22,20 +22,26 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "features/llm/tool_calling_internal.h"
+#include "features/llm/tool_calling_key_repair_internal.h"
+#include "features/llm/utf8_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/llm/rac_tool_calling.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include "tool_calling.pb.h"
+
+#include "features/llm/tool_calling_result_internal.h"
 #endif
 
 using nlohmann::json;
@@ -77,13 +83,11 @@ static int64_t next_tool_call_id() {
     return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Standard keys for tool name (case-insensitive matching)
-static const char* TOOL_NAME_KEYS[] = {"tool",   "name",   "function", "func",
-                                       "method", "action", "command",  nullptr};
-
-// Standard keys for arguments (case-insensitive matching)
-static const char* ARGUMENT_KEYS[] = {"arguments",  "args",  "params",
-                                      "parameters", "input", nullptr};
+// Standard keys for tool name and for arguments (case-insensitive matching).
+// The tables live in tool_calling_key_repair_internal.h so the key-collision
+// scan reads the same aliases, in the same order, as this parser.
+static const char* const* const TOOL_NAME_KEYS = rac::llm::tool_calling::kToolNameKeys;
+static const char* const* const ARGUMENT_KEYS = rac::llm::tool_calling::kArgumentKeys;
 
 // =============================================================================
 // FORMAT DETECTION AND NAMING
@@ -184,12 +188,16 @@ extern "C" rac_tool_call_format_t rac_tool_call_detect_format(const char* llm_ou
                     if (*a == ')') {
                         return RAC_TOOL_FORMAT_PYTHONIC;  // [name()]
                     }
-                    const bool arg_ident =
-                        (*a >= 'a' && *a <= 'z') || (*a >= 'A' && *a <= 'Z') || *a == '_';
+                    // Non-ASCII bytes, including malformed UTF-8, must reach
+                    // argument-key repair. Keep ASCII identifier boundaries
+                    // strict so punctuation and delimiters do not match.
+                    const bool arg_ident = (*a >= 'a' && *a <= 'z') || (*a >= 'A' && *a <= 'Z') ||
+                                           *a == '_' || static_cast<unsigned char>(*a) >= 0x80;
                     if (arg_ident) {
                         const char* k = a;
                         while ((*k >= 'a' && *k <= 'z') || (*k >= 'A' && *k <= 'Z') ||
-                               (*k >= '0' && *k <= '9') || *k == '_') {
+                               (*k >= '0' && *k <= '9') || *k == '_' ||
+                               static_cast<unsigned char>(*k) >= 0x80) {
                             ++k;
                         }
                         while (*k == ' ') {
@@ -908,19 +916,43 @@ static std::string validation_errors_to_json(const std::vector<std::string>& err
     for (const auto& error : errors) {
         arr.push_back(error);
     }
-    return arr.dump();
+    return arr.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 // =============================================================================
 // JSON NORMALIZATION
 // =============================================================================
 
+/**
+ * @brief Normalize a tool-call JSON payload, repairing malformed UTF-8.
+ *
+ * Rejects payloads whose distinct raw keys decode to the same key after repair
+ * (`RAC_ERROR_INVALID_ARGUMENT`), then repairs bytes and re-serializes valid
+ * JSON, falling back to the unquoted-key normalizer when the fast parse fails.
+ *
+ * @param json_str Raw JSON payload (must not be null).
+ * @param out_normalized Receives the owned normalized string on success.
+ * @return RAC_SUCCESS (repaired on the fast path, or via the unquoted-key
+ *         scanner when the fast parser rejects the payload),
+ *         RAC_ERROR_INVALID_ARGUMENT for ambiguous keys,
+ *         RAC_ERROR_OUT_OF_MEMORY on allocation failure, or RAC_ERROR_INTERNAL
+ *         for an unexpected exception.
+ */
 extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
                                                        char** out_normalized) try {
     if (!json_str || !out_normalized) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
     *out_normalized = nullptr;
+
+    if (rac::llm::tool_calling::has_repaired_key_collision(json_str)) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+
+    // Repair before the fast parse as well as unquoted-key normalization, so
+    // malformed model bytes do not make otherwise valid JSON take the scanner path.
+    const std::string sanitized = rac::llm::sanitize_utf8(json_str);
+    json_str = sanitized.c_str();
 
     // Valid JSON needs no repair. Parsing and re-serializing it first avoids
     // the permissive unquoted-key scanner ever mistaking array elements after
@@ -1033,6 +1065,12 @@ extern "C" rac_result_t rac_tool_call_normalize_json(const char* json_str,
  * An envelope such as {"function": {"name": ..., "arguments": ...}} is unwrapped
  * once, and so is the single call in OpenAI's {"tool_calls": [...]} array.
  * @p nesting tells the inner passes which of these they are.
+ *
+ * A {"tool_calls": [...]} array with several calls is unwrapped only when the
+ * caller passes @p out_extra_calls: the first call fills the outputs and the
+ * rest are appended there, in order, up to the sink's limit. Without a sink the
+ * array keeps the name-as-key reading, so a single-call caller never drops
+ * calls silently.
  */
 enum class ToolCallNesting {
     kTopLevel,
@@ -1040,9 +1078,25 @@ enum class ToolCallNesting {
     kEnvelope,      // inside an envelope: 1 and 2 only
 };
 
+// A call after the first in a multi-element {"tool_calls": [...]} array.
+struct ExtraToolCall {
+    std::string tool_name;
+    std::string arguments_json;
+};
+
+// Receives the calls after the first in a multi-element array. Only `limit` of
+// them are kept (the caller's remaining max_tool_calls budget), so a huge array
+// cannot balloon memory; every element is still resolved, so whether the array
+// unwraps at all does not depend on the budget.
+struct ExtraToolCallSink {
+    std::vector<ExtraToolCall> calls;
+    size_t limit = 0;
+};
+
 static ToolParseStatus
 extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** out_args_json,
-                           ToolCallNesting nesting = ToolCallNesting::kTopLevel) {
+                           ToolCallNesting nesting = ToolCallNesting::kTopLevel,
+                           ExtraToolCallSink* out_extra_calls = nullptr) {
     *out_tool_name = nullptr;
     *out_args_json = nullptr;
 
@@ -1229,8 +1283,9 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
     }
 
     // OpenAI's wire shape: {"tool_calls": [{"type": "function", "function": {...}}]}.
-    // Only a lone call is unwrapped; with several, taking the first would drop
-    // the rest without a trace.
+    // A lone call is always unwrapped. Several are unwrapped only into a caller's
+    // extra-call sink, and only when every element resolves to a call; otherwise
+    // taking the first would drop the rest without a trace.
     {
         char* value = nullptr;
         json_value_kind_t kind = JSON_VALUE_STRING;
@@ -1249,6 +1304,55 @@ extract_tool_name_and_args(const char* json_obj, char** out_tool_name, char** ou
                 call.c_str(), out_tool_name, out_args_json, ToolCallNesting::kArrayElement);
             if (call_status != ToolParseStatus::kNoMatch) {
                 return call_status;
+            }
+        } else if (calls_status == ToolParseStatus::kSuccess && kind == JSON_VALUE_ARRAY &&
+                   out_extra_calls && calls.is_array() && calls.size() > 1) {
+            // The first call plus at most `limit` extras are retained; the
+            // elements past that are resolved for validation only.
+            const size_t keep = std::min(calls.size(), out_extra_calls->limit + 1);
+            std::vector<ExtraToolCall> resolved;
+            resolved.reserve(keep);
+            ToolParseStatus array_status = ToolParseStatus::kSuccess;
+            for (const auto& element : calls) {
+                if (!element.is_object()) {
+                    array_status = ToolParseStatus::kNoMatch;
+                    break;
+                }
+                const std::string call = element.dump();
+                char* name = nullptr;
+                char* args = nullptr;
+                array_status = extract_tool_name_and_args(call.c_str(), &name, &args,
+                                                          ToolCallNesting::kArrayElement);
+                const std::unique_ptr<char, decltype(&std::free)> owned_name(name, &std::free);
+                const std::unique_ptr<char, decltype(&std::free)> owned_args(args, &std::free);
+                if (array_status != ToolParseStatus::kSuccess) {
+                    break;
+                }
+                if (!owned_name || !owned_args) {
+                    array_status = ToolParseStatus::kNoMatch;
+                    break;
+                }
+                if (resolved.size() < keep) {
+                    resolved.push_back({owned_name.get(), owned_args.get()});
+                }
+            }
+            if (array_status == ToolParseStatus::kSuccess) {
+                *out_tool_name = dup_owned_string(resolved.front().tool_name);
+                *out_args_json = dup_owned_string(resolved.front().arguments_json);
+                if (!*out_tool_name || !*out_args_json) {
+                    free(*out_tool_name);
+                    free(*out_args_json);
+                    *out_tool_name = nullptr;
+                    *out_args_json = nullptr;
+                    return ToolParseStatus::kOutOfMemory;
+                }
+                out_extra_calls->calls.insert(out_extra_calls->calls.end(),
+                                              std::make_move_iterator(resolved.begin() + 1),
+                                              std::make_move_iterator(resolved.end()));
+                return ToolParseStatus::kSuccess;
+            }
+            if (array_status != ToolParseStatus::kNoMatch) {
+                return array_status;
             }
         }
     }
@@ -1435,7 +1539,9 @@ static std::string decode_lfm2_single_quoted_string(const std::string& value) {
 }
 
 static json parse_lfm2_argument_value(const std::string& raw_value) {
-    const std::string value = trim_ascii_whitespace(raw_value);
+    // Repair before parsing so quoted strings lose their delimiters and nested
+    // objects/arrays retain their types instead of falling back to raw strings.
+    const std::string value = rac::llm::sanitize_utf8(trim_ascii_whitespace(raw_value));
     if (value == "True") {
         return true;
     }
@@ -1448,11 +1554,41 @@ static json parse_lfm2_argument_value(const std::string& raw_value) {
     if (value.size() >= 2 && value.front() == '\'' && value.back() == '\'') {
         return decode_lfm2_single_quoted_string(value);
     }
-    json parsed = json::parse(value, nullptr, false);
-    if (!parsed.is_discarded()) {
-        return parsed;
+    // Observe decoded keys before insertion: repair and JSON escapes can make
+    // distinct spellings identical. Each object has its own key scope, even
+    // when nested inside an array.
+    std::vector<std::unordered_set<std::string>> object_keys;
+    bool duplicate_key = false;
+    const auto check_keys = [&](int, json::parse_event_t event, json& parsed_value) {
+        switch (event) {
+            case json::parse_event_t::object_start:
+                object_keys.emplace_back();
+                break;
+            case json::parse_event_t::key:
+                if (!object_keys.back().insert(parsed_value.get<std::string>()).second) {
+                    duplicate_key = true;
+                }
+                break;
+            case json::parse_event_t::object_end:
+                object_keys.pop_back();
+                break;
+            default:
+                break;
+        }
+        return true;
+    };
+    json parsed = json::parse(value, check_keys, false);
+    if (parsed.is_discarded()) {
+        // Preserve the existing raw-string fallback for invalid JSON syntax,
+        // even when duplicate keys were observed before the parse failed.
+        return value;
     }
-    return value;
+    if (duplicate_key) {
+        // A successfully parsed ambiguous object must reject the call;
+        // falling back to its raw text would hide the lost argument value.
+        return json(json::value_t::discarded);
+    }
+    return parsed;
 }
 
 static bool lfm2_arguments_to_json(const std::string& args, std::string* out_json) {
@@ -1469,14 +1605,24 @@ static bool lfm2_arguments_to_json(const std::string& args, std::string* out_jso
         if (assignment == std::string::npos) {
             return false;
         }
-        const std::string key = trim_ascii_whitespace(argument.substr(0, assignment));
+        const std::string key =
+            rac::llm::sanitize_utf8(trim_ascii_whitespace(argument.substr(0, assignment)));
         const std::string value = trim_ascii_whitespace(argument.substr(assignment + 1));
         if (key.empty() || value.empty()) {
             return false;
         }
-        result[key] = parse_lfm2_argument_value(value);
+        // Repair keys before insertion so serialization cannot create duplicate
+        // JSON members. Ambiguous calls must not silently lose an argument.
+        if (result.contains(key)) {
+            return false;
+        }
+        json parsed_value = parse_lfm2_argument_value(value);
+        if (parsed_value.is_discarded()) {
+            return false;
+        }
+        result[key] = std::move(parsed_value);
     }
-    *out_json = result.dump();
+    *out_json = result.dump(-1, ' ', false, json::error_handler_t::replace);
     return true;
 }
 
@@ -1732,8 +1878,9 @@ static ToolParseStatus parse_pythonic_format(const char* llm_output, char** out_
  *
  * @return Structured parse status distinguishing no match from allocation failure
  */
-static ToolParseStatus parse_default_format(const char* llm_output, char** out_tool_name,
-                                            char** out_args_json, char** out_clean_text);
+static ToolParseStatus
+parse_default_format(const char* llm_output, char** out_tool_name, char** out_args_json,
+                     char** out_clean_text, ExtraToolCallSink* out_extra_calls = nullptr);
 
 // =============================================================================
 // PARSE TOOL CALL - Main entry points
@@ -1751,7 +1898,8 @@ extern "C" rac_result_t rac_tool_call_parse(const char* llm_output, rac_tool_cal
  * Parses the default <tool_call>JSON</tool_call> format.
  */
 static ToolParseStatus parse_default_format(const char* llm_output, char** out_tool_name,
-                                            char** out_args_json, char** out_clean_text) {
+                                            char** out_args_json, char** out_clean_text,
+                                            ExtraToolCallSink* out_extra_calls) {
     *out_tool_name = nullptr;
     *out_args_json = nullptr;
     *out_clean_text = nullptr;
@@ -1813,8 +1961,13 @@ static ToolParseStatus parse_default_format(const char* llm_output, char** out_t
     // Extract tool name and arguments
     const std::unique_ptr<char, decltype(&std::free)> owned_normalized_json(normalized_json,
                                                                            &std::free);
-    const ToolParseStatus extract_status =
-        extract_tool_name_and_args(owned_normalized_json.get(), out_tool_name, out_args_json);
+    // Extra calls are staged locally so a later failure in this function
+    // leaves the caller's sink untouched.
+    ExtraToolCallSink extra_calls;
+    extra_calls.limit = out_extra_calls ? out_extra_calls->limit : 0;
+    const ToolParseStatus extract_status = extract_tool_name_and_args(
+        owned_normalized_json.get(), out_tool_name, out_args_json, ToolCallNesting::kTopLevel,
+        out_extra_calls ? &extra_calls : nullptr);
     if (extract_status != ToolParseStatus::kSuccess) {
         return extract_status;
     }
@@ -1850,12 +2003,20 @@ static ToolParseStatus parse_default_format(const char* llm_output, char** out_t
     memcpy(*out_clean_text, clean_text.c_str() + trim_start, clean_len);
     (*out_clean_text)[clean_len] = '\0';
 
+    if (out_extra_calls) {
+        out_extra_calls->calls.insert(out_extra_calls->calls.end(),
+                                      std::make_move_iterator(extra_calls.calls.begin()),
+                                      std::make_move_iterator(extra_calls.calls.end()));
+    }
     return ToolParseStatus::kSuccess;
 }
 
-extern "C" rac_result_t rac_tool_call_parse_with_format(const char* llm_output,
-                                                        rac_tool_call_format_t format,
-                                                        rac_tool_call_t* out_result) {
+// Parses one call into @p out_result. With @p out_extra_calls, the rest of a
+// multi-element {"tool_calls": [...]} array lands there (see
+// extract_tool_name_and_args); the public C entry points pass none.
+static rac_result_t parse_tool_call_impl(const char* llm_output, rac_tool_call_format_t format,
+                                         rac_tool_call_t* out_result,
+                                         ExtraToolCallSink* out_extra_calls) {
     if (!llm_output || !out_result) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -1878,8 +2039,9 @@ extern "C" rac_result_t rac_tool_call_parse_with_format(const char* llm_output,
     try {
         switch (format) {
             case RAC_TOOL_FORMAT_DEFAULT:
-                parse_status = parse_default_format(llm_output, &parsed.tool_name,
-                                                    &parsed.arguments_json, &parsed.clean_text);
+                parse_status =
+                    parse_default_format(llm_output, &parsed.tool_name, &parsed.arguments_json,
+                                         &parsed.clean_text, out_extra_calls);
                 break;
 
             case RAC_TOOL_FORMAT_LFM2:
@@ -1891,8 +2053,9 @@ extern "C" rac_result_t rac_tool_call_parse_with_format(const char* llm_output,
                 // fall-through to the default parser recovers a well-formed call in that shape
                 // rather than silently dropping it.
                 if (parse_status == ToolParseStatus::kNoMatch) {
-                    parse_status = parse_default_format(
-                        llm_output, &parsed.tool_name, &parsed.arguments_json, &parsed.clean_text);
+                    parse_status =
+                        parse_default_format(llm_output, &parsed.tool_name, &parsed.arguments_json,
+                                             &parsed.clean_text, out_extra_calls);
                     if (parse_status == ToolParseStatus::kSuccess) {
                         effective_format = RAC_TOOL_FORMAT_DEFAULT;
                     }
@@ -1946,6 +2109,12 @@ extern "C" rac_result_t rac_tool_call_parse_with_format(const char* llm_output,
     }
 
     return RAC_SUCCESS;
+}
+
+extern "C" rac_result_t rac_tool_call_parse_with_format(const char* llm_output,
+                                                        rac_tool_call_format_t format,
+                                                        rac_tool_call_t* out_result) {
+    return parse_tool_call_impl(llm_output, format, out_result, nullptr);
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -2394,13 +2563,27 @@ extern "C" rac_result_t rac_tool_call_parse_proto(const uint8_t* request_proto_b
 
     OwnedToolCall parsed;
     const bool use_explicit_format = request.has_options() && request.options().has_format();
-    const rac_result_t rc = use_explicit_format
-                                ? rac_tool_call_parse_with_format(
-                                      request.text().c_str(),
-                                      rac_tool_call_format_from_name(
-                                          tool_format_key_from_proto(request.options().format())),
-                                      parsed.out())
-                                : rac_tool_call_parse(request.text().c_str(), parsed.out());
+    const bool parallel = request.has_options() && request.options().parallel_tool_calls();
+    // Only consulted under parallel_tool_calls.
+    const int32_t budget =
+        request.options().has_max_tool_calls() && request.options().max_tool_calls() > 0
+            ? request.options().max_tool_calls()
+            : 5;
+    // Parses @p text, collecting the rest of a multi-element tool_calls array
+    // into @p extra_calls when the caller opted into parallel_tool_calls.
+    const auto parse_text = [&](const char* text, rac_tool_call_t* out_call,
+                                ExtraToolCallSink* extra_calls) {
+        const rac_tool_call_format_t format =
+            use_explicit_format
+                ? rac_tool_call_format_from_name(
+                      tool_format_key_from_proto(request.options().format()))
+                : rac_tool_call_detect_format(text);
+        return parse_tool_call_impl(text, format, out_call, parallel ? extra_calls : nullptr);
+    };
+    // The first call takes one slot of the budget; the array may fill the rest.
+    ExtraToolCallSink extra_calls;
+    extra_calls.limit = static_cast<size_t>(budget - 1);
+    const rac_result_t rc = parse_text(request.text().c_str(), parsed.out(), &extra_calls);
     if (rc != RAC_SUCCESS) {
         return set_tool_parse_proto_error(out_result, request.text(), "tool-call parsing failed",
                                           rc);
@@ -2411,15 +2594,16 @@ extern "C" rac_result_t rac_tool_call_parse_proto(const uint8_t* request_proto_b
     result.set_has_tool_call(has_tool_call);
     result.set_remaining_text(parsed.get().clean_text ? parsed.get().clean_text : request.text());
 
-    const auto append_parsed_call = [&result, &request](const rac_tool_call_t& call) {
-        const int64_t call_number = call.call_id != 0 ? call.call_id : next_tool_call_id();
+    const auto append_call = [&result, &request](const char* tool_name, const char* arguments_json,
+                                                 int64_t parsed_call_id) {
+        const int64_t call_number = parsed_call_id != 0 ? parsed_call_id : next_tool_call_id();
         const int64_t created_at_ms = static_cast<int64_t>(std::time(nullptr)) * 1000;
         std::string call_id = "call_";
         call_id += std::to_string(call_number);
         auto* tool_call = result.add_tool_calls();
         tool_call->set_id(call_id);
-        tool_call->set_name(call.tool_name ? call.tool_name : "");
-        tool_call->set_arguments_json(call.arguments_json ? call.arguments_json : "{}");
+        tool_call->set_name(tool_name ? tool_name : "");
+        tool_call->set_arguments_json(arguments_json ? arguments_json : "{}");
         // ToolCall.type (was the constant "function") was deleted outright
         // (idl/tool_calling.proto, tools-reserve-dead-fields) — no code reads
         // it, so there is nothing to set.
@@ -2428,12 +2612,16 @@ extern "C" rac_result_t rac_tool_call_parse_proto(const uint8_t* request_proto_b
     };
 
     if (has_tool_call) {
-        append_parsed_call(parsed.get());
+        append_call(parsed.get().tool_name, parsed.get().arguments_json, parsed.get().call_id);
 
         // parallel_tool_calls: one model turn may emit several envelopes.
         // The C parser extracts one envelope per invocation, so re-parse the
         // clean text it hands back until no envelope remains. Only the caller
         // that opted in pays this cost; the default path stays single-parse.
+        // An envelope holding OpenAI's {"tool_calls": [...]} array with several
+        // calls hands the calls after the first back as extra_calls (the clean
+        // text never contains what was inside the tag), and they are appended
+        // here, in order, before the next envelope is parsed.
         //
         // Guardrails against a real failure mode observed with small models
         // under AUTO (no grammar constraint): the model repeats the SAME
@@ -2445,25 +2633,36 @@ extern "C" rac_result_t rac_tool_call_parse_proto(const uint8_t* request_proto_b
         // user's request. Stop harvesting the moment a call repeats the
         // immediately-preceding (name, arguments) pair, and never harvest
         // more than the request's own max_tool_calls budget.
-        if (request.has_options() && request.options().parallel_tool_calls()) {
-            const int32_t budget =
-                request.options().has_max_tool_calls() && request.options().max_tool_calls() > 0
-                    ? request.options().max_tool_calls()
-                    : 5;
+        if (parallel) {
             std::string last_name = parsed.get().tool_name ? parsed.get().tool_name : "";
             std::string last_args =
                 parsed.get().arguments_json ? parsed.get().arguments_json : "{}";
+            // Appends @p calls under the budget and the repeat guard; false
+            // once harvesting must stop.
+            const auto append_extra_calls = [&](const std::vector<ExtraToolCall>& calls) {
+                for (const ExtraToolCall& call : calls) {
+                    if (result.tool_calls_size() >= budget) {
+                        return false;
+                    }
+                    if (call.tool_name == last_name && call.arguments_json == last_args) {
+                        return false;
+                    }
+                    append_call(call.tool_name.c_str(), call.arguments_json.c_str(), 0);
+                    last_name = call.tool_name;
+                    last_args = call.arguments_json;
+                }
+                return true;
+            };
             std::string remainder = parsed.get().clean_text ? parsed.get().clean_text : "";
-            while (!remainder.empty() && result.tool_calls_size() < budget) {
+            bool harvesting = append_extra_calls(extra_calls.calls);
+            while (harvesting && !remainder.empty() && result.tool_calls_size() < budget) {
                 OwnedToolCall next;
+                // This envelope's first call takes one of the remaining slots.
+                ExtraToolCallSink next_extra_calls;
+                next_extra_calls.limit =
+                    static_cast<size_t>(budget - result.tool_calls_size() - 1);
                 const rac_result_t next_rc =
-                    use_explicit_format
-                        ? rac_tool_call_parse_with_format(
-                              remainder.c_str(),
-                              rac_tool_call_format_from_name(
-                                  tool_format_key_from_proto(request.options().format())),
-                              next.out())
-                        : rac_tool_call_parse(remainder.c_str(), next.out());
+                    parse_text(remainder.c_str(), next.out(), &next_extra_calls);
                 if (next_rc != RAC_SUCCESS) {
                     return set_tool_parse_proto_error(
                         out_result, request.text(), "tool-call parsing failed", next_rc);
@@ -2480,10 +2679,11 @@ extern "C" rac_result_t rac_tool_call_parse_proto(const uint8_t* request_proto_b
                     // rather than treat the stutter as further intent.
                     break;
                 }
-                append_parsed_call(next.get());
+                append_call(next.get().tool_name, next.get().arguments_json, next.get().call_id);
                 remainder = next.get().clean_text ? next.get().clean_text : "";
                 last_name = next_name;
                 last_args = next_args;
+                harvesting = append_extra_calls(next_extra_calls.calls);
             }
             result.set_remaining_text(remainder);
         }
@@ -2622,20 +2822,10 @@ static rac_result_t format_prompt_proto_impl(const uint8_t* request_proto_bytes,
             }
         }
 
-        const auto result_json = [](const runanywhere::v1::ToolResult& value) {
-            if (!value.result_json().empty()) {
-                return value.result_json();
-            }
-            if (value.has_error() && !value.error().empty()) {
-                json error = json::object();
-                error["error"] = value.error();
-                return error.dump();
-            }
-            return std::string("{}");
-        };
+        using rac::llm::tool_calling::tool_result_payload_json;
 
         if (request.tool_results_size() == 1) {
-            const std::string payload = result_json(tool_result);
+            const std::string payload = tool_result_payload_json(tool_result);
             rc = rac_tool_call_build_followup_prompt(
                 request.user_prompt().c_str(),
                 tools_prompt.empty() ? nullptr : tools_prompt.c_str(),
@@ -2659,7 +2849,7 @@ static rac_result_t format_prompt_proto_impl(const uint8_t* request_proto_bytes,
                 followup += "\nTool '";
                 followup += name;
                 followup += "' result:\n";
-                followup += result_json(recorded);
+                followup += tool_result_payload_json(recorded);
                 followup += "\n";
             }
             followup += "\nUsing all results above, answer the original question. ";
@@ -2984,7 +3174,7 @@ static rac_result_t finalize_tool_validation(rac_tool_call_validation_t* out_val
     }
 
     if (!errors.empty()) {
-        out_validation->error_message = dup_owned_string(errors.front());
+        out_validation->error_message = dup_owned_string(rac::llm::sanitize_utf8(errors.front()));
         if (!out_validation->error_message) {
             rac_tool_call_validation_free(out_validation);
             return RAC_ERROR_OUT_OF_MEMORY;

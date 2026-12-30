@@ -24,6 +24,7 @@
 #include "core/internal/platform_compat.h"
 #include "features/common/rac_component_lifecycle_internal.h"
 #include "features/common/special_token_filter.h"
+#include "features/common/utf8_stream_boundary.h"
 #include "features/vlm/rac_vlm_lifecycle_bridge.h"
 #include "infrastructure/rac_path_safety_internal.h"
 #include "rac/core/capabilities/rac_lifecycle.h"
@@ -76,17 +77,13 @@ struct rac_vlm_component {
     rac_vlm_component() : lifecycle(nullptr) {
         config = RAC_VLM_CONFIG_DEFAULT;
 
-        // Initialize default options
+        // Start from the shared defaults so every field is set (these options
+        // are used whenever process() gets NULL options), then keep this
+        // component's own sampling defaults.
+        default_options = RAC_VLM_OPTIONS_DEFAULT;
         default_options.max_tokens = 2048;
         default_options.temperature = 0.7f;
         default_options.top_p = 0.9f;
-        default_options.stop_sequences = nullptr;
-        default_options.num_stop_sequences = 0;
-        default_options.streaming_enabled = RAC_TRUE;
-        default_options.system_prompt = nullptr;
-        default_options.max_image_size = 0;
-        default_options.n_threads = 0;
-        default_options.use_gpu = RAC_TRUE;
     }
 };
 
@@ -538,7 +535,6 @@ extern "C" rac_bool_t rac_vlm_component_supports_streaming(rac_handle_t handle) 
 /**
  * Internal structure for VLM streaming context.
  *
- * full_text accumulates raw tokens (including special tokens) for debugging/metrics.
  * cleaned_text accumulates stripped tokens and is used for the final result text.
  */
 struct vlm_stream_context {
@@ -551,7 +547,6 @@ struct vlm_stream_context {
     std::chrono::steady_clock::time_point start_time;
     std::chrono::steady_clock::time_point first_token_time;
     bool first_token_recorded;
-    std::string full_text;
     std::string cleaned_text;
     int32_t prompt_tokens;
     int32_t token_count;
@@ -560,6 +555,7 @@ struct vlm_stream_context {
     // `<end_of_utterance>` across two callbacks, and neither half is
     // recognisable on its own.
     rac::tokens::StreamFilter filter;
+    rac::tokens::Utf8Assembler utf8;
 };
 
 /**
@@ -589,14 +585,16 @@ static rac_bool_t vlm_stream_token_callback(const char* token, void* user_data) 
         ctx->first_token_time = std::chrono::steady_clock::now();
     }
 
-    // Accumulate raw text for debugging and cleaned text for the final result
-    ctx->full_text += token;
     ctx->cleaned_text += cleaned;
     ctx->token_count++;
 
     // Forward only non-empty cleaned tokens to the user callback
     if (!cleaned.empty() && ctx->token_callback) {
-        return ctx->token_callback(cleaned.c_str(), ctx->user_data);
+        const std::string deliverable = rac::tokens::feed_valid_utf8(ctx->utf8, cleaned);
+        if (deliverable.empty()) {
+            return RAC_TRUE;
+        }
+        return ctx->token_callback(deliverable.c_str(), ctx->user_data);
     }
 
     return RAC_TRUE;
@@ -655,7 +653,6 @@ extern "C" rac_result_t rac_vlm_component_process_stream(
 
     // Pre-allocate string capacity to avoid repeated reallocations during streaming.
     // Typical VLM responses are a few hundred tokens (~2KB text).
-    ctx.full_text.reserve(2048);
     ctx.cleaned_text.reserve(2048);
 
     // Perform streaming generation
@@ -678,8 +675,16 @@ extern "C" rac_result_t rac_vlm_component_process_stream(
     const std::string held_tail = ctx.filter.flush();
     if (!held_tail.empty()) {
         ctx.cleaned_text += held_tail;
-        if (token_callback) {
-            token_callback(held_tail.c_str(), user_data);
+    }
+    ctx.cleaned_text.resize(ctx.cleaned_text.size() -
+                            rac::tokens::incomplete_utf8_tail(ctx.cleaned_text));
+    ctx.cleaned_text = rac::utf8::replace_invalid(ctx.cleaned_text);
+
+    if (token_callback) {
+        std::string deliverable = rac::tokens::feed_valid_utf8(ctx.utf8, held_tail);
+        deliverable += ctx.utf8.flush();
+        if (!deliverable.empty()) {
+            token_callback(deliverable.c_str(), user_data);
         }
     }
 
@@ -690,9 +695,7 @@ extern "C" rac_result_t rac_vlm_component_process_stream(
     int64_t total_time_ms = total_duration.count();
 
     rac_vlm_result_t final_result = {};
-    // Use cleaned_text (special tokens stripped) for the final result.
-    // Fall back to full_text if no cleaned tokens were produced.
-    const std::string& result_text = ctx.cleaned_text.empty() ? ctx.full_text : ctx.cleaned_text;
+    const std::string& result_text = ctx.cleaned_text;
     final_result.text = strdup(result_text.c_str());
     if (!final_result.text) {
         RAC_LOG_ERROR(LOG_CAT, "Failed to allocate result text");
@@ -1037,8 +1040,10 @@ rac_result_t parse_vlm_generation_request(const uint8_t* request_bytes, size_t r
     if (image_rc != RAC_SUCCESS) {
         return image_rc;
     }
-    if (!rac::foundation::rac_vlm_options_from_proto(options_proto, vision_proto, out_options)) {
-        return rac_proto_buffer_set_error(out_error, RAC_ERROR_DECODING_ERROR,
+    const rac_result_t options_rc =
+        rac::foundation::rac_vlm_options_from_proto(options_proto, vision_proto, out_options);
+    if (options_rc != RAC_SUCCESS) {
+        return rac_proto_buffer_set_error(out_error, options_rc,
                                           "failed to convert VLMGenerationRequest");
     }
     if (!*out_prompt || (*out_prompt)[0] == '\0') {
@@ -1112,6 +1117,8 @@ struct GeneratedStreamCtx {
 
     // Per-stream sentinel filter; see vlm_stream_context::filter.
     rac::tokens::StreamFilter filter;
+    rac::tokens::Utf8Assembler utf8;
+    bool first_token_published{false};
 };
 
 bool serialize_vlm_stream_event(const runanywhere::v1::VLMStreamEvent& event,
@@ -1196,24 +1203,26 @@ rac_bool_t generated_stream_token_trampoline(const char* token, void* user_data)
         }
     }
 
+    const std::string emit = rac::tokens::feed_valid_utf8(ctx->utf8, display);
+    if (emit.empty()) {
+        return RAC_TRUE;
+    }
+
     runanywhere::v1::SDKEvent event;
     populate_envelope(&event, runanywhere::v1::ERROR_SEVERITY_INFO);
     auto* generation = event.mutable_generation();
-    generation->set_kind(ctx->token_count == 1
-                             ? runanywhere::v1::GENERATION_EVENT_KIND_FIRST_TOKEN_GENERATED
-                             : runanywhere::v1::GENERATION_EVENT_KIND_TOKEN_GENERATED);
-    generation->set_token(display);
+    generation->set_kind(ctx->first_token_published
+                             ? runanywhere::v1::GENERATION_EVENT_KIND_TOKEN_GENERATED
+                             : runanywhere::v1::GENERATION_EVENT_KIND_FIRST_TOKEN_GENERATED);
+    ctx->first_token_published = true;
+    generation->set_token(emit);
     generation->set_output_tokens(ctx->token_count);
     if (ctx->ref->model_id)
         generation->set_model_id(ctx->ref->model_id);
     publish_event(event);
 
-    if (display.empty()) {
-        return RAC_TRUE;
-    }
-
     return dispatch_vlm_stream_event(ctx, runanywhere::v1::VLM_STREAM_EVENT_KIND_TOKEN,
-                                     display.c_str(), false, nullptr, nullptr, 0);
+                                     emit.c_str(), false, nullptr, nullptr, 0);
 }
 
 // Release whatever sentinel prefix the filter is still holding once the
@@ -1225,12 +1234,18 @@ void flush_held_stream_text(GeneratedStreamCtx* ctx) {
         return;
     }
     const std::string tail = ctx->filter.flush();
-    if (tail.empty()) {
+    if (!tail.empty()) {
+        ctx->text += tail;
+        ++ctx->token_count;
+    }
+    std::string emit = rac::tokens::feed_valid_utf8(ctx->utf8, tail);
+    emit += ctx->utf8.flush();
+    ctx->text.resize(ctx->text.size() - rac::tokens::incomplete_utf8_tail(ctx->text));
+    ctx->text = rac::utf8::replace_invalid(ctx->text);
+    if (emit.empty()) {
         return;
     }
-    ctx->text += tail;
-    ++ctx->token_count;
-    dispatch_vlm_stream_event(ctx, runanywhere::v1::VLM_STREAM_EVENT_KIND_TOKEN, tail.c_str(),
+    dispatch_vlm_stream_event(ctx, runanywhere::v1::VLM_STREAM_EVENT_KIND_TOKEN, emit.c_str(),
                               false, nullptr, nullptr, 0);
 }
 
@@ -1356,10 +1371,13 @@ rac_result_t rac_vlm_generate_proto(const uint8_t* request_proto_bytes, size_t r
         rc = rac_proto_buffer_set_error(out_result, RAC_ERROR_ENCODING_ERROR,
                                         "failed to encode VLMResult");
     } else {
-        // The streaming verb filters sentinels per token; this one published the
-        // engine's answer verbatim, so a trailing `<end_of_utterance>` reached
-        // chat-with-image intact. Same filter, applied to the whole answer.
-        result.set_text(rac::tokens::strip_special_tokens(result.text()));
+        // The streaming verb filters sentinels per token and repairs UTF-8
+        // before delivery; this one published the engine's answer verbatim, so
+        // a trailing `<end_of_utterance>` or a reply cut mid-character reached
+        // the proto boundary as-is. Apply the same filter and repair here.
+        std::string text = rac::tokens::strip_special_tokens(result.text());
+        text.resize(text.size() - rac::tokens::incomplete_utf8_tail(text));
+        result.set_text(rac::utf8::replace_invalid(text));
         rc = copy_proto(result, out_result);
     }
     // Prefer the decoded dimensions from the backend (the caller's rac_vlm_image

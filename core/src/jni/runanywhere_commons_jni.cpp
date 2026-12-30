@@ -51,6 +51,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -98,6 +99,7 @@
 #include "rac/infrastructure/device/rac_device_facts.h"
 #include "rac/infrastructure/device/rac_device_manager.h"
 #include "rac/infrastructure/download/rac_download_orchestrator.h"
+#include "rac/infrastructure/file_management/rac_directory_probe.h"
 #include "rac/infrastructure/file_management/rac_file_manager.h"
 #include "rac/infrastructure/http/rac_http_client.h"
 #include "rac/infrastructure/model_management/rac_lora_registry.h"
@@ -497,6 +499,8 @@ static jbyteArray makeModelRegistryProtoByteArray(JNIEnv* env, uint8_t* bytes, s
     return env->ExceptionCheck() ? nullptr : result;
 }
 
+static bool jniClearPendingException(JNIEnv* env);
+
 static void throwNativeProtoFailure(JNIEnv* env, const char* operation, rac_result_t status,
                                     const char* message) {
     if (env == nullptr || env->ExceptionCheck()) {
@@ -507,11 +511,38 @@ static void throwNativeProtoFailure(JNIEnv* env, const char* operation, rac_resu
     char formatted[512];
     std::snprintf(formatted, sizeof(formatted), "%s failed with code %d: %s", operation, status,
                   detail);
-    jclass exClass = env->FindClass("java/lang/IllegalStateException");
+    jclass exClass = env->FindClass("com/runanywhere/sdk/native/bridge/NativeProtoException");
     if (exClass != nullptr) {
-        env->ThrowNew(exClass, formatted);
+        jmethodID constructor = env->GetMethodID(exClass, "<init>", "(ILjava/lang/String;)V");
+        jstring javaMessage = constructor != nullptr ? env->NewStringUTF(formatted) : nullptr;
+        if (!env->ExceptionCheck() && javaMessage != nullptr) {
+            jobject exception =
+                env->NewObject(exClass, constructor, static_cast<jint>(status), javaMessage);
+            if (!env->ExceptionCheck() && exception != nullptr) {
+                env->Throw(static_cast<jthrowable>(exception));
+                env->DeleteLocalRef(exception);
+                env->DeleteLocalRef(javaMessage);
+                env->DeleteLocalRef(exClass);
+                return;
+            }
+            if (exception != nullptr) {
+                env->DeleteLocalRef(exception);
+            }
+        }
+        if (javaMessage != nullptr) {
+            env->DeleteLocalRef(javaMessage);
+        }
         env->DeleteLocalRef(exClass);
     }
+
+    jniClearPendingException(env);
+    jclass fallbackClass = env->FindClass("java/lang/IllegalStateException");
+    if (fallbackClass == nullptr) {
+        jniClearPendingException(env);
+        return;
+    }
+    env->ThrowNew(fallbackClass, formatted);
+    env->DeleteLocalRef(fallbackClass);
 }
 
 static jbyteArray makeProtoBufferByteArray(JNIEnv* env, rac_proto_buffer_t* buffer,
@@ -522,10 +553,8 @@ static jbyteArray makeProtoBufferByteArray(JNIEnv* env, rac_proto_buffer_t* buff
     if (RAC_FAILED(buffer->status)) {
         LOGe("%s: native proto API failed with code %d (%s)", operation, buffer->status,
              buffer->error_message ? buffer->error_message : "");
-        const rac_result_t status = buffer->status;
-        const char* message = buffer->error_message;
+        throwNativeProtoFailure(env, operation, buffer->status, buffer->error_message);
         rac_proto_buffer_free(buffer);
-        throwNativeProtoFailure(env, operation, status, message);
         return nullptr;
     }
     if (buffer->size > 0 && buffer->data == nullptr) {
@@ -699,7 +728,17 @@ static jboolean invokeProtoListener(JNIEnv* env, jobject listener, const uint8_t
                                 reinterpret_cast<const jbyte*>(bytes));
     }
     jclass cls = env->GetObjectClass(listener);
+    if (cls == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(jBytes);
+        return JNI_FALSE;
+    }
     jmethodID method = env->GetMethodID(cls, "onProgress", "([B)Z");
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
     env->DeleteLocalRef(cls);
     if (method == nullptr) {
         env->DeleteLocalRef(jBytes);
@@ -708,6 +747,22 @@ static jboolean invokeProtoListener(JNIEnv* env, jobject listener, const uint8_t
     jboolean keepGoing = env->CallBooleanMethod(listener, method, jBytes);
     env->DeleteLocalRef(jBytes);
     return env->ExceptionCheck() ? JNI_FALSE : keepGoing;
+}
+
+// invokeProtoListener leaves a listener's exception pending so streaming calls
+// can hand it back to their Java caller. Callbacks that run on a native thread
+// have no such caller, and the next JNI call on that thread would abort, so
+// they log and clear it here instead.
+//
+// Clear before logging: LOGe reaches the platform adapter's log callback, which
+// makes JNI calls of its own and would otherwise run with the exception pending.
+static void clearListenerException(JNIEnv* env, const char* operation) {
+    if (env == nullptr || env->ExceptionCheck() != JNI_TRUE) {
+        return;
+    }
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    LOGe("%s: listener threw; exception cleared", operation);
 }
 
 struct JByteArrayView {
@@ -1286,11 +1341,9 @@ static int64_t jni_now_ms_callback(void* user_data) {
 //      *in_out_count to the number written.
 //
 // Truncation contract (per `rac_directory_entry_t::name`): when a UTF-8 entry
-// name (+NUL) would exceed RAC_DIRECTORY_ENTRY_NAME_MAX the Kotlin callback
-// MUST skip the entry rather than truncate; we mirror that on the JNI side
-// in case the Kotlin layer ever forwards an oversized name (defensive copy
-// uses strncpy with explicit NUL-termination so we never produce a half-name
-// that aliases a different artifact).
+// name (+NUL) would exceed RAC_DIRECTORY_ENTRY_NAME_MAX the listing is
+// inconclusive. Kotlin rejects oversized names; this layer returns
+// FILE_READ_FAILED instead of emitting a half-name or a partial listing.
 static rac_result_t jni_file_list_directory_callback(const char* dir_path,
                                                      rac_directory_entry_t* out_entries,
                                                      size_t* in_out_count, void* user_data) {
@@ -1313,12 +1366,13 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         env->ExceptionClear();
-        return RAC_ERROR_INTERNAL;
+        return RAC_ERROR_FILE_READ_FAILED;
     }
-    // Kotlin returns null to signal "directory does not exist" per the C ABI
-    // contract; any other error is mapped to a structured Throwable above.
+    // Java's boolean existence/type probes also return false on stat errors.
+    // Confirm absence before mapping null to NOT_FOUND; access/I/O failures
+    // must remain inconclusive so orphan pruning preserves the download.
     if (result == nullptr) {
-        return RAC_ERROR_FILE_NOT_FOUND;
+        return rac_classify_null_directory_listing(dir_path ? dir_path : "");
     }
 
     const jsize total = env->GetArrayLength(result);
@@ -1330,20 +1384,19 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
         return RAC_SUCCESS;
     }
 
-    // Fill branch: write up to *in_out_count entries.
+    // Fill branch: write every entry; a short buffer is a partial listing.
     const size_t capacity = *in_out_count;
-    const size_t write_count = std::min(capacity, static_cast<size_t>(total));
+    if (static_cast<size_t>(total) > capacity) {
+        env->DeleteLocalRef(result);
+        return RAC_ERROR_FILE_READ_FAILED;
+    }
+    const size_t write_count = static_cast<size_t>(total);
 
     for (size_t i = 0; i < write_count; ++i) {
         jobject entryObj = env->GetObjectArrayElement(result, static_cast<jsize>(i));
         if (entryObj == nullptr) {
-            // Skip null slots defensively — the Kotlin contract should never
-            // emit them, but treat as a benign skip rather than abort the
-            // whole listing.
-            std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
-            out_entries[i].is_dir = RAC_FALSE;
-            out_entries[i].size_bytes = 0;
-            continue;
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
         }
 
         // Kotlin RacDirectoryEntry is a data class with `name: String`,
@@ -1351,9 +1404,33 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
         // entry — class lookup is cheap and the array length is typically
         // small (model-registry rescan_local on a single artifact dir).
         jclass entryClass = env->GetObjectClass(entryObj);
-        jfieldID nameField = env->GetFieldID(entryClass, "name", "Ljava/lang/String;");
-        jfieldID isDirField = env->GetFieldID(entryClass, "isDir", "Z");
-        jfieldID sizeField = env->GetFieldID(entryClass, "sizeBytes", "J");
+        if (entryClass == nullptr) {
+            if (env->ExceptionCheck() == JNI_TRUE) {
+                env->ExceptionClear();
+            }
+            env->DeleteLocalRef(entryObj);
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
+        }
+
+        const auto resolve_field = [&](const char* name, const char* sig) -> jfieldID {
+            const jfieldID id = env->GetFieldID(entryClass, name, sig);
+            if (env->ExceptionCheck() == JNI_TRUE) {
+                env->ExceptionClear();
+            }
+            return id;
+        };
+
+        jfieldID nameField = resolve_field("name", "Ljava/lang/String;");
+        jfieldID isDirField = resolve_field("isDir", "Z");
+        jfieldID sizeField = resolve_field("sizeBytes", "J");
+
+        if (nameField == nullptr || isDirField == nullptr || sizeField == nullptr) {
+            env->DeleteLocalRef(entryClass);
+            env->DeleteLocalRef(entryObj);
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
+        }
 
         jstring jName = static_cast<jstring>(env->GetObjectField(entryObj, nameField));
         jboolean jIsDir = env->GetBooleanField(entryObj, isDirField);
@@ -1361,24 +1438,34 @@ static rac_result_t jni_file_list_directory_callback(const char* dir_path,
 
         const char* nameChars =
             (jName != nullptr) ? env->GetStringUTFChars(jName, nullptr) : nullptr;
-        if (nameChars != nullptr) {
-            const size_t nameLen = std::strlen(nameChars);
-            if (nameLen + 1 <= RAC_DIRECTORY_ENTRY_NAME_MAX) {
-                std::memcpy(out_entries[i].name, nameChars, nameLen);
-                out_entries[i].name[nameLen] = '\0';
-            } else {
-                // Defensive: Kotlin should already have filtered oversized
-                // entries per the truncation contract. Zero-fill so we
-                // never expose a half-name to commons.
-                std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
+        if (nameChars == nullptr) {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
             }
+            if (jName != nullptr) {
+                env->DeleteLocalRef(jName);
+            }
+            env->DeleteLocalRef(entryClass);
+            env->DeleteLocalRef(entryObj);
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
+        }
+        const size_t nameLen = std::strlen(nameChars);
+        if (nameLen + 1 > RAC_DIRECTORY_ENTRY_NAME_MAX) {
+            RAC_LOG_WARNING("PlatformAdapter", "oversized entry in %s", dir_path);
             env->ReleaseStringUTFChars(jName, nameChars);
-        } else {
-            std::memset(out_entries[i].name, 0, RAC_DIRECTORY_ENTRY_NAME_MAX);
+            env->DeleteLocalRef(jName);
+            env->DeleteLocalRef(entryClass);
+            env->DeleteLocalRef(entryObj);
+            env->DeleteLocalRef(result);
+            return RAC_ERROR_FILE_READ_FAILED;
         }
 
+        std::memcpy(out_entries[i].name, nameChars, nameLen);
+        out_entries[i].name[nameLen] = '\0';
         out_entries[i].is_dir = jIsDir ? RAC_TRUE : RAC_FALSE;
         out_entries[i].size_bytes = static_cast<int64_t>(jSize);
+        env->ReleaseStringUTFChars(jName, nameChars);
 
         if (jName != nullptr) {
             env->DeleteLocalRef(jName);
@@ -1664,36 +1751,75 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSetPlatformAdapter(J
 
     std::lock_guard<std::recursive_mutex> lock(g_adapter_mutex);
 
-    // Clean up previous adapter
-    if (g_platform_adapter != nullptr) {
-        env->DeleteGlobalRef(g_platform_adapter);
-        g_platform_adapter = nullptr;
-    }
-
     if (adapter == nullptr) {
         LOGw("racSetPlatformAdapter: null adapter provided");
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
-    // Create global reference to adapter
-    g_platform_adapter = env->NewGlobalRef(adapter);
-
-    // Cache method IDs
     jclass adapterClass = env->GetObjectClass(adapter);
+    if (adapterClass == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        LOGe("racSetPlatformAdapter: failed to get adapter class");
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
 
-    g_method_log =
-        env->GetMethodID(adapterClass, "log", "(ILjava/lang/String;Ljava/lang/String;)V");
-    g_method_file_exists = env->GetMethodID(adapterClass, "fileExists", "(Ljava/lang/String;)Z");
-    g_method_file_read = env->GetMethodID(adapterClass, "fileRead", "(Ljava/lang/String;)[B");
-    g_method_file_write = env->GetMethodID(adapterClass, "fileWrite", "(Ljava/lang/String;[B)Z");
-    g_method_file_delete = env->GetMethodID(adapterClass, "fileDelete", "(Ljava/lang/String;)Z");
-    g_method_secure_get =
-        env->GetMethodID(adapterClass, "secureGet", "(Ljava/lang/String;)Ljava/lang/String;");
-    g_method_secure_set =
-        env->GetMethodID(adapterClass, "secureSet", "(Ljava/lang/String;Ljava/lang/String;)Z");
-    g_method_secure_delete =
-        env->GetMethodID(adapterClass, "secureDelete", "(Ljava/lang/String;)Z");
-    g_method_now_ms = env->GetMethodID(adapterClass, "nowMs", "()J");
+    const auto resolve_required = [&](const char* name, const char* sig) -> jmethodID {
+        const jmethodID id = env->GetMethodID(adapterClass, name, sig);
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        if (id == nullptr) {
+            LOGe("racSetPlatformAdapter: platform adapter is missing required method %s%s", name,
+                 sig);
+        }
+        return id;
+    };
+
+    const jmethodID m_log = resolve_required("log", "(ILjava/lang/String;Ljava/lang/String;)V");
+    const jmethodID m_file_exists = resolve_required("fileExists", "(Ljava/lang/String;)Z");
+    const jmethodID m_file_read = resolve_required("fileRead", "(Ljava/lang/String;)[B");
+    const jmethodID m_file_write = resolve_required("fileWrite", "(Ljava/lang/String;[B)Z");
+    const jmethodID m_file_delete = resolve_required("fileDelete", "(Ljava/lang/String;)Z");
+    const jmethodID m_secure_get =
+        resolve_required("secureGet", "(Ljava/lang/String;)Ljava/lang/String;");
+    const jmethodID m_secure_set =
+        resolve_required("secureSet", "(Ljava/lang/String;Ljava/lang/String;)Z");
+    const jmethodID m_secure_delete = resolve_required("secureDelete", "(Ljava/lang/String;)Z");
+    const jmethodID m_now_ms = resolve_required("nowMs", "()J");
+
+    if (m_log == nullptr || m_file_exists == nullptr || m_file_read == nullptr ||
+        m_file_write == nullptr || m_file_delete == nullptr || m_secure_get == nullptr ||
+        m_secure_set == nullptr || m_secure_delete == nullptr || m_now_ms == nullptr) {
+        env->DeleteLocalRef(adapterClass);
+        return RAC_ERROR_INITIALIZATION_FAILED;
+    }
+
+    jobject adapterRef = env->NewGlobalRef(adapter);
+    if (adapterRef == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        LOGe("racSetPlatformAdapter: failed to create a global reference for the adapter");
+        env->DeleteLocalRef(adapterClass);
+        return RAC_ERROR_INITIALIZATION_FAILED;
+    }
+
+    if (g_platform_adapter != nullptr) {
+        env->DeleteGlobalRef(g_platform_adapter);
+    }
+    g_platform_adapter = adapterRef;
+    g_method_log = m_log;
+    g_method_file_exists = m_file_exists;
+    g_method_file_read = m_file_read;
+    g_method_file_write = m_file_write;
+    g_method_file_delete = m_file_delete;
+    g_method_secure_get = m_secure_get;
+    g_method_secure_set = m_secure_set;
+    g_method_secure_delete = m_secure_delete;
+    g_method_now_ms = m_now_ms;
+
     // Optional Kotlin-side directory probes. Method lookup is
     // best-effort — older host apps that haven't been recompiled against the
     // new adapter surface will miss these IDs and commons will fall through
@@ -1706,13 +1832,13 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSetPlatformAdapter(J
         env->GetMethodID(adapterClass, "fileListDirectory",
                          "(Ljava/lang/String;)[Lcom/runanywhere/sdk/foundation/bridge/extensions/"
                          "RacDirectoryEntry;");
-    if (env->ExceptionCheck()) {
+    if (env->ExceptionCheck() == JNI_TRUE) {
         env->ExceptionClear();
         g_method_file_list_directory = nullptr;
     }
     g_method_is_non_empty_directory =
         env->GetMethodID(adapterClass, "isNonEmptyDirectory", "(Ljava/lang/String;)Z");
-    if (env->ExceptionCheck()) {
+    if (env->ExceptionCheck() == JNI_TRUE) {
         env->ExceptionClear();
         g_method_is_non_empty_directory = nullptr;
     }
@@ -1784,6 +1910,22 @@ JNIEXPORT void JNICALL Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_
     std::string msgStr = getCString(env, message);
 
     rac_log(static_cast<rac_log_level_t>(level), tagStr.c_str(), msgStr.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racLoggerSetMinLevel(
+    JNIEnv* env, jclass clazz, jint level) {
+    (void)env;
+    (void)clazz;
+    rac_logger_set_min_level(static_cast<rac_log_level_t>(level));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racLoggerGetMinLevel(
+    JNIEnv* env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return static_cast<jint>(rac_logger_get_min_level());
 }
 
 // Delegates the metadata-redaction policy to the commons C ABI so Kotlin
@@ -2819,9 +2961,14 @@ static rac_result_t jni_device_http_post(const char* endpoint, const char* json_
                                          rac_bool_t requires_auth,
                                          rac_device_http_response_t* out_response, void* user_data);
 
-// Static storage for device ID string (needs to persist across calls)
-// Protected by g_device_jni_state.mtx for thread safety
+// Static storage for device ID string (needs to persist across calls).
+// Guarded by its own leaf mutex rather than g_device_jni_state.mtx:
+// jni_device_get_id runs as a device-manager callback with the native
+// device-manager mutex held, so taking g_device_jni_state.mtx there would
+// invert the JNI-state -> device-manager lock order (see
+// racDeviceManagerClearCallbacks). Nothing is acquired while holding this.
 static std::string g_cached_device_id;
+static std::mutex g_cached_device_id_mtx;
 
 // Static storage for device info strings (need to persist for C callbacks)
 static struct {
@@ -2999,8 +3146,9 @@ static const char* jni_device_get_id(void* user_data) {
             return "";
         }
 
-        // Lock mutex to protect g_cached_device_id from concurrent access
-        std::lock_guard<std::mutex> lock(g_device_jni_state.mtx);
+        // Leaf lock only: this callback runs under the device-manager mutex and
+        // must never take g_device_jni_state.mtx (lock-order invariant).
+        std::lock_guard<std::mutex> lock(g_cached_device_id_mtx);
         g_cached_device_id = str;
         env->ReleaseStringUTFChars(jResult, str);
         env->DeleteLocalRef(jResult);
@@ -3123,34 +3271,76 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDeviceManagerSetCall
         env->DeleteGlobalRef(g_device_jni_state.callback_obj);
         g_device_jni_state.callback_obj = nullptr;
     }
+    g_device_jni_state.get_device_info_method = nullptr;
+    g_device_jni_state.get_device_id_method = nullptr;
+    g_device_jni_state.is_registered_method = nullptr;
+    g_device_jni_state.set_registered_method = nullptr;
+    g_device_jni_state.http_post_method = nullptr;
 
     if (callbacks == nullptr) {
         LOGw("racDeviceManagerSetCallbacks: null callbacks");
+        rac_device_manager_clear_callbacks();
         return RAC_ERROR_INVALID_ARGUMENT;
     }
-
-    // Create global reference
-    g_device_jni_state.callback_obj = env->NewGlobalRef(callbacks);
 
     // Cache method IDs
     jclass cls = env->GetObjectClass(callbacks);
-    g_device_jni_state.get_device_info_method =
-        env->GetMethodID(cls, "getDeviceInfo", "()Ljava/lang/String;");
-    g_device_jni_state.get_device_id_method =
-        env->GetMethodID(cls, "getDeviceId", "()Ljava/lang/String;");
-    g_device_jni_state.is_registered_method = env->GetMethodID(cls, "isRegistered", "()Z");
-    g_device_jni_state.set_registered_method = env->GetMethodID(cls, "setRegistered", "(Z)V");
-    g_device_jni_state.http_post_method =
-        env->GetMethodID(cls, "httpPost", "(Ljava/lang/String;Ljava/lang/String;Z)I");
-    env->DeleteLocalRef(cls);
-
-    // Verify methods found
-    if (!g_device_jni_state.get_device_id_method || !g_device_jni_state.is_registered_method) {
-        LOGe("racDeviceManagerSetCallbacks: required methods not found");
-        env->DeleteGlobalRef(g_device_jni_state.callback_obj);
-        g_device_jni_state.callback_obj = nullptr;
+    if (cls == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        LOGe("racDeviceManagerSetCallbacks: failed to get class from callbacks object");
+        rac_device_manager_clear_callbacks();
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+
+    const auto resolve_method = [&](const char* name, const char* sig) -> jmethodID {
+        const jmethodID id = env->GetMethodID(cls, name, sig);
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        return id;
+    };
+
+    const jmethodID m_get_device_info =
+        resolve_method("getDeviceInfo", "()Ljava/lang/String;");
+    const jmethodID m_get_device_id =
+        resolve_method("getDeviceId", "()Ljava/lang/String;");
+    const jmethodID m_is_registered =
+        resolve_method("isRegistered", "()Z");
+    const jmethodID m_set_registered =
+        resolve_method("setRegistered", "(Z)V");
+    const jmethodID m_http_post =
+        resolve_method("httpPost", "(Ljava/lang/String;Ljava/lang/String;Z)I");
+
+    env->DeleteLocalRef(cls);
+
+    // Verify all five methods found
+    if (!m_get_device_info || !m_get_device_id || !m_is_registered ||
+        !m_set_registered || !m_http_post) {
+        LOGe("racDeviceManagerSetCallbacks: required methods not found "
+             "(getDeviceInfo/getDeviceId/isRegistered/setRegistered/httpPost)");
+        rac_device_manager_clear_callbacks();
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+
+    // Create and verify global reference
+    jobject cbRef = env->NewGlobalRef(callbacks);
+    if (cbRef == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        LOGe("racDeviceManagerSetCallbacks: failed to create global reference for callbacks");
+        rac_device_manager_clear_callbacks();
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
+
+    g_device_jni_state.callback_obj = cbRef;
+    g_device_jni_state.get_device_info_method = m_get_device_info;
+    g_device_jni_state.get_device_id_method = m_get_device_id;
+    g_device_jni_state.is_registered_method = m_is_registered;
+    g_device_jni_state.set_registered_method = m_set_registered;
+    g_device_jni_state.http_post_method = m_http_post;
 
     // Set up C callbacks
     rac_device_callbacks_t c_callbacks = {};
@@ -3174,7 +3364,11 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDeviceManagerClearCa
         // Lock order invariant shared with racDeviceManagerSetCallbacks:
         // JNI state first, then the native device-manager state. Native clear
         // is the quiescence barrier; it waits for in-flight callbacks before
-        // we release their global reference below.
+        // we release their global reference below. The reverse order must
+        // never occur: device-manager callbacks (jni_device_*) run with the
+        // device-manager mutex held and so must not take g_device_jni_state.mtx
+        // — jni_device_get_id guards its cache with g_cached_device_id_mtx,
+        // a leaf lock, instead.
         std::lock_guard<std::mutex> lock(g_device_jni_state.mtx);
         rac_device_manager_clear_callbacks();
         if (g_device_jni_state.callback_obj != nullptr) {
@@ -3186,6 +3380,7 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDeviceManagerClearCa
         g_device_jni_state.is_registered_method = nullptr;
         g_device_jni_state.set_registered_method = nullptr;
         g_device_jni_state.http_post_method = nullptr;
+        std::lock_guard<std::mutex> cache_lock(g_cached_device_id_mtx);
         g_cached_device_id.clear();
     }
     std::lock_guard<std::mutex> info_lock(g_device_info_strings.mtx);
@@ -3373,20 +3568,57 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerSetH
         env->DeleteGlobalRef(g_telemetry_jni_state.http_callback_obj);
         g_telemetry_jni_state.http_callback_obj = nullptr;
     }
+    g_telemetry_jni_state.http_callback_method = nullptr;
 
-    if (callback) {
-        g_telemetry_jni_state.http_callback_obj = env->NewGlobalRef(callback);
-
-        // Cache method ID
-        jclass cls = env->GetObjectClass(callback);
-        g_telemetry_jni_state.http_callback_method =
-            env->GetMethodID(cls, "onHttpRequest", "(Ljava/lang/String;Ljava/lang/String;IZ)V");
-        env->DeleteLocalRef(cls);
-
-        // Register C callback with telemetry manager
+    if (!callback) {
+        // Unregister C callback with telemetry manager
         rac_telemetry_manager_set_http_callback(reinterpret_cast<rac_telemetry_manager_t*>(handle),
-                                                jni_telemetry_http_callback, nullptr);
+                                                nullptr, nullptr);
+        return;
     }
+
+    jclass cls = env->GetObjectClass(callback);
+    if (cls == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        rac_telemetry_manager_set_http_callback(reinterpret_cast<rac_telemetry_manager_t*>(handle),
+                                                nullptr, nullptr);
+        LOGe("racTelemetryManagerSetHttpCallback: failed to get object class");
+        return;
+    }
+
+    jmethodID method =
+        env->GetMethodID(cls, "onHttpRequest", "(Ljava/lang/String;Ljava/lang/String;IZ)V");
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(cls);
+
+    if (method == nullptr) {
+        rac_telemetry_manager_set_http_callback(reinterpret_cast<rac_telemetry_manager_t*>(handle),
+                                                nullptr, nullptr);
+        LOGe("racTelemetryManagerSetHttpCallback: onHttpRequest method not found");
+        return;
+    }
+
+    jobject cbRef = env->NewGlobalRef(callback);
+    if (cbRef == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        rac_telemetry_manager_set_http_callback(reinterpret_cast<rac_telemetry_manager_t*>(handle),
+                                                nullptr, nullptr);
+        LOGe("racTelemetryManagerSetHttpCallback: failed to create global reference");
+        return;
+    }
+
+    g_telemetry_jni_state.http_callback_obj = cbRef;
+    g_telemetry_jni_state.http_callback_method = method;
+
+    // Register C callback with telemetry manager
+    rac_telemetry_manager_set_http_callback(reinterpret_cast<rac_telemetry_manager_t*>(handle),
+                                            jni_telemetry_http_callback, nullptr);
 }
 
 JNIEXPORT jint JNICALL
@@ -3930,16 +4162,58 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racToolCallValidateProt
 // File Manager JNI Wrappers
 // =============================================================================
 
-// Global reference for file callbacks object
+struct FileCallbackMethods {
+    jmethodID create_directory = nullptr;
+    jmethodID delete_path = nullptr;
+    jmethodID list_directory = nullptr;
+    jmethodID path_exists = nullptr;
+    jmethodID is_directory = nullptr;
+    jmethodID get_file_size = nullptr;
+    jmethodID get_available_space = nullptr;
+    jmethodID get_total_space = nullptr;
+};
+
+// Registered file callbacks object (global reference) and its method IDs.
+// Guarded by g_file_callbacks_mutex, a leaf lock: it is never held across a call
+// into Java, so callbacks may overlap or re-enter registration.
+static std::mutex g_file_callbacks_mutex;
 static jobject g_file_callbacks_obj = nullptr;
-static jmethodID g_fc_create_directory = nullptr;
-static jmethodID g_fc_delete_path = nullptr;
-static jmethodID g_fc_list_directory = nullptr;
-static jmethodID g_fc_path_exists = nullptr;
-static jmethodID g_fc_is_directory = nullptr;
-static jmethodID g_fc_get_file_size = nullptr;
-static jmethodID g_fc_get_available_space = nullptr;
-static jmethodID g_fc_get_total_space = nullptr;
+static FileCallbackMethods g_file_callback_methods;
+
+// Snapshot of the registered callbacks for one jni_fc_* call. The local reference
+// keeps the object (and so its method IDs) alive if another thread re-registers or
+// releases the callbacks while the call is in flight.
+class FileCallbacksSnapshot {
+   public:
+    explicit FileCallbacksSnapshot(JNIEnv* env) : env_(env) {
+        if (env_ == nullptr)
+            return;
+        std::lock_guard<std::mutex> lock(g_file_callbacks_mutex);
+        if (g_file_callbacks_obj == nullptr)
+            return;
+        obj_ = env_->NewLocalRef(g_file_callbacks_obj);
+        if (obj_ == nullptr)
+            jniClearPendingException(env_);
+        methods_ = g_file_callback_methods;
+    }
+    ~FileCallbacksSnapshot() {
+        if (obj_ != nullptr)
+            env_->DeleteLocalRef(obj_);
+    }
+    FileCallbacksSnapshot(const FileCallbacksSnapshot&) = delete;
+    FileCallbacksSnapshot& operator=(const FileCallbacksSnapshot&) = delete;
+
+    // Registration only publishes a complete set of method IDs, so a non-null
+    // object is enough to know that every method can be called.
+    bool valid() const { return obj_ != nullptr; }
+    jobject obj() const { return obj_; }
+    const FileCallbackMethods& methods() const { return methods_; }
+
+   private:
+    JNIEnv* env_ = nullptr;
+    jobject obj_ = nullptr;
+    FileCallbackMethods methods_;
+};
 
 static void free_directory_entry_copies(char** entries, size_t count) {
     if (entries == nullptr)
@@ -3954,55 +4228,72 @@ static void free_directory_entry_copies(char** entries, size_t count) {
 
 // JNI file callback implementations
 static rac_result_t jni_fc_create_directory(const char* path, int recursive, void* user_data) {
+    if (path == nullptr)
+        return RAC_ERROR_NULL_POINTER;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_ERROR_NOT_INITIALIZED;
     jstring jPath = env->NewStringUTF(path);
-    jint result = env->CallIntMethod(g_file_callbacks_obj, g_fc_create_directory, jPath,
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
+    jint result = env->CallIntMethod(callbacks.obj(), callbacks.methods().create_directory, jPath,
                                      static_cast<jboolean>(recursive != 0));
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
-    return static_cast<rac_result_t>(result);
+    return failed ? RAC_ERROR_INTERNAL : static_cast<rac_result_t>(result);
 }
 
 static rac_result_t jni_fc_delete_path(const char* path, int recursive, void* user_data) {
+    if (path == nullptr)
+        return RAC_ERROR_NULL_POINTER;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_ERROR_NOT_INITIALIZED;
     jstring jPath = env->NewStringUTF(path);
-    jint result = env->CallIntMethod(g_file_callbacks_obj, g_fc_delete_path, jPath,
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
+    jint result = env->CallIntMethod(callbacks.obj(), callbacks.methods().delete_path, jPath,
                                      static_cast<jboolean>(recursive != 0));
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
-    return static_cast<rac_result_t>(result);
+    return failed ? RAC_ERROR_INTERNAL : static_cast<rac_result_t>(result);
 }
 
 static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries, size_t* out_count,
                                           void* user_data) {
+    if (out_entries != nullptr) {
+        *out_entries = nullptr;
+    }
+    if (out_count != nullptr) {
+        *out_count = 0;
+    }
     if (path == nullptr || out_entries == nullptr || out_count == nullptr) {
         return RAC_ERROR_NULL_POINTER;
     }
-    *out_entries = nullptr;
-    *out_count = 0;
 
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr || g_fc_list_directory == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_ERROR_NOT_INITIALIZED;
 
     jstring jPath = env->NewStringUTF(path);
-    if (jPath == nullptr) {
-        if (env->ExceptionCheck() == JNI_TRUE) {
-            env->ExceptionClear();
-        }
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
         return RAC_ERROR_OUT_OF_MEMORY;
     }
     jobjectArray jEntries = static_cast<jobjectArray>(
-        env->CallObjectMethod(g_file_callbacks_obj, g_fc_list_directory, jPath));
+        env->CallObjectMethod(callbacks.obj(), callbacks.methods().list_directory, jPath));
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
 
-    if (env->ExceptionCheck() == JNI_TRUE) {
-        env->ExceptionClear();
-        if (jEntries != nullptr) {
-            env->DeleteLocalRef(jEntries);
-        }
+    if (failed) {
+        env->DeleteLocalRef(jEntries);
         return RAC_ERROR_INTERNAL;
     }
     if (jEntries == nullptr) {
@@ -4010,6 +4301,10 @@ static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries,
     }
 
     const jsize count = env->GetArrayLength(jEntries);
+    if (jniClearPendingException(env)) {
+        env->DeleteLocalRef(jEntries);
+        return RAC_ERROR_INTERNAL;
+    }
     if (count == 0) {
         env->DeleteLocalRef(jEntries);
         return RAC_SUCCESS;
@@ -4027,25 +4322,20 @@ static rac_result_t jni_fc_list_directory(const char* path, char*** out_entries,
         return RAC_ERROR_OUT_OF_MEMORY;
     }
 
-    // Copy the entries transactionally: any failed JNI/string allocation
-    // frees what has already been copied and reports RAC_ERROR_OUT_OF_MEMORY
-    // instead of returning a partially initialized array or strdup(nullptr).
+    // Publish only a complete listing; any failed copy rolls back the initialized prefix.
     for (jsize i = 0; i < count; i++) {
         auto jEntry = static_cast<jstring>(env->GetObjectArrayElement(jEntries, i));
-        if (jEntry == nullptr) {
-            const bool has_exception = env->ExceptionCheck() == JNI_TRUE;
-            if (has_exception) {
-                env->ExceptionClear();
-            }
+        const bool entry_failed = jniClearPendingException(env);
+        if (entry_failed || jEntry == nullptr) {
+            env->DeleteLocalRef(jEntry);
             free_directory_entry_copies(entries, static_cast<size_t>(i));
             env->DeleteLocalRef(jEntries);
-            return has_exception ? RAC_ERROR_INTERNAL : RAC_ERROR_INVALID_ARGUMENT;
+            return entry_failed ? RAC_ERROR_INTERNAL : RAC_ERROR_INVALID_ARGUMENT;
         }
-
         const char* entryChars = env->GetStringUTFChars(jEntry, nullptr);
-        if (entryChars == nullptr) {
-            if (env->ExceptionCheck() == JNI_TRUE) {
-                env->ExceptionClear();
+        if (jniClearPendingException(env) || entryChars == nullptr) {
+            if (entryChars != nullptr) {
+                env->ReleaseStringUTFChars(jEntry, entryChars);
             }
             env->DeleteLocalRef(jEntry);
             free_directory_entry_copies(entries, static_cast<size_t>(i));
@@ -4074,16 +4364,35 @@ static void jni_fc_free_entries(char** entries, size_t count, void* user_data) {
 
 static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_directory,
                                      void* user_data) {
+    if (out_is_directory != nullptr) {
+        *out_is_directory = RAC_FALSE;
+    }
+    if (path == nullptr)
+        return RAC_FALSE;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return RAC_FALSE;
 
     jstring jPath = env->NewStringUTF(path);
-    jboolean exists = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_path_exists, jPath);
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return RAC_FALSE;
+    }
+    jboolean exists =
+        env->CallBooleanMethod(callbacks.obj(), callbacks.methods().path_exists, jPath);
+    if (jniClearPendingException(env)) {
+        // Do not probe the type using a method result from an exceptional call.
+        env->DeleteLocalRef(jPath);
+        return RAC_FALSE;
+    }
 
     if (out_is_directory != nullptr && exists) {
-        jboolean isDir = env->CallBooleanMethod(g_file_callbacks_obj, g_fc_is_directory, jPath);
-        *out_is_directory = isDir ? RAC_TRUE : RAC_FALSE;
+        jboolean isDir =
+            env->CallBooleanMethod(callbacks.obj(), callbacks.methods().is_directory, jPath);
+        if (!jniClearPendingException(env)) {
+            *out_is_directory = isDir ? RAC_TRUE : RAC_FALSE;
+        }
     }
 
     env->DeleteLocalRef(jPath);
@@ -4091,28 +4400,40 @@ static rac_bool_t jni_fc_path_exists(const char* path, rac_bool_t* out_is_direct
 }
 
 static int64_t jni_fc_get_file_size(const char* path, void* user_data) {
+    if (path == nullptr)
+        return -1;
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return -1;
     jstring jPath = env->NewStringUTF(path);
-    jlong size = env->CallLongMethod(g_file_callbacks_obj, g_fc_get_file_size, jPath);
+    if (jniClearPendingException(env) || jPath == nullptr) {
+        env->DeleteLocalRef(jPath);
+        return -1;
+    }
+    jlong size = env->CallLongMethod(callbacks.obj(), callbacks.methods().get_file_size, jPath);
+    const bool failed = jniClearPendingException(env);
     env->DeleteLocalRef(jPath);
-    return static_cast<int64_t>(size);
+    return failed ? -1 : static_cast<int64_t>(size);
 }
 
 static int64_t jni_fc_get_available_space(void* user_data) {
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return -1;
-    return static_cast<int64_t>(
-        env->CallLongMethod(g_file_callbacks_obj, g_fc_get_available_space));
+    const jlong size =
+        env->CallLongMethod(callbacks.obj(), callbacks.methods().get_available_space);
+    return jniClearPendingException(env) ? -1 : static_cast<int64_t>(size);
 }
 
 static int64_t jni_fc_get_total_space(void* user_data) {
     JNIEnv* env = getJNIEnv();
-    if (env == nullptr || g_file_callbacks_obj == nullptr)
+    const FileCallbacksSnapshot callbacks(env);
+    if (!callbacks.valid())
         return -1;
-    return static_cast<int64_t>(env->CallLongMethod(g_file_callbacks_obj, g_fc_get_total_space));
+    const jlong size = env->CallLongMethod(callbacks.obj(), callbacks.methods().get_total_space);
+    return jniClearPendingException(env) ? -1 : static_cast<int64_t>(size);
 }
 
 /**
@@ -4221,24 +4542,75 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_nativeFileManagerRegist
     if (callbacksObj == nullptr)
         return RAC_ERROR_NULL_POINTER;
 
-    // Store global reference
-    if (g_file_callbacks_obj != nullptr) {
-        env->DeleteGlobalRef(g_file_callbacks_obj);
-    }
-    g_file_callbacks_obj = env->NewGlobalRef(callbacksObj);
-
-    // Cache method IDs
+    // Cache method IDs and validate before touching existing globals
     jclass cls = env->GetObjectClass(callbacksObj);
-    g_fc_create_directory = env->GetMethodID(cls, "createDirectory", "(Ljava/lang/String;Z)I");
-    g_fc_delete_path = env->GetMethodID(cls, "deletePath", "(Ljava/lang/String;Z)I");
-    g_fc_list_directory =
-        env->GetMethodID(cls, "listDirectory", "(Ljava/lang/String;)[Ljava/lang/String;");
-    g_fc_path_exists = env->GetMethodID(cls, "pathExists", "(Ljava/lang/String;)Z");
-    g_fc_is_directory = env->GetMethodID(cls, "isDirectory", "(Ljava/lang/String;)Z");
-    g_fc_get_file_size = env->GetMethodID(cls, "getFileSize", "(Ljava/lang/String;)J");
-    g_fc_get_available_space = env->GetMethodID(cls, "getAvailableSpace", "()J");
-    g_fc_get_total_space = env->GetMethodID(cls, "getTotalSpace", "()J");
+    if (cls == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        LOGe("nativeFileManagerRegisterCallbacks: failed to get object class");
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+
+    const auto resolve_method = [&](const char* name, const char* sig) -> jmethodID {
+        const jmethodID id = env->GetMethodID(cls, name, sig);
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        return id;
+    };
+
+    const jmethodID m_create_directory =
+        resolve_method("createDirectory", "(Ljava/lang/String;Z)I");
+    const jmethodID m_delete_path =
+        resolve_method("deletePath", "(Ljava/lang/String;Z)I");
+    const jmethodID m_list_directory =
+        resolve_method("listDirectory", "(Ljava/lang/String;)[Ljava/lang/String;");
+    const jmethodID m_path_exists =
+        resolve_method("pathExists", "(Ljava/lang/String;)Z");
+    const jmethodID m_is_directory =
+        resolve_method("isDirectory", "(Ljava/lang/String;)Z");
+    const jmethodID m_get_file_size =
+        resolve_method("getFileSize", "(Ljava/lang/String;)J");
+    const jmethodID m_get_available_space =
+        resolve_method("getAvailableSpace", "()J");
+    const jmethodID m_get_total_space =
+        resolve_method("getTotalSpace", "()J");
     env->DeleteLocalRef(cls);
+
+    if (!m_create_directory || !m_delete_path || !m_list_directory ||
+        !m_path_exists || !m_is_directory || !m_get_file_size ||
+        !m_get_available_space || !m_get_total_space) {
+        LOGe("nativeFileManagerRegisterCallbacks: one or more required method IDs failed to resolve");
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+
+    // Create and verify global reference
+    jobject cbRef = env->NewGlobalRef(callbacksObj);
+    if (cbRef == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        LOGe("nativeFileManagerRegisterCallbacks: failed to create global reference");
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
+
+    // Only commit when all method IDs and global ref succeeded
+    {
+        std::lock_guard<std::mutex> lock(g_file_callbacks_mutex);
+        std::swap(g_file_callbacks_obj, cbRef);
+        g_file_callback_methods.create_directory = m_create_directory;
+        g_file_callback_methods.delete_path = m_delete_path;
+        g_file_callback_methods.list_directory = m_list_directory;
+        g_file_callback_methods.path_exists = m_path_exists;
+        g_file_callback_methods.is_directory = m_is_directory;
+        g_file_callback_methods.get_file_size = m_get_file_size;
+        g_file_callback_methods.get_available_space = m_get_available_space;
+        g_file_callback_methods.get_total_space = m_get_total_space;
+    }
+    if (cbRef != nullptr) {
+        env->DeleteGlobalRef(cbRef);
+    }
 
     LOGi("File manager callbacks registered");
     return RAC_SUCCESS;
@@ -4295,6 +4667,7 @@ static void sdk_event_jni_callback(const uint8_t* proto_bytes, size_t proto_size
     auto* listener = static_cast<jobject>(user_data);
     JNIEnv* env = getJNIEnv();
     invokeProtoListener(env, listener, proto_bytes, proto_size, "sdkEventCallback");
+    clearListenerException(env, "sdkEventCallback");
 }
 
 JNIEXPORT jlong JNICALL
@@ -4402,7 +4775,17 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSdkEventPublishFailu
 }
 
 static jobject g_download_proto_listener = nullptr;
+// Leaf lock for g_download_proto_listener. download_proto_jni_callback takes it
+// while the native progress-sink mutex is held, so never call into the native
+// download API with it locked.
 static std::mutex g_download_proto_listener_mutex;
+// Serializes racDownloadSetProgressProtoCallback so the stored listener and the
+// native sink always change together. Lock order: setter -> native progress sink
+// -> listener. The progress path never takes this one.
+static std::mutex g_download_proto_setter_mutex;
+// True while this thread runs the listener. The native progress-sink mutex is
+// held then, so the setter can't run on this thread.
+static thread_local bool t_in_download_proto_callback = false;
 
 static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto_size,
                                         void* user_data) {
@@ -4414,7 +4797,10 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
             listener = env->NewLocalRef(g_download_proto_listener);
         }
     }
+    t_in_download_proto_callback = true;
     invokeProtoListener(env, listener, proto_bytes, proto_size, "downloadProtoCallback");
+    clearListenerException(env, "downloadProtoCallback");
+    t_in_download_proto_callback = false;
     if (env != nullptr && listener != nullptr) {
         env->DeleteLocalRef(listener);
     }
@@ -4423,17 +4809,45 @@ static void download_proto_jni_callback(const uint8_t* proto_bytes, size_t proto
 JNIEXPORT jint JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racDownloadSetProgressProtoCallback(
     JNIEnv* env, jclass clazz, jobject listener) {
-    std::lock_guard<std::mutex> lock(g_download_proto_listener_mutex);
-    if (g_download_proto_listener != nullptr) {
-        env->DeleteGlobalRef(g_download_proto_listener);
-        g_download_proto_listener = nullptr;
+    // Called from onProgress, this would wait for the progress-sink mutex that
+    // the same thread already holds.
+    if (t_in_download_proto_callback) {
+        LOGe("racDownloadSetProgressProtoCallback: not allowed from the progress callback");
+        return RAC_ERROR_INVALID_STATE;
     }
-    if (listener == nullptr) {
-        return static_cast<jint>(rac_download_set_progress_proto_callback(nullptr, nullptr));
+    std::lock_guard<std::mutex> setter_lock(g_download_proto_setter_mutex);
+
+    // Create the new reference before touching the current listener, so a failure
+    // here leaves the existing registration working.
+    jobject listenerRef = nullptr;
+    if (listener != nullptr) {
+        listenerRef = env->NewGlobalRef(listener);
+        if (listenerRef == nullptr) {
+            jniClearPendingException(env);
+            LOGe("racDownloadSetProgressProtoCallback: failed to create global reference");
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
     }
-    g_download_proto_listener = env->NewGlobalRef(listener);
-    return static_cast<jint>(
-        rac_download_set_progress_proto_callback(download_proto_jni_callback, nullptr));
+
+    const auto swap_listener = [](jobject next) {
+        std::lock_guard<std::mutex> lock(g_download_proto_listener_mutex);
+        std::swap(g_download_proto_listener, next);
+        return next;
+    };
+
+    // The native setter waits for an in-flight progress emission, and that
+    // emission needs g_download_proto_listener_mutex, so call it unlocked.
+    jobject retired = swap_listener(listenerRef);
+    const rac_result_t rc = rac_download_set_progress_proto_callback(
+        listenerRef != nullptr ? download_proto_jni_callback : nullptr, nullptr);
+    if (rc != RAC_SUCCESS && listenerRef != nullptr) {
+        // Registration failed: put the previous listener back and drop the new one.
+        retired = swap_listener(retired);
+    }
+    if (retired != nullptr) {
+        env->DeleteGlobalRef(retired);
+    }
+    return static_cast<jint>(rc);
 }
 
 JNIEXPORT jbyteArray JNICALL
@@ -4905,20 +5319,35 @@ Java_com_runanywhere_sdk_adapters_VoiceAgentStreamAdapter_00024JniBridge_nativeR
 
     // 1. Global-ref the lambda so it survives past this thunk.
     jobject lambdaRef = env->NewGlobalRef(kotlinCallback);
-    if (!lambdaRef)
+    if (!lambdaRef) {
+        jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: NewGlobalRef(callback) failed");
         return 0;
+    }
 
-    // 2. Resolve + cache Function1.invoke(Object)
+    // 2. Resolve + cache Function1.invoke(Object). Every failed lookup clears
+    //    its pending exception before logging: LOGe calls back into Java, and
+    //    no JNI call is allowed while an exception is pending.
     jclass localFunction1 = env->FindClass("kotlin/jvm/functions/Function1");
     if (!localFunction1) {
+        jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: FindClass(Function1) failed");
         env->DeleteGlobalRef(lambdaRef);
         return 0;
     }
     jclass function1Cls = reinterpret_cast<jclass>(env->NewGlobalRef(localFunction1));
     env->DeleteLocalRef(localFunction1);
+    if (!function1Cls) {
+        jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: NewGlobalRef(Function1) failed");
+        env->DeleteGlobalRef(lambdaRef);
+        return 0;
+    }
     jmethodID invokeMid =
         env->GetMethodID(function1Cls, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!invokeMid) {
+        jniClearPendingException(env);
+        LOGe("VoiceAgentStream nativeRegisterCallback: GetMethodID(invoke) failed");
         env->DeleteGlobalRef(lambdaRef);
         env->DeleteGlobalRef(function1Cls);
         return 0;
@@ -5050,20 +5479,35 @@ Java_com_runanywhere_sdk_adapters_LLMStreamAdapter_00024JniBridge_nativeRegister
 
     // 1. Global-ref the lambda so it survives past this thunk.
     jobject lambdaRef = env->NewGlobalRef(kotlinCallback);
-    if (!lambdaRef)
+    if (!lambdaRef) {
+        jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: NewGlobalRef(callback) failed");
         return 0;
+    }
 
-    // 2. Resolve + cache Function1.invoke(Object)
+    // 2. Resolve + cache Function1.invoke(Object). Every failed lookup clears
+    //    its pending exception before logging: LOGe calls back into Java, and
+    //    no JNI call is allowed while an exception is pending.
     jclass localFunction1 = env->FindClass("kotlin/jvm/functions/Function1");
     if (!localFunction1) {
+        jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: FindClass(Function1) failed");
         env->DeleteGlobalRef(lambdaRef);
         return 0;
     }
     jclass function1Cls = reinterpret_cast<jclass>(env->NewGlobalRef(localFunction1));
     env->DeleteLocalRef(localFunction1);
+    if (!function1Cls) {
+        jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: NewGlobalRef(Function1) failed");
+        env->DeleteGlobalRef(lambdaRef);
+        return 0;
+    }
     jmethodID invokeMid =
         env->GetMethodID(function1Cls, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!invokeMid) {
+        jniClearPendingException(env);
+        LOGe("LLMStream nativeRegisterCallback: GetMethodID(invoke) failed");
         env->DeleteGlobalRef(lambdaRef);
         env->DeleteGlobalRef(function1Cls);
         return 0;
@@ -6641,6 +7085,57 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racRegistryLoadPlugin(J
     return static_cast<jint>(rc);
 }
 
+JNIEXPORT jobject JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racRegistryLoadPluginNamed(
+    JNIEnv* env, jclass clazz, jstring pathStr) {
+    (void)clazz;
+    if (pathStr == nullptr)
+        return nullptr;
+    const char* path = env->GetStringUTFChars(pathStr, nullptr);
+    if (path == nullptr)
+        return nullptr;
+
+    char* name = nullptr;
+    rac_result_t rc = rac_registry_load_plugin_named(path, &name);
+    env->ReleaseStringUTFChars(pathStr, path);
+
+    jclass resultClass = env->FindClass("com/runanywhere/sdk/native/bridge/NativePluginLoadResult");
+    if (resultClass == nullptr) {
+        env->ExceptionClear();
+        rac_free(name);
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(resultClass, "<init>", "(ILjava/lang/String;)V");
+    if (ctor == nullptr) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(resultClass);
+        rac_free(name);
+        return nullptr;
+    }
+    jstring jname = env->NewStringUTF(name != nullptr ? name : "");
+    if (jname == nullptr || env->ExceptionCheck()) {
+        /* A pending OutOfMemoryError is deliberately left intact so the JVM
+         * surfaces it after the native resources are released. */
+        env->DeleteLocalRef(resultClass);
+        rac_free(name);
+        return nullptr;
+    }
+    jobject result = env->NewObject(resultClass, ctor, static_cast<jint>(rc), jname);
+    if (result == nullptr || env->ExceptionCheck()) {
+        if (result != nullptr) {
+            env->DeleteLocalRef(result);
+        }
+        env->DeleteLocalRef(jname);
+        env->DeleteLocalRef(resultClass);
+        rac_free(name);
+        return nullptr;
+    }
+    env->DeleteLocalRef(jname);
+    env->DeleteLocalRef(resultClass);
+    rac_free(name);
+    return result;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racRegistryUnloadPlugin(JNIEnv* env,
                                                                                  jclass clazz,
@@ -7000,10 +7495,19 @@ rac_result_t run_loop_execute_trampoline(const uint8_t* in_tool_call_bytes, size
     }
 
     jclass cls = env->GetObjectClass(ctx->executor);
+    if (cls == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(inBytes);
+        return RAC_ERROR_INTERNAL;
+    }
     jmethodID method = env->GetMethodID(cls, "executeToolCall", "([B)[B");
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
     env->DeleteLocalRef(cls);
     if (method == nullptr) {
-        env->ExceptionClear();
         env->DeleteLocalRef(inBytes);
         return RAC_ERROR_INTERNAL;
     }
@@ -7039,10 +7543,18 @@ void run_loop_handle_published_trampoline(uint64_t run_loop_handle, void* user_d
     }
     JNIEnv* env = ctx->env;
     jclass cls = env->GetObjectClass(ctx->on_handle);
+    if (cls == nullptr) {
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        return;
+    }
     jmethodID method = env->GetMethodID(cls, "onHandlePublished", "(J)V");
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
     env->DeleteLocalRef(cls);
     if (method == nullptr) {
-        env->ExceptionClear();
         return;
     }
     env->CallVoidMethod(ctx->on_handle, method, static_cast<jlong>(run_loop_handle));
@@ -8593,9 +9105,13 @@ void rac_jni_release_all_listener_global_refs(JNIEnv* env) {
         toolCallingCtxMap().clear();
     }
 
-    if (g_file_callbacks_obj != nullptr) {
-        env->DeleteGlobalRef(g_file_callbacks_obj);
-        g_file_callbacks_obj = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_file_callbacks_mutex);
+        if (g_file_callbacks_obj != nullptr) {
+            env->DeleteGlobalRef(g_file_callbacks_obj);
+            g_file_callbacks_obj = nullptr;
+            g_file_callback_methods = {};
+        }
     }
 }
 

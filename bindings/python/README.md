@@ -2,21 +2,43 @@
 
 On-device AI for Python — LLM, VLM, STT, TTS, embeddings, and voice pipelines run entirely on the host. Inference needs no network; the network is used only to download models.
 
-**Current release:** `0.20.11`
+**Current release:** `0.20.37`
 
 ## Install
 
+`runanywhere` is not on PyPI yet, so install from the root of a clone of this repo. The build compiles the native runtime (CMake and a C++ toolchain required), and the IDL bindings it imports are generated, not checked in, so generate them first. The codegen script fetches the pinned `protoc` and `protobuf` itself and needs `grpcio-tools`.
+
 ```bash
-pip install runanywhere==0.20.11
+git clone https://github.com/RunanywhereAI/runanywhere-sdks.git
+cd runanywhere-sdks
+python3 -m pip install "grpcio-tools==1.71.*"
+./idl/codegen/generate_all.sh --only python
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) bash core/scripts/macos/download-sherpa-onnx.sh ;;
+  Linux-*)      bash core/scripts/linux/download-sherpa-onnx.sh ;;
+  *)            echo "Unsupported platform for Sherpa-ONNX script: $(uname -s)-$(uname -m)" >&2 ;;
+esac
+python3 -m pip install ./bindings/python   # macOS (Apple Silicon) only; on Linux and Windows, build and repair a wheel (see below)
 ```
 
-Wheels bundle the compiled native runtime and dependent libraries on Windows, macOS, and Linux. Python **3.9+** and `numpy >= 1.21` are required.
+Speech-to-text, text-to-speech and model-based VAD need the Sherpa-ONNX download (on macOS the script builds it from source for Apple Silicon only; Intel Macs are not covered). Without it, the build links against shared libraries that are not bundled and a plain install is likely to fail to load at all, not only lose speech calls.
 
-Optional extras:
+On Linux, `pip install ./bindings/python` does not bundle the shared ONNX Runtime / Sherpa-ONNX libraries; build a wheel, repair it with `auditwheel repair` (with `core/third_party/sherpa-onnx-linux/lib` on `LD_LIBRARY_PATH`), and install the repaired wheel instead. See [PACKAGING.md](PACKAGING.md) for the wheel repair details.
+
+On Windows, use `python` in place of `python3`, and run the codegen from Git Bash as `PYTHON_BIN=python ./idl/codegen/generate_all.sh --only python` so it uses the interpreter that has `grpcio-tools`. The Sherpa-ONNX script is `core\scripts\windows\download-sherpa-onnx.bat`. Also, `pip install ./bindings/python` skips the step that copies `onnxruntime.dll` and `sherpa-onnx-c-api.dll` into the package. Build a wheel and repair it with `delvewheel` instead, as the `python-windows` job in [`pr-build.yml`](../../.github/workflows/pr-build.yml) does; [PACKAGING.md](PACKAGING.md) has the details.
+
+Python **3.9+** and `numpy >= 1.21` are required.
+
+Optional extras (on Windows and Linux, install extras from the repaired wheel — installing from `./bindings/python[...]` replaces it with an unrepaired build):
 
 ```bash
-pip install "runanywhere[rag]==0.20.11"      # RAG / document Q&A
-pip install "runanywhere[server]==0.20.11"   # OpenAI-compatible local server
+# macOS (Apple Silicon)
+python3 -m pip install "./bindings/python[rag]"      # RAG / document Q&A
+python3 -m pip install "./bindings/python[server]"   # OpenAI-compatible local server
+
+# Windows (use python) and Linux
+python3 -m pip install "<repaired wheel>[rag]"
+python3 -m pip install "<repaired wheel>[server]"
 ```
 
 ## Quick start
@@ -143,14 +165,18 @@ ra.models.state()                   # what is resident + disk used/free
 `models.refresh()` is best-effort and returns `None`; it is a no-op before initialization.
 An older native extension without `rac_model_registry_refresh_proto` raises
 `SDKException` with `NOT_IMPLEMENTED`. Install `runanywhere[rag]` to enable its
-protobuf-backed native registry bridge. The current native refresh API does not implement
-orphan pruning; setting `prune_orphans=True` reports a warning and leaves missing-file rows
-unchanged.
+protobuf-backed native registry bridge. Setting `prune_orphans=True` clears download state
+for models whose recorded path no longer exists, or still exists but holds no finished artifact
+or fails the completeness check; it never deletes files, and warns if the platform adapter lacks
+`file_exists`.
 
 ## Local OpenAI-compatible server
 
 ```bash
-pip install "runanywhere[server]==0.20.11"
+# macOS (Apple Silicon)
+python3 -m pip install "./bindings/python[server]"
+# Windows (use python) and Linux (use the repaired wheel, see Install)
+# python3 -m pip install "<repaired wheel>[server]"
 runanywhere serve          # http://127.0.0.1:8000
 runanywhere models         # list catalog + download state
 ```
@@ -168,7 +194,7 @@ print(client.chat.completions.create(model="qwen2.5-0.5b",
 
 ## CLI
 
-`pip install runanywhere` also installs a `runanywhere` command with parity to the C++ `rcli`:
+Installing the package also installs a `runanywhere` command with parity to the C++ `rcli`:
 
 ```bash
 runanywhere run qwen2.5-0.5b "Capital of France?"

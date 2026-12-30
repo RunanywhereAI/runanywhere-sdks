@@ -11,11 +11,13 @@
  * capability registry; it does not contain a concrete backend loader.
  */
 
+import { setBackendWorkersLogLevel } from './BackendWorkerHostRegistry.js';
 import { DownloadAdapter } from '../Adapters/DownloadAdapter.js';
 import { ModelLifecycleAdapter } from '../Adapters/ModelLifecycleAdapter.js';
 import { ModelRegistryAdapter } from '../Adapters/ModelRegistryAdapter.js';
 import { ModalityProtoAdapter } from '../Adapters/ModalityProtoAdapter.js';
 import { SDKEventStreamAdapter } from '../Adapters/SDKEventStreamAdapter.js';
+import { setCommonsLogLevelSink } from '../Foundation/SDKLogger.js';
 
 /**
  * Minimal subset of the Emscripten Module object that this SDK uses.
@@ -542,6 +544,9 @@ export interface EmscriptenRunanywhereModule {
     outHandlePtr: number,
   ): number;
 
+  /** Parse YAML into a rac_solution_kind_t without creating a runner. */
+  _rac_solution_classify_yaml(yamlPtr: number, outKindPtr: number): number;
+
   /**
    * `rac_result_t rac_solution_create_from_yaml(
    *    const char* yaml_text,
@@ -858,6 +863,12 @@ export interface EmscriptenRunanywhereModule {
     args: unknown[],
     opts?: { async?: boolean },
   ) => unknown;
+
+  // -----------------------------------------------------------------------------
+  // Logger min-level C ABI
+  // -----------------------------------------------------------------------------
+  _rac_logger_set_min_level?(level: number): void;
+  _rac_logger_get_min_level?(): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +1078,15 @@ export function registerWasmModule(
   // diffusion/rag/lora/voice-agent/structured-output). Push the module into
   // every claimed slot so per-modality `tryDefault()` calls find it.
   ModalityProtoAdapter.registerModuleCapabilities(capabilities, mod);
+
+  // Synchronize the newly registered module with the active commons log level.
+  if (typeof mod._rac_logger_set_min_level === 'function') {
+    try {
+      mod._rac_logger_set_min_level(_currentCommonsMinLogLevel);
+    } catch {
+      // Ignore module errors
+    }
+  }
 }
 
 /** Typed backend metadata for diagnostics and model-owner routing. */
@@ -1202,16 +1222,71 @@ export function getModuleForCapability(
  * Emscripten WASM owns a private MEMFS and writing into one is invisible
  * to another.
  *
- * Returns an empty array when no backend has registered. Order is not
- * guaranteed; callers should treat the list as a set.
+ * This includes a module that lost every capability slot to a later
+ * registration: it is still registered, keeps its own MEMFS and lifecycle
+ * state, and can still hold a loaded model, so cleanup must reach it. To ask
+ * which module can serve a request, use `getCapabilityOwnerModules()`.
+ *
+ * Returns an empty array when no backend has registered. Order is
+ * first-registration order.
  */
 export function getAllRegisteredModules(): EmscriptenRunanywhereModule[] {
+  return Array.from(_recordByModule.keys());
+}
+
+/**
+ * Enumerate every distinct WASM module that owns at least one capability
+ * slot. Inference is routed by capability, so a module that lost every slot
+ * to a later registration cannot serve a request even if it still holds a
+ * loaded model. State queries that decide whether a load is needed
+ * (`WebModelLifecycle.currentModel`, `componentLifecycleSnapshot`) use this
+ * list, so a model resident only in such a module does not make them skip
+ * loading it into the module that will run it. Order follows the first claim
+ * of each capability slot.
+ */
+export function getCapabilityOwnerModules(): EmscriptenRunanywhereModule[] {
   const unique = new Set<EmscriptenRunanywhereModule>();
   for (const record of _recordByCapability.values()) {
     unique.add(record.module);
   }
   return Array.from(unique);
 }
+
+let _currentCommonsMinLogLevel = 2; // Default to INFO (2)
+
+/**
+ * Set the minimum log level across existing backend workers and all registered
+ * WASM modules, including one that lost every capability slot to a later
+ * registration: it still logs, so it must receive the new level too.
+ */
+export function setCommonsMinLogLevel(racLevel: number): void {
+  _currentCommonsMinLogLevel = racLevel;
+  setBackendWorkersLogLevel(racLevel);
+  for (const mod of getAllRegisteredModules()) {
+    try {
+      mod._rac_logger_set_min_level?.(racLevel);
+    } catch {
+      // Ignore module errors
+    }
+  }
+}
+
+/** Get the minimum log level from the commons WASM module (or fallback recorded value). */
+export function getCommonsMinLogLevel(): number {
+  const mod = tryRunanywhereModule();
+  if (mod && typeof mod._rac_logger_get_min_level === 'function') {
+    try {
+      return mod._rac_logger_get_min_level();
+    } catch {
+      // Fall through to recorded value
+    }
+  }
+  return _currentCommonsMinLogLevel;
+}
+
+// Wire the sink so changes made to SDKLogger automatically propagate to WASM modules.
+setCommonsLogLevelSink(setCommonsMinLogLevel);
+
 
 /** Clear the entire registry during full SDK shutdown. */
 export function clearRunanywhereModule(): void {

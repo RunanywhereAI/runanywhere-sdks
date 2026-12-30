@@ -34,6 +34,7 @@
 #   bindings/flutter package/plugin/native metadata (Dart, Gradle, Swift, Kotlin)
 #   dependencies/versions.json                             (@runanywhere/proto-ts pin — first-party suite version)
 #   SDK AGENTS/architecture/install docs                   (release-facing version examples)
+#   README.md                                              (version line + install-command pins)
 #
 # Does NOT touch (intentional, documented SoT for distinct domains):
 #   - package CHANGELOG prose — release notes require a reviewed, human-written
@@ -100,6 +101,7 @@ _LOCK_FILES=()
 _GBUMP_FILES=()
 _GBUMP_PATTERNS=()
 _GBUMP_REPLACEMENTS=()
+_GBUMP_SKIPS=()
 
 bump_line() {
     # Validates now; the edit is applied by flush_pending_edits.
@@ -126,7 +128,8 @@ bump_all_on_line() {
     #   Select version **`X`** (or `from: "X"`) ... if `X` binary assets ...
     # bump_line's sed has no /g, so that line kept two stale versions and the
     # coherence gate then failed on a file the bump had "already handled".
-    local file="$1" pattern="$2" replacement="$3"
+    # An optional fourth argument is an ERE; lines matching it are left alone.
+    local file="$1" pattern="$2" replacement="$3" skip="${4:-}"
     if [ ! -f "$file" ]; then
         echo "ERROR: target path missing (sync-versions configuration is stale): $file" >&2
         return 1
@@ -139,6 +142,7 @@ bump_all_on_line() {
     _GBUMP_FILES+=("$file")
     _GBUMP_PATTERNS+=("$pattern")
     _GBUMP_REPLACEMENTS+=("$replacement")
+    _GBUMP_SKIPS+=("$skip")
     echo "  bumped: $file"
 }
 
@@ -161,10 +165,12 @@ flush_pending_edits() {
         fi
     done
     for i in "${!_GBUMP_FILES[@]}"; do
+        local address=""
+        [ -n "${_GBUMP_SKIPS[$i]}" ] && address="/${_GBUMP_SKIPS[$i]}/!"
         if [[ "$OSTYPE" == "darwin"* ]]; then
-            sed -i '' -E "s|${_GBUMP_PATTERNS[$i]}|${_GBUMP_REPLACEMENTS[$i]}|g" "${_GBUMP_FILES[$i]}"
+            sed -i '' -E "${address}s|${_GBUMP_PATTERNS[$i]}|${_GBUMP_REPLACEMENTS[$i]}|g" "${_GBUMP_FILES[$i]}"
         else
-            sed -i -E "s|${_GBUMP_PATTERNS[$i]}|${_GBUMP_REPLACEMENTS[$i]}|g" "${_GBUMP_FILES[$i]}"
+            sed -i -E "${address}s|${_GBUMP_PATTERNS[$i]}|${_GBUMP_REPLACEMENTS[$i]}|g" "${_GBUMP_FILES[$i]}"
         fi
     done
     for i in "${!_LOCK_FILES[@]}"; do
@@ -566,23 +572,120 @@ bump_line "${REPO_ROOT}/bindings/python/runanywhere/__init__.py" \
 # and historical changelogs remain untouched.
 echo ""
 echo ">> Release-facing documentation:"
+# The per-SDK READMEs that carry install pins are bumped pin by pin below.
 for release_doc in \
     "${REPO_ROOT}/bindings/react-native/AGENTS.md" \
-    "${REPO_ROOT}/bindings/react-native/packages/mlx/README.md" \
     "${REPO_ROOT}/bindings/flutter/AGENTS.md" \
-    "${REPO_ROOT}/bindings/flutter/README.md" \
-    "${REPO_ROOT}/bindings/flutter/packages/runanywhere/README.md" \
-    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_llamacpp/README.md" \
-    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_mlx/README.md" \
-    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_onnx/README.md" \
     "${REPO_ROOT}/bindings/flutter/docs/ARCHITECTURE.md" \
     "${REPO_ROOT}/bindings/flutter/docs/Documentation.md" \
     "${REPO_ROOT}/bindings/swift/ARCHITECTURE.md" \
     "${REPO_ROOT}/bindings/swift/README.md" \
     "${REPO_ROOT}/bindings/swift/Sources/LlamaCPPRuntime/README.md" \
     "${REPO_ROOT}/bindings/swift/Sources/ONNXRuntime/README.md" \
-    "${REPO_ROOT}/bindings/kotlin/README.md"; do
+    "${REPO_ROOT}/bindings/python/README.md" \
+    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_qhexrt/README.md" \
+    "${REPO_ROOT}/bindings/kotlin/modules/runanywhere-core-qhexrt/README.md" \
+    "${REPO_ROOT}/bindings/react-native/packages/qhexrt/README.md"; do
     bump_all_on_line "$release_doc" "$CURRENT_VERSION_REGEX" "$NEW_VERSION"
+done
+# The root README pins every registry install command. Match each pin by its shape rather
+# than CURRENT_VERSION, so a bump also heals a pin that is already stale. While a
+# TEMP marker holds the install commands on the last version the registries have
+# (see check_release_version_coherence.sh), a bump moves only the marker; delete
+# the marker and rerun this script once the new version is published.
+# Two installs carry no pin on purpose, because their packages are not on the
+# registry at the train version: the Python SDK (not on PyPI; the README says to
+# install from source) and runanywhere_qhexrt (published on its own, older version
+# line; the README points to its package README). Put a shape back in this list and in the gate when each is
+# published at the version line.
+README_TEMP_MARKER_REGEX='(TEMP: install pins stay on [0-9]+\.[0-9]+\.[0-9]+ until v)[^ ]+( is on the package registries\.)'
+if grep -Eq "${README_TEMP_MARKER_REGEX}" "${REPO_ROOT}/README.md"; then
+    bump_line "${REPO_ROOT}/README.md" "${README_TEMP_MARKER_REGEX}" "\\1${NEW_VERSION}\\2"
+else
+    for readme_pin in \
+        'io\.github\.sanchitmonga22:runanywhere-[a-z-]+:' \
+        'runanywhere[a-z_]*: \^' \
+        '@runanywhere/[a-z-]+@'; do
+        bump_all_on_line "${REPO_ROOT}/README.md" \
+            "(${readme_pin})[0-9]+\.[0-9]+\.[0-9]+([.-]?[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?" \
+            "\\1${NEW_VERSION}"
+    done
+fi
+bump_all_on_line "${REPO_ROOT}/README.md" \
+    "(version line, currently \*\*)[0-9]+\.[0-9]+\.[0-9]+([.-]?[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?" \
+    "\\1${NEW_VERSION}"
+
+# The per-SDK READMEs (and the core docs) repeat the same install pins, in more
+# shapes than the root README: pip extras (runanywhere[rag]==), the plain
+# "Current release" line, and a few prose sentences. Same rule as above, match the
+# shape rather than CURRENT_VERSION so a stale pin heals. Each file has to carry at
+# least one pin, so a reworded README aborts the bump instead of silently dropping
+# out of the sync. While the root README's TEMP marker holds the install pins on
+# the last published version, these install pins stay with it and are left alone;
+# once the marker is gone they move with the release. "currently **x**" describes
+# the repo VERSION file, so it always moves. Keep this list and shape set
+# identical to the gate's.
+README_TEMP_PINNED=0
+grep -Eq "${README_TEMP_MARKER_REGEX}" "${REPO_ROOT}/README.md" && README_TEMP_PINNED=1
+README_PIN_SHAPES=(
+    'io\.github\.sanchitmonga22:runanywhere-[a-z-]+:' \
+    'runanywhere[a-z_]*: \^?' \
+    '@runanywhere/[a-z-]+@' \
+    'runanywhere(\[[a-z,]+\])?==' \
+    'Current release:\*\* `' \
+    'currently \*\*' \
+    'Pin to \*\*' \
+    'Use `'
+)
+for readme in \
+    "${REPO_ROOT}/bindings/web/README.md" \
+    "${REPO_ROOT}/bindings/web/packages/core/README.md" \
+    "${REPO_ROOT}/bindings/web/packages/llamacpp/README.md" \
+    "${REPO_ROOT}/bindings/web/packages/onnx/README.md" \
+    "${REPO_ROOT}/bindings/react-native/README.md" \
+    "${REPO_ROOT}/bindings/react-native/packages/core/README.md" \
+    "${REPO_ROOT}/bindings/react-native/packages/llamacpp/README.md" \
+    "${REPO_ROOT}/bindings/react-native/packages/mlx/README.md" \
+    "${REPO_ROOT}/bindings/react-native/packages/onnx/README.md" \
+    "${REPO_ROOT}/bindings/kotlin/README.md" \
+    "${REPO_ROOT}/bindings/kotlin/docs/Documentation.md" \
+    "${REPO_ROOT}/bindings/kotlin/docs/KOTLIN_MAVEN_CENTRAL_PUBLISHING.md" \
+    "${REPO_ROOT}/bindings/kotlin/modules/runanywhere-core-llamacpp/README.md" \
+    "${REPO_ROOT}/bindings/kotlin/modules/runanywhere-core-onnx/README.md" \
+    "${REPO_ROOT}/bindings/flutter/README.md" \
+    "${REPO_ROOT}/bindings/flutter/packages/runanywhere/README.md" \
+    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_llamacpp/README.md" \
+    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_mlx/README.md" \
+    "${REPO_ROOT}/bindings/flutter/packages/runanywhere_onnx/README.md" \
+    "${REPO_ROOT}/core/README.md" \
+    "${REPO_ROOT}/core/docs/DEVELOPMENT.md"; do
+    readme_pinned=0
+    for readme_pin in "${README_PIN_SHAPES[@]}"; do
+        # Take the whole pin value, as the gate reads it, so a pin that is not a
+        # plain x.y.z (`@latest`, `0.20.27+build.1`) is replaced in full too. A
+        # closing full stop stays outside the value. The prose shapes (ending in
+        # a backtick or bold marker) start at a digit, as in the gate.
+        readme_value="[^][:space:]\"'\`(),*]*[^][:space:]\"'\`(),*.]"
+        case "${readme_pin}" in *'`' | *'\*\*') readme_value="[0-9]([^][:space:]\"'\`(),*]*[^][:space:]\"'\`(),*.])?" ;; esac
+        if grep -Eq "(${readme_pin})${readme_value}" "$readme"; then
+            readme_pinned=1
+            if [ "$README_TEMP_PINNED" -eq 1 ] && [ "$readme_pin" != 'currently \*\*' ]; then
+                continue
+            fi
+            # qhexrt is published on its own, older version line, so its pins
+            # (each on a line of its own) are left where they are, as the gate
+            # leaves them out of its check. A core pin shown with qhexrt is held
+            # the same way, by a comment naming qhexrt on its line.
+            bump_all_on_line "$readme" \
+                "(${readme_pin})${readme_value}" \
+                "\1${NEW_VERSION}" \
+                'qhexrt'
+        fi
+    done
+    if [ "$readme_pinned" -eq 0 ]; then
+        echo "ERROR: no version pin found (sync-versions configuration is stale): $readme" >&2
+        exit 1
+    fi
 done
 
 # Every anchor above validated. Only now does anything on disk change, so a

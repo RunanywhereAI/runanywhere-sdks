@@ -15,7 +15,9 @@
  *     owns memory (char `*`, uint8_t `*` with size, T `*` with count), the
  *     adapter uses rac_alloc / rac_strdup so the caller can release with the
  *     matching `_free` helper (or rac_free + rac_free per element).
- *   - NULL inputs return false. We do NOT clear the destination on failure.
+ *   - A NULL pointer for a required input or destination fails the call. On
+ *     failure, partial allocations are released, and other fields are
+ *     unspecified unless the adapter says otherwise.
  */
 
 // Pull in <cstddef> (and friends) BEFORE the protobuf-bearing header so newer
@@ -26,6 +28,7 @@
 // Per-modality adapter declarations now live in features/ headers.
 // The .cpp pulls them in alongside the
 // foundation header so it can define all adapter bodies.
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -184,9 +187,10 @@ rac_audio_format_enum_t audio_format_from_proto(::runanywhere::v1::AudioFormat p
 // STT
 // ===========================================================================
 
-bool rac_stt_options_from_proto(const ::runanywhere::v1::STTOptions& in, rac_stt_options_t* out) {
+rac_result_t rac_stt_options_from_proto(const ::runanywhere::v1::STTOptions& in,
+                                        rac_stt_options_t* out) {
     if (!out)
-        return false;
+        return RAC_ERROR_NULL_POINTER;
     *out = RAC_STT_OPTIONS_DEFAULT;
     // Borrows the proto's string storage; `in` must outlive `out` (adapter
     // contract — callers hold the request across the call).
@@ -201,7 +205,7 @@ bool rac_stt_options_from_proto(const ::runanywhere::v1::STTOptions& in, rac_stt
     out->enable_diarization = in.diarize() ? RAC_TRUE : RAC_FALSE;
     out->max_speakers = in.has_speakers_expected() ? in.speakers_expected() : 0;
     out->enable_timestamps = in.enable_word_timestamps() ? RAC_TRUE : RAC_FALSE;
-    return true;
+    return RAC_SUCCESS;
 }
 
 bool rac_stt_word_to_proto(const rac_stt_word_t* in, ::runanywhere::v1::WordTimestamp* out) {
@@ -219,7 +223,10 @@ bool rac_stt_word_to_proto(const rac_stt_word_t* in, ::runanywhere::v1::WordTime
 bool rac_stt_word_from_proto(const ::runanywhere::v1::WordTimestamp& in, rac_stt_word_t* out) {
     if (!out)
         return false;
+    std::memset(out, 0, sizeof(*out));
     out->text = copy_string_required(in.word());
+    if (!out->text)
+        return false;
     out->start_ms = in.start_ms();
     out->end_ms = in.end_ms();
     out->confidence = in.confidence();
@@ -244,7 +251,10 @@ bool rac_transcription_metadata_from_proto(const ::runanywhere::v1::Transcriptio
                                            rac_transcription_metadata_t* out) {
     if (!out)
         return false;
+    std::memset(out, 0, sizeof(*out));
     out->model_id = copy_string(in.model_id());
+    if (!in.model_id().empty() && !out->model_id)
+        return false;
     out->processing_time_ms = in.processing_time_ms();
     out->audio_length_ms = 0;  // field deleted from the proto; no source left
     return true;
@@ -266,7 +276,10 @@ bool rac_transcription_alternative_from_proto(const ::runanywhere::v1::Transcrip
                                               rac_transcription_alternative_t* out) {
     if (!out)
         return false;
+    std::memset(out, 0, sizeof(*out));
     out->text = copy_string_required(in.text());
+    if (!out->text)
+        return false;
     out->confidence = in.confidence();
     return true;
 }
@@ -293,19 +306,20 @@ bool rac_stt_result_to_proto(const rac_stt_result_t* in, ::runanywhere::v1::STTO
 // TTS
 // ===========================================================================
 
-bool rac_tts_options_from_proto(const ::runanywhere::v1::TTSOptions& in, rac_tts_options_t* out) {
+rac_result_t rac_tts_options_from_proto(const ::runanywhere::v1::TTSOptions& in,
+                                        rac_tts_options_t* out) {
     if (!out)
-        return false;
+        return RAC_ERROR_NULL_POINTER;
     *out = RAC_TTS_OPTIONS_DEFAULT;
     out->language = nullptr;
     char* voice = copy_string(in.voice());
     if (!in.voice().empty() && !voice)
-        return false;
+        return RAC_ERROR_OUT_OF_MEMORY;
     char* language = rac_strdup(in.language_code().empty() ? RAC_TTS_OPTIONS_DEFAULT.language
                                                            : in.language_code().c_str());
     if (!language) {
         rac_free(voice);
-        return false;
+        return RAC_ERROR_OUT_OF_MEMORY;
     }
     out->voice = voice;
     out->language = language;
@@ -319,7 +333,7 @@ bool rac_tts_options_from_proto(const ::runanywhere::v1::TTSOptions& in, rac_tts
     // enable_ssml deleted from TTSOptions -- no backend parses SSML. use_ssml
     // stays at RAC_TTS_OPTIONS_DEFAULT's value (false).
     // sample_rate has no proto field on TTSOptions; keep default.
-    return true;
+    return RAC_SUCCESS;
 }
 
 // rac_tts_phoneme_timestamp_to_proto / _from_proto deleted: TTSPhonemeTimestamp
@@ -394,30 +408,34 @@ bool rac_tts_result_to_proto(const rac_tts_result_t* in, ::runanywhere::v1::TTSO
 // VLM
 // ===========================================================================
 
-bool rac_vlm_options_from_proto(const ::runanywhere::v1::LLMGenerationOptions& in,
-                                const ::runanywhere::v1::VLMVisionOptions* vision,
-                                rac_vlm_options_t* out) {
+rac_result_t rac_vlm_options_from_proto(const ::runanywhere::v1::LLMGenerationOptions& in,
+                                        const ::runanywhere::v1::VLMVisionOptions* vision,
+                                        rac_vlm_options_t* out) {
     if (!out)
-        return false;
+        return RAC_ERROR_NULL_POINTER;
     rac_vlm_options_t defaults = RAC_VLM_OPTIONS_DEFAULT;
     *out = defaults;
-    auto fail = [&]() {
+    // Every failure below is a failed allocation or string copy.
+    auto fail = [&]() -> rac_result_t {
         rac_vlm_options_free_owned(out);
-        return false;
+        return RAC_ERROR_OUT_OF_MEMORY;
     };
     // LLMGenerationOptions has explicit presence on every knob: ABSENT means
     // the annotated default applies (already loaded via RAC_VLM_OPTIONS_DEFAULT
     // above), and any value the caller sets -- including 0 -- is honoured
-    // verbatim (idl/llm_options.proto).
-    if (in.has_max_output_tokens())
+    // verbatim, except that max_output_tokens and repeat_penalty have no
+    // usable zero, so 0 keeps the default there (idl/llm_options.proto).
+    if (in.max_output_tokens() > 0)
         out->max_tokens = in.max_output_tokens();
     if (in.has_temperature())
         out->temperature = in.temperature();
-    if (in.has_top_p())
-        out->top_p = in.top_p();
+    // top_p is clamped to [0, 1] as the generate and RAG paths do; a
+    // non-finite value keeps the default.
+    if (in.has_top_p() && std::isfinite(in.top_p()))
+        out->top_p = std::clamp(in.top_p(), 0.0f, 1.0f);
     if (in.has_top_k())
         out->top_k = in.top_k();
-    if (in.has_repeat_penalty())
+    if (in.repeat_penalty() > 0.0f)
         out->repetition_penalty = in.repeat_penalty();
     if (in.has_min_p())
         out->min_p = in.min_p();
@@ -535,7 +553,7 @@ bool rac_vlm_options_from_proto(const ::runanywhere::v1::LLMGenerationOptions& i
     // emit_image_embeddings had no LLMGenerationOptions/VLMVisionOptions
     // equivalent after the merge; leave it at the C default (false, per
     // RAC_VLM_OPTIONS_DEFAULT).
-    return true;
+    return RAC_SUCCESS;
 }
 
 void rac_vlm_options_free_owned(rac_vlm_options_t* options) {
@@ -780,24 +798,24 @@ bool encoded_image_media_type_matches(const std::string& bytes, const std::strin
 
 }  // namespace
 
-bool rac_diffusion_options_from_proto(const ::runanywhere::v1::DiffusionGenerationOptions& in,
-                                      rac_diffusion_options_t* out) {
+rac_result_t rac_diffusion_options_from_proto(
+    const ::runanywhere::v1::DiffusionGenerationOptions& in, rac_diffusion_options_t* out) {
     if (!out)
-        return false;
+        return RAC_ERROR_NULL_POINTER;
     *out = RAC_DIFFUSION_OPTIONS_DEFAULT;
     out->prompt = copy_string(in.prompt());
     out->negative_prompt = copy_string(in.negative_prompt());
-    auto fail = [&]() {
+    auto fail = [&](rac_result_t code) -> rac_result_t {
         rac_free(const_cast<char*>(out->prompt));
         rac_free(const_cast<char*>(out->negative_prompt));
         rac_free(const_cast<uint8_t*>(out->input_image_data));
         rac_free(const_cast<uint8_t*>(out->mask_data));
         *out = RAC_DIFFUSION_OPTIONS_DEFAULT;
-        return false;
+        return code;
     };
     if ((!in.prompt().empty() && !out->prompt) ||
         (!in.negative_prompt().empty() && !out->negative_prompt))
-        return fail();
+        return fail(RAC_ERROR_OUT_OF_MEMORY);
     if (in.width() > 0)
         out->width = in.width();
     if (in.height() > 0)
@@ -815,34 +833,36 @@ bool rac_diffusion_options_from_proto(const ::runanywhere::v1::DiffusionGenerati
     // image/mask_image (renamed from input_image/mask_image) are `optional
     // bytes`; mode is inferred from presence, not read off a deleted
     // DiffusionMode field.
+    if (in.has_mask_image() && !in.has_image())
+        return fail(RAC_ERROR_DECODING_ERROR);
     out->mode = diffusion_mode_from_presence(in.has_image(), in.has_mask_image());
     if (in.has_image() && !in.image().empty()) {
         // Shared across SDKs: reject non-PNG/JPEG payloads before engine dispatch
         // so Kotlin/Swift/Web inpaint helpers do not re-implement sniffing.
         if (!encoded_image_media_type_matches(in.image(), in.image_media_type()))
-            return fail();
+            return fail(RAC_ERROR_DECODING_ERROR);
         out->input_image_data = copy_bytes(in.image());
         if (!out->input_image_data)
-            return fail();
+            return fail(RAC_ERROR_OUT_OF_MEMORY);
         out->input_image_size = in.image().size();
     }
     if (in.has_mask_image() && !in.mask_image().empty()) {
         if (!encoded_image_media_type_matches(in.mask_image(), in.mask_image_media_type()))
-            return fail();
+            return fail(RAC_ERROR_DECODING_ERROR);
         out->mask_data = copy_bytes(in.mask_image());
         if (!out->mask_data)
-            return fail();
+            return fail(RAC_ERROR_OUT_OF_MEMORY);
         out->mask_size = in.mask_image().size();
     }
     if (out->mode == RAC_DIFFUSION_MODE_INPAINTING) {
         if (!out->input_image_data || out->input_image_size == 0 || !out->mask_data ||
             out->mask_size == 0) {
-            return fail();
+            return fail(RAC_ERROR_DECODING_ERROR);
         }
     }
     if (out->mode == RAC_DIFFUSION_MODE_IMAGE_TO_IMAGE) {
         if (!out->input_image_data || out->input_image_size == 0) {
-            return fail();
+            return fail(RAC_ERROR_DECODING_ERROR);
         }
     }
     // input_image_width/input_image_height were deleted from the proto
@@ -853,7 +873,7 @@ bool rac_diffusion_options_from_proto(const ::runanywhere::v1::DiffusionGenerati
     // report_intermediate_images / progress_stride were deleted from the
     // proto outright; leave the C struct at RAC_DIFFUSION_OPTIONS_DEFAULT's
     // values (no per-request override exists on the wire anymore).
-    return true;
+    return RAC_SUCCESS;
 }
 
 bool rac_diffusion_progress_to_proto(const rac_diffusion_progress_t* in,
@@ -934,31 +954,43 @@ bool rac_lora_entry_from_proto(const ::runanywhere::v1::LoraAdapterCatalogEntry&
     if (!out)
         return false;
     std::memset(out, 0, sizeof(*out));
+
+    auto fail = [&]() {
+        rac_free(out->id);
+        rac_free(out->name);
+        if (out->compatible_model_ids) {
+            for (size_t i = 0; i < out->compatible_model_count; ++i) {
+                rac_free(out->compatible_model_ids[i]);
+            }
+            std::free(out->compatible_model_ids);
+        }
+        std::memset(out, 0, sizeof(*out));
+        return false;
+    };
+
     out->id = copy_string(in.id());
     if (!in.id().empty() && !out->id) {
-        return false;
+        return fail();
     }
     out->name = copy_string(in.name());
     if (!in.name().empty() && !out->name) {
-        return false;
+        return fail();
     }
     // Preserve an explicit catalog 0.0; only absent default_scale falls back.
     out->default_scale = in.has_default_scale() ? in.default_scale() : 1.0f;
     if (in.compatible_models_size() > 0) {
-        out->compatible_model_count = static_cast<size_t>(in.compatible_models_size());
+        const size_t model_count = static_cast<size_t>(in.compatible_models_size());
         out->compatible_model_ids =
-            static_cast<char**>(std::calloc(out->compatible_model_count, sizeof(char*)));
+            static_cast<char**>(std::calloc(model_count, sizeof(char*)));
         if (!out->compatible_model_ids) {
-            // Keep the count consistent with the null pointer so the entry never
-            // advertises elements that were never allocated.
-            out->compatible_model_count = 0;
-            return false;
+            return fail();
         }
         for (int i = 0; i < in.compatible_models_size(); ++i) {
             out->compatible_model_ids[i] = rac_strdup(in.compatible_models(i).c_str());
             if (!out->compatible_model_ids[i]) {
-                return false;
+                return fail();
             }
+            out->compatible_model_count = static_cast<size_t>(i + 1);
         }
     }
     return true;
@@ -968,11 +1000,17 @@ bool rac_lora_entry_from_proto(const ::runanywhere::v1::LoraAdapterCatalogEntry&
 // EMBEDDINGS
 // ===========================================================================
 
-bool rac_embeddings_options_from_proto(const ::runanywhere::v1::EmbeddingsOptions& in,
-                                       rac_embeddings_options_t* out) {
+rac_result_t rac_embeddings_options_from_proto(const ::runanywhere::v1::EmbeddingsOptions& in,
+                                               rac_embeddings_options_t* out) {
     if (!out)
-        return false;
+        return RAC_ERROR_NULL_POINTER;
     *out = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+    // A rejected value leaves no half-written fields behind: out is reset to
+    // the defaults before the error is returned.
+    const auto fail = [out]() -> rac_result_t {
+        *out = RAC_EMBEDDINGS_OPTIONS_DEFAULT;
+        return RAC_ERROR_DECODING_ERROR;
+    };
 
     // EmbeddingsOptions.normalize is `optional` with rac_default "true", so
     // presence separates "caller said false" from "caller said nothing"
@@ -996,17 +1034,17 @@ bool rac_embeddings_options_from_proto(const ::runanywhere::v1::EmbeddingsOption
             out->pooling = RAC_EMBEDDINGS_POOLING_LAST;
             break;
         default:
-            return false;
+            return fail();
     }
 
     if (in.n_threads() < 0) {
-        return false;
+        return fail();
     }
     out->n_threads = in.n_threads();
     out->truncate = in.has_truncate() ? (in.truncate() ? 1 : 0) : -1;
     if (in.has_batch_size()) {
         if (in.batch_size() <= 0 || in.batch_size() > RAC_EMBEDDINGS_MAX_BATCH_SIZE) {
-            return false;
+            return fail();
         }
         out->batch_size = in.batch_size();
     }
@@ -1022,9 +1060,9 @@ bool rac_embeddings_options_from_proto(const ::runanywhere::v1::EmbeddingsOption
             out->input_type = RAC_EMBEDDINGS_INPUT_TYPE_DOCUMENT;
             break;
         default:
-            return false;
+            return fail();
     }
-    return true;
+    return RAC_SUCCESS;
 }
 
 bool rac_embedding_vector_to_proto(const rac_embedding_vector_t* in,
@@ -1043,13 +1081,23 @@ bool rac_embedding_vector_from_proto(const ::runanywhere::v1::EmbeddingVector& i
     if (!out)
         return false;
     std::memset(out, 0, sizeof(*out));
-    out->dimension = static_cast<size_t>(in.values_size());
-    if (out->dimension > 0) {
-        out->data = static_cast<float*>(rac_alloc(sizeof(float) * out->dimension));
-        for (int i = 0; i < in.values_size(); ++i) {
-            out->data[i] = in.values(i);
+    if (in.values_size() < 0)
+        return false;
+    const size_t dimension = static_cast<size_t>(in.values_size());
+    if (dimension > 0) {
+        if (dimension > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return false;
         }
+        float* data = static_cast<float*>(rac_alloc(sizeof(float) * dimension));
+        if (!data) {
+            return false;
+        }
+        for (int i = 0; i < in.values_size(); ++i) {
+            data[i] = in.values(i);
+        }
+        out->data = data;
     }
+    out->dimension = dimension;
     return true;
 }
 
@@ -1134,6 +1182,8 @@ bool rac_model_storage_metrics_from_proto(const ::runanywhere::v1::ModelStorageM
         return false;
     std::memset(out, 0, sizeof(*out));
     out->model_id = copy_string(in.model_id());
+    if (!in.model_id().empty() && !out->model_id)
+        return false;
     out->size_on_disk = in.size_on_disk_bytes();
     return true;
 }
@@ -1143,27 +1193,16 @@ bool rac_model_storage_metrics_from_proto(const ::runanywhere::v1::ModelStorageM
 // ===========================================================================
 
 ::runanywhere::v1::ErrorCategory rac_result_to_proto_category(rac_result_t code) {
-    // Non-negative codes (success / invalid) carry no error category.
     if (code >= 0)
         return ::runanywhere::v1::ERROR_CATEGORY_UNSPECIFIED;
-    if (code <= -150 && code >= -179)
-        return ::runanywhere::v1::ERROR_CATEGORY_NETWORK;
-    if (code <= -250 && code >= -279)
-        return ::runanywhere::v1::ERROR_CATEGORY_VALIDATION;
-    if (code <= -110 && code >= -129)
-        return ::runanywhere::v1::ERROR_CATEGORY_MODEL;
-    if ((code <= -180 && code >= -219) || (code <= -280 && code >= -299))
-        return ::runanywhere::v1::ERROR_CATEGORY_IO;
-    if (code <= -320 && code >= -329)
-        return ::runanywhere::v1::ERROR_CATEGORY_AUTH;
-    if (code <= -100 && code >= -109)
-        return ::runanywhere::v1::ERROR_CATEGORY_CONFIGURATION;
-    if ((code <= -230 && code >= -249) || (code <= -300 && code >= -319))
-        return ::runanywhere::v1::ERROR_CATEGORY_COMPONENT;
-    // Any other negative code is an unmapped error -> INTERNAL (canonical
-    // fallback; rac_error_proto.cpp previously returned UNSPECIFIED here, the
-    // drift this consolidation fixes).
-    return ::runanywhere::v1::ERROR_CATEGORY_INTERNAL;
+
+    const int64_t magnitude = -static_cast<int64_t>(code);
+#define RAC_ERROR_CATEGORY_RANGE(first, last, category) \
+    if (magnitude >= first && magnitude <= last)        \
+        return ::runanywhere::v1::ERROR_CATEGORY_##category;
+#include "rac/core/rac_error_categories.def"
+#undef RAC_ERROR_CATEGORY_RANGE
+    return ::runanywhere::v1::ERROR_CATEGORY_UNSPECIFIED;
 }
 
 ::runanywhere::v1::ErrorCategory rac_category_to_proto(rac_error_category_t category) {

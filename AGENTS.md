@@ -149,8 +149,8 @@ llamacpp=100, sherpa=90, onnx/cloud=50. An explicit engine name is honored throu
 - **Two-phase init**: every SDK does Phase 1 (sync: register adapter, load native libs,
   configure logging) then Phase 2 (async: authenticate, register device, fetch model
   assignments, discover downloaded models).
-- **Plugin ABI**: `RAC_PLUGIN_API_VERSION = 9u`; a version mismatch is an immediate
-  rejection. Each vtable has 10 active primitive slots and 7 reserved. NULL slot = not
+- **Plugin ABI**: `RAC_PLUGIN_API_VERSION = 14u`; a version mismatch is an immediate
+  rejection. Each vtable has 13 active primitive slots and 4 reserved. NULL slot = not
   supported. `rerank_ops` (wire value 11) was promoted from `reserved_slot_2` in ABI v8;
   wire value 6, retired in ABI v4, stays permanently retired — never reuse it. See
   `core/AGENTS.md` for the full ABI history and how to add a primitive.
@@ -364,7 +364,7 @@ improvising the steps: **sdk-release** (version bump through published GitHub Re
 
 | Platform | Min version | Build tool | Key versions |
 |----------|------------|------------|--------------|
-| iOS / macOS | 17.5 / 14.5 | Xcode 26+ | Swift 6.2 |
+| iOS / macOS | 17.5 / 14.5 | Xcode 26.4+ | Swift 6.3 |
 | Kotlin SDK | Android API 24 | AGP 9.2.1 / Gradle 9.5.0 | Kotlin 2.4.0, NDK 27.3.13750724 |
 | Flutter | 3.44.6 | Melos / AGP 9.0.1 / Gradle 9.1.0 | Dart 3.12.2+, NDK 28.2.13676358 |
 | React Native | 0.85.3 (min 0.83.1) | Yarn Berry 3.6.1 | NitroModules, Hermes |
