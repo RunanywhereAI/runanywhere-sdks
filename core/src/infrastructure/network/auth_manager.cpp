@@ -567,6 +567,11 @@ rac_result_t rac_auth_clear(void) {
     return delete_stored_auth_locked();
 }
 
+rac_result_t rac_auth_clear_session(uint64_t session_id) {
+    const rac::auth::Session session = rac::auth::current_session();
+    return session.id == session_id ? rac::auth::drop_tokens(session) : RAC_ERROR_CANCELLED;
+}
+
 rac::auth::Session rac::auth::current_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
     return current_session_locked();

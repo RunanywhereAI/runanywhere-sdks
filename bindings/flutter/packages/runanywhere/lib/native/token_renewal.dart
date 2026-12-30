@@ -30,8 +30,8 @@ abstract interface class AuthAccount {
   /// that comes after [session] ended is dropped.
   int handleAnswer(int session, String answer, {required bool isRefresh});
 
-  /// Drops the tokens.
-  Future<void> clear();
+  /// Drops the tokens, unless [session] ended.
+  void clear(int session);
 }
 
 /// Renews the access token without blocking the isolate.
@@ -117,9 +117,8 @@ class TokenRenewal {
     if (answer.isSuccess) {
       _account.handleAnswer(session, answer.body, isRefresh: false);
     } else if (answer.statusCode == 401 || answer.statusCode == 403) {
-      // It takes neither the tokens nor the key. An account changes only on this
-      // isolate, so these are still the tokens that were checked above.
-      await _account.clear();
+      // It takes neither the tokens nor the key.
+      _account.clear(session);
     }
   }
 

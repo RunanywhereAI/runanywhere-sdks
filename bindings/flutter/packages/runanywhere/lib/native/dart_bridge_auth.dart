@@ -323,7 +323,16 @@ class _CommonsAccount implements AuthAccount {
   }
 
   @override
-  Future<void> clear() => DartBridgeAuth.instance.clearAuth();
+  void clear(int session) {
+    final clear = _lib
+        .lookupFunction<Int32 Function(Uint64), int Function(int)>(
+          'rac_auth_clear_session',
+        );
+    final result = clear(session);
+    // Another isolate can have started the SDK with another account.
+    if (result == RacResultCodes.errorCancelled) return;
+    SDKException.throwIfError(result);
+  }
 
   /// A string that commons allocated for the caller.
   String? _takeString(Pointer<Utf8> pointer) {

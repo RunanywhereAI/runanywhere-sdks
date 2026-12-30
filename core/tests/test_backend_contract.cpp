@@ -1596,6 +1596,16 @@ void run_late_token_answer(const char* label, const std::function<void()>& end_s
     rac_proto_buffer_init(&event);
     CHECK(rac_sdk_event_poll(&event) != RAC_SUCCESS, "the app hears nothing of it");
     rac_proto_buffer_free(&event);
+
+    const uint64_t next = rac_auth_get_session_id();
+    CHECK(rac_auth_handle_session_response(next, answer.c_str(), RAC_FALSE) == RAC_SUCCESS,
+          "the next session signs in");
+    CHECK(rac_auth_clear_session(signed_in) == RAC_ERROR_CANCELLED &&
+              rac_auth_is_authenticated() && !g_secure_storage.empty(),
+          "and keeps its tokens when the key of the one before it is refused");
+    CHECK(rac_auth_clear_session(next) == RAC_SUCCESS && !rac_auth_is_authenticated() &&
+              g_secure_storage.empty(),
+          "it can drop them itself");
 }
 
 /** An app that starts with another key when it hears that the SDK starts. */

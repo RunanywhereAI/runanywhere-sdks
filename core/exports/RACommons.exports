@@ -519,6 +519,7 @@ _rac_http_transport_register
 _rac_auth_build_authenticate_request
 _rac_auth_build_refresh_request
 _rac_auth_clear
+_rac_auth_clear_session
 _rac_auth_get_access_token
 _rac_auth_get_device_id
 _rac_auth_get_organization_id

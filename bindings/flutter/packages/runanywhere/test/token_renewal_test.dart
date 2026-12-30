@@ -76,8 +76,14 @@ class _FakeAccount implements AuthAccount {
     return RacResultCodes.success;
   }
 
+  /// Another isolate does this just before the tokens are dropped.
+  void Function()? beforeClear;
+
   @override
-  Future<void> clear() async => signOut();
+  void clear(int session) {
+    beforeClear?.call();
+    if (session == sessionId) signOut();
+  }
 }
 
 HttpClientResponse _response(int status, [String body = '']) =>
@@ -293,6 +299,18 @@ void main() {
     }
   });
 
+  test('a refused key does not sign out the next account', () async {
+    account.beforeClear = () {
+      account
+        ..signOut()
+        ..accessToken = 'other';
+    };
+    answers.addAll(<Object>[_response(401), _response(401)]);
+
+    expect(await renewal.freshToken(), isNull);
+    expect(account.accessToken, 'other');
+  });
+
   test('a backend that cannot answer now leaves the token', () async {
     final failures = <Object>[
       _response(408),
@@ -393,6 +411,7 @@ void main() {
   test('requests get their token from here, and shutdown waits', () {
     final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
     expect('_renewal.freshToken()'.allMatches(auth), hasLength(2));
+    expect(auth, contains("'rac_auth_clear_session'"));
     for (final blocking in <String>[
       'rac_sdk_get_fresh_access_token',
       'rac_sdk_retry_http',

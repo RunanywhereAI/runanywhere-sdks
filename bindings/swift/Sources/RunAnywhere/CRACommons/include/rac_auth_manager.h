@@ -276,6 +276,18 @@ RAC_API int rac_auth_get_valid_token(const char** out_token, bool* out_needs_ref
  */
 RAC_API rac_result_t rac_auth_clear(void);
 
+/**
+ * @brief Clear all authentication state of one session
+ *
+ * For a platform that sends the token requests itself, when the backend takes neither the
+ * tokens nor the API key any more. Another thread can have started the SDK with another
+ * account meanwhile, and that one stays signed in.
+ *
+ * @param session_id rac_auth_get_session_id() from before the request was built
+ * @return RAC_ERROR_CANCELLED when the session ended, else as rac_auth_clear()
+ */
+RAC_API rac_result_t rac_auth_clear_session(uint64_t session_id);
+
 // =============================================================================
 // Persistence
 // =============================================================================
