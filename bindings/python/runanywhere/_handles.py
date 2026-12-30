@@ -553,8 +553,8 @@ class Vad:
         """Release the detector. Idempotent."""
         if self._unloaded:
             return
+        self._core.unload_vad(self._handle)  # refused in a stream callback
         self._unloaded = True
-        self._core.unload_vad(self._handle)
 
     # The runtime's teardown loop calls unload(); close() is the ergonomic alias.
     close = unload

@@ -1512,6 +1512,30 @@ void unload_tts_voice(int32_t handle) {
 // =============================================================================
 // Voice activity detection (built-in energy VAD; no model required).
 // =============================================================================
+struct VadCallback {
+    py::function on_event;
+    bool removed = false;
+};
+
+// All of this is used with the GIL held. The callbacks are never destroyed as a static: Python
+// is gone by then.
+auto& g_vad_callbacks = *new std::unordered_map<int32_t, std::shared_ptr<VadCallback>>;
+std::unordered_map<uint64_t, int32_t> g_vad_sessions;  // stream session -> its detector
+// The callback for the stream call that runs on this thread, see with_vad_session().
+thread_local const VadCallback* t_vad_callback = nullptr;
+
+// Every detector reports its stream events here, on the thread of the stream call.
+void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* /*ud*/) {
+    if (!t_vad_callback || !event_bytes || event_size == 0) return;
+    py::gil_scoped_acquire gil;
+    if (t_vad_callback->removed) return;
+    try {
+        t_vad_callback->on_event(py::bytes(reinterpret_cast<const char*>(event_bytes), event_size));
+    } catch (...) {
+        // An error in the app's callback must not pass through the core.
+    }
+}
+
 int32_t create_vad(std::optional<float> threshold) {
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_handle_t h = nullptr;
@@ -1521,7 +1545,8 @@ int32_t create_vad(std::optional<float> threshold) {
     rac_vad_config_t cfg = RAC_VAD_CONFIG_DEFAULT;
     if (threshold.has_value()) cfg.energy_threshold = *threshold;
     if (rac_vad_component_configure(h, &cfg) != RAC_SUCCESS ||
-        rac_vad_component_initialize(h) != RAC_SUCCESS) {
+        rac_vad_component_initialize(h) != RAC_SUCCESS ||
+        rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr) != RAC_SUCCESS) {
         rac_vad_component_destroy(h);
         throw std::runtime_error("vad configure/initialize failed");
     }
@@ -1579,6 +1604,7 @@ void load_vad_model(int32_t handle, const std::string& model_path,
     rac_result_t rc = RAC_SUCCESS;
     if (!with_vad(handle, [&](rac_handle_t h) {
             rc = rac_vad_component_load_model(h, model_path.c_str(), mid.c_str(), mname.c_str());
+            rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr);  // the load clears it
         })) {
         throw std::runtime_error("invalid vad handle");
     }
@@ -1588,60 +1614,18 @@ void load_vad_model(int32_t handle, const std::string& model_path,
 // =============================================================================
 // VAD streaming (rac_vad_stream_* — commons owns min-speech / silence / hangover).
 // =============================================================================
-struct VadStreamCtx {
-    py::function on_event;
-    std::exception_ptr py_exc;
-};
-
-void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* ud) {
-    auto* ctx = static_cast<VadStreamCtx*>(ud);
-    if (!ctx || !event_bytes || event_size == 0) return;
-    std::string copy(reinterpret_cast<const char*>(event_bytes), event_size);
-    py::gil_scoped_acquire gil;
-    try {
-        ctx->on_event(py::bytes(copy));
-    } catch (py::error_already_set&) {
-        ctx->py_exc = std::current_exception();
-    } catch (...) {
-        ctx->py_exc = std::current_exception();
-    }
-}
-
-// Both are used with the GIL held.
-std::unordered_map<int32_t, VadStreamCtx*> g_vad_stream_ctx;
-std::unordered_map<uint64_t, int32_t> g_vad_sessions;  // stream session -> its detector
-
-// Frees what a replaced or removed callback used. An event that is on its way needs the GIL
-// to finish, so the wait for it runs without.
-void free_vad_stream_ctx(std::unique_ptr<VadStreamCtx> ctx) {
-    if (!ctx) return;
-    py::gil_scoped_release release;
-    rac_vad_proto_quiesce();
-}
-
+// Neither of the two waits for a stream call on another thread. After a replacement that call
+// goes on with the callback it began with; a removed callback gets no further event. The old one
+// is freed last, because its finalizer may unload the detector.
 void vad_set_stream_callback(int32_t handle, py::function on_event) {
-    auto ctx = std::make_unique<VadStreamCtx>();
-    ctx->on_event = std::move(on_event);
-    rac_result_t rc;
-    {
-        rac_handle_t h = begin_op(g_vad_handles, handle);
-        if (!h) throw std::runtime_error("invalid vad handle");
-        OpScope op(handle);
-        rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, ctx.get());
-    }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_set_stream_callback");
-    // After the lease: a finalizer of the old callback may unload the detector.
-    free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(
-        std::exchange(g_vad_stream_ctx[handle], ctx.release())));
+    if (!handle_for(g_vad_handles, handle)) throw std::runtime_error("invalid vad handle");
+    auto callback = std::make_shared<VadCallback>(VadCallback{std::move(on_event)});
+    std::swap(g_vad_callbacks[handle], callback);
 }
 
 void vad_unset_stream_callback(int32_t handle) {
-    if (rac_handle_t h = begin_op(g_vad_handles, handle)) {
-        OpScope op(handle);
-        rac_vad_unset_stream_proto_callback(h);
-    }
-    auto entry = g_vad_stream_ctx.extract(handle);
-    if (entry) free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(entry.mapped()));
+    const auto entry = g_vad_callbacks.extract(handle);
+    if (entry) entry.mapped()->removed = true;
 }
 
 uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
@@ -1659,12 +1643,27 @@ uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
     return session_id;
 }
 
-// Runs `call()` on a stream session whose detector no other thread can free meanwhile.
+// Sets the callback for the stream call that this thread makes.
+struct VadCallbackScope {
+    const VadCallback* outer;
+    explicit VadCallbackScope(const VadCallback* callback)
+        : outer(std::exchange(t_vad_callback, callback)) {}
+    ~VadCallbackScope() { t_vad_callback = outer; }
+    VadCallbackScope(const VadCallbackScope&) = delete;
+    VadCallbackScope& operator=(const VadCallbackScope&) = delete;
+};
+
+// Runs `call()` on a stream session whose detector no other thread can free meanwhile. The
+// core reports the events on this thread, and all of them go to the callback that is set now.
+// It is kept until the detector is free again, because its finalizer may unload the detector.
 template <typename Call>
 void with_vad_session(uint64_t session_id, const char* name, Call call) {
     rac_result_t rc = RAC_ERROR_INVALID_ARGUMENT;  // as the core answers for an unknown session
     const auto session = g_vad_sessions.find(session_id);
     if (session != g_vad_sessions.end()) {
+        const auto entry = g_vad_callbacks.find(session->second);
+        const auto callback = entry == g_vad_callbacks.end() ? nullptr : entry->second;
+        VadCallbackScope scope(callback.get());
         with_vad(session->second, [&](rac_handle_t) { rc = call(); });
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, name);
@@ -1691,6 +1690,8 @@ void vad_stream_cancel(uint64_t session_id) {
 }
 
 void unload_vad(int32_t handle) {
+    // It would wait for the stream call that reports to the callback.
+    if (t_vad_callback) throw std::runtime_error("a vad stream callback cannot unload a detector");
     {
         py::gil_scoped_release release;
         rac_handle_t h = take_handle_when_idle(g_vad_handles, handle);
@@ -2446,9 +2447,9 @@ void shutdown() {
             g_inflight.clear();
         }
         g_vad_sessions.clear();
-        // Out of the map first: a finalizer of a callback may unload its detector.
-        for (auto& entry : std::exchange(g_vad_stream_ctx, {})) {
-            free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(entry.second));
+        {
+            // Out of the map first: a finalizer of a callback may unload its detector.
+            const auto old_callbacks = std::exchange(g_vad_callbacks, {});
         }
 #ifdef RAC_PY_CONTROL_PLANE
         // Flush queued telemetry while the HTTP transport is still registered:
@@ -2697,7 +2698,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("on_event"),
           "Register a VADStreamEvent proto-byte callback on a VAD handle.");
     m.def("vad_unset_stream_callback", &vad_unset_stream_callback, py::arg("handle"),
-          "Unregister the VAD stream callback and quiesce in-flight dispatches.");
+          "Unregister the VAD stream callback; no further event reaches it.");
     m.def("vad_stream_start", &vad_stream_start, py::arg("handle"), py::arg("options_bytes"),
           "Start a VAD stream session from serialized VADOptions; returns session id.");
     m.def("vad_stream_feed", &vad_stream_feed, py::arg("session_id"), py::arg("audio_bytes"),

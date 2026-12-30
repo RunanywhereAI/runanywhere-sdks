@@ -6,10 +6,12 @@ import pytest
 
 from conftest import requires_native, run_python
 
-CALL_DURING_AN_EVENT = """
+START_A_FEED = """
+import array
 import sys
 import threading
 import time
+import weakref
 
 import runanywhere as ra
 from runanywhere._runtime import runtime
@@ -17,41 +19,181 @@ from runanywhere._runtime import runtime
 ra.initialize()
 core = runtime.core()
 detector = core.create_vad(0.01)
+session = core.vad_stream_start(detector, b"")
+for _ in range(20):  # the detector first measures how loud silence is
+    core.vad_stream_feed(session, bytes(3200))
+
 in_event = threading.Event()
+go_on = threading.Event()
 done = []
 
 
 def on_event(event):
-    in_event.set()
-    time.sleep(0.2)
     done.append("event")
+    in_event.set()
+    go_on.wait(5)
 
 
-call = {
-    "replace the callback": lambda: core.vad_set_stream_callback(detector, print),
-    "remove the callback": lambda: core.vad_unset_stream_callback(detector),
-    "unload the detector": lambda: core.unload_vad(detector),
-}[sys.argv[1]]
+def on_later_event(event):
+    done.append("event for the new callback")
 
+
+# A second of noise: one event for the frame, and one that speech began.
+noise = array.array("h", [20000, -20000] * 8000).tobytes()
+feeding = threading.Thread(target=core.vad_stream_feed, args=(session, noise))
 core.vad_set_stream_callback(detector, on_event)
-session = core.vad_stream_start(detector, b"")
-feeding = threading.Thread(target=core.vad_stream_feed, args=(session, bytes(3200)))
+"""
+
+REPLACE_DURING_A_FEED = (
+    START_A_FEED
+    + """
 feeding.start()
 assert in_event.wait(5), "the callback did not run"
-call()
-done.append("call")
+unloaded = []
+weakref.finalize(on_event, lambda: unloaded.append(core.unload_vad(detector)))
+core.vad_set_stream_callback(detector, on_later_event)
+done.append("replaced")
+del on_event
+go_on.set()
 feeding.join()
-assert done == ["event", "call"], done
+assert done == ["event", "replaced", "event"], done
+assert unloaded == [None], "the old callback was not freed"
 ra.reset()
 """
+)
+
+REMOVE_DURING_A_FEED = (
+    START_A_FEED
+    + """
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+core.vad_unset_stream_callback(detector)
+core.vad_set_stream_callback(detector, on_later_event)
+done.append("removed")
+go_on.set()
+feeding.join()
+assert done == ["event", "removed"], done
+ra.reset()
+"""
+)
 
 
 @requires_native
 @pytest.mark.parametrize(
-    "call", ["replace the callback", "remove the callback", "unload the detector"]
+    "code",
+    [
+        pytest.param(REPLACE_DURING_A_FEED, id="replaced"),
+        pytest.param(REMOVE_DURING_A_FEED, id="removed"),
+    ],
 )
-def test_a_call_that_ends_a_stream_callback_waits_for_its_event(call: str, tmp_path) -> None:
-    run_python(CALL_DURING_AN_EVENT, call, home=tmp_path)
+def test_a_feed_keeps_the_callback_it_began_with(code: str, tmp_path) -> None:
+    run_python(code, home=tmp_path)
+
+
+CHANGE_IN_THE_CALLBACK = (
+    START_A_FEED
+    + """
+from runanywhere._proto import vad_options_pb2
+
+numbers = []
+
+
+def replace_itself(event):
+    done.append("event")
+    numbers.append(vad_options_pb2.VADStreamEvent.FromString(event).seq)
+    core.vad_set_stream_callback(detector, on_later_event)
+
+
+core.vad_set_stream_callback(detector, replace_itself)
+core.vad_stream_feed(session, noise)
+assert done == ["event", "event"], done
+assert numbers[1] == numbers[0] + 1, numbers
+core.vad_stream_feed(session, noise)
+assert done == ["event", "event", "event for the new callback"], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_callback_can_replace_itself(tmp_path) -> None:
+    run_python(CHANGE_IN_THE_CALLBACK, home=tmp_path)
+
+
+UNLOAD_IN_THE_CALLBACK = (
+    START_A_FEED
+    + """
+from runanywhere._handles import Vad
+
+vad = Vad(core, detector)
+
+
+def unload(event):
+    try:
+        vad.unload()
+    except RuntimeError as error:
+        done.append(str(error))
+
+
+core.vad_set_stream_callback(detector, unload)
+core.vad_stream_feed(session, bytes(3200))
+assert done == ["a vad stream callback cannot unload a detector"], done
+vad.unload()
+try:
+    vad.process([0.0] * 160)
+except RuntimeError as error:
+    done.append(str(error))
+assert done[1:] == ["invalid vad handle"], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_callback_cannot_unload_the_detector(tmp_path) -> None:
+    run_python(UNLOAD_IN_THE_CALLBACK, home=tmp_path)
+
+
+LOAD_A_MODEL = (
+    START_A_FEED
+    + """
+try:
+    core.load_vad_model(detector, "no-such-model.onnx")
+except Exception:
+    done.append("not loaded")
+go_on.set()
+core.vad_stream_feed(session, noise)
+assert done == ["not loaded", "event", "event"], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_detector_still_reports_after_a_model_load(tmp_path) -> None:
+    run_python(LOAD_A_MODEL, home=tmp_path)
+
+
+UNLOAD_DURING_A_FEED = (
+    START_A_FEED
+    + """
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+unloading = threading.Thread(target=lambda: done.append(core.unload_vad(detector)))
+unloading.start()
+unloading.join(0.2)
+go_on.set()
+feeding.join()
+unloading.join()
+assert done == ["event", "event", None], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_an_unload_waits_for_the_feed(tmp_path) -> None:
+    run_python(UNLOAD_DURING_A_FEED, home=tmp_path)
 
 
 UNLOAD_IN_A_FINALIZER = """
