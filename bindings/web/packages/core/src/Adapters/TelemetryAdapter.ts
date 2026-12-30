@@ -2,9 +2,7 @@
  * Copyright 2026 RunAnywhere SDK
  * SPDX-License-Identifier: Apache-2.0
  *
- * Connects one WASM module to telemetry. Mirrors the desktop bindings
- * (electron_telemetry_http_callback / py_telemetry_http_callback): it creates a
- * commons telemetry manager, installs it as the SDK event sink, hands every
+ * Connects one WASM module to telemetry. It creates a commons telemetry manager, installs it as the SDK event sink, hands every
  * queued batch to a `TelemetryDelivery` and reports the outcome through
  * rac_telemetry_manager_http_complete_batch.
  *
@@ -33,6 +31,7 @@ export interface TelemetryModule {
   stringToUTF8(value: string, ptr: number, maxBytes: number): void;
   addFunction(fn: (...args: number[]) => void, signature: string): number;
   removeFunction(ptr: number): void;
+  _rac_state_initialize(env: number, apiKeyPtr: number, baseURLPtr: number, deviceIdPtr: number): number;
   _rac_telemetry_manager_create(
     env: number,
     deviceIdPtr: number,
@@ -53,6 +52,7 @@ export interface TelemetryModule {
 }
 
 const REQUIRED_EXPORTS: ReadonlyArray<keyof TelemetryModule> = [
+  '_rac_state_initialize',
   '_rac_telemetry_manager_create',
   '_rac_telemetry_manager_set_http_callback',
   '_rac_telemetry_current_batch_id',
@@ -95,8 +95,7 @@ export class TelemetryAdapter {
    * initialization.
    *
    * `waitForSignIn` makes commons keep events until this module holds an access
-   * token. Only the core module ever signs in; a worker passes `false`, and its
-   * commons then hands every event over at once.
+   * token.
    */
   static install(
     module: TelemetryModule,
@@ -143,6 +142,25 @@ export class TelemetryAdapter {
     module._rac_events_set_telemetry_sink(adapter.managerPtr);
     adapter.flushTimer = setInterval(() => adapter.flushSafely(), FLUSH_INTERVAL_MS);
     logger.info('Telemetry event delivery installed.');
+    return adapter;
+  }
+
+  /**
+   * The same for the module of a backend worker, which hands every event over at
+   * once. Only the main thread starts the SDK and knows the account. Commons
+   * sends nothing before a start, so the worker's gets one without an account.
+   */
+  static installInWorker(
+    module: TelemetryModule,
+    identity: TelemetryIdentity,
+    deliver: TelemetryDelivery,
+  ): TelemetryAdapter | null {
+    const adapter = TelemetryAdapter.install(module, identity, false, deliver);
+    if (adapter) {
+      const deviceIdPtr = adapter.allocString(identity.deviceId);
+      module._rac_state_initialize(RAC_ENV_DEVELOPMENT, 0, 0, deviceIdPtr);
+      module._free(deviceIdPtr);
+    }
     return adapter;
   }
 

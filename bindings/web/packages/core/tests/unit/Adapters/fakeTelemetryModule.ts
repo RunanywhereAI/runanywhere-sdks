@@ -20,6 +20,8 @@ export function createFakeTelemetryModule() {
   // Empty until phase 1 has run, like the real module.
   const state = { baseURL: '', accessToken: '', refreshToken: '', deviceId: '', expiring: false };
   const createdWith: string[] = [];
+  // Commons keeps every event until the module has been started.
+  const startedWith: string[] = [];
   const completions: Array<{ batchId: number; success: boolean; error: string }> = [];
   let batchId = 0;
   let nextBatchId = 1;
@@ -61,6 +63,10 @@ export function createFakeTelemetryModule() {
     stringToUTF8: (value, ptr) => { strings.set(ptr, value); },
     addFunction: (fn) => { callback = fn as HttpCallback; return 99; },
     removeFunction: () => { callback = null; },
+    _rac_state_initialize: (env, apiKey, baseURL, deviceId) => {
+      startedWith.push(String(env), read(apiKey), read(baseURL), read(deviceId));
+      return 0;
+    },
     _rac_telemetry_manager_create: (env, deviceId, platform, sdkVersion) => {
       createdWith.push(String(env), read(deviceId), read(platform), read(sdkVersion));
       return 7;
@@ -93,6 +99,7 @@ export function createFakeTelemetryModule() {
     module,
     state,
     createdWith,
+    startedWith,
     completions,
     /** Hand one batch over, as a flush does: its id is current only during the call. */
     send(): number {

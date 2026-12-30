@@ -83,7 +83,7 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
     telemetry?.uninstall();
     telemetry = null;
     const module = identity && handlers.telemetryModule?.();
-    if (module) telemetry = TelemetryAdapter.install(module, identity, false, deliverThroughHost);
+    if (module) telemetry = TelemetryAdapter.installInWorker(module, identity, deliverThroughHost);
   };
 
   const postError = (message: string, requestId?: string): void => {

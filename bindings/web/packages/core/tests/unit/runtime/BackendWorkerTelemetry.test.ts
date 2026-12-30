@@ -50,6 +50,7 @@ describe('telemetry from a backend worker', () => {
     // 0 is development: in production the worker's commons would keep every
     // event until the worker itself signs in, which never happens.
     expect(fake.createdWith).toEqual(['0', 'web-device-id', 'web', '1.2.3']);
+    expect(fake.startedWith).toEqual(['0', '', '', 'web-device-id']);
     fake.send();
 
     await vi.waitFor(() => expect(fake.completions).toEqual([{ batchId: 1, success: true, error: '' }]));

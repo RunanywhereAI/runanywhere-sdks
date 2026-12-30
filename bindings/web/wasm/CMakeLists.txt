@@ -968,6 +968,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_auth_get_user_id"
     "_rac_auth_get_organization_id"
     "_rac_auth_get_access_token"
+    "_rac_state_initialize"
     "_rac_state_get_base_url"
     "_rac_state_get_device_id"
     "_rac_state_set_device_registered"
