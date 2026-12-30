@@ -35,6 +35,10 @@ struct Backend {
 /** The URL together with its key, also while the SDK starts with others. */
 Backend backend();
 
+/** rac_state_set_device_registered(true), only while the SDK still talks to `backend`, which is
+ *  rac::auth::current_backend() from before the platform was asked. */
+void mark_device_registered(const std::string& backend);
+
 }  // namespace rac::state
 
 #endif  // RAC_CORE_INTERNAL_SDK_STATE_INTERNAL_H

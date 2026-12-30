@@ -39,6 +39,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "core/internal/sdk_state_internal.h"
 #include "desktop/desktop_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -219,6 +220,8 @@ rac_bool_t device_is_registered(void* /*user_data*/) {
     if (adapter == nullptr || adapter->secure_get == nullptr) {
         return RAC_FALSE;
     }
+    // Another account can start while the storage is read.
+    const std::string backend = rac::auth::current_backend();
     char* stored = nullptr;
     if (adapter->secure_get(kRegisteredKey, &stored, adapter->user_data) != RAC_SUCCESS ||
         stored == nullptr) {
@@ -227,7 +230,7 @@ rac_bool_t device_is_registered(void* /*user_data*/) {
     const bool registered = stored[0] == '1';
     rac_free(stored);
     if (registered) {
-        rac_state_set_device_registered(true);
+        rac::state::mark_device_registered(backend);
     }
     return registered ? RAC_TRUE : RAC_FALSE;
 }

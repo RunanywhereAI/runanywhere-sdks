@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 
+#include "core/internal/sdk_state_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -351,7 +352,8 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
     if (is_account_stored) {
         state.callbacks.set_registered(RAC_TRUE, state.callbacks.user_data);
     } else {
-        rac_state_set_device_registered(true);  // for this run, the next one registers it again
+        // For this run, the next one registers it again.
+        rac::state::mark_device_registered(session.backend);
     }
     state.server_unregistered = false;
     if (stopped()) {

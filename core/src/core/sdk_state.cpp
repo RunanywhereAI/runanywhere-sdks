@@ -119,16 +119,20 @@ class SDKState {
         if (emit_device_unregistered) {
             rac::events::publish_device_registration_state_changed(false);
         }
-        if (!was_initialized) {
+        // An app can start again when it hears of an event. That run has its own shutdown.
+        if (!was_initialized || startCount() != run) {
             return;  // Nothing to clear, or another shutdown still needs the configuration.
         }
         rac::events::publish_shutdown();
+        if (startCount() != run) {
+            return;
+        }
         // The last batch needs the URL and key, so send it before they are cleared.
         (void)rac::events::flush_telemetry_with_failed_batches();
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (start_count_ != run) {
-            return;  // Started again meanwhile, and that run has its own shutdown.
+            return;
         }
         environment_ = RAC_ENV_DEVELOPMENT;
         api_key_.clear();
@@ -198,10 +202,11 @@ class SDKState {
     // Device State
     // ==========================================================================
 
-    void setDeviceRegistered(bool registered) {
+    void setDeviceRegistered(bool registered, const std::string* backend = nullptr) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (is_device_registered_ == registered) {
+            if (is_device_registered_ == registered ||
+                (backend && *backend != rac::auth::account_id(base_url_, api_key_))) {
                 return;
             }
             is_device_registered_ = registered;
@@ -217,6 +222,11 @@ class SDKState {
    private:
     SDKState() = default;
     ~SDKState() = default;
+
+    uint32_t startCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return start_count_;
+    }
 
     // State
     mutable std::mutex mutex_;
@@ -251,6 +261,10 @@ rac::state::AccountNeed rac::state::account_need(uint32_t since) {
 
 rac::state::Backend rac::state::backend() {
     return SDKState::instance().backend();
+}
+
+void rac::state::mark_device_registered(const std::string& backend) {
+    SDKState::instance().setDeviceRegistered(true, &backend);
 }
 
 // =============================================================================
