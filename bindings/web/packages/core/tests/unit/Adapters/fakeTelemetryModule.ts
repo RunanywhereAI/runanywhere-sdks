@@ -6,7 +6,6 @@ type HttpCallback = (
   endpoint: number,
   body: number,
   bodyLength: number,
-  requiresAuth: number,
 ) => void;
 
 export const ENDPOINT = '/api/v2/sdk/telemetry/llm';
@@ -19,7 +18,7 @@ export function createFakeTelemetryModule() {
   let nextPtr = 1;
   let callback: HttpCallback | null = null;
   // Empty until phase 1 has run, like the real module.
-  const state = { baseURL: '', accessToken: '', refreshToken: '', expiring: false };
+  const state = { baseURL: '', accessToken: '', refreshToken: '', deviceId: '', expiring: false };
   const createdWith: string[] = [];
   const completions: Array<{ batchId: number; success: boolean; error: string }> = [];
   let batchId = 0;
@@ -36,15 +35,21 @@ export function createFakeTelemetryModule() {
   const acceptTokens = (answerPtr: number): number => {
     let accepted = false;
     try {
-      const answer = JSON.parse(read(answerPtr)) as { access_token?: string; refresh_token?: string };
-      if (answer.access_token && answer.refresh_token) {
-        state.accessToken = answer.access_token;
-        state.refreshToken = answer.refresh_token;
-        state.expiring = false;
+      const answer: unknown = JSON.parse(read(answerPtr));
+      const fields = new Map<string, unknown>(Object.entries(answer ?? {}));
+      const text = (name: string): string => {
+        const value = fields.get(name);
+        return typeof value === 'string' ? value : '';
+      };
+      if (text('access_token') && text('refresh_token')) {
+        state.accessToken = text('access_token');
+        state.refreshToken = text('refresh_token');
+        state.deviceId = text('device_id');
+        state.expiring = !(Number(fields.get('expires_in')) >= 60);
         accepted = true;
       }
     } catch { /* not JSON */ }
-    fake.send(true);
+    fake.send();
     return accepted ? 0 : -1;
   };
 
@@ -72,7 +77,9 @@ export function createFakeTelemetryModule() {
     _rac_auth_get_access_token: () => (state.accessToken ? intern(state.accessToken) : 0),
     _rac_auth_needs_refresh: () => (state.expiring ? 1 : 0),
     _rac_sdk_get_config: () => CONFIG_PTR,
-    _rac_auth_build_refresh_request: () => (state.refreshToken ? intern(`refresh:${state.refreshToken}`) : 0),
+    _rac_auth_build_refresh_request: () => (
+      state.refreshToken && state.deviceId ? intern(`refresh:${state.refreshToken}`) : 0
+    ),
     _rac_auth_build_authenticate_request: (config) => (config === CONFIG_PTR ? intern('sign-in') : 0),
     _rac_auth_handle_refresh_response: acceptTokens,
     _rac_auth_handle_authenticate_response: acceptTokens,
@@ -84,10 +91,10 @@ export function createFakeTelemetryModule() {
     createdWith,
     completions,
     /** Hand one batch over, as a flush does: its id is current only during the call. */
-    send(requiresAuth: boolean): number {
+    send(): number {
       const id = nextBatchId++;
       batchId = id;
-      callback?.(0, intern(ENDPOINT), intern(BODY), BODY.length, requiresAuth ? 1 : 0);
+      callback?.(0, intern(ENDPOINT), intern(BODY), BODY.length);
       batchId = 0;
       return id;
     },

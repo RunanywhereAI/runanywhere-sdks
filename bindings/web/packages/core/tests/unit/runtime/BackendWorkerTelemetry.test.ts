@@ -50,10 +50,10 @@ describe('telemetry from a backend worker', () => {
     // 0 is development: in production the worker's commons would keep every
     // event until the worker itself signs in, which never happens.
     expect(fake.createdWith).toEqual(['0', 'web-device-id', 'web', '1.2.3']);
-    fake.send(true);
+    fake.send();
 
     await vi.waitFor(() => expect(fake.completions).toEqual([{ batchId: 1, success: true, error: '' }]));
-    expect(delivered).toEqual([{ endpoint: ENDPOINT, body: BODY, requiresAuth: true }]);
+    expect(delivered).toEqual([{ endpoint: ENDPOINT, body: BODY }]);
   });
 
   it('reaches a worker that was ready before the SDK was initialized', async () => {
@@ -63,7 +63,7 @@ describe('telemetry from a backend worker', () => {
 
     setBackendTelemetryRelay({ identity, deliver: () => Promise.reject(new Error('HTTP 503')) });
     expect(fake.createdWith[1]).toBe('web-device-id');
-    fake.send(false);
+    fake.send();
 
     await vi.waitFor(() => {
       expect(fake.completions).toEqual([{ batchId: 1, success: false, error: 'HTTP 503' }]);
@@ -76,7 +76,7 @@ describe('telemetry from a backend worker', () => {
     setBackendTelemetryRelay({ identity, deliver });
     const host = new BackendWorkerHost(() => createWorker(fake));
     await host.init();
-    fake.onFlush = () => fake.send(false);
+    fake.onFlush = () => fake.send();
 
     await host.teardown();
 

@@ -52,12 +52,11 @@ describe('TelemetryAdapter backend contract', () => {
     });
     expect(fake.createdWith).toEqual(['0', 'web-device-id', 'web', '1.2.3']);
 
-    // The core learns the URL after the adapter is installed, and asks for
-    // authentication on every batch.
+    // The core learns the URL after the adapter is installed.
     fake.state.baseURL = 'https://baked.test/';
     // Left over from an earlier run with an account: not this run's to use.
     fake.state.accessToken = 'stale-jwt';
-    fake.send(true);
+    fake.send();
     await vi.waitFor(() => expect(fake.completions).toEqual([{ batchId: 1, success: true, error: '' }]));
 
     const request = sentRequest();
@@ -85,7 +84,7 @@ describe('TelemetryAdapter backend contract', () => {
     });
     expect(fake.createdWith[0]).toBe('2');
 
-    fake.send(true);
+    fake.send();
 
     const { headers } = sentRequest();
     expect(headers.get('apikey')).toBe('test-key');
@@ -102,14 +101,14 @@ describe('TelemetryAdapter backend contract', () => {
       sdkVersion: '1.2.3',
     });
 
-    fake.send(true);
+    fake.send();
     await vi.waitFor(() => expect(fake.completions).toEqual([
       { batchId: 1, success: false, error: 'not signed in yet' },
     ]));
     expect(fetchStub).not.toHaveBeenCalled();
 
     fake.state.accessToken = 'jwt';
-    fake.send(true);
+    fake.send();
     expect(sentRequest().headers.get('authorization')).toBe('Bearer jwt');
   });
 
@@ -122,7 +121,7 @@ describe('TelemetryAdapter backend contract', () => {
       sdkVersion: '1.2.3',
     });
 
-    fake.send(true);
+    fake.send();
     await vi.waitFor(() => expect(fake.completions).toEqual([
       { batchId: 1, success: false, error: 'not signed in yet' },
     ]));
@@ -140,8 +139,8 @@ describe('TelemetryAdapter backend contract', () => {
     let answerFirst: (response: Response) => void = () => undefined;
     fetchStub.mockReturnValueOnce(new Promise<Response>((resolve) => { answerFirst = resolve; }));
 
-    const first = fake.send(false);
-    const second = fake.send(false);
+    const first = fake.send();
+    const second = fake.send();
     await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
     answerFirst(new Response('no', { status: 503 }));
     await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
@@ -160,7 +159,7 @@ describe('TelemetryAdapter backend contract', () => {
       sdkVersion: '1.2.3',
     });
 
-    fake.send(false);
+    fake.send();
     await vi.waitFor(() => expect(fake.completions).toEqual([
       { batchId: 1, success: false, error: 'telemetry base URL unavailable' },
     ]));
@@ -168,7 +167,7 @@ describe('TelemetryAdapter backend contract', () => {
 
     fake.state.baseURL = 'https://baked.test';
     fetchStub.mockResolvedValueOnce(new Response('no', { status: 503 }));
-    fake.send(false);
+    fake.send();
     await vi.waitFor(() => {
       expect(fake.completions[1]).toEqual({ batchId: 2, success: false, error: 'HTTP 503' });
     });
@@ -184,6 +183,7 @@ describe('TelemetryAdapter backend contract', () => {
         baseURL: 'https://backend.test',
         accessToken: 'old-jwt',
         refreshToken: 'refresh-1',
+        deviceId: 'backend-device',
         expiring: true,
       });
       adapter = install(fake.module, {
@@ -204,7 +204,12 @@ describe('TelemetryAdapter backend contract', () => {
     }
 
     const tokens = (access: string, refresh: string) => () => new Response(
-      JSON.stringify({ access_token: access, refresh_token: refresh }),
+      JSON.stringify({
+        access_token: access,
+        refresh_token: refresh,
+        device_id: 'backend-device',
+        expires_in: 3600,
+      }),
       { status: 200 },
     );
 
@@ -220,8 +225,8 @@ describe('TelemetryAdapter backend contract', () => {
       const fake = signedIn();
       answer({ [REFRESH]: tokens('new-jwt', 'refresh-2') });
 
-      fake.send(true);
-      fake.send(true);
+      fake.send();
+      fake.send();
       // The third batch is the event the core publishes about the refresh.
       await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
 
@@ -239,7 +244,7 @@ describe('TelemetryAdapter backend contract', () => {
         [AUTHENTICATE]: tokens('signed-in-jwt', 'refresh-2'),
       });
 
-      fake.send(true);
+      fake.send();
       await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
 
       expect(sent(AUTHENTICATE)).toHaveLength(1);
@@ -251,42 +256,79 @@ describe('TelemetryAdapter backend contract', () => {
     it('keeps the old token when the backend cannot be reached, and tries again later', async () => {
       const fake = signedIn();
       answer({ [REFRESH]: () => Promise.reject(new TypeError('offline')) });
-      fake.send(true);
+      fake.send();
       await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
       expect(sent(AUTHENTICATE)).toHaveLength(0);
       expect(bearers()).toEqual(['Bearer old-jwt']);
 
       answer({ [REFRESH]: tokens('new-jwt', 'refresh-2') });
-      fake.send(true);
+      fake.send();
       await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
       expect(bearers()).toEqual(['Bearer old-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
     });
 
-    it('does not loop on an answer the core cannot read', async () => {
+    it('signs in with the key when there is nothing to refresh with', async () => {
       const fake = signedIn();
-      answer({ [REFRESH]: () => new Response('not json', { status: 200 }) });
+      fake.state.deviceId = '';
+      answer({ [AUTHENTICATE]: tokens('signed-in-jwt', 'refresh-2') });
 
-      fake.send(true);
+      fake.send();
       await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
 
-      expect(sent(REFRESH)).toHaveLength(1);
-      expect(bearers()).toEqual(['Bearer old-jwt', 'Bearer old-jwt']);
+      expect(sent(REFRESH)).toHaveLength(0);
+      expect(bearers()).toEqual(['Bearer signed-in-jwt', 'Bearer signed-in-jwt']);
     });
 
-    it('drops the answer when the app signed out meanwhile', async () => {
+    it('signs in with the key when the core cannot read the refresh answer', async () => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => new Response('not json', { status: 200 }),
+        [AUTHENTICATE]: tokens('signed-in-jwt', 'refresh-2'),
+      });
+
+      fake.send();
+      // Each answer makes the core publish an event, which is a batch of its own.
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
+
+      expect(sent(REFRESH)).toHaveLength(1);
+      expect(sent(AUTHENTICATE)).toHaveLength(1);
+      expect(new Set(bearers())).toEqual(new Set(['Bearer signed-in-jwt']));
+    });
+
+    it('does not loop when the core can read neither answer', async () => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => new Response('not json', { status: 200 }),
+        [AUTHENTICATE]: () => new Response('{"access_token":1}', { status: 200 }),
+      });
+
+      fake.send();
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
+
+      expect(sent(REFRESH)).toHaveLength(1);
+      expect(sent(AUTHENTICATE)).toHaveLength(1);
+      expect(new Set(bearers())).toEqual(new Set(['Bearer old-jwt']));
+    });
+
+    it.each([
+      ['accepted', tokens('new-jwt', 'refresh-2')],
+      ['refused', () => new Response('no', { status: 401 })],
+    ])('stays signed out when the app signs out before the refresh is %s', async (_name, refreshAnswer) => {
       const fake = signedIn();
       answer({
         [REFRESH]: () => {
           Object.assign(fake.state, { accessToken: '', refreshToken: '' });
-          return tokens('new-jwt', 'refresh-2')();
+          return refreshAnswer();
         },
+        [AUTHENTICATE]: tokens('signed-in-jwt', 'refresh-2'),
       });
 
-      fake.send(true);
+      fake.send();
       await vi.waitFor(() => expect(fake.completions).toEqual([
         { batchId: 1, success: false, error: 'not signed in yet' },
       ]));
       expect(fake.state.accessToken).toBe('');
+      expect(sent(AUTHENTICATE)).toHaveLength(0);
       expect(sent(ENDPOINT)).toHaveLength(0);
     });
   });
@@ -299,7 +341,7 @@ describe('TelemetryAdapter backend contract', () => {
       environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
       sdkVersion: '1.2.3',
     });
-    fake.onFlush = () => fake.send(false);
+    fake.onFlush = () => fake.send();
 
     adapter?.uninstall();
 
