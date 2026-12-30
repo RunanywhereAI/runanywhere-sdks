@@ -247,6 +247,19 @@ int test_prepare_prompt_proto_nullable_scalar() {
         ASSERT_SUBSTR(prompt->c_str(), "JSON value");
         ASSERT_TRUE(prompt->find("Start with {") == std::string::npos);
     }
+    for (const auto* answer : {R"("abc")", "null", R"("text {}")"}) {
+        request.set_text(std::string("  ") + answer + "\n");
+        ASSERT_TRUE(request.SerializeToString(&bytes));
+        rac_proto_buffer_t output{};
+        ASSERT_EQ_INT(rac_structured_output_validate_proto(
+                          reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &output),
+                      RAC_SUCCESS);
+        runanywhere::v1::StructuredOutputValidation validation;
+        const bool ok = validation.ParseFromArray(output.data, static_cast<int>(output.size));
+        rac_proto_buffer_free(&output);
+        ASSERT_TRUE(ok && validation.is_valid() && validation.contains_json());
+        ASSERT_EQ_STR(validation.extracted_json().c_str(), answer);
+    }
     return 0;
 }
 
@@ -255,6 +268,8 @@ int test_prepare_prompt_proto_rejects_schema_compile_errors() {
         const char* schema;
         const char* message;
     } cases[] = {
+        {R"({"oneOf":[{"type":"object"}]})", "unsupported schema keyword: oneOf"},
+        {R"({"allOf":[{"type":"object"}]})", "unsupported schema keyword: allOf"},
         {"{not-json", "schema is not valid JSON"},
         {R"({"type":["string","null"]})",
          "unsupported schema value type: [json.exception.type_error.302] type must be string, but "

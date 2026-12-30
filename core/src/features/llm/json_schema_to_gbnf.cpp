@@ -77,6 +77,12 @@ struct Builder {
             mark_used("string");
             return "string";
         }
+        for (const auto* keyword : {"oneOf", "allOf"}) {
+            if (s.contains(keyword)) {
+                error = std::string("unsupported schema keyword: ") + keyword;
+                return {};
+            }
+        }
         if (s.contains("anyOf") && s["anyOf"].is_array() && !s["anyOf"].empty()) {
             const std::string name = "any" + std::to_string(counter++);
             std::ostringstream rhs;

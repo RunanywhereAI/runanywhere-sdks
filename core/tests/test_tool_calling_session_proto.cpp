@@ -1622,6 +1622,51 @@ int test_session_decision_hint_on_auto_path() {
         rac_tool_calling_session_destroy_proto(handle);
     }
 
+    for (const auto* schema :
+         {R"({"type":"string"})", R"({"$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s"})"}) {
+        if (!load_mock_llm())
+            return 1;
+        set_responses({"No tools needed.", R"("abc")"});
+        EventSink sink;
+        auto request = make_request("Return a name.", 2);
+        request.mutable_structured_output()->set_schema(schema);
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_SUCCESS,
+              "create scalar session");
+        const auto systems = generated_system_prompts();
+        CHECK(systems.size() == 2 && systems.front().find(schema) == std::string::npos &&
+                  systems.back().find(schema) != std::string::npos &&
+                  systems.back().find("JSON value") != std::string::npos &&
+                  systems.back().find("Start with {") == std::string::npos,
+              "inline and referenced strings receive final-only scalar guidance");
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+
+    if (!load_mock_llm())
+        return 1;
+    set_responses({R"("abc")"});
+    {
+        EventSink sink;
+        auto request = make_request("Return a name.", 2);
+        request.mutable_structured_output()->set_schema(R"({"type":"string"})");
+        request.mutable_structured_output()->set_include_schema_in_prompt(false);
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_SUCCESS,
+              "create session with schema guidance disabled");
+        const auto systems = generated_system_prompts();
+        CHECK(systems.size() == 1 && systems.front().find("JSON value") == std::string::npos,
+              "opt-out skips both the schema instructions and extra synthesis turn");
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+
     cleanup_environment();
     return 0;
 }

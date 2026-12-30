@@ -270,7 +270,8 @@ static const char* expected_json_root_name(const char* json_schema) {
 
     // Without an explicit container type, alternatives can permit scalar answers.
     if (schema.contains("type") || schema.contains("oneOf") || schema.contains("anyOf") ||
-        schema.contains("allOf") || schema.contains("enum") || schema.contains("const")) {
+        schema.contains("allOf") || schema.contains("enum") || schema.contains("const") ||
+        schema.contains("$ref")) {
         return "value";
     }
     if (schema.contains("items") && !schema.contains("properties")) {
@@ -539,8 +540,8 @@ extern "C" rac_bool_t rac_structured_output_find_complete_json(const char* text,
 // EXTRACT JSON - Ported from Swift lines 102-132
 // =============================================================================
 
-extern "C" rac_result_t rac_structured_output_extract_json(const char* text, char** out_json,
-                                                           size_t* out_length) {
+static rac_result_t extract_json(const char* text, char** out_json, size_t* out_length,
+                                 bool allow_scalar) {
     if (!text || !out_json) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -556,6 +557,20 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
 
     size_t trimmed_len = trim_end - trim_start;
     const char* trimmed = text + trim_start;
+
+    // Scalars must fill the entire response. Check before scanning for containers
+    // so a string such as "text {}" is preserved instead of extracting its braces.
+    if (allow_scalar && *trimmed != '{' && *trimmed != '[' &&
+        json::accept(trimmed, trimmed + trimmed_len)) {
+        *out_json = dup_owned_string(std::string(trimmed, trimmed_len));
+        if (!*out_json) {
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
+        if (out_length) {
+            *out_length = trimmed_len;
+        }
+        return RAC_SUCCESS;
+    }
 
     bool saw_candidate = false;
     for (size_t i = 0; i < trimmed_len; ++i) {
@@ -595,6 +610,11 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
     RAC_LOG_DEBUG("StructuredOutput", saw_candidate ? "JSON candidate failed to parse"
                                                     : "No valid JSON found in the response");
     return RAC_ERROR_INVALID_FORMAT;
+}
+
+extern "C" rac_result_t rac_structured_output_extract_json(const char* text, char** out_json,
+                                                           size_t* out_length) {
+    return extract_json(text, out_json, out_length, true);
 }
 
 // =============================================================================
