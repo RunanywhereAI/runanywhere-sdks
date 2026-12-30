@@ -2232,6 +2232,10 @@ jobs:
           done
           (cd release-flat && ls -la > MANIFEST.txt)
           cat release-flat/MANIFEST.txt
+      - name: Refuse files built without a backend URL
+        run: |
+          python3 scripts/validation/gates/check_staging_url.py \
+            release-flat/*.zip release-flat/*.tar.gz release-flat/*.tgz
       - name: Verify complete release asset set and checksums
         # Assert exact, versioned names for every platform and client package.
         # Every public payload must have a checksum sidecar that validates after
