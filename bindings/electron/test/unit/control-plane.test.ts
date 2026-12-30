@@ -55,7 +55,7 @@ for (const options of [undefined, {}, { apiKey: ' ', baseUrl: ' ' }]) {
   });
 }
 
-test('a build without a baked URL stays offline when nothing is given', async () => {
+test('without a baked URL the control plane is disabled when nothing is given', async () => {
   const { request, state } = await start({}, '');
   assert.equal(request, undefined);
   assert.equal(state.status, 'disabled');

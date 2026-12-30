@@ -322,8 +322,8 @@ test('keyless development: telemetry arrives without an account and nothing sign
       for (const request of telemetry) {
         assert.equal(request.method, 'POST');
         assert.equal(request.headers.authorization, undefined, 'no token is made up');
-        const batch = JSON.parse(request.body) as { events?: unknown[] };
-        assert.ok((batch.events ?? []).length > 0, 'the batch carries events');
+        const { events } = JSON.parse(request.body) as { events?: unknown };
+        assert.ok(Array.isArray(events) && events.length > 0, 'the batch carries events');
       }
     } finally {
       await server.close();

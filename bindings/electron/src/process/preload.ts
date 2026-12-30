@@ -14,9 +14,9 @@
 // `e.error.code` and `e.snapshot.percent` the same way main-process code does.
 import { contextBridge, ipcRenderer } from 'electron';
 
-import { downsample, pcm16Bytes, rms } from '../audio';
+import { bindAudioBackend, downsample, pcm16Bytes, rms } from '../audio';
 import { createRunAnywhere } from '../api/facade';
-import { rpcMethodFor } from '../api/backend';
+import type { InitializeOptions } from '../api/facade';
 import type { SDKComponent } from '../api/model-abi';
 import { Environment } from '../api/types';
 import { RpcBackend } from '../api/rpc-backend';
@@ -35,11 +35,18 @@ let nextId = 1;
 const pending = new Map<number, Pending>();
 let ready: Promise<void>;
 let markReady: () => void;
-// (Re)create the ready gate so a fresh port (initial connect OR a reconnect after
-// a host crash) re-enables send().
+let isOpen = true;
+// Close the ready gate until a fresh port (initial connect OR a reconnect after
+// a host crash) re-enables send(). A gate that is still closed is kept: calls are
+// already waiting on it.
 function armReady(): void {
-  ready = new Promise<void>((r) => {
-    markReady = r;
+  if (!isOpen) return;
+  isOpen = false;
+  ready = new Promise<void>((resolve) => {
+    markReady = () => {
+      isOpen = true;
+      resolve();
+    };
   });
 }
 armReady();
@@ -51,17 +58,18 @@ function rejectAllPending(err: Error): void {
   pending.clear();
 }
 
-// The args of the last successful initialize(), replayed onto a REPLACEMENT host.
+// The options of the last successful initialize(), replayed onto a REPLACEMENT host.
 // The native addon's initialised state is per-process, so a re-forked host starts
 // uninitialised: without this, one host crash leaves the app alive but every
 // feature failing "not initialized" until the user restarts it.
-let initArgs: { secureDir?: string; baseDir?: string; cp?: ControlPlaneOptions } | null = null;
+let initOptions: InitializeOptions | null = null;
 let sawFirstPort = false;
 
 ipcRenderer.on('runanywhere-port', (event) => {
   const isReplacement = sawFirstPort;
   sawFirstPort = true;
-  port = event.ports[0];
+  const connected = event.ports[0];
+  port = connected;
   port.onmessage = (ev: MessageEvent) => {
     const m = ev.data as RpcMessage;
     const p = pending.get(m.id);
@@ -93,30 +101,14 @@ ipcRenderer.on('runanywhere-port', (event) => {
   };
   port.onmessageerror = () => { /* ignore an undeserializable message rather than wedge the port */ };
   port.start();
-  if (isReplacement && initArgs) {
+  if (isReplacement && initOptions) {
     // Re-initialise BEFORE opening the gate, so calls queued behind `ready` do not
     // race the init and fail. If it fails there is nothing further we can do here;
     // the next call surfaces the error.
-    const { secureDir, baseDir, cp } = initArgs;
-    new Promise<void>((resolve, reject) => {
-      const id = nextId++;
-      pending.set(id, { resolve: () => resolve(), reject });
-      // Posted raw rather than through `v3.initialize()` because the facade is
-      // already `ready` and would return immediately — but it must still be the
-      // NAMESPACED name: `dispatch`'s allowlist carries no bare addon-shaped
-      // method, so a bare 'initialize' here is rejected before it reaches the host.
-      port!.postMessage({
-        id,
-        method: rpcMethodFor('initialize'),
-        args: [{ secureDir, baseDir }],
-      });
-    })
-      // The fresh host has no tokens, so re-run the HTTP setup on it. The v3
-      // facade is already `ready`, which is why this is a retry rather than a
-      // second initialize.
-      .then(() => (cp ? v3.auth.retry().then(() => undefined) : undefined))
+    restoreHost(initOptions)
       .catch(() => { /* surfaced by the caller's next request */ })
-      .finally(() => markReady());
+      // A host that died meanwhile re-armed the gate for its own replacement.
+      .finally(() => { if (port === connected) markReady(); });
     return;
   }
   markReady();
@@ -134,15 +126,34 @@ ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   );
 });
 
+/** Post one request on the current port, whether or not the gate is open. */
+function post(method: string, args: unknown[], onToken?: (t: unknown) => unknown): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    if (!port) {
+      reject(SDKException.unknown('inference host is not connected'));
+      return;
+    }
+    const id = nextId++;
+    pending.set(id, { resolve, reject, onToken });
+    port.postMessage({ id, method, args });
+  });
+}
+
 function send(method: string, args: unknown[], onToken?: (t: unknown) => unknown): Promise<unknown> {
-  return ready.then(
-    () =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        pending.set(id, { resolve, reject, onToken });
-        port!.postMessage({ id, method, args });
-      })
-  );
+  return ready.then(() => post(method, args, onToken));
+}
+
+/**
+ * Bring a replacement host to where the last one was: native start, stored
+ * Hugging Face token, catalog, sign-in and telemetry. `v3` is already
+ * initialized and waits for the gate, so a facade of its own does the work,
+ * straight on the port.
+ */
+function restoreHost(options: InitializeOptions): Promise<void> {
+  const replacement = createRunAnywhere(new RpcBackend(post));
+  // Creating a facade points the audio helpers at its backend.
+  bindAudioBackend(backend);
+  return replacement.initialize(options);
 }
 
 /** Control-plane credentials for {@link initialize}. */
@@ -158,7 +169,8 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 // `RpcBackend` forwards each call as `v3.<op>`, so the renderer gets the exact
 // namespaces the main process has without a second implementation. Everything
 // it returns is contextBridge-safe (see iter.ts's bridgeStream).
-const v3 = createRunAnywhere(new RpcBackend((method, args, onChunk) => send(method, args, onChunk)));
+const backend = new RpcBackend(send);
+const v3 = createRunAnywhere(backend);
 
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,
@@ -197,7 +209,10 @@ contextBridge.exposeInMainWorld('runanywhere', {
   ragDocument: v3.ragDocument,
 
   capabilities: () => v3.capabilities(),
-  reset: () => v3.reset(),
+  reset: () =>
+    v3.reset().then(() => {
+      initOptions = null;
+    }),
 
   // ---- core members, every one a FUNCTION ----
   // `isReady`, `deviceId`, `environment`, and `events` are GETTERS on the
@@ -243,19 +258,19 @@ contextBridge.exposeInMainWorld('runanywhere', {
    *     onUnmount(() => events.return());
    */
   events: () => v3.events,
-  initialize: (secureDir?: string, baseDir?: string, controlPlane?: ControlPlaneOptions) =>
-    v3
-      .initialize({
-        secureDir,
-        baseDir,
-        apiKey: controlPlane?.apiKey,
-        baseUrl: controlPlane?.baseUrl,
-        environment: preloadEnvironment(controlPlane?.environment),
-      })
-      .then(() => {
-        // Remembered so a re-forked host is initialised automatically (see above).
-        initArgs = { secureDir, baseDir, cp: controlPlane };
-      }),
+  initialize: (secureDir?: string, baseDir?: string, controlPlane?: ControlPlaneOptions) => {
+    const options: InitializeOptions = {
+      secureDir,
+      baseDir,
+      apiKey: controlPlane?.apiKey,
+      baseUrl: controlPlane?.baseUrl,
+      environment: preloadEnvironment(controlPlane?.environment),
+    };
+    return v3.initialize(options).then(() => {
+      // Remembered so a re-forked host is initialised automatically (see above).
+      initOptions = options;
+    });
+  },
 
   // ---- audio helpers (commons DSP via utility-host RPC) ----
   // Rate conversion + PCM16 packing for the mic -> STT path. Commons owns the

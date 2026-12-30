@@ -6,6 +6,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
+
 import { isSDKException, ErrorCodes } from '../../dist/errors';
 import { registerCatalog, clearCatalog } from '../../dist/catalog';
 
@@ -33,7 +35,12 @@ type MainWorldApi = Record<string, unknown> & {
   secure: Record<string, unknown>;
   ready(): Promise<void>;
   version(): Promise<unknown>;
-  initialize(secureDir?: string, baseDir?: string): Promise<void>;
+  initialize(
+    secureDir?: string,
+    baseDir?: string,
+    controlPlane?: { apiKey?: string; baseUrl?: string }
+  ): Promise<void>;
+  reset(): Promise<void>;
   catalog(): Record<string, { type: string }>;
 };
 interface MainWorldTest {
@@ -386,4 +393,75 @@ test('an unknown reply id is ignored (no throw, no cross-talk)', { skip: SKIP },
   assert.doesNotThrow(() => port.onmessage!({ data: { id: 999999, ok: true, result: 'nope' } }));
   port.onmessage!({ data: { id: msg.id, ok: true, result: 'real' } });
   assert.equal(await p, 'real');
+});
+
+// What a host with a control plane answers while the SDK starts.
+const HOST_REPLIES = {
+  'v3.version': '9.9.9',
+  'v3.hasControlPlane': true,
+  'v3.devStagingBaseUrl': 'https://baked.example.test',
+  'v3.devicePersistentId': 'device-1',
+  'v3.configureControlPlane': SdkInitResult.encode(
+    SdkInitResult.fromPartial({ httpApplicable: true, hasCompletedHttpSetup: true })
+  ).finish(),
+  version: '9.9.9',
+};
+
+for (const credentials of [undefined, { apiKey: 'key', baseUrl: 'https://backend.example.test' }]) {
+  const name = credentials ? 'the account' : 'keyless telemetry';
+  test(`a replacement host gets ${name} back before queued calls run`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const first = connect(state);
+    await Promise.all([api.initialize('/sec', '/base', credentials), pump(first, HOST_REPLIES)]);
+    const configured = first.posts.find((m) => m.method === 'v3.configureControlPlane');
+    assert.ok(configured, 'the first host is configured');
+
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    const queued = api.version();
+    const second = connect(state);
+    await pump(second, HOST_REPLIES);
+
+    const methods = second.posts.map((m) => m.method);
+    assert.equal(methods[0], 'v3.initialize');
+    assert.deepEqual(second.posts[0].args, first.posts[0].args);
+    const restored = second.posts.find((m) => m.method === 'v3.configureControlPlane');
+    assert.deepEqual(restored?.args, configured.args, 'with the same request as before');
+    assert.equal(methods.at(-1), 'version', 'the queued call runs last');
+    assert.equal(await queued, '9.9.9');
+  });
+}
+
+test('a host that dies while it is being restored leaves the calls waiting for the next one', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const queued = api.version();
+  const second = connect(state);
+  await tick();
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  await tick();
+  const third = connect(state);
+  await pump(third, HOST_REPLIES);
+
+  assert.deepEqual(second.posts.map((m) => m.method), ['v3.initialize']);
+  assert.ok(third.posts.some((m) => m.method === 'v3.configureControlPlane'));
+  assert.equal(await queued, '9.9.9');
+});
+
+test('a host replaced after reset() is not started again', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+  await Promise.all([api.reset(), pump(first, HOST_REPLIES)]);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await pump(second, HOST_REPLIES);
+
+  assert.deepEqual(second.posts, []);
 });
