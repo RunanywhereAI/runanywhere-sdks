@@ -397,6 +397,10 @@ const CONTROL_PLANE_DISABLED: ControlPlaneOutcome = {
 /** The app called `auth.clear()`. */
 const SIGNED_OUT = { status: 'offline', message: 'signed out' } as const;
 
+function isSignedOut({ status, message }: ControlPlaneOutcome): boolean {
+  return status === SIGNED_OUT.status && message === SIGNED_OUT.message;
+}
+
 /** An explicit environment is kept. Otherwise a key or a URL means production, and
  * neither means keyless development, as in the other SDKs. */
 function resolveEnvironment(options: InitializeOptions): Environment {
@@ -450,7 +454,7 @@ async function runControlPlane(
   options: InitializeOptions,
   environment: Environment,
   version: string,
-  signIn: boolean,
+  signIn: () => boolean,
   reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
   let deviceId = '';
@@ -495,6 +499,8 @@ async function runControlPlane(
     // Last, because any call above may have waited for that host. It has signed in.
     const replacement = reported();
     if (replacement) return replacement;
+    // As late: another window can sign in or out meanwhile. Without a key there is no account.
+    const signsIn = !apiKey || signIn();
     const resultBytes = await backend.configureControlPlane({
       environment: isProd ? 2 : 0,
       apiKey,
@@ -508,11 +514,11 @@ async function runControlPlane(
       appVersion: version,
       phase1Bytes: phase1,
       phase2Bytes: phase2,
-      signIn,
+      signIn: signsIn,
     });
     const outcome = outcomeOf(resultBytes, deviceId, apiKey !== '');
     // Without the sign-in the result only tells whether the core refused the options.
-    return signIn || outcome.status === 'rejected' ? outcome : { ...outcome, ...SIGNED_OUT };
+    return signsIn || outcome.status === 'rejected' ? outcome : { ...outcome, ...SIGNED_OUT };
   } catch (error) {
     const failure = asSDKException(error);
     return {
@@ -570,8 +576,6 @@ async function findDownloadedModels(abi: ModelAbi): Promise<void> {
 export interface Facade {
   api: RunAnywhereApi;
   controlPlane(): ControlPlaneOutcome;
-  /** Whether the app called `auth.clear()` and has not signed in again. */
-  isSignedOut(): boolean;
   /** Keep how the last sign-in went, and tell the app when it failed. */
   reportControlPlane(outcome: ControlPlaneOutcome): void;
 }
@@ -581,9 +585,12 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   return createFacade(backend).api;
 }
 
-/** With `signIn: false`, `initialize` prepares the control plane and leaves the sign-in to
- * `auth.retry()`. */
-export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade {
+/** When `signIn` says no, `initialize` prepares the control plane and leaves the sign-in to
+ * `auth.retry()`. It is asked right before the sign-in. */
+export function createFacade(
+  backend: RaBackend,
+  { signIn = () => true }: { signIn?: () => boolean } = {}
+): Facade {
   // Audio DSP + embeddings math are owned by whichever process holds the
   // native addon. Binding here means preload/RpcBackend never resolveAddon.
   bindAudioBackend(backend);
@@ -597,7 +604,6 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
   let initializing: Promise<void> | null = null;
   /** How the last sign-in went; null until there was one. */
   let controlPlane: ControlPlaneOutcome | null = null;
-  let signedOut = false;
   let baseDir: string | undefined;
   let hasAccount = false;
 
@@ -607,6 +613,7 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
 
   function reportControlPlane(outcome: ControlPlaneOutcome): void {
     controlPlane = outcome;
+    if (isSignedOut(outcome)) return;
     if (outcome.status === 'offline' || outcome.status === 'rejected') {
       hub.emit({ type: 'authFailed', status: outcome.status, message: outcome.message });
     }
@@ -657,7 +664,6 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
     baseDir = options.baseDir;
     hasAccount = Boolean(options.apiKey?.trim());
     controlPlane = null;
-    signedOut = false;
     initializing = (async () => {
       await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });
       version = await backend.version();
@@ -713,7 +719,7 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
         () => controlPlane
       );
       // Otherwise phase 2 does it.
-      if (!signIn) await findDownloadedModels(modelAbi);
+      if (isSignedOut(outcome)) await findDownloadedModels(modelAbi);
       if (outcome.deviceId) deviceId = outcome.deviceId;
       if (outcome !== controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
@@ -778,7 +784,6 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
     async retry() {
       requireReady();
       if (!controlPlane || controlPlane.status === 'disabled') return authInfo();
-      signedOut = false;
       try {
         controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId, hasAccount);
       } catch (error) {
@@ -798,7 +803,6 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
       await backend.clearAuth();
       if (controlPlane && controlPlane.status !== 'disabled') {
         controlPlane = { ...controlPlane, ...SIGNED_OUT };
-        signedOut = true;
       }
     },
   };
@@ -857,7 +861,6 @@ export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade
   return {
     api,
     controlPlane: () => controlPlane ?? CONTROL_PLANE_DISABLED,
-    isSignedOut: () => signedOut,
     reportControlPlane,
   };
 }

@@ -172,6 +172,7 @@ const deps = {
   getVersion: () => addon.version,
   resolveLoadArgs,
   duplex,
+  reportSignedOut: (signedOut: boolean) => parentPort.postMessage({ signedOut }),
 };
 
 parentPort.on('message', (e) => {

@@ -62,7 +62,7 @@ type BridgeGlobals = typeof globalThis & {
 const bridgeGlobal = globalThis as BridgeGlobals;
 
 interface FakeState {
-  ipcOn: Record<string, ((event: { ports: FakePort[] }) => void) | undefined>;
+  ipcOn: Record<string, ((event: { ports: FakePort[] }, value?: unknown) => void) | undefined>;
   ipcSends: Array<{ channel: string; args: unknown[] }>;
   mainWorld: Record<string, unknown>;
 }
@@ -574,29 +574,71 @@ test('auth.state() tells how the sign-in of a replacement host went', { skip: SK
   assert.equal((await nextEvent).value.type, 'authFailed');
 });
 
-test('an app that signed out stays signed out when its host is replaced', { skip: SKIP }, async () => {
+for (const [moment, signOutBeforeTheNextHost] of [
+  ['before its host dies', true],
+  ['while the next host starts', false],
+] as const) {
+  test(`an app that signs out ${moment} stays signed out, also in another window`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const auth = api.auth as AuthNamespace;
+    const events = (api.events as () => AsyncIterableIterator<{ type: string }>)();
+    const firstEvent = events.next();
+    const first = connect(state);
+    const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
+    await Promise.all([api.initialize('/sec', '/base', account), pump(first, HOST_REPLIES)]);
+    assert.equal((await firstEvent).value.type, 'ready');
+    const signOut = () => state.ipcOn['runanywhere-signed-out']!({ ports: [] }, true);
+    if (signOutBeforeTheNextHost) signOut();
+
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    const now = auth.state();
+    const second = connect(state);
+    if (!signOutBeforeTheNextHost) signOut();
+    await pump(second, { ...HOST_REPLIES, 'v3.authState': { authenticated: false } });
+    const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
+    assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, false);
+    assert.equal((await now).message, 'signed out');
+
+    const signIn = auth.retry();
+    await pump(second, {
+      'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
+      'v3.authState': { authenticated: true },
+    });
+    assert.equal((await signIn).status, 'authenticated');
+    const nextEvent = events.next();
+    await events.return!();
+    assert.equal((await nextEvent).done, true, 'a sign-out is no failed sign-in');
+  });
+}
+
+test('an app that signed in again is signed in on the next host', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
-  const auth = api.auth as AuthNamespace;
   const first = connect(state);
   const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
   await Promise.all([api.initialize('/sec', '/base', account), pump(first, HOST_REPLIES)]);
-  await Promise.all([auth.clear(), pump(first, HOST_REPLIES)]);
-
+  for (const signedOut of [true, false]) {
+    state.ipcOn['runanywhere-signed-out']!({ ports: [] }, signedOut);
+  }
   state.ipcOn['runanywhere-host-exited']!({ ports: [] });
-  const now = auth.state();
   const second = connect(state);
-  await pump(second, { ...HOST_REPLIES, 'v3.authState': { authenticated: false } });
+  await pump(second, HOST_REPLIES);
   const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
-  assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, false);
-  assert.equal((await now).message, 'signed out');
+  assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, true);
+});
 
-  const signIn = auth.retry();
-  await pump(second, {
-    'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
-    'v3.authState': { authenticated: true },
-  });
-  assert.equal((await signIn).status, 'authenticated');
+test('without an account, a sign-out does not stop the telemetry of the next host', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+  state.ipcOn['runanywhere-signed-out']!({ ports: [] }, true);
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await pump(second, HOST_REPLIES);
+  const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
+  assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, true);
 });
 
 test('a host that dies late in its first start is replaced by one that is started', { skip: SKIP }, async () => {

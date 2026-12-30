@@ -276,6 +276,23 @@ test('child exit sends runanywhere-host-exited to every connected renderer', { s
   }
 });
 
+test('a sign-out or a sign-in that the host reports reaches every connected renderer', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+  const windows = [fakeWebContents(), fakeWebContents()];
+  for (const wc of windows) m.connect(asWebContents(wc));
+  const host = state.forks[0].child;
+  host.emit('message', { ready: true });
+  host.emit('message', { signedOut: true });
+  host.emit('message', { signedOut: false });
+  for (const wc of windows) {
+    assert.deepEqual(wc.sent, [
+      { channel: 'runanywhere-signed-out', args: [true] },
+      { channel: 'runanywhere-signed-out', args: [false] },
+    ]);
+  }
+});
+
 test('a destroyed renderer is not notified on host exit', { skip: SKIP }, () => {
   const { RunAnywhereMain, state } = freshMain();
   const m = new RunAnywhereMain({ hostPath: '/x/host.js' });

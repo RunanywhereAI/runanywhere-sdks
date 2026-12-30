@@ -542,7 +542,7 @@ test('a host that replaces one the app signed out of asks for no token until ret
   async () => {
     const server = await startControlPlane();
     const baseDir = freshBaseDir('signed-out');
-    const { api: sdk } = createFacade(new NativeBackend(nativeAddon()), { signIn: false });
+    const { api: sdk } = createFacade(new NativeBackend(nativeAddon()), { signIn: () => false });
     try {
       // The tokens of the last host are still there, as when the store could not delete them.
       await runInFreshProcess({ baseDir, baseUrl: server.baseUrl, apiKey: API_KEY });

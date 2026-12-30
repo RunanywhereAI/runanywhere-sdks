@@ -76,6 +76,8 @@ let start: Promise<void> = Promise.resolve();
 let restore: 'waiting' | 'running' | 'failed' | null = null;
 /** Counts the hosts that died. A host can get a second port, so the port does not identify it. */
 let deadHosts = 0;
+/** Whether the app called `auth.clear()`, in any window, and has not signed in again. */
+let signedOut = false;
 
 ipcRenderer.on('runanywhere-port', (event) => {
   port = event.ports[0];
@@ -130,6 +132,10 @@ ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   );
 });
 
+ipcRenderer.on('runanywhere-signed-out', (_e, value: boolean) => {
+  signedOut = value;
+});
+
 /** Let calls through to a host that did not start. */
 function openGate(): void {
   armReady();
@@ -167,8 +173,7 @@ function restoreHost(options: InitializeOptions): void {
   restore = 'running';
   armReady();
   // An app that signed out stays signed out.
-  const signIn = !isSignedOut();
-  const replacement = createFacade(new RpcBackend(post), { signIn });
+  const replacement = createFacade(new RpcBackend(post), { signIn: () => !signedOut });
   // Creating a facade points the audio helpers at its backend.
   bindAudioBackend(backend);
   replacement.api.initialize(options).then(
@@ -176,7 +181,7 @@ function restoreHost(options: InitializeOptions): void {
       // A host that died meanwhile left the gate to its own replacement.
       if (deadHosts !== deadBefore) return;
       restore = null;
-      if (signIn) reportControlPlane(replacement.controlPlane());
+      reportControlPlane(replacement.controlPlane());
       markReady();
     },
     (error: Error) => {
@@ -201,7 +206,7 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 // namespaces the main process has without a second implementation. Everything
 // it returns is contextBridge-safe (see iter.ts's bridgeStream).
 const backend = new RpcBackend(send);
-const { api: v3, isSignedOut, reportControlPlane } = createFacade(backend);
+const { api: v3, reportControlPlane } = createFacade(backend);
 
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,

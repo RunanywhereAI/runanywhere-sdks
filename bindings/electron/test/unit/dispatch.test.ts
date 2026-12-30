@@ -638,6 +638,41 @@ test('unknown RPC method is rejected before calling api', async () => {
   ]);
 });
 
+// ---- SIGN-OUT (each window prepares the next host) ----------------------
+
+test('a request that signs the app out or in is reported before it runs', () => {
+  const log: unknown[] = [];
+  const run = (method: string) => () => {
+    log.push(method);
+  };
+  const deps = makeDeps({
+    reportSignedOut: (signedOut) => log.push(signedOut),
+    api: {
+      'v3.clearAuth': run('clear'),
+      'v3.retryControlPlane': run('retry'),
+      'v3.configureControlPlane': run('configure'),
+      'v3.authState': run('state'),
+    },
+  });
+  const requests: Array<[string, unknown[]]> = [
+    ['v3.clearAuth', []],
+    ['v3.retryControlPlane', []],
+    ['v3.configureControlPlane', [{ signIn: true }]],
+    ['v3.configureControlPlane', [{}]],
+    ['v3.configureControlPlane', [{ signIn: false }]],
+    ['v3.authState', []],
+  ];
+  for (const [method, args] of requests) dispatch(makePort(), { id: 1, method, args }, deps);
+  assert.deepEqual(log, [
+    true, 'clear',
+    false, 'retry',
+    false, 'configure',
+    false, 'configure',
+    'configure',
+    'state',
+  ]);
+});
+
 // ---- DUPLEX (the tool-calling run loop) ---------------------------------
 
 test('duplex method posts each call and resolves it from the client reply', async () => {

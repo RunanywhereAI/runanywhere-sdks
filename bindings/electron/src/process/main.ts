@@ -88,8 +88,12 @@ export class RunAnywhereMain {
   private retire(child: UtilityProcess, code?: number): void {
     if (this.child !== child) return;
     this.child = undefined; // the next connect() forks a new one
+    this.tellRenderers('runanywhere-host-exited', code);
+  }
+
+  private tellRenderers(channel: string, value: unknown): void {
     for (const wc of this.connected) {
-      if (!wc.isDestroyed()) wc.send('runanywhere-host-exited', code);
+      if (!wc.isDestroyed()) wc.send(channel, value);
     }
   }
 
@@ -104,6 +108,12 @@ export class RunAnywhereMain {
         : backendPluginPathsEnvValue();
     if (pluginPaths) env[RUNANYWHERE_PLUGIN_PATHS_ENV] = pluginPaths;
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
+    // Every window prepares the next host, so each has to know when one of them signs out.
+    child.on('message', (message: { signedOut?: boolean }) => {
+      if (message.signedOut !== undefined) {
+        this.tellRenderers('runanywhere-signed-out', message.signedOut);
+      }
+    });
     child.on('exit', (code) => {
       this.retire(child, code);
       this.onExit?.(code);
