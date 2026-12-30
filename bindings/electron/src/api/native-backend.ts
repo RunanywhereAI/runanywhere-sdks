@@ -219,9 +219,10 @@ export class NativeBackend implements RaBackend {
   }
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
+    const start = () => this.startControlPlane(req, true);
     // Without a key there is no account, and phase 2 sends the telemetry.
-    if (!req.apiKey) return this.startControlPlane(req, true);
-    if (!req.restoring) return this.account.signIn(() => this.startControlPlane(req, true));
+    if (!req.apiKey) return this.account.inTurn(start);
+    if (!req.restoring) return this.account.signIn(start);
     return this.account.restore(async (signIn) => {
       const result = await this.startControlPlane(req, signIn);
       return signIn ? result : signedOutResult(result);

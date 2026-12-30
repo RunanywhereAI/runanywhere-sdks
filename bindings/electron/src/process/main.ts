@@ -43,6 +43,8 @@ export interface RunAnywhereMainOptions {
 
 export class RunAnywhereMain {
   private child: UtilityProcess | undefined;
+  /** The host that was forked last, also when it is gone. */
+  private newest: UtilityProcess | undefined;
   private readonly connected = new Set<WebContents>();
   /** Whether the app signed out, as the last host reported it. The next one starts with it. */
   private signedOut = false;
@@ -109,15 +111,15 @@ export class RunAnywhereMain {
     if (this.signedOut) env[SIGNED_OUT_ENV] = '1';
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
     child.on('message', (message: unknown) => {
-      // The host that took over knows better than the one it replaced.
-      if (this.child && this.child !== child) return;
-      if (isSignOutReport(message)) this.signedOut = message.signedOut;
+      // A host that was replaced can report late, and the next one knows better.
+      if (this.newest === child && isSignOutReport(message)) this.signedOut = message.signedOut;
     });
     child.on('exit', (code) => {
       this.retire(child, code);
       this.onExit?.(code);
     });
     this.child = child;
+    this.newest = child;
     return child;
   }
 }

@@ -8,7 +8,7 @@
 export const SIGNED_OUT_MESSAGE = 'signed out';
 
 export class AccountSession {
-  /** The last sign-in or sign-out; the next one waits for it. */
+  /** The last request that changed the account; the next one waits for it. */
   private last: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -40,7 +40,8 @@ export class AccountSession {
     this.onChange(signedOut);
   }
 
-  private inTurn<T>(run: () => Promise<T>): Promise<T> {
+  /** For a start without an account too: it uses the same state of the core. */
+  inTurn<T>(run: () => Promise<T>): Promise<T> {
     const turn = this.last.then(run, run);
     this.last = turn;
     return turn;

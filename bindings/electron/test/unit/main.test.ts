@@ -303,6 +303,7 @@ test('a killed host does not undo the sign-out of the one that replaced it', { s
   state.forks[1].child.emit('message', { signedOut: true });
   state.forks[0].child.emit('message', { signedOut: false });
   m.kill();
+  state.forks[0].child.emit('message', { signedOut: false });
   m.connect(asWebContents(fakeWebContents()));
   assert.equal(state.forks[2].opts.env.RUNANYWHERE_SIGNED_OUT, '1');
 });

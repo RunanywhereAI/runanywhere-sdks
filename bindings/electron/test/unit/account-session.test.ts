@@ -46,14 +46,16 @@ async function messageOf(result: Promise<Uint8Array>): Promise<string> {
 
 test('a host that replaces one the app signed out of asks for no token, for any window', async () => {
   const { backend, calls, reports } = host({ signedOut: true });
-  assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), 'signed out');
-  await backend.configureControlPlane({ ...RESTORE, apiKey: '' });
-  assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), 'signed out');
-  const begun = calls.filter((call) => call.endsWith('begins'));
-  assert.deepEqual(begun, [
+  const windows = [RESTORE, { ...RESTORE, apiKey: '' }, RESTORE];
+  const messages = windows.map((request) => messageOf(backend.configureControlPlane(request)));
+  assert.deepEqual(await Promise.all(messages), ['signed out', '', 'signed out']);
+  assert.deepEqual(calls, [
     'start without a sign-in begins',
+    'start without a sign-in ends',
     'sign-in begins', // without an account, which only sends telemetry
+    'sign-in ends',
     'start without a sign-in begins',
+    'start without a sign-in ends',
   ]);
   assert.deepEqual(reports, []);
 });
