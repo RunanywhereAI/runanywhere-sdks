@@ -14,6 +14,8 @@ import os
 /// A running voice agent that listens, thinks, and speaks.
 public final class VoiceSession: @unchecked Sendable {
 
+    private typealias EventContinuation = AsyncThrowingStream<VoiceEvent, Error>.Continuation
+
     private struct State {
         var micTask: Task<Void, Never>?
         /// Watches the core's own event stream for a barge-in. Owned by the
@@ -25,7 +27,7 @@ public final class VoiceSession: @unchecked Sendable {
         var isClosed = false
         /// Subscribers of `events`, so the driver's playout phase can be merged
         /// into the same stream the core's events arrive on.
-        var subscribers: [UUID: AsyncThrowingStream<VoiceEvent, Error>.Continuation] = [:]
+        var subscribers: [UUID: EventContinuation] = [:]
     }
 
     private let handle: CppBridge.VoiceAgentHandle
@@ -71,13 +73,17 @@ public final class VoiceSession: @unchecked Sendable {
             state.withLock { $0.subscribers[id] = continuation }
 
             let task = Task {
-                for await proto in protoStream {
-                    if Task.isCancelled { break }
-                    if let event = VoiceEvent.from(proto: proto) {
-                        continuation.yield(event)
+                do {
+                    for try await proto in protoStream {
+                        if Task.isCancelled { break }
+                        if let event = VoiceEvent.from(proto: proto) {
+                            continuation.yield(event)
+                        }
                     }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
                 }
-                continuation.finish()
             }
             continuation.onTermination = { @Sendable [state] _ in
                 state.withLock { $0.subscribers[id] = nil }
@@ -130,13 +136,35 @@ public final class VoiceSession: @unchecked Sendable {
             // sentence.
             let protoStream = adapter.stream()
             locked.bargeInTask = Task { [weak self, logger] in
-                for await proto in protoStream {
-                    if Task.isCancelled { break }
-                    guard case .interrupted(let interrupted) = proto.payload,
-                          interrupted.reason == .userBargeIn else { continue }
-                    logger.info("User barge-in: stopping playout, turn handed back")
-                    let driver = self?.state.withLock { $0.driver }
-                    driver?.stopPlayback(discardPendingInput: false)
+                do {
+                    for try await proto in protoStream {
+                        if Task.isCancelled { break }
+                        guard case .interrupted(let interrupted) = proto.payload,
+                              interrupted.reason == .userBargeIn else { continue }
+                        logger.info("User barge-in: stopping playout, turn handed back")
+                        let driver = self?.state.withLock { $0.driver }
+                        driver?.stopPlayback(discardPendingInput: false)
+                    }
+                } catch {
+                    logger.error(
+                        "Voice-agent barge-in watcher failed: \(error.localizedDescription)"
+                    )
+                    guard let self = self else { return }
+                    let snapshot: (Task<Void, Never>?, [EventContinuation]) =
+                        self.state.withLock { locked in
+                            let mic = locked.micTask
+                            locked.micTask = nil
+                            locked.bargeInTask = nil
+                            return (mic, Array(locked.subscribers.values))
+                        }
+                    snapshot.0?.cancel()
+                    for subscriber in snapshot.1 {
+                        subscriber.finish(throwing: error)
+                    }
+                    mic?.cancel()
+                    for subscriber in subscribers {
+                        subscriber.finish(throwing: error)
+                    }
                 }
             }
         }

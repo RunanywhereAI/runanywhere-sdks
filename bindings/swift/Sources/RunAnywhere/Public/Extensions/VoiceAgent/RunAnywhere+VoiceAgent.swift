@@ -159,7 +159,7 @@ public extension RunAnywhere {
                     defer { micTask.cancel() }
 
                     let adapter = VoiceAgentStreamAdapter(handle: handle.rawValue)
-                    for await event in adapter.stream() {
+                    for try await event in adapter.stream() {
                         if Task.isCancelled { break }
                         continuation.yield(event)
                     }
