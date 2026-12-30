@@ -206,7 +206,12 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
     // What is read, sent and answered below belongs to one account.
     const rac::auth::Session session = rac::auth::current_session();
     const auto stopped = [&session] { return session != rac::auth::current_session(); };
-    const bool is_for_this_account = registration_is_for(state, session.backend);
+    // An install that has no account stored yet gets this one, so its flag counts for no other.
+    const bool is_for_this_account = registration_is_for(state, session.backend) &&
+                                     remember_registered_account(state, session.backend);
+    if (stopped()) {
+        return RAC_ERROR_CANCELLED;
+    }
     if (!is_for_this_account) {
         state.callbacks.set_registered(RAC_FALSE, state.callbacks.user_data);
     }
@@ -227,8 +232,10 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
         // Skip the network round-trip, but still emit the device.registered
         // telemetry so the dashboard reflects the active device on every launch
         // (not only the first-ever registration).
-        (void)remember_registered_account(state, session.backend);
         const char* registered_device_id = state.callbacks.get_device_id(state.callbacks.user_data);
+        if (stopped()) {
+            return RAC_ERROR_CANCELLED;
+        }
         if (registered_device_id != nullptr && registered_device_id[0] != '\0') {
             emit_device_registered(registered_device_id);
         }

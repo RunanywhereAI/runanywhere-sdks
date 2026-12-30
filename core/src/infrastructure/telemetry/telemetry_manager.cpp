@@ -564,19 +564,23 @@ rac_result_t track_event(rac_telemetry_manager_t* manager, const rac_telemetry_p
     copy.output_format = dup_string(payload->output_format);
     copy.routed_backend = dup_string(payload->routed_backend);
 
+    bool is_full = false;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
         if (run != manager->run) {
             free_payload_strings(copy);
             return RAC_SUCCESS;
         }
-        if (manager->queue.size() >= rac_telemetry_manager::MAX_QUEUE_SIZE) {
-            RAC_LOG_WARNING("Telemetry", "Queue full (%zu events), dropping oldest",
-                            manager->queue.size());
+        is_full = manager->queue.size() >= rac_telemetry_manager::MAX_QUEUE_SIZE;
+        if (is_full) {
             free_payload_strings(manager->queue.front());
             manager->queue.erase(manager->queue.begin());
         }
         manager->queue.push_back(copy);
+    }
+    if (is_full) {
+        RAC_LOG_WARNING("Telemetry", "Queue full (%zu events), dropped the oldest",
+                        rac_telemetry_manager::MAX_QUEUE_SIZE);
     }
 
     // Use WARN level for production visibility (INFO is filtered in production)
@@ -1695,19 +1699,22 @@ void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::
         // Isolate-safe path: enqueue an owned copy and signal the platform to
         // drain it from its own thread/isolate (see poll_http_request). Used
         // by Flutter, whose Dart FFI data callbacks are isolate-bound.
+        bool is_full = false;
         {
             std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
             if (run != manager->run) {
                 return;
             }
-            while (manager->http_queue.size() >= rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE) {
-                RAC_LOG_WARNING("Telemetry",
-                                "HTTP queue full (%zu) — dropping oldest pending batch",
-                                manager->http_queue.size());
+            is_full = manager->http_queue.size() >= rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE;
+            if (is_full) {
                 manager->http_queue.pop_front();
             }
             manager->http_queue.push_back(
                 {batch_id, endpoint, std::string(json, json_len), requires_auth});
+        }
+        if (is_full) {
+            RAC_LOG_WARNING("Telemetry", "HTTP queue full (%zu) — dropped oldest pending batch",
+                            rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE);
         }
         manager->http_wakeup(manager->http_wakeup_user_data);
     } else if (manager->http_callback) {
@@ -1942,7 +1949,7 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
     }
 
     // One lock for both lists: a restart in between would not see the batch.
-    std::lock_guard<std::mutex> lock(manager->retry_mutex);
+    std::unique_lock<std::mutex> lock(manager->retry_mutex);
     auto& inflight = manager->inflight;
     const auto it = batch_id == 0
                         ? inflight.begin()
@@ -1959,6 +1966,7 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
 
     batch.attempts += 1;
     if (batch.attempts >= rac_telemetry_manager::MAX_SEND_ATTEMPTS) {
+        lock.unlock();
         RAC_LOG_WARNING("Telemetry", "Dropping telemetry batch after %d failed attempts: %s",
                         batch.attempts, batch.endpoint.c_str());
         return;
@@ -1967,11 +1975,15 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
     // Exponential backoff: 5s, 10s, ... — re-sent by a later flush.
     batch.next_attempt_ms = get_current_timestamp_ms() +
                             (rac_telemetry_manager::RETRY_BASE_DELAY_MS << (batch.attempts - 1));
-    while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
-        RAC_LOG_WARNING("Telemetry", "Retry queue full — dropping oldest pending batch");
+    const bool is_full = manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE;
+    if (is_full) {
         manager->retry_queue.pop_front();
     }
     manager->retry_queue.push_back(std::move(batch));
+    lock.unlock();
+    if (is_full) {
+        RAC_LOG_WARNING("Telemetry", "Retry queue full — dropped oldest pending batch");
+    }
 }
 
 }  // namespace

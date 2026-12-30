@@ -313,6 +313,9 @@ int fake_secure_delete(const char* key, void*) {
 }
 
 bool g_platform_storage_is_locked = false;
+bool g_platform_storage_is_read_only = false;
+std::function<void()> g_on_platform_store;
+std::function<void()> g_on_full_queue;  // while the platform logs that it is full
 
 /** The core gets the same storage from the platform, which only keeps that the device is
  *  registered, and the backend says nothing about that. */
@@ -330,8 +333,18 @@ void use_platform_storage() {
         return RAC_SUCCESS;
     };
     adapter.secure_set = [](const char* key, const char* value, void*) -> rac_result_t {
-        return g_platform_storage_is_locked ? RAC_ERROR_SECURE_STORAGE_FAILED
-                                            : fake_secure_store(key, value, nullptr);
+        if (const auto hook = std::exchange(g_on_platform_store, nullptr))
+            hook();
+        if (g_platform_storage_is_locked || g_platform_storage_is_read_only)
+            return RAC_ERROR_SECURE_STORAGE_FAILED;
+        g_secure_storage[key] = value;
+        return RAC_SUCCESS;
+    };
+    adapter.log = [](rac_log_level_t, const char*, const char* message, void*) {
+        if (std::strstr(message, "Queue full") == nullptr)
+            return;
+        if (const auto hook = std::exchange(g_on_full_queue, nullptr))
+            hook();
     };
     rac_set_platform_adapter(&adapter);
 }
@@ -798,6 +811,53 @@ void run_registration_with_a_failing_storage() {
         const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
         CHECK(g_device.size() == 1, "so another account registers the device");
     }
+
+    // An install from before the account was stored.
+    register_the_first_account();
+    g_secure_storage.clear();
+    g_platform_storage_is_read_only = true;
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+        CHECK(!g_registered_flag, "nor is a flag from before the update kept without one");
+    }
+    g_platform_storage_is_read_only = false;
+}
+
+/** The app starts with another key while the account of a flag from before it is stored. */
+void run_switch_while_an_older_registration_is_stored() {
+    std::fprintf(stdout, "-- another key while an older registration gets its account --\n");
+    register_the_first_account();
+    g_secure_storage.clear();
+    g_on_platform_store = [] {
+        rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
+    };
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    CHECK(g_on_platform_store == nullptr, "the app starts again in between");
+    g_telemetry.clear();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+    CHECK(g_device.size() == 1, "the new account registers the device");
+    CHECK(count_telemetry("device.registered") == 1, "and reports only that");
+}
+
+/** The app starts with another key while the platform logs that the queue is full. */
+void run_switch_while_the_full_queue_is_logged() {
+    std::fprintf(stdout, "-- another key while a full queue is logged --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    rac_auth_clear();  // events wait for the next sign-in
+    std::future<void> next_start;
+    bool has_started = false;
+    g_on_full_queue = [&] {
+        next_start = std::async(std::launch::async, [] {
+            rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
+        });
+        has_started = next_start.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    };
+    for (int i = 0; i < 300 && g_on_full_queue; ++i)
+        session.track_event();
+    CHECK(g_on_full_queue == nullptr, "the queue is full");
+    CHECK(has_started, "the start does not wait for the log");
 }
 
 /** The app starts with another key while the platform stores the registration. */
@@ -1576,8 +1636,10 @@ int main() {
     use_platform_storage();
     run_registration_for_another_account();
     run_registration_with_a_failing_storage();
-    run_switch_while_the_registration_is_stored("the account", g_on_secure_store, false);
+    run_switch_while_the_registration_is_stored("the account", g_on_platform_store, false);
     run_switch_while_the_registration_is_stored("the flag", g_on_set_registered, true);
+    run_switch_while_an_older_registration_is_stored();
+    run_switch_while_the_full_queue_is_logged();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif
