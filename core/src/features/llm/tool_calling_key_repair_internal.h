@@ -368,7 +368,7 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         switch (frame.nesting) {
             case Nesting::kRoot:
                 if (parent != nullptr && parent->is_array && parent->elements_are_root_calls) {
-                    if (frame.names_call || frame.calls_match) {
+                    if (frame.names_call) {
                         parent->element_direct_names_call = true;
                         parent->element_direct_collides =
                             parent->element_direct_collides || collides;
