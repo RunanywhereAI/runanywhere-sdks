@@ -19,16 +19,22 @@ class DeviceRegistrationSender {
   /// Captured, not sent yet.
   _Registration? _captured;
 
-  /// The registration whose outcome counts: the last one captured, until it has
-  /// an outcome or the SDK shuts down.
+  /// The registration whose outcome counts, until it has one or the SDK shuts
+  /// down.
   _Registration? _open;
 
   /// Keep a request; it goes out when the call into commons has returned.
+  ///
+  /// Not while another one is on its way. Sending it can renew the token, and
+  /// commons may ask for a registration after that. The one on its way has the
+  /// new token, and a second one could renew it again, without end.
   void capture({
     required String endpoint,
     required String body,
     required bool requiresAuth,
   }) {
+    final isSending = _open != null && _captured == null;
+    if (isSending) return;
     _captured = _open = _Registration(endpoint, body, requiresAuth);
     scheduleMicrotask(flush);
   }

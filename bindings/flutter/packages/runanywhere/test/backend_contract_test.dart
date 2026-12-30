@@ -243,11 +243,8 @@ void main() {
       sender = DeviceRegistrationSender(onFailure: () => failures++);
     });
 
-    void capture([String body = '{}']) => sender.capture(
-      endpoint: _registerPath,
-      body: body,
-      requiresAuth: true,
-    );
+    void capture([String body = '{}']) =>
+        sender.capture(endpoint: _registerPath, body: body, requiresAuth: true);
 
     /// Holds every request until the test answers it.
     List<Completer<HttpClientResponse>> holdRequests() {
@@ -326,18 +323,52 @@ void main() {
       expect(failures, 1);
     });
 
-    test('that was replaced by a newer one has no say', () async {
+    test('is sent once when a token renewal asks for it again', () async {
+      // Each token is too short-lived to use twice, and each sign-in says that
+      // the backend does not know the device.
+      var tokens = 0;
+      adapter.setTokenResolver(({required bool requiresAuth}) async {
+        if (tokens < 20) capture('{"again":${++tokens}}');
+        return 'jwt';
+      });
+      capture('{"device":1}');
+      await pumpEventQueue();
+
+      expect(tokens, 1);
+      expect(utf8.decode(requests.single.body!), '{"device":1}');
+      expect(failures, 0);
+
+      capture('{"device":2}');
+      await pumpEventQueue();
+      expect(requests, hasLength(2), reason: 'the first one is done');
+    });
+
+    test('asked for again on its way has one outcome', () async {
       final answers = holdRequests();
       capture();
       await pumpEventQueue();
       capture();
       await pumpEventQueue();
 
-      answers.last.complete(_response(201));
-      answers.first.complete(_response(500));
+      expect(answers, hasLength(1));
+      answers.single.complete(_response(500));
       await pumpEventQueue();
+      expect(failures, 1);
+    });
 
-      expect(failures, 0);
+    test('of the next session does not wait for one before it', () async {
+      final answers = holdRequests();
+      capture();
+      await pumpEventQueue();
+      sender.stop();
+      capture();
+      await pumpEventQueue();
+      expect(answers, hasLength(2));
+
+      answers.first.complete(_response(500));
+      answers.last.complete(_response(201));
+      await pumpEventQueue();
+      expect(failures, 1, reason: 'the one that the shutdown ended');
     });
   });
 
