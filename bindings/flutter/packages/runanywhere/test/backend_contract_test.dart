@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The requests this SDK sends to the RunAnywhere backend: path, method and
-// headers. Sign-in, token refresh and model assignments are sent by the C++
-// core and covered by `core/tests/test_backend_contract.cpp`; Dart sends device
-// registration and telemetry, both through `HTTPClientAdapter`.
+// headers. Sign-in and model assignments are sent by the C++ core and covered by
+// `core/tests/test_backend_contract.cpp`; Dart sends device registration and
+// telemetry, both through `HTTPClientAdapter`. For the requests that renew the
+// token see `token_renewal_test.dart`.
 
 import 'dart:async';
 import 'dart:convert';
@@ -230,13 +231,6 @@ void main() {
       contains('final baseURL = DartBridgeState.instance.baseURL;'),
     );
     expect(publicApi, contains("baseURL: baseURL ?? '',"));
-  });
-
-  test('a request asks for a token without signing in again', () {
-    final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
-
-    expect(auth, contains("'rac_sdk_get_fresh_access_token'"));
-    expect(auth, isNot(contains('retryHTTP(')));
   });
 
   group('device registration', () {

@@ -379,11 +379,15 @@ class DartBridge {
       }
     }
 
+    // A token renewal that is on its way ends before anything it needs, and
+    // the last telemetry batch gets the new token.
+    //
     // Destroy per-modality component handles FIRST so commons-side state
     // is released while Telemetry/Events are still wired (mirrors Swift's
     // CppBridge.shutdown() order at CppBridge.swift:181-186). Each destroy()
     // is best-effort and swallows its own errors internally.
     if (wasInitialized) {
+      await runAsyncCleanup(DartBridgeAuth.instance.finishRenewal);
       runCleanup(DartBridgeLLM.shared.destroy);
       runCleanup(DartBridgeSTT.shared.destroy);
       runCleanup(DartBridgeTTS.shared.destroy);

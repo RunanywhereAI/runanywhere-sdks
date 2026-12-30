@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// How the SDK renews the access token: which requests it sends, what it does with
+// the answers, and that nobody is blocked meanwhile.
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show File;
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:runanywhere/adapters/http_client_adapter.dart';
+import 'package:runanywhere/foundation/constants/sdk_constants.dart';
+import 'package:runanywhere/generated/ra_result_codes.dart';
+import 'package:runanywhere/native/token_renewal.dart';
+
+const _refreshUrl = 'https://backend.test/api/v1/auth/sdk/refresh';
+const _signInUrl = 'https://backend.test/api/v1/auth/sdk/authenticate';
+
+/// The account as commons keeps it. An answer is the new access token itself.
+class _FakeAccount implements AuthAccount {
+  @override
+  int sessionId = 1;
+  @override
+  String? accessToken = 'old';
+  @override
+  bool needsRefresh = true;
+
+  String? refreshRequest = 'refresh-request';
+
+  /// What commons says to the next answer to a refresh.
+  int refreshResult = RacResultCodes.success;
+
+  void signOut() {
+    sessionId++;
+    accessToken = null;
+  }
+
+  @override
+  String? buildRefreshRequest() => refreshRequest;
+
+  @override
+  String? buildSignInRequest() => 'sign-in-request';
+
+  @override
+  int handleAnswer(int session, String answer, {required bool isRefresh}) {
+    if (session != sessionId) return RacResultCodes.errorCancelled;
+    if (isRefresh && refreshResult != RacResultCodes.success) {
+      return refreshResult;
+    }
+    accessToken = answer;
+    needsRefresh = false;
+    return RacResultCodes.success;
+  }
+
+  @override
+  Future<void> clear() async => signOut();
+}
+
+HttpClientResponse _response(int status, [String body = '']) =>
+    HttpClientResponse(
+      statusCode: status,
+      headers: const <String, String>{},
+      bodyBytes: Uint8List.fromList(utf8.encode(body)),
+    );
+
+void main() {
+  final adapter = HTTPClientAdapter.shared;
+  final originalTransport = adapter.transport;
+  final originalHeaders = adapter.defaultHeaders;
+  late _FakeAccount account;
+  late TokenRenewal renewal;
+  late List<HttpRequestSpec> requests;
+
+  /// The answer to each request, in order. An exception is a network failure.
+  late List<Object> answers;
+
+  List<String> urls() => requests.map((request) => request.url).toList();
+
+  setUp(() {
+    account = _FakeAccount();
+    renewal = TokenRenewal(account);
+    requests = <HttpRequestSpec>[];
+    answers = <Object>[];
+    adapter.configure(baseURL: 'https://backend.test', apiKey: 'test-key');
+    adapter.defaultHeaders = () => <String, String>{
+      'Content-Type': 'application/json',
+    };
+    adapter.transport = (request) async {
+      requests.add(request);
+      final answer = answers.removeAt(0);
+      if (answer is HttpClientResponse) return answer;
+      throw answer;
+    };
+  });
+
+  tearDown(() {
+    adapter.shutdown();
+    adapter.transport = originalTransport;
+    adapter.defaultHeaders = originalHeaders;
+  });
+
+  /// Holds every request until the test answers it.
+  List<Completer<HttpClientResponse>> holdRequests() {
+    final held = <Completer<HttpClientResponse>>[];
+    adapter.transport = (request) {
+      requests.add(request);
+      final answer = Completer<HttpClientResponse>();
+      held.add(answer);
+      return answer.future;
+    };
+    return held;
+  }
+
+  test('a token that still lasts is used as it is', () async {
+    account.needsRefresh = false;
+
+    expect(await renewal.freshToken(), 'old');
+    expect(requests, isEmpty);
+  });
+
+  test('nobody signed in: no token, and no request', () async {
+    account.signOut();
+
+    expect(await renewal.freshToken(), isNull);
+    expect(requests, isEmpty);
+  });
+
+  test('the refresh request goes to the backend with the key', () async {
+    answers.add(_response(200, 'new'));
+
+    expect(await renewal.freshToken(), 'new');
+
+    final request = requests.single;
+    expect(request.method, 'POST');
+    expect(request.url, _refreshUrl);
+    expect(utf8.decode(request.body!), 'refresh-request');
+    expect(request.followRedirects, isFalse);
+    expect(request.headers['Content-Type'], 'application/json');
+    expect(request.headers['X-Platform'], SDKConstants.platform);
+    expect(request.headers['apikey'], 'test-key');
+    expect(request.headers.containsKey('Authorization'), isFalse);
+  });
+
+  test('the isolate stays free, and callers share the renewal', () async {
+    final held = holdRequests();
+    final tokens = <String?>[];
+    for (var caller = 0; caller < 3; caller++) {
+      unawaited(renewal.freshToken().then(tokens.add));
+    }
+    var isolateIsFree = false;
+    Timer.run(() => isolateIsFree = true);
+    await pumpEventQueue();
+
+    expect(isolateIsFree, isTrue);
+    expect(tokens, isEmpty);
+    expect(held, hasLength(1));
+
+    held.single.complete(_response(200, 'new'));
+    await pumpEventQueue();
+    expect(tokens, <String>['new', 'new', 'new']);
+    expect(held, hasLength(1));
+  });
+
+  test('each token that runs out is renewed', () async {
+    for (final token in <String>['second', 'third']) {
+      account.needsRefresh = true;
+      answers.add(_response(200, token));
+      expect(await renewal.freshToken(), token);
+    }
+    expect(urls(), <String>[_refreshUrl, _refreshUrl]);
+  });
+
+  test('a refresh token the backend refuses: the key signs in', () async {
+    for (final status in <int>[400, 401, 403, 422]) {
+      requests.clear();
+      account
+        ..accessToken = 'old'
+        ..needsRefresh = true;
+      answers.addAll(<Object>[_response(status), _response(200, 'new')]);
+
+      expect(await renewal.freshToken(), 'new', reason: 'status $status');
+      expect(urls(), <String>[_refreshUrl, _signInUrl]);
+      expect(utf8.decode(requests.last.body!), 'sign-in-request');
+      expect(requests.last.followRedirects, isFalse);
+    }
+  });
+
+  test('no refresh token: the key signs in', () async {
+    account.refreshRequest = null;
+    answers.add(_response(200, 'new'));
+
+    expect(await renewal.freshToken(), 'new');
+    expect(urls(), <String>[_signInUrl]);
+  });
+
+  test('an answer without usable tokens: the key signs in', () async {
+    account.refreshResult = -1;
+    answers.addAll(<Object>[_response(200, '{}'), _response(200, 'new')]);
+
+    expect(await renewal.freshToken(), 'new');
+    expect(urls(), <String>[_refreshUrl, _signInUrl]);
+  });
+
+  test('tokens that cannot be stored: no second try with the key', () async {
+    account.refreshResult = RacResultCodes.errorSecureStorageFailed;
+    answers.add(_response(200, 'new'));
+
+    await renewal.freshToken();
+    expect(urls(), <String>[_refreshUrl]);
+  });
+
+  test('neither the tokens nor the key are taken: signed out', () async {
+    for (final status in <int>[401, 403]) {
+      account
+        ..accessToken = 'old'
+        ..needsRefresh = true;
+      answers.addAll(<Object>[_response(401), _response(status)]);
+
+      expect(await renewal.freshToken(), isNull);
+      expect(account.accessToken, isNull);
+    }
+  });
+
+  test('a backend that cannot answer now leaves the token', () async {
+    final failures = <Object>[
+      _response(408),
+      _response(429),
+      _response(500),
+      _response(503),
+      HttpClientException('offline'),
+    ];
+    for (final failure in failures) {
+      answers.add(failure);
+      expect(await renewal.freshToken(), 'old');
+    }
+    expect(urls().toSet(), <String>{_refreshUrl});
+    expect(requests, hasLength(failures.length), reason: 'each caller tries');
+
+    for (final failure in failures) {
+      answers.addAll(<Object>[_response(401), failure]);
+      expect(await renewal.freshToken(), 'old');
+    }
+  });
+
+  test('a sign-out meanwhile wins', () async {
+    // The refresh is on its way, then the sign-in.
+    for (final before in <int>[0, 1]) {
+      account = _FakeAccount();
+      renewal = TokenRenewal(account);
+      final held = holdRequests();
+      final token = renewal.freshToken();
+      await pumpEventQueue();
+      if (before == 1) {
+        held.first.complete(_response(401));
+        await pumpEventQueue();
+      }
+
+      account.signOut();
+      held.last.complete(_response(before == 1 ? 401 : 200, 'new'));
+
+      expect(await token, isNull);
+      expect(account.accessToken, isNull);
+      expect(account.sessionId, 2, reason: 'the next session is not dropped');
+      expect(held, hasLength(before + 1));
+    }
+  });
+
+  test('the next account does not wait for the one before it', () async {
+    final held = holdRequests();
+    final first = renewal.freshToken();
+    await pumpEventQueue();
+    account.signOut();
+    account.accessToken = 'other';
+    final second = renewal.freshToken();
+    await pumpEventQueue();
+    expect(held, hasLength(2));
+
+    held.last.complete(_response(200, 'other-new'));
+    expect(await second, 'other-new');
+    held.first.complete(_response(200, 'new'));
+    expect(await first, isNull, reason: 'that request had another account');
+    expect(account.accessToken, 'other-new');
+  });
+
+  test('a token that commons renewed meanwhile stays', () async {
+    final held = holdRequests();
+    final token = renewal.freshToken();
+    await pumpEventQueue();
+    account
+      ..accessToken = 'from-commons'
+      ..needsRefresh = false;
+
+    held.single.complete(_response(401));
+    expect(await token, 'from-commons');
+    expect(held, hasLength(1));
+  });
+
+  test('shutdown can wait for the renewal', () async {
+    await renewal.finish();
+
+    final held = holdRequests();
+    unawaited(renewal.freshToken());
+    var finished = false;
+    final wait = renewal.finish().then((_) => finished = true);
+    await pumpEventQueue();
+    expect(finished, isFalse);
+
+    held.single.complete(_response(200, 'new'));
+    await wait;
+    expect(account.accessToken, 'new');
+  });
+
+  // The bridge needs the native library, so its side is checked in the source.
+  test('requests get their token from here, and shutdown waits', () {
+    final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
+    expect('_renewal.freshToken()'.allMatches(auth), hasLength(2));
+    for (final blocking in <String>[
+      'rac_sdk_get_fresh_access_token',
+      'rac_sdk_retry_http',
+      'retryHTTP(',
+    ]) {
+      expect(auth, isNot(contains(blocking)));
+    }
+
+    final bridge = File('lib/native/dart_bridge.dart').readAsStringSync();
+    final wait = bridge.indexOf('DartBridgeAuth.instance.finishRenewal');
+    expect(wait, isNonNegative);
+    for (final later in <String>[
+      'runCleanup(DartBridgeDevice.shutdown)',
+      'DartBridgeTelemetry.holdToken(',
+      'DartBridgeState.instance.shutdown(',
+    ]) {
+      expect(wait, lessThan(bridge.indexOf(later)));
+    }
+  });
+}

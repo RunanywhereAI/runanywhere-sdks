@@ -10,6 +10,7 @@ import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
 import 'package:runanywhere/native/platform_loader.dart';
+import 'package:runanywhere/native/token_renewal.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
 
 // =============================================================================
@@ -32,7 +33,7 @@ const int _exceptionalReturnInt = -333; // RAC_ERROR_SECURE_STORAGE_FAILED
 ///
 /// Dart provides:
 /// - Synchronous platform-native secure storage callbacks
-/// - Token resolver hooks that defer retry/auth work back to commons
+/// - The HTTP requests that renew the token, see [TokenRenewal]
 class DartBridgeAuth {
   DartBridgeAuth._();
 
@@ -40,6 +41,8 @@ class DartBridgeAuth {
   static final DartBridgeAuth instance = DartBridgeAuth._();
 
   static bool _isInitialized = false;
+
+  final _renewal = TokenRenewal(const _CommonsAccount());
 
   // ============================================================================
   // Initialization
@@ -135,10 +138,9 @@ class DartBridgeAuth {
   // Authentication Flow
   // ============================================================================
 
-  /// Auth request construction, HTTP POSTs, response parsing, and token refresh
-  /// are owned by commons via `rac_sdk_init_phase2_proto` and
-  /// `rac_sdk_get_fresh_access_token`. Dart only installs secure-storage callbacks
-  /// and reads the resulting native auth state.
+  /// Commons signs in through `rac_sdk_init_phase2_proto`, and it writes and reads
+  /// every token request. Dart installs the secure-storage callbacks and sends the
+  /// requests that renew the token later.
 
   /// Clear all auth state (in-memory + persisted via the secure-storage
   /// vtable installed at `rac_auth_init`). Delegates fully to the native
@@ -244,27 +246,91 @@ class DartBridgeAuth {
   /// bearer on `requiresAuth: true` requests. Returns null when no
   /// token is available (the adapter does not send the request then).
   Future<String?> _resolveToken({required bool requiresAuth}) async {
-    return requiresAuth ? _freshAccessToken() : null;
+    return requiresAuth ? _renewal.freshToken() : null;
   }
 
   /// Adapter-facing refresh hook, for a token that the backend refused.
-  Future<String?> _refreshForAdapter() async => _freshAccessToken();
+  Future<String?> _refreshForAdapter() => _renewal.freshToken();
 
-  // ============================================================================
-  // Internal Helpers
-  // ============================================================================
+  /// Waits for a token renewal that is on its way. Its answer needs the native
+  /// account and the device callbacks.
+  Future<void> finishRenewal() => _renewal.finish();
+}
 
-  /// The access token, renewed first when it is about to run out. After a
-  /// renewal that failed it is the token from before, and null when nobody is
-  /// signed in: the API key that is kept does not bring back an account that
-  /// signed out.
-  String? _freshAccessToken() {
-    final getToken = PlatformLoader.loadCommons()
+/// The native auth manager, for [TokenRenewal].
+class _CommonsAccount implements AuthAccount {
+  const _CommonsAccount();
+
+  static DynamicLibrary get _lib => PlatformLoader.loadCommons();
+
+  @override
+  int get sessionId => _lib.lookupFunction<Uint64 Function(), int Function()>(
+    'rac_auth_get_session_id',
+  )();
+
+  @override
+  String? get accessToken => DartBridgeAuth.instance.getAccessToken();
+
+  @override
+  bool get needsRefresh =>
+      _lib.lookupFunction<Bool Function(), bool Function()>(
+        'rac_auth_needs_refresh',
+      )();
+
+  @override
+  String? buildRefreshRequest() {
+    final build = _lib
         .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
-          'rac_sdk_get_fresh_access_token',
+          'rac_auth_build_refresh_request',
         );
-    final token = getToken();
-    return token == nullptr ? null : token.toDartString();
+    return _takeString(build());
+  }
+
+  @override
+  String? buildSignInRequest() {
+    final getConfig = _lib
+        .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+          'rac_sdk_get_config',
+        );
+    final build = _lib
+        .lookupFunction<
+          Pointer<Utf8> Function(Pointer<Void>),
+          Pointer<Utf8> Function(Pointer<Void>)
+        >('rac_auth_build_authenticate_request');
+    return _takeString(build(getConfig()));
+  }
+
+  @override
+  int handleAnswer(int session, String answer, {required bool isRefresh}) {
+    final handle = _lib
+        .lookupFunction<
+          Int32 Function(Uint64, Pointer<Utf8>, Int32),
+          int Function(int, Pointer<Utf8>, int)
+        >('rac_auth_handle_session_response');
+    final answerPtr = answer.toNativeUtf8();
+    try {
+      return handle(session, answerPtr, isRefresh ? 1 : 0);
+    } finally {
+      calloc.free(answerPtr);
+    }
+  }
+
+  @override
+  Future<void> clear() => DartBridgeAuth.instance.clearAuth();
+
+  /// A string that commons allocated for the caller.
+  String? _takeString(Pointer<Utf8> pointer) {
+    if (pointer == nullptr) return null;
+    try {
+      return pointer.toDartString();
+    } finally {
+      final free = _lib
+          .lookupFunction<
+            Void Function(Pointer<Utf8>),
+            void Function(Pointer<Utf8>)
+          >('rac_free');
+      free(pointer);
+    }
   }
 }
 
