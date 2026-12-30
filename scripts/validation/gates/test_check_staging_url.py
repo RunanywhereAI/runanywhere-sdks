@@ -114,6 +114,9 @@ class CheckStagingUrlTest(unittest.TestCase):
             "https://backend.example.test/base?key=1",
             "https://backend.example.test/base#part",
             "https://placeholder.example.test",
+            "https://backend.invalid",
+            "https://backend.EXAMPLE",
+            "https://api.localhost:8443",
             "https://backend.example.test/REPLACE_ME",
             "https://dev.runanywhere.local",
         ):
