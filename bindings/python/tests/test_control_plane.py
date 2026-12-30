@@ -229,8 +229,12 @@ def test_a_run_sends_its_telemetry(backend: Backend, monkeypatch, tmp_path, api_
     telemetry = [r for r in backend.requests if r["path"].startswith(TELEMETRY_PATH)]
     assert paths.count(SIGN_IN_PATH) == (1 if api_key else 0)
     assert telemetry
-    expected = "Bearer contract-jwt" if api_key else None
-    assert {header(request, "Authorization") for request in telemetry} == {expected}
+    for request in telemetry:
+        assert (request["method"], request["path"]) == ("POST", f"{TELEMETRY_PATH}/system")
+        assert header(request, "Authorization") == ("Bearer contract-jwt" if api_key else None)
+        assert header(request, "apikey") is None
+        assert header(request, "Content-Type") == "application/json"
+        assert header(request, "X-SDK-Client") == "RunAnywhereSDK"
 
 
 @requires_native
