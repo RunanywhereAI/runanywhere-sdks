@@ -814,6 +814,13 @@ void run_registration_with_a_failing_storage() {
         CHECK(g_device.size() == 1, "so another account registers the device");
     }
 
+    register_the_first_account();
+    g_secure_storage["com.runanywhere.sdk.device.registeredAccount"] = "";
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+        CHECK(g_device.size() == 1, "also when an interrupted write left an empty one");
+    }
+
     // An install from before the account was stored.
     register_the_first_account();
     g_secure_storage.clear();
@@ -1088,7 +1095,6 @@ void run_switch_while_tokens_are_stored() {
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         session.track_event();
-        rac_device_manager_is_registered();  // a platform can ask in here
     };
     rac_auth_save_tokens();
     next_start.join();

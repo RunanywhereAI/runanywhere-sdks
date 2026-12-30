@@ -46,7 +46,8 @@ typedef struct {
 /**
  * @brief Callback for secure storage operations
  *
- * Platform implements to store tokens in Keychain/KeyStore.
+ * Platform implements to store tokens in Keychain/KeyStore. They run while the
+ * core holds its session lock, so they must not call the SDK.
  */
 typedef struct {
     /**

@@ -67,11 +67,11 @@ bool registration_is_for(DeviceManagerState& state, const std::string& account) 
         char* stored = nullptr;
         const rac_result_t result =
             adapter->secure_get(kRegisteredAccountKey, &stored, adapter->user_data);
-        if (result != RAC_SUCCESS && result != RAC_ERROR_FILE_NOT_FOUND) {
-            return false;  // Registering once more does no harm.
-        }
         state.registered_account = stored ? stored : "";
         rac_free(stored);
+        if (state.registered_account.empty() && result != RAC_ERROR_FILE_NOT_FOUND) {
+            return false;  // Not readable. Registering once more does no harm.
+        }
     }
     // An install from before the account was stored has none, and its flag counts.
     return state.registered_account.empty() || state.registered_account == account;
@@ -394,7 +394,7 @@ rac_bool_t rac_device_manager_is_registered(void) {
         return RAC_FALSE;
     }
 
-    // The platform can ask this while the session is locked, so only the account is read here.
+    // Another account can start while the platform reads its storage.
     const std::string account = rac::auth::current_backend();
     return registration_is_for(state, account) && account == rac::auth::current_backend()
                ? state.callbacks.is_registered(state.callbacks.user_data)
