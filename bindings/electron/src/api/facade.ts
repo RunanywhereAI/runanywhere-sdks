@@ -95,10 +95,11 @@ export interface InitializeOptions {
  * - `disabled` — this build has no control plane, or no credentials were given.
  *   Local inference is fully usable; there is nothing to retry.
  * - `authenticated` — the handshake completed and the token is live.
- * - `offline` — the handshake ran and could not reach the backend. Tokens from a
- *   previous run may still be valid; {@link AuthNamespace.retry} is the fix.
- * - `rejected` — the backend answered and refused. Usually a bad API key, and
- *   retrying with the same credentials will fail the same way.
+ * - `offline` — the handshake ran and could not reach the backend, or the app
+ *   called {@link AuthNamespace.clear}. {@link AuthNamespace.retry} is the fix.
+ * - `rejected` — the backend answered and refused, at the start or when the token
+ *   was renewed. Usually a bad API key, and retrying with the same credentials
+ *   will fail the same way.
  */
 export type AuthStatus = 'disabled' | 'authenticated' | 'offline' | 'rejected';
 
@@ -439,12 +440,14 @@ function outcomeOf(
 
 /** Run the desktop two-phase init (telemetry + auth) when creds allow. Never
  * throws: the SDK stays fully usable offline, and the outcome is reported through
- * `auth.state()` rather than swallowed. */
+ * `auth.state()` rather than swallowed. `reported` gives the outcome the preload
+ * reported during this start, for a host that replaced the first one. */
 async function runControlPlane(
   backend: RaBackend,
   options: InitializeOptions,
   environment: Environment,
-  version: string
+  version: string,
+  reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
   let deviceId = '';
   try {
@@ -485,6 +488,9 @@ async function runControlPlane(
     const phase2 = SdkInitPhase2Request.encode({
       buildToken: options.buildToken ?? '',
     }).finish();
+    // Last, because any call above may have waited for that host. It has signed in.
+    const replacement = reported();
+    if (replacement) return replacement;
     const resultBytes = await backend.configureControlPlane({
       environment: isProd ? 2 : 0,
       apiKey,
@@ -573,7 +579,8 @@ export function createFacade(backend: RaBackend): Facade {
   let deviceId = '';
   let environment: Environment = Environment.PRODUCTION;
   let initializing: Promise<void> | null = null;
-  let controlPlane: ControlPlaneOutcome = CONTROL_PLANE_DISABLED;
+  /** How the last sign-in went; null until there was one. */
+  let controlPlane: ControlPlaneOutcome | null = null;
   let baseDir: string | undefined;
   let hasAccount = false;
 
@@ -632,6 +639,7 @@ export function createFacade(backend: RaBackend): Facade {
     environment = resolveEnvironment(options);
     baseDir = options.baseDir;
     hasAccount = Boolean(options.apiKey?.trim());
+    controlPlane = null;
     initializing = (async () => {
       await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });
       version = await backend.version();
@@ -678,9 +686,15 @@ export function createFacade(backend: RaBackend): Facade {
       // persistent device id commons mints (what the backend keys on) over the
       // locally-minted fallback above. Never blocks local inference — a failure
       // lands in `auth.state()` instead of being swallowed.
-      const outcome = await runControlPlane(backend, options, environment, version);
+      const outcome = await runControlPlane(
+        backend,
+        options,
+        environment,
+        version,
+        () => controlPlane
+      );
       if (outcome.deviceId) deviceId = outcome.deviceId;
-      reportControlPlane(outcome);
+      if (outcome !== controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
     })();
     try {
@@ -699,7 +713,7 @@ export function createFacade(backend: RaBackend): Facade {
     ready = false;
     version = '';
     deviceId = '';
-    controlPlane = CONTROL_PLANE_DISABLED;
+    controlPlane = null;
     hub.clear();
   }
 
@@ -730,15 +744,20 @@ export function createFacade(backend: RaBackend): Facade {
    * from the previous run is real even when this run never reached the network. */
   async function authInfo(): Promise<AuthInfo> {
     const state: AuthState = await backend.authState();
-    const status: AuthStatus = state.authenticated ? 'authenticated' : controlPlane.status;
-    return { ...state, status, message: state.authenticated ? '' : controlPlane.message };
+    if (state.authenticated) return { ...state, status: 'authenticated', message: '' };
+    const { status, message } = controlPlane ?? CONTROL_PLANE_DISABLED;
+    if (status === 'authenticated') {
+      // Commons forgets a token only when the backend refuses the key as well.
+      return { ...state, status: 'rejected', message: 'the backend no longer accepts the apiKey' };
+    }
+    return { ...state, status, message };
   }
 
   const auth: AuthNamespace = {
     state: authInfo,
     async retry() {
       requireReady();
-      if (controlPlane.status === 'disabled') return authInfo();
+      if (!controlPlane || controlPlane.status === 'disabled') return authInfo();
       try {
         controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId, hasAccount);
       } catch (error) {
@@ -754,6 +773,9 @@ export function createFacade(backend: RaBackend): Facade {
     async clear() {
       requireReady();
       await backend.clearAuth();
+      if (controlPlane && controlPlane.status !== 'disabled') {
+        controlPlane = { ...controlPlane, status: 'offline', message: 'signed out' };
+      }
     },
   };
 
@@ -808,5 +830,9 @@ export function createFacade(backend: RaBackend): Facade {
     image,
     ragDocument,
   };
-  return { api, controlPlane: () => controlPlane, reportControlPlane };
+  return {
+    api,
+    controlPlane: () => controlPlane ?? CONTROL_PLANE_DISABLED,
+    reportControlPlane,
+  };
 }

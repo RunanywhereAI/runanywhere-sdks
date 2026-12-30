@@ -17,7 +17,16 @@ const KEY = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
 /** Start the SDK over a backend that accepts everything, and keep what it was asked. */
 async function start(options?: InitializeOptions, bakedUrl = BAKED_URL) {
   const requests: ControlPlaneRequest[] = [];
-  const signedIn = (): boolean => Boolean(requests[0]?.apiKey);
+  let hasToken = false;
+  const signIn = (): Uint8Array => {
+    hasToken = Boolean(requests[0].apiKey);
+    return SdkInitResult.encode(
+      SdkInitResult.create({ httpApplicable: true, hasCompletedHttpSetup: true })
+    ).finish();
+  };
+  const loseToken = async (): Promise<void> => {
+    hasToken = false;
+  };
   const backend = {
     initialize: async () => undefined,
     version: async () => '0.0.0',
@@ -27,15 +36,15 @@ async function start(options?: InitializeOptions, bakedUrl = BAKED_URL) {
     devStagingBaseUrl: async () => bakedUrl,
     configureControlPlane: async (request: ControlPlaneRequest) => {
       requests.push(request);
-      return SdkInitResult.encode(
-        SdkInitResult.create({ httpApplicable: true, hasCompletedHttpSetup: true })
-      ).finish();
+      return signIn();
     },
-    authState: async () => ({ authenticated: signedIn() }),
+    retryControlPlane: async () => signIn(),
+    clearAuth: loseToken,
+    authState: async () => ({ authenticated: hasToken }),
   } as unknown as RaBackend;
   const sdk = createRunAnywhere(backend);
   await sdk.initialize(options);
-  return { sdk, request: requests[0], state: await sdk.auth.state() };
+  return { sdk, request: requests[0], state: await sdk.auth.state(), loseToken };
 }
 
 for (const options of [undefined, {}, { apiKey: ' ', baseUrl: ' ' }]) {
@@ -87,4 +96,26 @@ test('an explicit development environment keeps the key and the URL', async () =
   assert.equal(sdk.environment, 'development');
   assert.equal(request.apiKey, KEY.apiKey);
   assert.equal(request.baseUrl, KEY.baseUrl);
+});
+
+test('auth.state() says so when the backend refuses to renew the token', async () => {
+  const { sdk, loseToken } = await start(KEY);
+  await loseToken();
+  const state = await sdk.auth.state();
+  assert.equal(state.status, 'rejected');
+  assert.match(state.message, /apiKey/);
+});
+
+test('auth.clear() signs out until the app signs in again', async () => {
+  const { sdk } = await start(KEY);
+  await sdk.auth.clear();
+  const { status, message } = await sdk.auth.state();
+  assert.deepEqual({ status, message }, { status: 'offline', message: 'signed out' });
+  assert.equal((await sdk.auth.retry()).status, 'authenticated');
+});
+
+test('auth.clear() without an account changes nothing', async () => {
+  const { sdk, state } = await start();
+  await sdk.auth.clear();
+  assert.deepEqual(await sdk.auth.state(), state);
 });

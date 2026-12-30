@@ -704,6 +704,36 @@ for (const starts of [true, false]) {
   });
 }
 
+for (const call of ['v3.secureGet', 'v3.modelRegistryDiscover', 'v3.devicePersistentId']) {
+  test(`a start whose host died in ${call} signs in once on the next one`, { skip: SKIP }, async () => {
+    registerCatalog({
+      'fixture-llm': {
+        type: 'llm',
+        files: [{ url: 'https://example.com/model.gguf', as: 'model.gguf' }],
+        primary: 'model.gguf',
+      },
+    });
+    try {
+      const { exposed, state } = freshPreload();
+      const api = exposed.runanywhere;
+      const first = connect(state);
+      const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
+      const start = api.initialize('/sec', '/base', account);
+      await pump(first, HOST_REPLIES, call);
+      assert.equal(first.last().method, call);
+
+      state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+      const second = connect(state);
+      await Promise.all([start, pump(second, HOST_REPLIES)]);
+      const signIns = second.posts.filter((m) => m.method === 'v3.configureControlPlane');
+      assert.equal(signIns.length, 1);
+      assert.equal((api.deviceId as () => string)(), 'device-1');
+    } finally {
+      clearCatalog();
+    }
+  });
+}
+
 test('a replacement host that does not start fails the calls until initialize() starts it', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
