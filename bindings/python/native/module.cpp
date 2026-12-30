@@ -1613,13 +1613,17 @@ void free_vad_stream_ctx(std::unique_ptr<VadStreamCtx> ctx) {
 }
 
 void vad_set_stream_callback(int32_t handle, py::function on_event) {
-    rac_handle_t h = begin_op(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
-    OpScope op(handle);
     auto ctx = std::make_unique<VadStreamCtx>();
     ctx->on_event = std::move(on_event);
-    rac_result_t rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, ctx.get());
+    rac_result_t rc;
+    {
+        rac_handle_t h = begin_op(g_vad_handles, handle);
+        if (!h) throw std::runtime_error("invalid vad handle");
+        OpScope op(handle);
+        rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, ctx.get());
+    }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_set_stream_callback");
+    // After the lease: a finalizer of the old callback may unload the detector.
     free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(
         std::exchange(g_vad_stream_ctx[handle], ctx.release())));
 }

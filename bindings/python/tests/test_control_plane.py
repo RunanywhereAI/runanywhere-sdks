@@ -11,7 +11,6 @@ from __future__ import annotations
 import http.server
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -28,7 +27,7 @@ from runanywhere import Environment  # noqa: E402
 from runanywhere._proto import model_types_pb2, sdk_init_pb2  # noqa: E402
 from runanywhere._runtime import _http_post  # noqa: E402
 
-from conftest import requires_native  # noqa: E402
+from conftest import requires_native, run_python  # noqa: E402
 
 API_KEY = "contract-test-api-key"
 BASE_URL = "https://backend.contract.test"
@@ -244,7 +243,6 @@ def test_production_refuses_an_http_backend(backend: Backend, monkeypatch, tmp_p
     assert backend.requests == []
 
 
-# In a process of its own: when threads wait for each other here, all of Python stops.
 TWO_DETECTORS = """
 import sys
 import threading
@@ -281,12 +279,7 @@ ra.reset()
 def test_threads_that_need_a_new_token_at_once_do_not_block_python(tmp_path) -> None:
     server = Backend(token_lifetime=1)
     try:
-        subprocess.run(
-            [sys.executable, "-c", TWO_DETECTORS, API_KEY, server.url],
-            env={**os.environ, "PYTHONPATH": _PKG_PARENT, "RUNANYWHERE_HOME": str(tmp_path)},
-            check=True,
-            timeout=30,
-        )
+        run_python(TWO_DETECTORS, API_KEY, server.url, home=tmp_path)
     finally:
         server.close()
 
