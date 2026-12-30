@@ -8,6 +8,9 @@
 // survives a process restart, a near-expiry token that refreshes, a device that
 // registers with a bearer header, and an offline start that recovers on retry.
 //
+// The runs with a key name the development environment, because production only
+// accepts an https:// backend and this one is http://127.0.0.1.
+//
 // Token persistence is checked across separate node processes, because a
 // same-process reset leaves commons' in-memory auth state behind and would prove
 // nothing about the secure store.
@@ -50,22 +53,20 @@ interface ControlPlane {
   requests: RecordedRequest[];
   pathsHit: (prefix: string) => RecordedRequest[];
   setAuthStatus: (status: number) => void;
-  setTelemetryStatus: (status: number) => void;
   close: () => Promise<void>;
 }
 
 /**
  * A control plane on localhost. Records every request so the test can assert on
  * the headers commons actually sent, and lets each case decide what the auth
- * endpoint answers.
+ * endpoint answers, and whether telemetry gets an answer at all.
  */
 function startControlPlane(
-  options: { expiresIn?: number; authStatus?: number; telemetryStatus?: number; port?: number } = {}
+  options: { expiresIn?: number; authStatus?: number; port?: number; ignoreTelemetry?: boolean } = {}
 ): Promise<ControlPlane> {
   const expiresIn = options.expiresIn ?? 3600;
   const requests: RecordedRequest[] = [];
   let authStatus = options.authStatus ?? 200;
-  let telemetryStatus = options.telemetryStatus ?? 200;
   let issued = 0;
 
   const server = http.createServer((req, res) => {
@@ -113,7 +114,7 @@ function startControlPlane(
         return json(200, { device_id: 'backend-device-id', status: 'registered', sync_status: 'synced' });
       }
       if (url.startsWith('/api/v2/sdk/telemetry/')) {
-        if (telemetryStatus !== 200) return json(telemetryStatus, { detail: 'telemetry rejected' });
+        if (options.ignoreTelemetry) return;
         return json(200, { accepted: true });
       }
       // Anything else commons asks for (model assignments, health) answers
@@ -131,10 +132,11 @@ function startControlPlane(
         setAuthStatus: (status: number) => {
           authStatus = status;
         },
-        setTelemetryStatus: (status: number) => {
-          telemetryStatus = status;
-        },
-        close: () => new Promise<void>((done) => server.close(() => done())),
+        close: () =>
+          new Promise<void>((done) => {
+            server.close(() => done());
+            server.closeAllConnections();
+          }),
       });
     });
   });
@@ -144,6 +146,8 @@ function startControlPlane(
 interface ChildOutcome {
   state: AuthInfo;
   events: SdkEvent[];
+  startMs: number;
+  stopMs: number;
 }
 
 /**
@@ -157,14 +161,16 @@ function runInFreshProcess({
   baseDir,
   baseUrl,
   apiKey,
-  environment = 'production',
+  environment = 'development',
   flushTelemetry,
+  reset = true,
 }: {
   baseDir: string;
   baseUrl?: string;
   apiKey?: string;
   environment?: 'production' | 'development';
   flushTelemetry?: boolean;
+  reset?: boolean;
 }): Promise<ChildOutcome> {
   const script = `
     const { createRunAnywhere, NativeBackend } = require(${JSON.stringify(DIST)});
@@ -173,16 +179,20 @@ function runInFreshProcess({
       const sdk = createRunAnywhere(new NativeBackend(addon));
       const events = [];
       (async () => { for await (const e of sdk.events) events.push(e); })();
+      const startedAt = Date.now();
       await sdk.initialize({
         environment: ${JSON.stringify(environment)},
         apiKey: ${JSON.stringify(apiKey ?? '')},
         baseUrl: ${JSON.stringify(baseUrl ?? '')},
         baseDir: ${JSON.stringify(baseDir)},
       });
+      const startMs = Date.now() - startedAt;
       if (${flushTelemetry ? 'true' : 'false'}) await sdk.telemetry.flush();
       const state = await sdk.auth.state();
-      await sdk.reset();
-      process.stdout.write('@@' + JSON.stringify({ state, events }) + '@@');
+      const stoppedAt = Date.now();
+      if (${reset ? 'true' : 'false'}) await sdk.reset();
+      const outcome = { state, events, startMs, stopMs: Date.now() - stoppedAt };
+      process.stdout.write('@@' + JSON.stringify(outcome) + '@@', () => process.exit(0));
     })().catch((error) => {
       process.stderr.write(String(error && error.stack ? error.stack : error));
       process.exit(1);
@@ -331,6 +341,51 @@ test('keyless development: telemetry arrives without an account and nothing sign
   }
 );
 
+test('a backend that does not answer telemetry holds up neither the start nor the exit',
+  { timeout: 180000, ...SKIP },
+  async () => {
+    const server = await startControlPlane({ ignoreTelemetry: true });
+    try {
+      const run = { baseUrl: server.baseUrl, environment: 'development' as const };
+      const stopped = await runInFreshProcess({ baseDir: freshBaseDir('silent'), ...run });
+      assert.ok(stopped.startMs < 4000, `the start took ${stopped.startMs} ms`);
+      assert.ok(stopped.stopMs < 10000, `the stop took ${stopped.stopMs} ms`);
+      assert.ok(server.pathsHit('/api/v2/sdk/telemetry/').length > 0, 'a batch was sent');
+
+      // An app can also exit without reset(); the thread that sends must not crash it.
+      const left = await runInFreshProcess({
+        baseDir: freshBaseDir('silent-exit'),
+        reset: false,
+        ...run,
+      });
+      assert.ok(left.startMs < 4000, `the start took ${left.startMs} ms`);
+    } finally {
+      await server.close();
+    }
+  }
+);
+
+test('production refuses an http:// backend and sends it nothing',
+  { timeout: 180000, ...SKIP },
+  async () => {
+    const server = await startControlPlane();
+    try {
+      const result = await runInFreshProcess({
+        baseDir: freshBaseDir('http'),
+        baseUrl: server.baseUrl,
+        apiKey: API_KEY,
+        environment: 'production',
+        flushTelemetry: true,
+      });
+      assert.equal(result.state.status, 'rejected', JSON.stringify(result.state));
+      assert.match(result.state.message, /https/i, 'the message says what is wrong');
+      assert.equal(server.requests.length, 0, 'the key did not leave the app');
+    } finally {
+      await server.close();
+    }
+  }
+);
+
 test('a stored token survives a process restart instead of re-authenticating',
   { timeout: 180000, ...SKIP },
   async () => {
@@ -367,7 +422,12 @@ test('a near-expiry token refreshes without the caller seeing a failure',
     const server = await startControlPlane({ expiresIn: 30 });
     const baseDir = freshBaseDir('refresh');
     try {
-      const first = await runInFreshProcess({ baseDir, baseUrl: server.baseUrl, apiKey: API_KEY });
+      const first = await runInFreshProcess({
+        baseDir,
+        baseUrl: server.baseUrl,
+        apiKey: API_KEY,
+        flushTelemetry: true,
+      });
       assert.equal(first.state.authenticated, true);
       const refreshes = server.pathsHit('/api/v1/auth/sdk/refresh');
       assert.equal(refreshes.length, 1, 'the refresh token was exchanged once');
@@ -414,7 +474,7 @@ test('an offline start is reported, not swallowed, and recovers on retry',
     })();
 
     await sdk.initialize({
-      environment: 'production',
+      environment: 'development',
       apiKey: API_KEY,
       baseUrl: deadUrl,
       baseDir: freshBaseDir('recover'),
