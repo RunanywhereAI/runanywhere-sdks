@@ -652,7 +652,9 @@ void fail_tool_call(ToolCallingSession& session, const runanywhere::v1::ToolCall
     failed.set_started_at_ms(now_ms());
     failed.set_completed_at_ms(now_ms());
     session.all_tool_calls.push_back(tool_call);
-    session.all_tool_results.push_back(failed);
+    if (session.auto_execute) {
+        session.all_tool_results.push_back(failed);
+    }
 
     if (had_prior_calls) {
         // Partway through a batch or a later turn: report the completed calls
