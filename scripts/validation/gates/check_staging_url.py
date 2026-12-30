@@ -14,8 +14,9 @@ Run it on the exact files that go on a GitHub Release, hand-built ones included:
 Every build of the core must contain that URL. It is never printed.
 
 Reads .zip, .aar, .jar, .whl, .tar.gz and .tgz, archives inside archives too.
-Anything else is scanned as it is. Fails when no file contains the core at all,
-because then nothing was checked.
+Anything else is scanned as it is. A file without the core is only named, because the
+engine archives have none; a core from before the label looks the same. Fails when no
+file contains the core at all, because then nothing was checked.
 """
 from __future__ import annotations
 
@@ -29,11 +30,9 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
-from check_plugin_natives import PLACEHOLDER_STAGING_URL
-
-# An endpoint the core calls: a string in every build of it, WASM included, and in
-# nothing that merely links to it.
-CORE_MARKER = b"/api/v1/auth/sdk/authenticate"
+# development_config.cpp.template puts this in front of the URL. It is in every build of
+# the core, WASM included, and not in a library that only links to it, like the JNI bridge.
+URL_LABEL = b"rac-staging-base-url="
 USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/[^\s?#]*)?")
 UNIVERSAL_MAGIC = b"\xca\xfe\xba\xbe"
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
@@ -68,7 +67,7 @@ def leaves(name: str, data: bytes) -> Iterator[tuple[str, bytes]]:
 
 
 def is_native(name: str, data: bytes) -> bool:
-    """Headers and docs may name the placeholder; only compiled code matters."""
+    """Sources may contain the label; only compiled code matters."""
     return name.endswith(NATIVE_SUFFIXES) or b"\0" in data[:4096]
 
 
@@ -80,17 +79,23 @@ def main(paths: list[str]) -> int:
     if not USABLE_URL.fullmatch(url):
         print("STAGING_BASE_URL is not set to an https URL, so nothing can be checked.", file=sys.stderr)
         return 2
+    # The URL has to end there: a longer one is a different one.
+    expected = re.compile(re.escape(URL_LABEL + url.encode()) + rb"(?![!-~])")
     cores = 0
     bad: list[str] = []
     for path in map(Path, paths):
+        found = cores + len(bad)
         for name, data in leaves(path.name, path.read_bytes()):
-            if CORE_MARKER not in data or not is_native(name, data):
+            labels = data.count(URL_LABEL)
+            if labels == 0 or not is_native(name, data):
                 continue
-            if PLACEHOLDER_STAGING_URL in data or url.encode() not in data:
-                bad.append(name)
-            else:
+            if len(expected.findall(data)) == labels:
                 cores += 1
                 print(f"  ok    {name}")
+            else:
+                bad.append(name)
+        if cores + len(bad) == found:
+            print(f"  none  {path.name}: no core in it")
     for name in bad:
         print(f"  FAIL  {name}: does not contain the backend URL")
     if bad:

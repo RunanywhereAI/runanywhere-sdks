@@ -13,13 +13,13 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from check_staging_url import CORE_MARKER, architectures, main
+from check_staging_url import URL_LABEL, architectures, main
 
 URL = "https://backend.example.test"
 
 
 def core(baked: str) -> bytes:
-    return b"\x7fELF\0" + CORE_MARKER + b"\0" + baked.encode() + b"\0"
+    return b"\x7fELF\0" + URL_LABEL + baked.encode() + b"\0"
 
 
 def universal(*builds: bytes) -> bytes:
@@ -79,7 +79,7 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("librac_commons.so", BAD), 1)
 
     def test_refuses_an_empty_a_malformed_and_another_url(self) -> None:
-        for baked in ("", "backend.example.test", "https://", "https://other.example.test"):
+        for baked in ("", "backend.example.test", "https://", "https://other.example.test", f"{URL}.other.test"):
             with self.subTest(baked=baked):
                 self.assertEqual(self.check("librac_commons.so", core(baked)), 1)
 
@@ -108,13 +108,15 @@ class CheckStagingUrlTest(unittest.TestCase):
     def test_one_bad_slice_is_enough(self) -> None:
         self.assertEqual(self.check("RACommons-ios.zip", zipped(device__a=GOOD, simulator__a=BAD)), 1)
 
-    def test_ignores_text_that_names_the_placeholder(self) -> None:
-        files = zipped(README__md=b"YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
+    def test_ignores_source_code_with_the_label(self) -> None:
+        files = zipped(config__cpp=URL_LABEL + b"YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
         self.assertEqual(self.check("RACommons-ios.zip", files), 0)
 
-    def test_ignores_another_library_that_names_the_placeholder(self) -> None:
-        files = zipped(libother__a=b"\0YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
-        self.assertEqual(self.check("RACommons-ios.zip", files), 0)
+    def test_ignores_a_library_that_only_links_to_the_core(self) -> None:
+        # Android ships both. The bridge names the endpoints but has no URL of its own.
+        bridge = b"\x7fELF\0/api/v1/auth/sdk/authenticate\0YOUR_STAGING_BASE_URL\0"
+        files = zipped(librac_commons__so=GOOD, librunanywhere_jni__so=bridge)
+        self.assertEqual(self.check("RACommons-android-arm64-v8a.zip", files), 0)
 
     def test_checks_every_architecture_of_a_universal_binary(self) -> None:
         self.assertEqual(self.check("librac_commons.dylib", universal(GOOD, GOOD)), 0)
@@ -132,6 +134,7 @@ class CheckStagingUrlTest(unittest.TestCase):
 
     def test_refuses_to_pass_when_there_is_no_core(self) -> None:
         self.assertEqual(self.check("RABackendONNX-ios.zip", zipped(libonnx__a=b"\0onnx")), 1)
+        self.assertIn("RABackendONNX-ios.zip: no core in it", self.output.getvalue())
 
 
 if __name__ == "__main__":
