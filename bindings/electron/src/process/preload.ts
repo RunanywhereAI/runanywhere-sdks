@@ -266,10 +266,13 @@ contextBridge.exposeInMainWorld('runanywhere', {
       baseUrl: controlPlane?.baseUrl,
       environment: preloadEnvironment(controlPlane?.environment),
     };
-    return v3.initialize(options).then(() => {
-      // Remembered so a re-forked host is initialised automatically (see above).
-      // A second initialize() changes nothing, so the first one's options stay.
-      initOptions ??= options;
+    // Remembered so a re-forked host is initialised automatically (see above).
+    // Only the call that starts the SDK counts: another one changes nothing, also
+    // while the first is still running.
+    initOptions ??= options;
+    return v3.initialize(options).catch((error: unknown) => {
+      if (initOptions === options) initOptions = null;
+      throw error;
     });
   },
 

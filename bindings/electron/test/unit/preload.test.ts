@@ -165,13 +165,19 @@ function connect(state: FakeState): FakePort {
 
 // v3 initialize() is a handshake rather than one call: v3.initialize, then
 // v3.version, then the secure-store round trip that mints a device id. Answer
-// every request as it is posted so the promise can settle.
-async function pump(port: FakePort, replies: Record<string, unknown> = {}): Promise<void> {
+// every request as it is posted so the promise can settle. `unanswered` is the
+// one method the host still works on.
+async function pump(
+  port: FakePort,
+  replies: Record<string, unknown> = {},
+  unanswered?: string
+): Promise<void> {
   let answered = 0;
   for (let i = 0; i < 16; i++) {
     await tick();
     while (answered < port.posts.length) {
       const msg = port.posts[answered++];
+      if (msg.method === unanswered) continue;
       port.onmessage!({
         data: { id: msg.id, ok: true, result: replies[msg.method] },
       });
@@ -453,6 +459,45 @@ test('a replacement host gets the options that were applied, not later ignored o
   assert.deepEqual(second.posts[0].args, first.posts[0].args);
   const restored = second.posts.find((m) => m.method === 'v3.configureControlPlane');
   assert.deepEqual(restored?.args, configured[0].args);
+});
+
+test('an ignored initialize() during the sign-in does not replace the options', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const account = (apiKey: string) => ({ apiKey, baseUrl: 'https://backend.example.test' });
+  const started = api.initialize('/sec', '/base', account('first-key'));
+  await pump(first, HOST_REPLIES, 'v3.configureControlPlane');
+  // The SDK is ready for local use now, so this one returns before the first.
+  await api.initialize('/other', '/other', account('second-key'));
+  await Promise.all([started, pump(first, HOST_REPLIES)]);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await pump(second, HOST_REPLIES);
+
+  assert.deepEqual(second.posts[0].args, first.posts[0].args);
+  assert.deepEqual(
+    second.posts.find((m) => m.method === 'v3.configureControlPlane')?.args,
+    first.posts.find((m) => m.method === 'v3.configureControlPlane')?.args
+  );
+});
+
+test('after a start that failed, the options of the next one count', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const failed = api.initialize('/bad', '/bad');
+  await tick();
+  first.onmessage!({ data: { id: first.last().id, ok: false, error: 'boom' } });
+  await assert.rejects(() => failed, /boom/);
+  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await pump(second, HOST_REPLIES);
+
+  assert.deepEqual(second.posts[0].args, [{ secureDir: '/sec', baseDir: '/base' }]);
 });
 
 test('a host that dies while it is being restored leaves the calls waiting for the next one', { skip: SKIP }, async () => {
