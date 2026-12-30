@@ -35,6 +35,16 @@ runs:
         grep -E '^[A-Z_][A-Z0-9_]*=' "$VERSIONS_FILE"
         echo "::endgroup::"
 
+    # Git waits forever on a clone that crawls, which has used up a job's whole
+    # time limit during the CMake configure step. Below 50 kB/s for a minute git
+    # now gives up, and FetchContent's own retry starts a new clone.
+    - name: Give up on stalled git downloads
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "GIT_HTTP_LOW_SPEED_LIMIT=50000" >> "$GITHUB_ENV"
+        echo "GIT_HTTP_LOW_SPEED_TIME=60" >> "$GITHUB_ENV"
+
     - name: Validate platform selector
       shell: bash
       env:
@@ -70,6 +80,12 @@ runs:
           echo "::error::Expected Xcode $XCODE_VERSION ($XCODE_BUILD), found $actual_version ($actual_build)."
           exit 1
         fi
+
+    # The iOS CMake presets use the Ninja generator.
+    - name: Install Ninja (iOS)
+      if: inputs.platform == 'ios'
+      shell: bash
+      run: brew install ninja
 
     - name: Setup JDK (Android/SDK)
       if: inputs.platform == 'android' || inputs.platform == 'java'

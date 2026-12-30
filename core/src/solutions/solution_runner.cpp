@@ -18,6 +18,9 @@ namespace rac::solutions {
 
 SolutionRunner::SolutionRunner(const runanywhere::v1::SolutionConfig& config) {
     init_status_ = convert_solution_to_pipeline(config, &spec_);
+    const char* details = rac_error_get_details();
+    if (init_status_ != RAC_SUCCESS && details)
+        init_details_ = details;
 }
 
 SolutionRunner::SolutionRunner(runanywhere::v1::PipelineSpec spec) : spec_(std::move(spec)) {}
@@ -62,8 +65,10 @@ rac_result_t SolutionRunner::attach_rag_session(rac_handle_t session) {
 
 rac_result_t SolutionRunner::start() {
     std::lock_guard<std::mutex> lock(mu_);
-    if (init_status_ != RAC_SUCCESS)
+    if (init_status_ != RAC_SUCCESS) {
+        rac_error_set_details(init_details_.c_str());
         return init_status_;
+    }
     if (started_)
         return RAC_ERROR_ALREADY_INITIALIZED;
 

@@ -15,12 +15,14 @@
 #include "vector_store_usearch.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "rac/core/rac_types.h"
@@ -56,6 +58,10 @@ struct RAGBackendConfig {
     // When true, fused retrieval candidates are reranked by LLM-pointwise
     // relevance scoring before context assembly (RAGConfiguration.rerank_results).
     bool rerank = false;
+
+    float bm25_k1 = 1.2f;
+    float bm25_b = 0.75f;
+    int32_t rrf_k = 60;
 
     std::string embedding_model_id;
 };
@@ -128,6 +134,12 @@ class RAGBackend {
         // Scoped retrieval: only chunks whose document_id starts with this
         // prefix are eligible. Empty = whole index.
         std::string scope_prefix;
+        // BM25 / RRF retrieval tuning overrides. Each field has its own "unset" sentinel
+        // meaning "use the session config": bm25_k1 <= 0, bm25_b < 0 (so b = 0, no length
+        // normalization, is a real override), rrf_k <= 0.
+        float bm25_k1 = 0.0f;
+        float bm25_b = -1.0f;
+        int32_t rrf_k = 0;
     };
 
     rac_result_t query(const std::string& question, const rac_llm_options_t* options,
@@ -159,8 +171,9 @@ class RAGBackend {
     // session creation, or validates an explicit/previously resolved value.
     bool ensure_embedding_dimension_locked(size_t actual_dimension, std::string* out_error);
 
-    std::vector<float> embed_text(const std::string& text) const;
-    std::vector<std::vector<float>> embed_texts_batch(const std::vector<std::string>& texts) const;
+    std::vector<float> embed_text(const std::string& text,
+                                  rac_embeddings_input_type_t input_type) const;
+    std::vector<std::vector<float>> embed_documents(const std::vector<std::string>& texts) const;
 
     std::vector<SearchResult> search_with_embedding(const std::string& query_text, size_t top_k,
                                                     size_t embedding_dimension,
@@ -168,8 +181,8 @@ class RAGBackend {
 
     std::vector<SearchResult>
     fuse_results(const std::vector<SearchResult>& dense_results,
-                 const std::vector<std::pair<std::string, float>>& bm25_results,
-                 size_t top_k) const;
+                 const std::vector<std::pair<std::string, float>>& bm25_results, size_t top_k,
+                 int32_t rrf_k) const;
 
     RAGBackendConfig config_;
     std::unique_ptr<VectorStoreUSearch> vector_store_;
@@ -190,10 +203,24 @@ class RAGBackend {
     std::shared_ptr<std::atomic<bool>> active_query_cancel_;
     size_t next_chunk_id_ = 0;
 
-    // Content-addressed dedup: sha256 of the normalized document text for every
-    // ingested doc. A re-ingest of the same input is skipped (no re-chunk, no
-    // re-embed). In-memory only — lives for the session, gone on teardown.
-    std::unordered_set<std::string> ingested_content_hashes_;
+    // Content-addressed dedup: sha256 of the normalized document text mapped to
+    // the chunk IDs created on first ingest and all document metadata entries
+    // that share that content hash. Duplicate ingests that overlap an in-flight
+    // first ingest wait for its outcome so they link to committed chunks on
+    // success or retry on failure/clear(). Each reservation carries a monotonic
+    // ID so completion never recreates an entry invalidated by clear().
+    // In-memory only — lives for the session, gone on teardown.
+    struct IngestedContent {
+        uint64_t reservation_id = 0;
+        bool in_flight = true;
+        std::vector<std::string> chunk_ids;
+        std::vector<nlohmann::json> documents;
+    };
+    void release_ingest_reservation_locked(const std::string& content_hash,
+                                           uint64_t reservation_id);
+    std::unordered_map<std::string, IngestedContent> ingested_content_;
+    std::condition_variable ingest_cv_;
+    uint64_t next_ingest_reservation_id_ = 1;
 };
 
 }  // namespace rag

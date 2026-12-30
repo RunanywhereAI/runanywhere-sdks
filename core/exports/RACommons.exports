@@ -86,6 +86,10 @@ _rac_http_download_cancel
 # Connect — protocol/session policy plus the platform transport adapter ABI.
 _rac_connect_client_create_hello_proto
 _rac_connect_client_validate_host_proto
+_rac_connect_cluster_join_proto
+_rac_connect_cluster_start_proto
+_rac_connect_cluster_stop_proto
+_rac_connect_cluster_validate_activation_proto
 _rac_connect_get_platform_policy_proto
 _rac_connect_host_accept_client_proto
 _rac_connect_host_close_session_proto
@@ -255,6 +259,8 @@ _rac_sdk_event_publish_failure
 _rac_sdk_event_clear_queue
 
 # Model registry and lifecycle proto ABI
+_rac_model_artifact_write_begin
+_rac_model_artifact_write_end
 _rac_model_registry_register_proto
 _rac_model_registry_update_proto
 _rac_model_registry_get_proto
@@ -427,6 +433,7 @@ _rac_registry_free_unavailable_plugins
 _rac_registry_list_plugins
 _rac_registry_list_unavailable_plugins
 _rac_registry_load_plugin
+_rac_registry_load_plugin_named
 _rac_registry_load_plugins
 _rac_registry_record_plugin_unavailable
 _rac_registry_plugin_count
@@ -716,6 +723,7 @@ _rac_voice_agent_is_ready
 # Public/Extensions/Solutions/RunAnywhere+Solutions.swift.
 _rac_solution_attach_rag_session
 _rac_solution_cancel
+_rac_solution_classify_yaml
 _rac_solution_close_input
 _rac_solution_create_from_proto
 _rac_solution_create_from_yaml

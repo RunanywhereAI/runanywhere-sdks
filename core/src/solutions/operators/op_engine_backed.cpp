@@ -29,17 +29,20 @@
 //     return RAC_ERROR_FEATURE_NOT_AVAILABLE / RAC_ERROR_*_NOT_LOADED at
 //     run time when no model has been loaded for that primitive — the
 //     SolutionRunner cancels honestly and feed() returns the error.
-//   * retrieve dispatches through `rac_rag_query_proto` against a host-
-//     supplied RAG session handle resolved from
+//   * retrieve dispatches a retrieval-only search (no answer generation)
+//     against a host-supplied RAG session handle resolved from
 //     `OperatorSpec.params["session_handle_id"]`. The handle is a pointer-
 //     sized integer produced by `rac_rag_session_create_proto` and stamped
 //     onto the spec by the host before SolutionRunner::start(). When the
 //     param is missing or unparseable the operator fails honestly on the
 //     first input and the runner cancels the graph.
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <locale>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,7 +69,7 @@
 #include "rac/features/llm/rac_llm_service.h"
 #include "rac/features/llm/rac_tool_calling.h"
 #if defined(RAC_HAVE_RAG)
-#include "rac/features/rag/rac_rag.h"
+#include "features/rag/rag_search_internal.h"
 #endif
 #include "rac/features/stt/rac_stt_service.h"
 #include "rac/features/tts/rac_tts_service.h"
@@ -114,6 +117,53 @@ float param_float_or(const runanywhere::v1::OperatorSpec& spec, const std::strin
     } catch (...) {
         return fallback;
     }
+}
+
+// Strict variants: a key that is present and non-empty must parse in full
+// ("30junk" and "0,8" are rejected) and, for floats, be finite. Returns false
+// on malformed input so the caller can fail honestly instead of silently
+// substituting a value; an absent or empty key writes *out = fallback.
+bool param_int_strict(const runanywhere::v1::OperatorSpec& spec, const std::string& key,
+                      int fallback, int* out) {
+    *out = fallback;
+    const std::string* value = find_param(spec, key);
+    if (!value || value->empty())
+        return true;
+    try {
+        size_t pos = 0;
+        const int parsed = std::stoi(*value, &pos);
+        if (pos != value->size())
+            return false;
+        *out = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool param_float_strict(const runanywhere::v1::OperatorSpec& spec, const std::string& key,
+                        float fallback, float* out) {
+    *out = fallback;
+    const std::string* value = find_param(spec, key);
+    if (!value || value->empty())
+        return true;
+    // Parse with the classic "C" locale: std::stof follows the process locale, so a
+    // host that set a comma-decimal locale would reject "0.8" and accept "0,8".
+    std::istringstream stream(*value);
+    stream.imbue(std::locale::classic());
+    float parsed = 0.0f;
+    if (!(stream >> parsed) || stream.peek() != std::char_traits<char>::eof() ||
+        !std::isfinite(parsed)) {
+        return false;
+    }
+    *out = parsed;
+    return true;
+}
+
+// True when `key` is present with a non-empty value.
+bool has_param(const runanywhere::v1::OperatorSpec& spec, const std::string& key) {
+    const std::string* value = find_param(spec, key);
+    return value != nullptr && !value->empty();
 }
 
 // Parse an unsigned 64-bit identifier (e.g. a host-provided session handle)
@@ -724,10 +774,14 @@ class EmbedNode final : public OperatorNode {
 // query text. The host stamps the session handle into
 // `OperatorSpec.params["session_handle_id"]` (decimal or 0x-prefixed
 // hexadecimal of the pointer-sized integer returned by the create call).
-// The operator builds a `runanywhere.v1.RAGQueryOptions` proto from the
-// remaining `params` and the inbound text, calls `rac_rag_query_proto`,
-// decodes the `RAGResult`, joins the retrieved chunks into a single
-// context string, and emits it on the output edge.
+// The operator builds a `runanywhere.v1.RAGSearchRequest` proto from the
+// remaining `params` and the inbound text, runs a retrieval-only search
+// (`runanywhere::rag::search_context`, the same retrieval as
+// `rac_rag_search_proto`), and emits the retrieved chunks as one context
+// string: the text a RAG query returns as `context_used`, or every chunk
+// joined when the first one alone is over the session's context budget. No
+// answer is generated, so the session needs no LLM, and the operator has no
+// use for a `system_prompt`.
 //
 // Errors are surfaced via `set_error_detail` + `cancel_graph` so the
 // SolutionRunner sees a clean failure rather than silently dropping
@@ -739,16 +793,52 @@ class RetrieveNode final : public OperatorNode {
     RetrieveNode(std::string name, const runanywhere::v1::OperatorSpec& spec)
         : PipelineNode(std::move(name), /*input*/ 8, /*output*/ 8, OverflowPolicy::BlockProducer),
           model_id_(spec.model_id()),
-          retrieval_top_k_(param_int_or(spec, "k", 0)),
-          similarity_threshold_(param_float_or(spec, "similarity_threshold", 0.0f)),
           has_session_handle_(param_uint64(spec, "session_handle_id", &session_handle_id_)) {
-        if (const std::string* p = find_param(spec, "system_prompt"); p) {
-            system_prompt_ = *p;
+        const bool numeric_ok = param_int_strict(spec, "k", 0, &retrieval_top_k_) &&
+                                param_float_strict(spec, "similarity_threshold", 0.0f,
+                                                   &similarity_threshold_) &&
+                                param_float_strict(spec, "bm25_k1", 0.0f, &bm25_k1_) &&
+                                param_float_strict(spec, "bm25_b", -1.0f, &bm25_b_) &&
+                                param_int_strict(spec, "rrf_k", 0, &rrf_k_);
+        if (!numeric_ok) {
+            param_error_ =
+                "retrieve params 'k', 'similarity_threshold', 'bm25_k1', 'bm25_b' and 'rrf_k' "
+                "must be fully-numeric finite values";
+        } else if (has_param(spec, "k") && retrieval_top_k_ < 1) {
+            param_error_ = "retrieve param 'k' must be >= 1";
+        } else if (has_param(spec, "similarity_threshold") &&
+                   (similarity_threshold_ < 0.0f || similarity_threshold_ > 1.0f)) {
+            param_error_ = "retrieve param 'similarity_threshold' must be in 0.0...1.0";
+        } else if (has_param(spec, "bm25_k1") && bm25_k1_ <= 0.0f) {
+            param_error_ = "retrieve param 'bm25_k1' must be > 0";
+        } else if (has_param(spec, "bm25_b") && (bm25_b_ < 0.0f || bm25_b_ > 1.0f)) {
+            param_error_ = "retrieve param 'bm25_b' must be in 0.0...1.0";
+        } else if (has_param(spec, "rrf_k") && rrf_k_ <= 0) {
+            param_error_ = "retrieve param 'rrf_k' must be > 0";
+        }
+        if (const std::string* vs = find_param(spec, "vector_store"); vs) {
+            vector_store_ = *vs;
         }
     }
 
    protected:
     void process(Item item, OutputEdge& out) override {
+        if (!param_error_.empty()) {
+            set_error_detail(name(), param_error_);
+            cancel_graph(this->cancel_token());
+            return;
+        }
+        if (!vector_store_.empty() && vector_store_ != "VECTOR_STORE_USEARCH" &&
+            vector_store_ != "usearch") {
+            const bool pgvector =
+                vector_store_ == "VECTOR_STORE_PGVECTOR" || vector_store_ == "pgvector";
+            set_error_detail(name(), pgvector ? "VECTOR_STORE_PGVECTOR is not supported "
+                                                "on-device; only VECTOR_STORE_USEARCH is supported"
+                                              : "unknown vector_store '" + vector_store_ +
+                                                    "'; only VECTOR_STORE_USEARCH is supported");
+            cancel_graph(this->cancel_token());
+            return;
+        }
         if (!has_session_handle_) {
             set_error_detail(name(),
                              "retrieve requires OperatorSpec.params['session_handle_id'] "
@@ -769,51 +859,43 @@ class RetrieveNode final : public OperatorNode {
             return;
         }
 
-        // RAGQueryOptions was collapsed onto the shared RAGRetrievalOptions
-        // message: query=1, retrieval=2, generation=3. `question` is now
-        // `query`; the flat retrieval_top_k/similarity_threshold fields moved
-        // onto `retrieval` (and similarity_threshold was renamed
-        // score_threshold).
-        runanywhere::v1::RAGQueryOptions request;
+        runanywhere::v1::RAGSearchRequest request;
         request.set_query(item.text());
-        if (!system_prompt_.empty()) {
-            request.mutable_generation()->set_system_prompt(system_prompt_);
-        }
         if (retrieval_top_k_ > 0) {
             request.mutable_retrieval()->set_top_k(retrieval_top_k_);
         }
         if (similarity_threshold_ > 0.0f) {
             request.mutable_retrieval()->set_score_threshold(similarity_threshold_);
         }
-        // Per the RAG service contract, retrieve does not generate. Setting
-        // max_tokens to 0 still produces a RAGResult with retrieved_chunks
-        // populated; downstream context_build operators consume those
-        // chunks. (The current `rac_rag_query_proto` runs the full query
-        // pipeline; the chunks remain authoritative.)
-
-        std::vector<uint8_t> bytes(request.ByteSizeLong());
-        if (!bytes.empty() &&
-            !request.SerializeToArray(bytes.data(), static_cast<int>(bytes.size()))) {
-            set_error_detail(name(), "failed to serialize RAGQueryOptions");
-            cancel_graph(this->cancel_token());
-            return;
+        if (bm25_k1_ > 0.0f) {
+            request.mutable_retrieval()->set_bm25_k1(bm25_k1_);
+        }
+        if (bm25_b_ >= 0.0f) {
+            request.mutable_retrieval()->set_bm25_b(bm25_b_);
+        }
+        if (rrf_k_ > 0) {
+            request.mutable_retrieval()->set_rrf_k(rrf_k_);
+        }
+        if (!vector_store_.empty()) {
+            request.mutable_retrieval()->set_vector_store(runanywhere::v1::VECTOR_STORE_USEARCH);
         }
 
+        runanywhere::v1::RAGSearchResponse result;
+        std::string out_text;
+#if defined(RAC_HAVE_RAG)
         rac_handle_t session =
             reinterpret_cast<rac_handle_t>(static_cast<std::uintptr_t>(session_handle_id_));
-
-        ProtoBufferGuard buffer;
-#if defined(RAC_HAVE_RAG)
-        rac_result_t rc = rac_rag_query_proto(session, bytes.data(), bytes.size(), buffer.raw());
+        std::string error;
+        const rac_result_t rc =
+            runanywhere::rag::search_context(session, request, &result, &out_text, &error);
         if (rc != RAC_SUCCESS) {
-            const char* msg = buffer.raw()->error_message;
-            set_error_detail(name(), std::string("rac_rag_query_proto failed: ") +
-                                         (msg && msg[0] ? msg : rac_error_message(rc)));
+            set_error_detail(name(), "RAG search failed: " +
+                                         (error.empty() ? std::string(rac_error_message(rc))
+                                                        : error));
             cancel_graph(this->cancel_token());
             return;
         }
 #else
-        (void)session;
         set_error_detail(
             name(),
             "Solutions RetrieveNode requires RAG backend; rebuild with -DRAC_BACKEND_RAG=ON");
@@ -821,33 +903,19 @@ class RetrieveNode final : public OperatorNode {
         return;
 #endif
 
-        runanywhere::v1::RAGResult result;
-        if (!result.ParseFromArray(buffer.data(), static_cast<int>(buffer.size()))) {
-            set_error_detail(name(), "failed to decode RAGResult");
-            cancel_graph(this->cancel_token());
-            return;
-        }
-
-        if (result.has_error()) {
-            set_error_detail(name(), "RAG query failed: " + result.error().message());
-            cancel_graph(this->cancel_token());
-            return;
-        }
-
-        // Prefer the joined context (already prompt-template ready). When
-        // empty, fall back to concatenating the chunk texts so downstream
-        // context_build / generate_text always see a non-empty payload
-        // when the retriever returned chunks.
-        std::string out_text = result.context_used();
+        // A RAG query's context stops before a chunk that would pass the
+        // session's max_context_tokens, so it is empty when the first chunk is
+        // already too long. Join every chunk in that case, as before, so
+        // context_build / generate_text still get the passages that were found.
         if (out_text.empty()) {
-            for (int i = 0; i < result.retrieved_chunks_size(); ++i) {
+            for (int i = 0; i < result.chunks_size(); ++i) {
                 if (!out_text.empty())
                     out_text.push_back('\n');
-                out_text.append(result.retrieved_chunks(i).text());
+                out_text.append(result.chunks(i).text());
             }
         }
         if (out_text.empty()) {
-            set_error_detail(name(), "RAG query produced no retrieval context");
+            set_error_detail(name(), "RAG search produced no retrieval context");
             cancel_graph(this->cancel_token());
             return;
         }
@@ -858,11 +926,15 @@ class RetrieveNode final : public OperatorNode {
 
    private:
     std::string model_id_;
-    int retrieval_top_k_;
-    float similarity_threshold_;
+    int retrieval_top_k_{0};
+    float similarity_threshold_{0.0f};
+    float bm25_k1_{0.0f};
+    float bm25_b_{-1.0f};
+    int rrf_k_{0};
+    std::string vector_store_;
+    std::string param_error_;
     std::uint64_t session_handle_id_{0};
     bool has_session_handle_{false};
-    std::string system_prompt_;
 };
 
 // ---------------------------------------------------------------------------

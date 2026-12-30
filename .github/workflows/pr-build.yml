@@ -375,7 +375,7 @@ jobs:
         run: cmake --build --preset wasm
 
   ios-device:
-    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.2+.
+    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.3+.
     # Use the macOS 26 runner line for Xcode 26.
     runs-on: macos-26
     steps:
@@ -410,7 +410,7 @@ jobs:
 
   swift-spm:
     # Builds the Apple MLX Swift runtime, including mlx-audio-swift. This
-    # needs Swift 6.2+, so use the macOS 26/Xcode 26 runner line.
+    # needs Swift 6.3+, so use the macOS 26/Xcode 26 runner line.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
@@ -428,6 +428,17 @@ jobs:
         run: bash core/scripts/ios/download-onnx.sh
       - name: Download vendored Sherpa-ONNX (iOS xcframework)
         run: bash core/scripts/ios/download-sherpa-onnx.sh
+      # One entry per set of pinned versions, written by main only, so it stays
+      # small. ccache still hashes every input, so nothing stale is ever linked.
+      - name: Install ccache
+        run: brew install ccache
+      - name: Restore compiled native dependencies
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-apple-${{ hashFiles('core/VERSIONS', 'dependencies/versions.json') }}
+          restore-keys: ccache-apple-
       - name: Build pinned Sherpa/ONNX static inventory (macOS arm64)
         run: bash core/scripts/macos/download-sherpa-onnx.sh
       - name: Build XCFramework
@@ -438,7 +449,23 @@ jobs:
           # package COMPILES and LINKS, not that ANE inference works. The script otherwise refuses
           # to package a stub, so opt in explicitly — this artifact is never shipped.
           RAC_ALLOW_NEURT_STUB: "1"
-        run: ./bindings/swift/scripts/build-core-xcframework.sh
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CMAKE_OBJC_COMPILER_LAUNCHER: ccache
+          CMAKE_OBJCXX_COMPILER_LAUNCHER: ccache
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 500M
+        run: |
+          set -euo pipefail
+          ./bindings/swift/scripts/build-core-xcframework.sh
+          ccache --show-stats
+      - name: Save compiled native dependencies
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
       - name: Build all Swift products and run tests
         env:
           RUNANYWHERE_USE_LOCAL_NATIVES: "1"
@@ -638,6 +665,9 @@ jobs:
       - name: ESLint (Web workspace)
         working-directory: bindings/web
         run: npm run lint
+      - name: Shared stream unit tests
+        working-directory: bindings/proto-ts
+        run: npm test
       - name: Web unit tests
         working-directory: bindings/web
         run: npm test

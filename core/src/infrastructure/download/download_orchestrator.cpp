@@ -58,6 +58,7 @@
 
 #include "core/internal/platform_compat.h"
 #include "infrastructure/download/partial_download_internal.h"
+#include "infrastructure/model_management/artifact_write_internal.h"
 #include "infrastructure/model_management/model_manifest_internal.h"
 #include "infrastructure/rac_path_safety_internal.h"
 
@@ -1968,6 +1969,7 @@ void run_proto_download_worker(const std::shared_ptr<proto_download_task>& task,
         return;
     }
 
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     std::string started_model_id;
     int64_t started_total_bytes = 0;
     {
@@ -2085,6 +2087,7 @@ void run_proto_download_worker_async(void* user_data) {
 // integrity cover truncation/stub responses; per-byte checksum is a Web-path
 // tradeoff (the native path keeps full SHA-256).
 struct web_download_driver {
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     std::shared_ptr<proto_download_task> task;
     int64_t total_expected = 0;
     int64_t completed_before_file = 0;
@@ -3327,6 +3330,7 @@ extern "C" rac_result_t rac_download_plan_proto(const uint8_t* request_bytes, si
         return parse_failure(out_result, "failed to parse DownloadPlanRequest");
     }
 
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     rav1::DownloadPlanResult result;
     build_download_plan(request, result);
     return serialize_proto_to_buffer(result, out_result);
@@ -3346,6 +3350,7 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
         return parse_failure(out_result, "failed to parse DownloadStartRequest");
     }
 
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     rav1::DownloadStartResult result;
     std::string model_id =
         request.model_id().empty() ? request.plan().model_id() : request.model_id();
@@ -3624,6 +3629,7 @@ extern "C" rac_result_t rac_download_cancel_proto(const uint8_t* request_bytes, 
         return parse_failure(out_result, "failed to parse DownloadCancelRequest");
     }
 
+    rac::infra::model_registry::ArtifactWriteLease artifact_write;
     rav1::DownloadCancelResult result;
     result.set_task_id(request.task_id());
     result.set_model_id(request.model_id());
