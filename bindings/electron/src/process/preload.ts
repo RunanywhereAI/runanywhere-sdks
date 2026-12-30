@@ -15,7 +15,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 import { bindAudioBackend, downsample, pcm16Bytes, rms } from '../audio';
-import { createRunAnywhere } from '../api/facade';
+import { createFacade } from '../api/facade';
 import type { InitializeOptions } from '../api/facade';
 import type { SDKComponent } from '../api/model-abi';
 import { Environment } from '../api/types';
@@ -166,14 +166,15 @@ function restoreHost(options: InitializeOptions): void {
   const deadBefore = deadHosts;
   restore = 'running';
   armReady();
-  const replacement = createRunAnywhere(new RpcBackend(post));
+  const replacement = createFacade(new RpcBackend(post));
   // Creating a facade points the audio helpers at its backend.
   bindAudioBackend(backend);
-  replacement.initialize(options).then(
+  replacement.api.initialize(options).then(
     () => {
       // A host that died meanwhile left the gate to its own replacement.
       if (deadHosts !== deadBefore) return;
       restore = null;
+      reportControlPlane(replacement.controlPlane());
       markReady();
     },
     (error: Error) => {
@@ -198,13 +199,13 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 // namespaces the main process has without a second implementation. Everything
 // it returns is contextBridge-safe (see iter.ts's bridgeStream).
 const backend = new RpcBackend(send);
-const v3 = createRunAnywhere(backend);
+const { api: v3, reportControlPlane } = createFacade(backend);
 
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,
 
   // ---- v3 namespaces ----
-  // The same fourteen the main process gets, from the same `createRunAnywhere`,
+  // The same fourteen the main process gets, from the same `createFacade`,
   // so page code and Node code are written once against one shape.
   llm: v3.llm,
   vlm: v3.vlm,

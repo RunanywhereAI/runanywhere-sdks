@@ -544,6 +544,35 @@ test('a host that dies while it is being restored leaves the calls waiting for t
   assert.equal(await queued, '9.9.9');
 });
 
+test('auth.state() tells how the sign-in of a replacement host went', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const auth = api.auth as AuthNamespace;
+  const first = connect(state);
+  const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
+  await Promise.all([api.initialize('/sec', '/base', account), pump(first, HOST_REPLIES)]);
+  const signedIn = auth.state();
+  await pump(first, { 'v3.authState': { authenticated: true } });
+  assert.equal((await signedIn).status, 'authenticated');
+
+  const events = (api.events as () => AsyncIterableIterator<{ type: string }>)();
+  const nextEvent = events.next();
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  const offline = SdkInitResult.encode(
+    SdkInitResult.fromPartial({ httpApplicable: true, warning: 'no network' })
+  ).finish();
+  const now = auth.state();
+  await pump(second, {
+    ...HOST_REPLIES,
+    'v3.configureControlPlane': offline,
+    'v3.authState': { authenticated: false },
+  });
+  const { status, message } = await now;
+  assert.deepEqual({ status, message }, { status: 'offline', message: 'no network' });
+  assert.equal((await nextEvent).value.type, 'authFailed');
+});
+
 test('a host that dies late in its first start is replaced by one that is started', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;

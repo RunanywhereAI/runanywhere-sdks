@@ -1,7 +1,7 @@
 // facade.ts — assembles the v3 surface over a backend.
 //
-// `createRunAnywhere` is called exactly twice: once with `NativeBackend` for the
-// main process and once with `RpcBackend` in the preload. Both produce the same
+// The main process builds it over `NativeBackend`, the preload over `RpcBackend`
+// (and once more for each host that replaces a dead one). All produce the same
 // object shape, which is why `RunAnywhere.llm.generate` and
 // `window.runanywhere.llm.generate` are the same function written once.
 
@@ -381,7 +381,7 @@ function osPlatform(): string {
 
 /** What the control plane did during `initialize`, kept so `auth.state()` can
  * explain a run that never reached the backend. */
-interface ControlPlaneOutcome {
+export interface ControlPlaneOutcome {
   status: AuthStatus;
   message: string;
   deviceId: string | null;
@@ -548,8 +548,20 @@ async function seedCatalog(backend: RaBackend): Promise<void> {
   }
 }
 
+/** The public surface, plus what the preload needs when it replaces a host. */
+export interface Facade {
+  api: RunAnywhereApi;
+  controlPlane(): ControlPlaneOutcome;
+  /** Keep how the last sign-in went, and tell the app when it failed. */
+  reportControlPlane(outcome: ControlPlaneOutcome): void;
+}
+
 /** Build the public surface over `backend`. */
 export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
+  return createFacade(backend).api;
+}
+
+export function createFacade(backend: RaBackend): Facade {
   // Audio DSP + embeddings math are owned by whichever process holds the
   // native addon. Binding here means preload/RpcBackend never resolveAddon.
   bindAudioBackend(backend);
@@ -568,6 +580,13 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   const requireReady = (): void => {
     if (!ready) throw SDKException.notInitialized('RunAnywhere');
   };
+
+  function reportControlPlane(outcome: ControlPlaneOutcome): void {
+    controlPlane = outcome;
+    if (outcome.status === 'offline' || outcome.status === 'rejected') {
+      hub.emit({ type: 'authFailed', status: outcome.status, message: outcome.message });
+    }
+  }
 
   // baseDir is read through a function because the namespaces are built before
   // `initialize` has been told where the store is.
@@ -659,15 +678,9 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
       // persistent device id commons mints (what the backend keys on) over the
       // locally-minted fallback above. Never blocks local inference — a failure
       // lands in `auth.state()` instead of being swallowed.
-      controlPlane = await runControlPlane(backend, options, environment, version);
-      if (controlPlane.deviceId) deviceId = controlPlane.deviceId;
-      if (controlPlane.status === 'offline' || controlPlane.status === 'rejected') {
-        hub.emit({
-          type: 'authFailed',
-          status: controlPlane.status,
-          message: controlPlane.message,
-        });
-      }
+      const outcome = await runControlPlane(backend, options, environment, version);
+      if (outcome.deviceId) deviceId = outcome.deviceId;
+      reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
     })();
     try {
@@ -748,7 +761,7 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
     flush: () => backend.telemetryFlush(),
   };
 
-  return {
+  const api: RunAnywhereApi = {
     initialize,
     reset,
     get isReady() {
@@ -795,4 +808,5 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
     image,
     ragDocument,
   };
+  return { api, controlPlane: () => controlPlane, reportControlPlane };
 }
