@@ -146,6 +146,13 @@ export const ONNX = {
     _registeringPromise = (async () => {
       const bridge = SherpaONNXBridge.shared;
       if (options.wasmUrl) bridge.wasmUrl = options.wasmUrl;
+      const bridgeWasRegistered = bridge.isBackendRegistered;
+      const previousState = _registrationState;
+      const previousAcceleration = _accelerationMode;
+      const previousThreads = _threads;
+      const previousFallbackReason = _lastFallbackReason;
+      const previousWorkerDiagnostics = _lastWorkerDiagnostics;
+      const previousExecutionContext = _backendWorkerHost ? 'worker' : 'main';
       _registrationState = 'registering';
       try {
         // Main bridge stays on CPU when a worker is preferred (mirrors llama:
@@ -160,18 +167,43 @@ export const ONNX = {
         );
       } catch (error) {
         clearONNXBackendWorker();
-        bridge.unregister();
-        setSpeechAccelerationMode({
-          acceleration: null,
-          threads: 1,
-          executionContext: 'main',
-        });
-        _accelerationMode = 'cpu';
-        _threads = 1;
-        _lastFallbackReason = null;
-        _lastWorkerDiagnostics = [];
-        _registrationState = _unregisterRequested ? 'unregistered' : 'failed';
+        setOnnxBackendWorkerRequired(false);
+        // A refused teardown (plugin busy) or a bridge that was already
+        // registered before this attempt must stay registered; only release
+        // resources acquired by this attempt.
+        const preservedRegistration = bridgeWasRegistered || !bridge.unregister();
+        if (preservedRegistration) {
+          _registrationState = bridgeWasRegistered ? previousState : 'registered';
+          _accelerationMode = previousAcceleration;
+          _threads = previousThreads;
+          _lastFallbackReason = previousFallbackReason;
+          _lastWorkerDiagnostics = previousWorkerDiagnostics;
+          setSpeechAccelerationMode({
+            acceleration: previousAcceleration,
+            threads: previousThreads,
+            executionContext: previousExecutionContext,
+          });
+        } else {
+          setSpeechAccelerationMode({
+            acceleration: null,
+            threads: 1,
+            executionContext: 'main',
+          });
+          _accelerationMode = 'cpu';
+          _threads = 1;
+          _lastFallbackReason = null;
+          _lastWorkerDiagnostics = [];
+          _registrationState = _unregisterRequested ? 'unregistered' : 'failed';
+        }
+        const superseded = _unregisterRequested;
         _unregisterRequested = false;
+        if (superseded) {
+          if (preservedRegistration) ONNX.unregister();
+          throw SDKException.invalidState(
+            'ONNX.register() was superseded by unregister() while it was in flight; '
+            + 'retry register() to use the backend.',
+          );
+        }
         throw error;
       } finally {
         _registeringPromise = null;

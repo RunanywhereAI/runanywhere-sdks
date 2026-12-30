@@ -164,6 +164,39 @@ describe('ONNX registration lifecycle', () => {
     expect(backend.unregisterWasmModule).toHaveBeenCalledWith(module);
   });
 
+  it('preserves an existing main-thread registration when worker setup fails', async () => {
+    await ONNX.register({ preferBackendWorker: false });
+    const module = bridge._module;
+    expect(ONNX.isRegistered).toBe(true);
+    (globalThis as unknown as { Worker?: unknown }).Worker = class {};
+
+    await expect(ONNX.register({
+      backendWorkerFactory: () => { throw new Error('worker init failed'); },
+      requireBackendWorker: true,
+    })).rejects.toThrow('worker init failed');
+    expect(ONNX.isRegistered).toBe(true);
+    expect(ONNX.registrationState).toBe('registered');
+    expect(bridge._module).toBe(module);
+    expect(bridge._loaded).toBe(true);
+  });
+
+  it('reports invalidState when WASM loading fails after a deferred unregister', async () => {
+    let rejectLoad!: (error: Error) => void;
+    bridge._loadCommonsModule = () => new Promise((_resolve, reject) => {
+      rejectLoad = reject;
+    });
+
+    const pending = ONNX.register({ preferBackendWorker: false });
+    ONNX.unregister();
+    rejectLoad(new Error('wasm load failed'));
+
+    await expect(pending).rejects.toMatchObject({
+      code: ProtoErrorCode.ERROR_CODE_INVALID_STATE,
+    });
+    expect(ONNX.registrationState).toBe('unregistered');
+    expect(ONNX.isRegistered).toBe(false);
+  });
+
   it('clears a previous worker host when registration opts out of the worker', async () => {
     (globalThis as unknown as { Worker?: unknown }).Worker = class {};
     const factory: BackendWorkerFactory = () => (
