@@ -639,8 +639,8 @@ validate_tool_call(const ToolCallingSession& session, const runanywhere::v1::Too
 }
 
 // Records a call rejected by tool-choice policy or schema validation: the call
-// and a failed ToolResult stay in the transcript, the error is published, and
-// the session becomes terminal.
+// stays in the transcript, a failed ToolResult is recorded in auto-execution
+// mode only, the error is published, and the session becomes terminal.
 void fail_tool_call(ToolCallingSession& session, const runanywhere::v1::ToolCall& tool_call,
                     const std::string& message) {
     const bool had_prior_calls = !session.all_tool_calls.empty();
