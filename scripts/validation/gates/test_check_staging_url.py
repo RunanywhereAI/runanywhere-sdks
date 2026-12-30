@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from check_staging_url import CORE_TEXT, PLACEHOLDERS, URL_LABEL, architectures, main
+from check_staging_url import CORE_TEXT, MAX_URL, PLACEHOLDERS, URL_LABEL, architectures, main
 
 URL = "https://backend.example.test"
 LONG_PART = "a" * 63
@@ -74,7 +74,12 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("RACommons-ios.zip", zipped(libRACommons__a=GOOD)), 0)
 
     def test_accepts_the_url_it_is_given(self) -> None:
-        for other in ("https://other.example.test/base", "https://a.b-2.example.test:8443", f"https://{LONG_PART}.test"):
+        for other in (
+            "https://other.example.test/base",
+            "https://a.b-2.example.test:8443",
+            f"https://{LONG_PART}.test",
+            f"{URL}/".ljust(MAX_URL, "a"),
+        ):
             with self.subTest(url=other):
                 self.assertEqual(self.check("librac_commons.so", core(other), url=other), 0)
 
@@ -102,6 +107,8 @@ class CheckStagingUrlTest(unittest.TestCase):
             "https://backend.example.test-",
             f"https://a{LONG_PART}.example.test",
             f"https://{'.'.join([LONG_PART] * 4)}",
+            f"{URL}/".ljust(MAX_URL + 1, "a"),
+            f"{URL}/".ljust(MAX_URL, "é"),
             "https://backend.example.test:0",
             "https://backend.example.test:65536",
             "https://backend.example.test/base?key=1",
@@ -140,6 +147,10 @@ class CheckStagingUrlTest(unittest.TestCase):
         source = (CORE_SOURCES / "infrastructure/network/rac_dev_config_usability.cpp").read_text()
         refused = re.findall(r'normalized\.find\("([^"]+)"\)', source)
         self.assertEqual(sorted(refused), sorted(PLACEHOLDERS))
+
+    def test_knows_how_long_a_url_the_core_keeps(self) -> None:
+        source = (CORE_SOURCES / "infrastructure/network/environment.cpp").read_text()
+        self.assertIn(f"static char g_base_url[{MAX_URL + 1}]", source)
 
     def test_ignores_source_code_with_the_label(self) -> None:
         files = zipped(

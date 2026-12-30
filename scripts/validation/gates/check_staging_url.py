@@ -42,6 +42,7 @@ USABLE_URL = re.compile(
     rf"https://(?P<host>([A-Za-z0-9]{PART_END}\.)+[A-Za-z]{PART_END})(:(?P<port>\d+))?(/[^\s?#]*)?"
 )
 MAX_HOST = 253  # of DNS; the core refuses more than 255
+MAX_URL = 511  # bytes; the core cuts off the rest (g_base_url in environment.cpp)
 # The runtime treats a URL with one of these as not set (rac_dev_config_usability.cpp).
 PLACEHOLDERS = ("your_", "<your", "replace_me", "placeholder")
 # The default in idl/sdk_defaults.proto: a host that does not exist.
@@ -54,7 +55,7 @@ def is_usable(url: str) -> bool:
     """Whether an app that has this URL compiled in can reach a backend."""
     is_placeholder = any(text in url.lower() for text in (*PLACEHOLDERS, DEFAULT_HOST))
     match = USABLE_URL.fullmatch(url)
-    if match is None or is_placeholder:
+    if match is None or is_placeholder or len(url.encode()) > MAX_URL:
         return False
     return len(match["host"]) <= MAX_HOST and int(match["port"] or 443) in range(1, 65536)
 
