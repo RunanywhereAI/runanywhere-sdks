@@ -66,6 +66,19 @@ export function isSignOutReport(message: unknown): message is SignOutReport {
   );
 }
 
+/** main process -> utility host: a `SignOutReport` is kept for the next host. */
+export interface SignOutReceipt {
+  signOutRecorded: true;
+}
+
+export function isSignOutReceipt(message: unknown): message is SignOutReceipt {
+  return (
+    typeof message === 'object' &&
+    message !== null &&
+    (message as SignOutReceipt).signOutRecorded === true
+  );
+}
+
 /**
  * Methods whose last logical argument is a per-event callback the host injects:
  * generate/generateVlm stream tokens; downloadModel streams progress objects. The

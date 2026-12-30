@@ -22,7 +22,7 @@ const REFUSED = SdkInitResult.encode(
 ).finish();
 
 /** A backend over a stand-in addon, and what that was asked to do, in order. */
-function host({ signedOut = false, started = SIGNED_IN } = {}) {
+function host({ signedOut = false, started = SIGNED_IN, reported = Promise.resolve() } = {}) {
   const calls: string[] = [];
   const reports: boolean[] = [];
   /** Native work takes a moment, on another thread. */
@@ -42,7 +42,10 @@ function host({ signedOut = false, started = SIGNED_IN } = {}) {
     voiceDestroyProto: () => run('voice close', undefined),
     shutdown: () => run('shutdown', undefined),
   } as unknown as NativeAddon;
-  const account = new AccountSession(signedOut, (now) => reports.push(now));
+  const account = new AccountSession(signedOut, (now) => {
+    reports.push(now);
+    return reported;
+  });
   return { backend: new NativeBackend(addon, account), calls, reports };
 }
 
@@ -213,6 +216,33 @@ for (const [name, signIn] of [
     assert.deepEqual(reports, [false]);
     assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
     assert.equal(calls.length, 2, 'the window that comes back shares that answer');
+  });
+}
+
+for (const [name, signedOut, request] of [
+  ['a sign-out', false, (backend: NativeBackend) => backend.clearAuth()],
+  ['a sign-out that was asked for twice', false, (backend: NativeBackend) => {
+    void backend.clearAuth();
+    return backend.clearAuth();
+  }],
+  ['a sign-in', true, (backend: NativeBackend) => backend.retryControlPlane()],
+  ['a window that comes back after a sign-out', false, (backend: NativeBackend) => {
+    void backend.clearAuth();
+    return backend.configureControlPlane(RESTORE);
+  }],
+] as const) {
+  test(`${name} is not done before the main process knows of it`, async () => {
+    let confirm = () => {};
+    const reported = new Promise<void>((resolve) => (confirm = resolve));
+    const { backend, calls } = host({ signedOut, reported });
+    let done = false;
+    const answer = request(backend).then(() => (done = true));
+    await backend.shutdown(); // comes after the request itself
+    await setImmediate();
+    assert.equal(calls.at(-1), 'shutdown ends');
+    assert.equal(done, false);
+    confirm();
+    await answer;
   });
 }
 

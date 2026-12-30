@@ -13,7 +13,7 @@ import { addon } from '../bridge';
 import { isCatalogId, registerCatalog } from '../catalog';
 import { resolveModel, isRemoteSource, assertRemoteSupported, ModelKind, modelStatus, pathExists } from '../download';
 import { dispatch, DuplexCalls } from './dispatch';
-import { isCallReply, RpcRequest, SIGNED_OUT_ENV } from './rpc';
+import { isCallReply, isSignOutReceipt, RpcRequest, SIGNED_OUT_ENV } from './rpc';
 import type { SignOutReport } from './rpc';
 
 // Catalog registration is per process, and this is the process that resolves and
@@ -134,16 +134,24 @@ interface ParentPort {
 }
 const parentPort = (process as unknown as { parentPort: ParentPort }).parentPort;
 
+// The reports of a sign-out or a sign-in that the main process has not confirmed, oldest first.
+const unconfirmedReports: Array<() => void> = [];
+const account = new AccountSession(
+  process.env[SIGNED_OUT_ENV] === '1',
+  (signedOut) =>
+    new Promise((confirmed) => {
+      unconfirmedReports.push(confirmed);
+      const report: SignOutReport = { signedOut };
+      parentPort.postMessage(report);
+    })
+);
+
 // Route addon methods to the native addon (bound so `this` is the addon), plus
 // a host-owned `downloadModel` that runs in this utility process (keeping the
 // renderer responsive); its onProgress is the injected stream callback.
 // The v3 surface's single source of native state. The renderer's RpcBackend
 // forwards each `v3.<op>` call straight to a method on this instance, so every
 // integer handle stays inside this process.
-const account = new AccountSession(process.env[SIGNED_OUT_ENV] === '1', (signedOut) => {
-  const report: SignOutReport = { signedOut };
-  parentPort.postMessage(report);
-});
 const v3Backend = new NativeBackend(addon, account) as unknown as Record<
   string,
   (...a: unknown[]) => unknown
@@ -181,6 +189,10 @@ const deps = {
 };
 
 parentPort.on('message', (e) => {
+  if (isSignOutReceipt(e.data)) {
+    unconfirmedReports.shift()?.();
+    return;
+  }
   const port = e.ports[0];
   if (!port) return;
   // A renderer reload closes its old port; stop dispatching to the dead one so

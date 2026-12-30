@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import * as path from 'node:path';
 
 import type { RunAnywhereMain as RunAnywhereMainClass, RunAnywhereMainOptions } from '../../dist/process/main';
+import { isSignOutReceipt } from '../../dist/process/rpc';
 
 // If electron isn't installed (resolve throws), skip the whole file gracefully.
 let electronPath: string | null = null;
@@ -293,6 +294,23 @@ for (const [name, messages, signedOut] of [
     }
   });
 }
+
+test('a host is told that its report is kept, one that was replaced is not', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+  const receipts = (fork: number) =>
+    state.forks[fork].child.posts.map(({ msg }) => msg).filter(isSignOutReceipt).length;
+  m.connect(asWebContents(fakeWebContents()));
+  state.forks[0].child.emit('message', { ready: true });
+  assert.equal(receipts(0), 0);
+  state.forks[0].child.emit('message', { signedOut: true });
+  state.forks[0].child.emit('message', { signedOut: false });
+  assert.equal(receipts(0), 2);
+  m.kill();
+  m.connect(asWebContents(fakeWebContents()));
+  state.forks[0].child.emit('message', { signedOut: true });
+  assert.deepEqual([receipts(0), receipts(1)], [2, 0]);
+});
 
 test('a killed host does not undo the sign-out of the one that replaced it', { skip: SKIP }, () => {
   const { RunAnywhereMain, state } = freshMain();

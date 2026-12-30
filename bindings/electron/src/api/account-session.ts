@@ -14,10 +14,12 @@ export class AccountSession {
   private last: Promise<unknown> = Promise.resolve();
   /** What the last start or sign-in answered; null while the host is not started. */
   private answer: Uint8Array | null = null;
+  /** Done when the main process knows the last change of `signedOut`. */
+  private reported: Promise<void> | void = undefined;
 
   constructor(
     private signedOut = false,
-    private readonly onChange: (signedOut: boolean) => void = () => {}
+    private readonly onChange: (signedOut: boolean) => Promise<void> | void = () => {}
   ) {}
 
   get isSignedOut(): boolean {
@@ -32,12 +34,12 @@ export class AccountSession {
   /** The app asks to sign in. */
   signIn(run: () => Promise<Uint8Array>): Promise<Uint8Array> {
     this.set(false);
-    return this.start(run);
+    return this.onceReported(this.start(run));
   }
 
   signOut(run: () => Promise<void>): Promise<void> {
     this.set(true);
-    return this.inTurn(run);
+    return this.onceReported(this.inTurn(run));
   }
 
   /**
@@ -45,7 +47,7 @@ export class AccountSession {
    * them: another start would replace the account that is back already.
    */
   restore(run: () => Promise<Uint8Array>): Promise<Uint8Array> {
-    return this.inTurn(async () => this.answer ?? this.remember(run));
+    return this.onceReported(this.inTurn(async () => this.answer ?? this.remember(run)));
   }
 
   /** The host shuts down, and the next window starts it again. */
@@ -75,6 +77,19 @@ export class AccountSession {
   private set(signedOut: boolean): void {
     if (this.signedOut === signedOut) return;
     this.signedOut = signedOut;
-    this.onChange(signedOut);
+    this.reported = this.onChange(signedOut);
+  }
+
+  /** The app gets no answer that a crash of this host could still undo. */
+  private async onceReported<T>(request: Promise<T>): Promise<T> {
+    try {
+      return await request;
+    } finally {
+      let reported;
+      do {
+        reported = this.reported;
+        await reported;
+      } while (reported !== this.reported); // another window changed it meanwhile
+    }
   }
 }

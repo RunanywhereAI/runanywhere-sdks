@@ -18,6 +18,7 @@ import {
   backendPluginPathsEnvValue,
 } from '../backend/plugin-registry';
 import { SIGNED_OUT_ENV, isSignOutReport } from './rpc';
+import type { SignOutReceipt } from './rpc';
 
 export interface RunAnywhereMainOptions {
   /** Path to the compiled utility host (defaults to ./host.js beside this file). */
@@ -113,7 +114,10 @@ export class RunAnywhereMain {
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
     child.on('message', (message: unknown) => {
       // A host that was replaced can report late, and the next one knows better.
-      if (this.newest === child && isSignOutReport(message)) this.signedOut = message.signedOut;
+      if (this.newest !== child || !isSignOutReport(message)) return;
+      this.signedOut = message.signedOut;
+      const receipt: SignOutReceipt = { signOutRecorded: true };
+      child.postMessage(receipt);
     });
     child.on('exit', (code) => {
       this.retire(child, code);
