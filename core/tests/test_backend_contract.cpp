@@ -1103,6 +1103,71 @@ void run_restart_with_a_detached_manager() {
     rac_telemetry_manager_destroy(polled);
 }
 
+/** The app starts with another account when it is asked to send the first of two batches. */
+void run_switch_while_a_detached_manager_sends() {
+    std::fprintf(stdout, "-- a start without a key while a detached manager sends --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    static int sent = 0;
+    sent = 0;
+    rac_telemetry_manager_t* detached =
+        rac_telemetry_manager_create(RAC_ENV_PRODUCTION, "contract-device", "ios", "0.0.0");
+    rac_telemetry_manager_set_http_callback(
+        detached,
+        [](void*, const char*, const char*, size_t, rac_bool_t) {
+            ++sent;
+            rac_state_initialize(RAC_ENV_DEVELOPMENT, "", kBaseUrl, "contract-device");
+        },
+        nullptr);
+    rac_telemetry_payload_t event = rac_telemetry_payload_default();
+    event.id = "detached-event";
+    event.event_type = "contract.event";
+    for (const char* modality : {"llm", "system"}) {
+        event.modality = modality;
+        rac_telemetry_manager_track(detached, &event);
+    }
+    rac_telemetry_manager_flush(detached);
+    CHECK(sent == 1, "the second batch is not sent for the new run");
+    rac_telemetry_manager_destroy(detached);
+}
+
+/** A manager that sent for a run without an account, and gets an event of one with an account. */
+void run_unsent_event_of_a_detached_manager() {
+    std::fprintf(stdout, "-- an account after a run without one, manager detached --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    session.send_telemetry();
+    CHECK(g_telemetry.size() == 1 && !g_telemetry.back().requires_auth, "the first has none");
+
+    rac_events_set_telemetry_sink(nullptr);
+    rac_state_initialize(RAC_ENV_PRODUCTION, kApiKey, kBaseUrl, "contract-device");
+    g_telemetry.clear();
+    session.track_event();
+    rac_state_shutdown();
+    session.flush_telemetry();
+    CHECK(g_telemetry.empty(), "the event of the second does not go out without its account");
+}
+
+/** An app that goes on with the core's telemetry after it stopped the SDK. */
+void run_new_manager_after_shutdown() {
+    std::fprintf(stdout, "-- a manager made after a run with an account --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_auth_clear();
+    session.track_event();
+    rac_state_shutdown();
+    g_telemetry.clear();
+    session.replace_manager();
+    CHECK(g_telemetry.empty(), "what waited in the old one is not sent");
+    session.send_telemetry();
+    CHECK(g_telemetry.size() == 1 && !g_telemetry.back().requires_auth,
+          "the new one sends at once, without an account");
+}
+
 /** An app that starts again before phase 2 ran, with an event that waits for the sign-in. */
 void run_restart_before_phase_2(const char* label, const char* next_key, const char* next_url,
                                 size_t expected) {
@@ -1377,7 +1442,8 @@ void run_sign_out_during_renewal(const char* label, Answer refresh, const char* 
 
 using RefreshCall = std::function<void(const uint8_t*, size_t, rac_proto_buffer_t*)>;
 
-/** Whether a refresh with the remote catalog ends without an error. */
+/** Whether a refresh with the remote catalog answers without an error. Also used on a thread of
+ *  its own, so it checks nothing itself. */
 bool send_refresh(const RefreshCall& call) {
     ::runanywhere::v1::ModelRegistryRefreshRequest request;
     request.set_include_remote_catalog(true);
@@ -1387,10 +1453,9 @@ bool send_refresh(const RefreshCall& call) {
     rac_proto_buffer_init(&out);
     call(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &out);
     ::runanywhere::v1::ModelRegistryRefreshResult result;
-    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
-          "the catalog refresh answers");
+    const bool answers = out.data && result.ParseFromArray(out.data, static_cast<int>(out.size));
     rac_proto_buffer_free(&out);
-    return !result.has_error();
+    return answers && !result.has_error();
 }
 
 bool refresh_catalog() {
@@ -1437,6 +1502,20 @@ void run_catalog_refresh_with_an_expired_token(const char* label, Answer refresh
     const SentRequest* assignments = find_http("/api/v1/model-assignments/for-sdk");
     CHECK(assignments && assignments->header("Authorization") == expected_header,
           "model assignments sends the new token");
+}
+
+void run_assignment_fetch_without_an_output() {
+    std::fprintf(stdout, "-- assignment fetch without an output, after the token ran out --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    g_http.clear();
+    rac_model_info_t** models = nullptr;
+    size_t count = 0;
+    CHECK(rac_model_assignment_fetch(RAC_TRUE, nullptr, &count) == RAC_ERROR_NULL_POINTER &&
+              rac_model_assignment_fetch(RAC_TRUE, &models, nullptr) == RAC_ERROR_NULL_POINTER,
+          "it is refused");
+    CHECK(g_http.empty(), "before it sends anything");
 }
 
 /** The app starts with another account, or signs out, while a catalog refresh is on its way. */
@@ -1657,11 +1736,21 @@ void run_shutdown_after_a_switch(const char* next_key, int token_lifetime_second
     g_secure_storage.clear();
     g_token_lifetime_seconds = token_lifetime_seconds;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_telemetry_fails = true;
+    session.track_event();
+    g_telemetry_fails = false;
     rac_state_initialize(RAC_ENV_DEVELOPMENT, next_key, kBaseUrl, "contract-device");
     g_http.clear();
     g_telemetry.clear();
     rac_state_shutdown();
-    CHECK(g_telemetry.empty(), "no batch is sent for an account that never signed in");
+    CHECK(count_telemetry("contract.event") == 0, "the last account's batch is not sent");
+    if (next_key[0] != '\0') {
+        CHECK(g_telemetry.empty(), "no batch is sent for an account that never signed in");
+    } else {
+        CHECK(g_telemetry.size() == 1 && count_telemetry("sdk.init") == 1 &&
+                  !g_telemetry.back().requires_auth,
+              "a run without a key reports its shutdown, without an account");
+    }
     CHECK(rac_sdk_get_fresh_access_token() == nullptr, "a request after it gets none either");
     CHECK(g_http.empty(), "and the old account is not renewed");
 }
@@ -1728,6 +1817,9 @@ int main() {
     run_restart_with_the_same_manager();
     run_restart_in_another_environment_with_the_same_manager();
     run_restart_with_a_detached_manager();
+    run_switch_while_a_detached_manager_sends();
+    run_unsent_event_of_a_detached_manager();
+    run_new_manager_after_shutdown();
     run_restart_before_phase_2("a start without a key", "", kBaseUrl, 0);
     run_restart_before_phase_2("a start with another key", "another-key", kBaseUrl, 0);
     run_restart_before_phase_2("a start with another backend", kApiKey,
@@ -1760,6 +1852,7 @@ int main() {
                                                   "Bearer access-token", send);
         run_switch_while_a_refresh_waits(label, send);
     }
+    run_assignment_fetch_without_an_output();
     const auto use_another_backend = [] {
         rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, "https://other.contract.test",
                              "contract-device");
