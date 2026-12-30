@@ -246,9 +246,10 @@ in the repo-root `core/VERSION`) are centralized in the `VERSIONS` file. Consume
 
 **Linux**: `scripts/build-linux.sh` drives the `linux-release` preset and stages every produced
 `.so` into `dist/linux/{lib,include}`, which `release.yml` tars as
-`RACommons-linux-x86_64-v{version}.tar.gz`. Run `scripts/linux/download-sherpa-onnx.sh` first or
-sherpa builds as a **non-routable stub** — that omission shipped a hollow Linux sherpa carrier
-through 0.20.25.
+`RACommons-linux-x86_64-v{version}.tar.gz`. It adds the ONNX Runtime and sherpa-onnx libraries the
+engines need and fails when a staged library needs one that is not in the archive. Run
+`scripts/linux/download-sherpa-onnx.sh` first or sherpa builds as a **non-routable stub** — that
+omission shipped a hollow Linux sherpa carrier through 0.20.25.
 
 **Windows** (`scripts/build-windows.bat` → the `windows-x64-shared-release` preset):
 `dist/windows/x64/lib` must contain `rac_commons.dll` + its import `.lib`, each enabled backend's

@@ -179,7 +179,7 @@ Full native-binary inventory (which `.so`/`.xcframework` each package ships) is 
   `rac_extract_archive_native`.
 - **`runanywhere_mlx`** (Apple MLX, physical iOS only): `await MLX.register()` → FFI
   `ra_mlx_register_runtime()`. Canonical implementation is the Swift `RunAnywhereMLX`
-  product, no inference logic in Dart. CocoaPods-only (Hub/Crypto need app-root bundles
+  product, no inference logic in Dart. CocoaPods-only (Audio/Crypto/Hub need app-root bundles
   Flutter SwiftPM can't provide). Simulator slices build/link/start only — registration
   reports unavailable there. Android: unsupported, not in the manifest.
 - **`runanywhere_qhexrt`** (Qualcomm Hexagon NPU, Android-only): `await
@@ -220,7 +220,7 @@ strict-raw-types, error-level `dead_code`/`unused_import`/`unused_local_variable
 |---|---|
 | `runanywhere`, `runanywhere_llamacpp`, `runanywhere_mlx`, `runanywhere_onnx`, `runanywhere_qhexrt` | 0.20.37 (all 5, confirmed identical) |
 | `RACommons` native | 0.1.6 |
-| llama.cpp engine | runanywhere-b10453.4 |
+| llama.cpp engine | runanywhere-v1.2.0.1 |
 | ONNX Runtime | 1.28.0 |
 | Canonical version source | `core/VERSION` |
 

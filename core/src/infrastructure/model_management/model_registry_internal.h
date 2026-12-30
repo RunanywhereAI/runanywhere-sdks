@@ -33,6 +33,8 @@
 #ifndef RAC_INFRA_MODEL_MANAGEMENT_MODEL_REGISTRY_INTERNAL_H
 #define RAC_INFRA_MODEL_MANAGEMENT_MODEL_REGISTRY_INTERNAL_H
 
+#include "artifact_write_internal.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -68,9 +70,16 @@ struct rac_model_registry {
 
     // Thread safety
     std::mutex mutex;
+    // Internal mutation sequence; timestamps and row addresses can repeat.
+    // Protected by mutex, never reset on remove/re-register.
+    uint64_t revision = 0;
 };
 
 namespace rac::infra::model_registry::detail {
+
+inline void invalidate_observations_locked(rac_model_registry_handle_t handle) {
+    advance_revision(handle->revision);
+}
 
 // -----------------------------------------------------------------------------
 // Conversion / memory helpers (defined in model_registry_convert.cpp)
@@ -220,7 +229,7 @@ rac_result_t store_proto_snapshot_locked(rac_model_registry_handle_t handle,
 rac_result_t store_parsed_proto_snapshot_locked(rac_model_registry_handle_t handle,
                                                 const std::string& model_id,
                                                 const ModelInfo& parsed);
-// Caller holds the registry mutex and has revalidated the orphan. Keeping the
+// Caller holds the registry mutex and has revalidated the observation. Keeping the
 // serializer injectable makes failure coverage deterministic without public ABI
 // hooks or global allocation overrides. No live state changes until it succeeds.
 template <typename Serializer>
@@ -233,6 +242,7 @@ bool commit_pruned_download_locked(rac_model_registry_handle_t handle, const std
             return false;
         }
         // Map insertion can allocate. Complete it before the no-throw commit.
+        invalidate_observations_locked(handle);
         auto& stored = handle->model_proto_bytes[model_id];
         stored.swap(bytes);
         std::free(live->local_path);

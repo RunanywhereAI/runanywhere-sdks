@@ -155,6 +155,11 @@ rac_result_t mlx_llm_create(const char* model_id, const char* config_json, void*
     return dummy_llm_create(model_id, config_json, out_impl);
 }
 
+rac_result_t llamacpp_llm_create(const char* model_id, const char* config_json, void** out_impl) {
+    g_last_llm_engine = "llamacpp";
+    return dummy_llm_create(model_id, config_json, out_impl);
+}
+
 rac_result_t dummy_llm_initialize(void* impl, const char* model_path) {
     if (!impl || !model_path)
         return RAC_ERROR_NULL_POINTER;
@@ -263,7 +268,8 @@ runanywhere::v1::ModelInfo build_llm_model() {
     model.set_category(runanywhere::v1::MODEL_CATEGORY_LANGUAGE);
     model.set_format(runanywhere::v1::MODEL_FORMAT_GGUF);
     model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
-    model.set_local_path("/tmp/lifecycle-test.gguf");
+    // Its own folder: for QHexRT the resolver scans the parent directory, which must not be /tmp.
+    model.set_local_path("/tmp/runanywhere-lifecycle-test/model.gguf");
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);  // is_downloaded reserved; registry_status is the single downloaded-ness signal
     model.set_is_available(true);
     return model;
@@ -276,7 +282,7 @@ runanywhere::v1::ModelInfo build_llm_model_alt() {
     model.set_category(runanywhere::v1::MODEL_CATEGORY_LANGUAGE);
     model.set_format(runanywhere::v1::MODEL_FORMAT_GGUF);
     model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
-    model.set_local_path("/tmp/lifecycle-test-alt.gguf");
+    model.set_local_path("/tmp/runanywhere-lifecycle-test/model-alt.gguf");
     model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);  // is_downloaded reserved; registry_status is the single downloaded-ness signal
     model.set_is_available(true);
     return model;
@@ -486,7 +492,7 @@ int test_success_current_snapshot_unload_events(rac_model_registry_handle_t regi
           "successful load returns parsable ModelLoadResult");
     CHECK(load_result.has_error() == false, "successful load reports success=true");
     CHECK(load_result.model_id() == "lifecycle.llm", "successful load preserves model id");
-    CHECK(load_result.resolved_path() == "/tmp/lifecycle-test.gguf",
+    CHECK(load_result.resolved_path() == "/tmp/runanywhere-lifecycle-test/model.gguf",
           "successful load resolves registry local path");
     CHECK(g_create_count == 1 && g_initialize_count == 1,
           "successful load calls backend create and initialize");
@@ -609,6 +615,146 @@ int test_foundation_model_pins_platform_over_mlx(rac_model_registry_handle_t reg
 
     rac_plugin_unregister("platform");
     rac_plugin_unregister("mlx");
+    rac_model_lifecycle_reset();
+    return 0;
+}
+
+int test_reused_model_reports_current_fallback_reason(rac_model_registry_handle_t registry) {
+    g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
+    g_last_llm_engine.clear();
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    (void)rac_plugin_unregister("llamacpp");
+
+    rac_llm_service_ops_t llama_ops{};
+    llama_ops.create = llamacpp_llm_create;
+    llama_ops.initialize = dummy_llm_initialize;
+    llama_ops.cleanup = dummy_llm_cleanup;
+    llama_ops.destroy = dummy_llm_destroy;
+    auto llama_vtable = make_named_llm_vtable("llamacpp", 100, &llama_ops);
+    CHECK(rac_plugin_register(&llama_vtable) == RAC_SUCCESS, "llama.cpp LLM plugin registers");
+
+    runanywhere::v1::ModelInfo model = build_llm_model();
+    model.set_id("lifecycle.fallback");
+    model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_ONNX);
+    CHECK(register_model(registry, model), "fallback model registers");
+
+    runanywhere::v1::ModelLoadRequest load;
+    load.set_model_id("lifecycle.fallback");
+    load.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_ONNX);
+    load.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    std::vector<uint8_t> load_bytes;
+    CHECK(serialize(load, &load_bytes), "fallback load request serializes");
+
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_result_t rc =
+        rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    runanywhere::v1::ModelLoadResult load_result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "fallback model load succeeds");
+    CHECK(g_last_llm_engine == "llamacpp", "fallback model load uses llama.cpp");
+    CHECK(load_result.fallback_reason().find("INFERENCE_FRAMEWORK_ONNX") != std::string::npos,
+          "initial load reports ONNX fallback");
+    rac_proto_buffer_free(&out);
+
+    load.clear_backend_preferences();
+    load.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    CHECK(serialize(load, &load_bytes), "resident-engine request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    load_result.Clear();
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "repeat load on resident engine succeeds");
+    CHECK(load_result.fallback_reason().empty(),
+          "repeat load on the resident engine clears fallback_reason");
+    CHECK(load_result.requested_backend() == runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP,
+          "repeat load reports the current requested_backend");
+    CHECK(g_create_count == 1, "repeat load reuses the resident backend");
+    rac_proto_buffer_free(&out);
+
+    load.clear_framework();
+    load.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    CHECK(serialize(load, &load_bytes), "preference-only request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    load_result.Clear();
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "repeat load with only a preference succeeds");
+    CHECK(load_result.fallback_reason().find("INFERENCE_FRAMEWORK_ONNX") != std::string::npos,
+          "preference-only repeat load reports the catalog primary fallback");
+    CHECK(load_result.fallback_reason().find("backend_preferences[0]") != std::string::npos,
+          "preference-only repeat load names the matching preference");
+    CHECK(load_result.requested_backend() == runanywhere::v1::INFERENCE_FRAMEWORK_ONNX,
+          "preference-only repeat load reports the catalog requested_backend");
+    rac_proto_buffer_free(&out);
+
+    load.clear_backend_preferences();
+    CHECK(serialize(load, &load_bytes), "no-backend request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    load_result.Clear();
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "repeat load without a backend request succeeds");
+    CHECK(load_result.fallback_reason().empty(),
+          "repeat load without a backend request clears fallback_reason");
+    CHECK(load_result.requested_backend() == runanywhere::v1::INFERENCE_FRAMEWORK_ONNX,
+          "repeat load without a backend request preserves the catalog requested_backend");
+    rac_proto_buffer_free(&out);
+
+    load.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED);
+    load.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    CHECK(serialize(load, &load_bytes), "unspecified-framework request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    load_result.Clear();
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "repeat load with unspecified framework succeeds");
+    CHECK(load_result.fallback_reason().empty(),
+          "unspecified framework with matching preference clears fallback_reason");
+    rac_proto_buffer_free(&out);
+
+    load.clear_backend_preferences();
+    load.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT);
+    CHECK(serialize(load, &load_bytes), "unmet-backend request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    load_result.Clear();
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "repeat load with unmet backend succeeds");
+    CHECK(load_result.fallback_reason().find("INFERENCE_FRAMEWORK_QHEXRT") != std::string::npos,
+          "repeat load fallback_reason names the current requested framework");
+    CHECK(load_result.fallback_reason().find("ONNX") == std::string::npos,
+          "repeat load fallback_reason drops the earlier request's framework");
+    rac_proto_buffer_free(&out);
+
+    rac_llm_service_ops_t mlx_ops{};
+    mlx_ops.create = mlx_llm_create;
+    mlx_ops.initialize = dummy_llm_initialize;
+    mlx_ops.cleanup = dummy_llm_cleanup;
+    mlx_ops.destroy = dummy_llm_destroy;
+    auto mlx_vtable = make_named_llm_vtable("mlx", 120, &mlx_ops);
+    CHECK(rac_plugin_register(&mlx_vtable) == RAC_SUCCESS, "MLX LLM plugin registers");
+
+    load.clear_backend_preferences();
+    load.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_MLX);
+    load.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    CHECK(serialize(load, &load_bytes), "registered-primary request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_model_lifecycle_load_proto(registry, load_bytes.data(), load_bytes.size(), &out);
+    load_result.Clear();
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
+          "repeat load with a registered primary succeeds");
+    CHECK(load_result.fallback_reason().find("INFERENCE_FRAMEWORK_MLX") != std::string::npos,
+          "registered-primary fallback_reason names the requested framework");
+    CHECK(load_result.fallback_reason().find("backend_preferences[0]") != std::string::npos,
+          "registered-primary fallback_reason names the matching preference");
+    CHECK(load_result.fallback_reason().find("no registered engine") == std::string::npos,
+          "registered-primary fallback_reason does not claim the primary is unregistered");
+    rac_proto_buffer_free(&out);
+
+    rac_plugin_unregister("mlx");
+    rac_plugin_unregister("llamacpp");
     rac_model_lifecycle_reset();
     return 0;
 }
@@ -1085,6 +1231,7 @@ int main() {
         test_unsupported_route(registry);
         test_success_current_snapshot_unload_events(registry);
         test_foundation_model_pins_platform_over_mlx(registry);
+        test_reused_model_reports_current_fallback_reason(registry);
         test_vlm_lifecycle_resolved_artifacts(registry);
         test_load_replaces_previous_model(registry);
         test_resident_context_length_change_reloads_model(registry);

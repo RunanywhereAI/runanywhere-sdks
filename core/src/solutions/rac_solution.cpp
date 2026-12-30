@@ -9,7 +9,10 @@
 
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <utility>
+#include <variant>
 
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
@@ -19,6 +22,7 @@
 #include "rac/solutions/config_loader.hpp"
 #include "rac/solutions/operator_registry.hpp"
 #include "rac/solutions/solution_runner.hpp"
+#include "yaml_text.hpp"
 
 using rac::solutions::SolutionRunner;
 
@@ -76,58 +80,16 @@ rac_result_t validate_live_rag_session(rac_handle_t rag_session) {
 #endif
 }
 
-/// Heuristic: a YAML document whose top level declares `operators:` is
-/// a raw PipelineSpec; otherwise it's treated as a SolutionConfig (one
-/// of the oneof arms). We deliberately keep this dumb — a real parser
-/// would look for the first non-blank non-comment line, but the YAML
-/// subset we accept keeps things predictable.
-bool yaml_looks_like_pipeline_spec(const std::string& yaml) {
-    bool in_block = false;
-    size_t i = 0;
-    while (i < yaml.size()) {
-        // Skip leading whitespace on the line.
-        size_t line_start = i;
-        while (i < yaml.size() && yaml[i] != '\n')
-            ++i;
-        std::string line = yaml.substr(line_start, i - line_start);
-        if (i < yaml.size())
-            ++i;
-
-        // Strip comments.
-        auto hash = line.find('#');
-        if (hash != std::string::npos)
-            line = line.substr(0, hash);
-
-        // Skip blank lines and indented lines (must be top-level keys).
-        size_t first = line.find_first_not_of(" \t\r");
-        if (first == std::string::npos)
-            continue;
-        if (first > 0)
-            continue;
-
-        // Top-level key.
-        auto colon = line.find(':');
-        if (colon == std::string::npos)
-            continue;
-        std::string key = line.substr(0, colon);
-        if (key == "operators" || key == "edges" || key == "options") {
-            return true;
-        }
-        if (key == "voice_agent" || key == "rag" || key == "agent_loop" ||
-            key == "time_series") {
-            return false;
-        }
-        (void)in_block;
-    }
-    return false;
-}
-
 }  // namespace
 
 extern "C" {
 
+// Each call below clears the thread's error detail first, so a detail read after a
+// failure always belongs to the call that failed.
+
 RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, size_t len,
                                                     rac_solution_handle_t* out_handle) {
+    rac_error_clear_details();
     if (!out_handle)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_handle = nullptr;
@@ -143,8 +105,40 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, siz
     return RAC_SUCCESS;
 }
 
+RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
+                                                rac_solution_kind_t* out_kind) try {
+    rac_error_clear_details();
+    if (!out_kind)
+        return RAC_ERROR_INVALID_ARGUMENT;
+    *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
+    if (!yaml_text)
+        return RAC_ERROR_INVALID_ARGUMENT;
+
+    rac::solutions::YamlConfig config;
+    const auto st = rac::solutions::load_yaml_config(yaml_text, config);
+    if (st != RAC_SUCCESS)
+        return st;
+
+    if (const auto* solution = std::get_if<runanywhere::v1::SolutionConfig>(&config)) {
+        if (solution->has_voice_agent())
+            *out_kind = RAC_SOLUTION_KIND_VOICE_AGENT;
+        else if (solution->has_rag())
+            *out_kind = RAC_SOLUTION_KIND_RAG;
+        else
+            return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+    } else {
+        *out_kind = RAC_SOLUTION_KIND_PIPELINE;
+    }
+    return RAC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return RAC_ERROR_OUT_OF_MEMORY;
+} catch (...) {
+    return RAC_ERROR_INTERNAL;
+}
+
 RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
-                                                   rac_solution_handle_t* out_handle) {
+                                                   rac_solution_handle_t* out_handle) try {
+    rac_error_clear_details();
     if (!out_handle)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_handle = nullptr;
@@ -152,28 +146,23 @@ RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
         return RAC_ERROR_INVALID_ARGUMENT;
     ensure_engine_backed_operators_registered();
 
-    const std::string yaml(yaml_text);
-    if (yaml_looks_like_pipeline_spec(yaml)) {
-        runanywhere::v1::PipelineSpec spec;
-        rac_result_t st = rac::solutions::load_pipeline_from_yaml(yaml, &spec);
-        if (st != RAC_SUCCESS)
-            return st;
-        auto runner = std::make_unique<SolutionRunner>(std::move(spec));
-        *out_handle = runner.release();
-        return RAC_SUCCESS;
-    }
-
-    runanywhere::v1::SolutionConfig config;
-    rac_result_t st = rac::solutions::load_solution_from_yaml(yaml, &config);
+    rac::solutions::YamlConfig config;
+    const auto st = rac::solutions::load_yaml_config(yaml_text, config);
     if (st != RAC_SUCCESS)
         return st;
-    auto runner = std::make_unique<SolutionRunner>(config);
+    auto runner = std::visit(
+        [](auto& spec) { return std::make_unique<SolutionRunner>(std::move(spec)); }, config);
     *out_handle = runner.release();
     return RAC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return RAC_ERROR_OUT_OF_MEMORY;
+} catch (...) {
+    return RAC_ERROR_INTERNAL;
 }
 
 RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handle,
                                                      rac_handle_t rag_session) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -188,6 +177,7 @@ RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handl
 }
 
 RAC_API rac_result_t rac_solution_start(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -195,6 +185,7 @@ RAC_API rac_result_t rac_solution_start(rac_solution_handle_t handle) {
 }
 
 RAC_API rac_result_t rac_solution_stop(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -203,6 +194,7 @@ RAC_API rac_result_t rac_solution_stop(rac_solution_handle_t handle) {
 }
 
 RAC_API rac_result_t rac_solution_cancel(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -211,6 +203,7 @@ RAC_API rac_result_t rac_solution_cancel(rac_solution_handle_t handle) {
 }
 
 RAC_API rac_result_t rac_solution_feed(rac_solution_handle_t handle, const char* item) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -220,6 +213,7 @@ RAC_API rac_result_t rac_solution_feed(rac_solution_handle_t handle, const char*
 }
 
 RAC_API rac_result_t rac_solution_close_input(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
