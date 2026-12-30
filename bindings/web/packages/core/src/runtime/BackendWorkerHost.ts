@@ -407,7 +407,9 @@ export class BackendWorkerHost {
     }
     if (response.type === 'error') {
       const error = new BackendWorkerError(response.message);
-      if (response.requestId) {
+      if (isWasmAbortMessage(response.message)) {
+        this.handleCrash(error);
+      } else if (response.requestId) {
         this.failRequest(response.requestId, error);
       } else {
         this.handleCrash(error);

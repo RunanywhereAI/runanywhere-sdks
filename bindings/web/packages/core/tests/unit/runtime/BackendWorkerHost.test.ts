@@ -12,6 +12,14 @@ import type {
 } from '../../../src/runtime/BackendWorkerProtocol';
 
 import { clearAllBackendWorkerHosts } from '../../../src/runtime/BackendWorkerHostRegistry';
+import {
+  clearLlamaBackendWorkerDead,
+  getLlamaBackendWorkerDeadReason,
+} from '../../../src/runtime/BackendWorkerModelOwnership';
+import {
+  getActiveAccelerationMode,
+  setActiveAccelerationMode,
+} from '../../../src/Foundation/RuntimeConfig';
 import '../../../src/runtime/EmscriptenModule';
 import { SDKLogger, racLogLevelToProto } from '../../../src/Foundation/SDKLogger';
 const setLogLevel = (level: number): void => SDKLogger.setMinLogLevel(racLogLevelToProto(level));
@@ -22,8 +30,16 @@ class FakeWorker implements BackendWorkerLike {
   readonly requests: BackendWorkerRequest[] = [];
   readonly logLevels: number[] = [];
   private readonly scope: BackendWorkerScope;
+  private failedOnce = false;
 
-  constructor(options: { ready?: boolean; crashOnInfer?: boolean } = {}) {
+  constructor(options: {
+    ready?: boolean;
+    crashOnInfer?: boolean;
+    abortOnInfer?: boolean;
+    abortOnLoad?: boolean;
+    abortOnStream?: boolean;
+    failFirstInfer?: boolean;
+  } = {}) {
     this.scope = {
       onmessage: null,
       postMessage: (response) => this.onmessage?.({ data: response } as MessageEvent<BackendWorkerResponse>),
@@ -32,14 +48,24 @@ class FakeWorker implements BackendWorkerLike {
       runBackendWorker(this.scope, {
         init: () => undefined,
         setLogLevel: (level) => { this.logLevels.push(level); },
+        loadModel: (_modality, payload) => {
+          if (options.abortOnLoad) throw new Error('RuntimeError: Aborted(Aborted())');
+          return payload;
+        },
         infer: (_kind, payload) => {
           if (options.crashOnInfer) {
             this.onerror?.({ message: 'simulated crash' } as ErrorEvent);
             return undefined;
           }
+          if (options.abortOnInfer) throw new Error('RuntimeError: Aborted(Aborted())');
+          if (options.failFirstInfer && !this.failedOnce) {
+            this.failedOnce = true;
+            throw new Error('ordinary request failure');
+          }
           return payload;
         },
         stream: async function* () {
+          if (options.abortOnStream) throw new Error('RuntimeError: Aborted(Aborted())');
           yield undefined;
           await new Promise<void>(() => {});
         },
@@ -59,6 +85,8 @@ class FakeWorker implements BackendWorkerLike {
 describe('BackendWorkerHost', () => {
   afterEach(() => {
     clearAllBackendWorkerHosts();
+    clearLlamaBackendWorkerDead();
+    setActiveAccelerationMode(null);
     setLogLevel(2);
   });
   it('rejects a missing init handshake within its configured timeout', async () => {
@@ -125,5 +153,54 @@ describe('BackendWorkerHost', () => {
     expect(host.diagnostics.executionContext).toBe('worker');
     expect(first.logLevels).toEqual([1]);
     expect(second.logLevels).toEqual([4]);
+  });
+
+  it('treats a WASM abort during unary inference as a crash and reloads on CPU', async () => {
+    const first = new FakeWorker({ abortOnInfer: true });
+    const second = new FakeWorker();
+    let calls = 0;
+    const host = new BackendWorkerHost(() => (calls++ === 0 ? first : second));
+    setActiveAccelerationMode('webgpu');
+
+    await expect(host.infer('llm.generate', { prompt: 'first' })).rejects.toThrow(/Aborted/);
+    expect(host.diagnostics.executionContext).toBe('main');
+    expect(getLlamaBackendWorkerDeadReason()).toMatch(/Aborted/);
+    expect(getActiveAccelerationMode()).toBeNull();
+
+    await expect(host.infer('llm.generate', { prompt: 'recovered' }))
+      .resolves.toEqual({ prompt: 'recovered' });
+    expect(host.diagnostics.executionContext).toBe('worker');
+    expect(second.requests.find((request) => request.type === 'init')?.payload)
+      .toEqual({ acceleration: 'cpu' });
+  });
+
+  it('treats a WASM abort during load and stream as crashes', async () => {
+    const loadHost = new BackendWorkerHost(
+      () => new FakeWorker({ abortOnLoad: true }),
+    );
+    setActiveAccelerationMode('webgpu');
+    await expect(loadHost.loadModel('llm', { model: 'first' })).rejects.toThrow(/Aborted/);
+    expect(loadHost.diagnostics.executionContext).toBe('main');
+    expect(getActiveAccelerationMode()).toBeNull();
+
+    clearLlamaBackendWorkerDead();
+    const streamHost = new BackendWorkerHost(
+      () => new FakeWorker({ abortOnStream: true }),
+    );
+    const iterator = streamHost.stream('llm.generate', { prompt: 'first' })[Symbol.asyncIterator]();
+    await expect(iterator.next()).rejects.toThrow(/Aborted/);
+    expect(streamHost.diagnostics.executionContext).toBe('main');
+  });
+
+  it('fails only the request for an ordinary worker error', async () => {
+    const worker = new FakeWorker({ failFirstInfer: true });
+    const host = new BackendWorkerHost(() => worker);
+
+    await expect(host.infer('llm.generate', { prompt: 'bad' }))
+      .rejects.toThrow('ordinary request failure');
+    expect(host.diagnostics.executionContext).toBe('worker');
+    expect(getLlamaBackendWorkerDeadReason()).toBeNull();
+    await expect(host.infer('llm.generate', { prompt: 'next' }))
+      .resolves.toEqual({ prompt: 'next' });
   });
 });
