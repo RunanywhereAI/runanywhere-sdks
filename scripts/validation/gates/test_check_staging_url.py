@@ -73,8 +73,9 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("RACommons-ios.zip", zipped(libRACommons__a=GOOD)), 0)
 
     def test_accepts_the_url_it_is_given(self) -> None:
-        other = "https://other.example.test/base"
-        self.assertEqual(self.check("librac_commons.so", core(other), url=other), 0)
+        for other in ("https://other.example.test/base", "https://a.b-2.example.test:8443"):
+            with self.subTest(url=other):
+                self.assertEqual(self.check("librac_commons.so", core(other), url=other), 0)
 
     def test_refuses_the_placeholder_in_every_archive_type(self) -> None:
         self.assertEqual(self.check("RACommons-ios.zip", zipped(libRACommons__a=BAD)), 1)
@@ -95,6 +96,9 @@ class CheckStagingUrlTest(unittest.TestCase):
             "https://a b.test",
             "https://127.0.0.1",
             "https://10.0.0.1:8443/base",
+            "https://-backend.example.test",
+            "https://backend-.example.test",
+            "https://backend.example.test-",
             "https://backend.example.test:0",
             "https://backend.example.test:65536",
             "https://backend.example.test/base?key=1",
