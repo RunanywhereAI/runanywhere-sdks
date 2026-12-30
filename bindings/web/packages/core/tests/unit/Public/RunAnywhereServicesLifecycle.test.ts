@@ -267,6 +267,19 @@ describe('RunAnywhere services lifecycle', () => {
     expect(retry).toHaveBeenCalledOnce();
   });
 
+  it('asks the core that is loaded after one without a backend', async () => {
+    protoState.hasCompletedHttpSetup = false;
+    protoState.httpApplicable = false;
+    registrationState.waitForPendingRegistration.mockResolvedValue(undefined);
+    runtimeState.module = fakeSdkModule(); // A model package, before initialize().
+    await RunAnywhere.ensureServicesReady();
+
+    const retry = await startWithAccountState('app-key', { signedIn: false });
+    protoState.httpApplicable = true;
+    await RunAnywhere.ensureServicesReady();
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
   it('shares one retry between callers, and a shutdown waits for it', async () => {
     const account = { signedIn: true };
     const retry = await startWithAccountState('app-key', account);

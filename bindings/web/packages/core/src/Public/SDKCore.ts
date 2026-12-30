@@ -118,8 +118,9 @@ let _hasCompletedServicesInit = false;
 // if the HTTP/auth round-trip failed (offline mode). ensureServicesReady()
 // retries HTTP-only on the next API call without re-running Phase 2.
 let _hasCompletedHTTPSetup = false;
-// False when the core has no backend to ask, so that a retry cannot help.
-let _isHTTPSetupApplicable = true;
+// The core that said it has no backend to ask, so that a retry cannot help. One that is
+// loaded later may have it.
+let _moduleWithoutBackend: SdkInitModule | null = null;
 let _servicesInitPromise: Promise<void> | null = null;
 let _httpRetryPromise: Promise<void> | null = null;
 // Invalidates asynchronous work that belongs to an SDK lifetime which has
@@ -951,7 +952,7 @@ async function pollDownloadWithRetry(
  * the token renewal drops the account when the backend refuses the key as well.
  */
 function needsHTTPRetry(): boolean {
-  if (!_isHTTPSetupApplicable) return false;
+  if (_moduleWithoutBackend && _moduleWithoutBackend === tryRunanywhereModule()) return false;
   const needsAccount = Boolean(_initOptions?.apiKey?.trim());
   return !_hasCompletedHTTPSetup || (needsAccount && !SDKCore.isAuthenticated);
 }
@@ -981,7 +982,7 @@ async function retryHTTPSetup(): Promise<void> {
   const result = await invokeSdkResultProtoAsync(module, 'rac_sdk_retry_http_proto');
   throwIfSdkInitFailed(result, 'SDK HTTP retry');
   _hasCompletedHTTPSetup = result?.hasCompletedHttpSetup ?? false;
-  _isHTTPSetupApplicable = result?.httpApplicable ?? true;
+  _moduleWithoutBackend = result?.httpApplicable === false ? module : null;
   if (result?.warning) {
     logger.debug('HTTP/Auth retry completed with a warning');
   }
@@ -1247,6 +1248,7 @@ export const SDKCore = {
         _hasCompletedNativePhase1 = false;
         _hasCompletedServicesInit = false;
         _hasCompletedHTTPSetup = false;
+        _moduleWithoutBackend = null;
         _servicesInitPromise = null;
         _shutdownRequired = rollbackFailures.length > 0;
         throw error;
@@ -1295,7 +1297,7 @@ export const SDKCore = {
         }
 
         let httpConfigured = false;
-        let httpApplicable = true;
+        let hasBackend = true;
         if (typeof module._rac_sdk_init_phase2_proto === 'function') {
           const bytes = SdkInitPhase2Request.encode({
             // No released SDK bakes or forwards a build token; the backend is
@@ -1313,7 +1315,7 @@ export const SDKCore = {
           await DeviceRegistrationAdapter.waitForPendingRegistration(module);
           if (lifecycleGeneration !== _lifecycleGeneration) return;
           httpConfigured = result?.hasCompletedHttpSetup ?? false;
-          httpApplicable = result?.httpApplicable ?? true;
+          hasBackend = result?.httpApplicable !== false;
           const linkedModelsCount = result?.linkedModelsCount ?? 0;
           if (linkedModelsCount > 0) {
             logger.info(`Phase 2 linked ${linkedModelsCount} downloaded models`);
@@ -1327,7 +1329,7 @@ export const SDKCore = {
         if (lifecycleGeneration !== _lifecycleGeneration) return;
         _hasCompletedServicesInit = true;
         _hasCompletedHTTPSetup = httpConfigured;
-        _isHTTPSetupApplicable = httpApplicable;
+        _moduleWithoutBackend = hasBackend ? null : module;
         if (httpConfigured) {
           logger.debug('Services initialization complete (Phase 2)');
         } else {
@@ -2032,6 +2034,7 @@ export const SDKCore = {
       _hasCompletedNativePhase1 = false;
       _hasCompletedServicesInit = false;
       _hasCompletedHTTPSetup = false;
+      _moduleWithoutBackend = null;
       _servicesInitPromise = null;
 
       if (shutdownFailures.length === 0) {
