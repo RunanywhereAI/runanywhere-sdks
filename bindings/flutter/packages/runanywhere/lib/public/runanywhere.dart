@@ -313,10 +313,12 @@ abstract final class RunAnywhere {
     final key = (apiKey ?? '').trim();
     final url = (baseUrl ?? '').trim();
     // Without a key or a URL there is nothing to authenticate against, so the
-    // call means keyless development whatever `environment` says.
+    // call means keyless development. `SDKInitParams` refuses an unspecified
+    // environment, so that one is left to it.
     if (url.isEmpty &&
         (key.isEmpty ||
-            environment == SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT)) {
+            environment == SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT) &&
+        environment != SDKEnvironment.SDK_ENVIRONMENT_UNSPECIFIED) {
       return SDKInitParams.forDevelopment(apiKey: key);
     }
     final parsed = Uri.tryParse(

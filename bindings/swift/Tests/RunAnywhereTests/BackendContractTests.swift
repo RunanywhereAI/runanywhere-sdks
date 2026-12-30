@@ -80,10 +80,12 @@ final class BackendContractTests: XCTestCase {
     }
 
     func testNoKeyAndNoURLMeansKeylessDevelopment() throws {
-        let params = try RunAnywhere.resolveInitParams(apiKey: nil, baseUrl: nil, environment: .production)
+        for blank in [nil, "", " \n"] {
+            let params = try RunAnywhere.resolveInitParams(apiKey: blank, baseUrl: blank, environment: .production)
 
-        XCTAssertEqual(params.environment, .development)
-        XCTAssertEqual(params.apiKey, "")
+            XCTAssertEqual(params.environment, .development)
+            XCTAssertEqual(params.apiKey, "")
+        }
     }
 
     func testAnExplicitDevelopmentURLIsKept() throws {

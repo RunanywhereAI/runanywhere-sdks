@@ -242,13 +242,14 @@ public enum RunAnywhere {
         baseUrl: String?,
         environment: SDKEnvironment
     ) throws -> SDKInitParams {
-        let key = apiKey ?? ""
-        if baseUrl == nil, environment == .development || key.isEmpty {
+        let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let url = baseUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if url.isEmpty, environment == .development || key.isEmpty {
             return SDKInitParams(forDevelopmentWithAPIKey: key)
         }
         return try SDKInitParams(
             apiKey: key,
-            baseURL: baseUrl ?? RADefaults.Environment.productionBaseUrl,
+            baseURL: url.isEmpty ? RADefaults.Environment.productionBaseUrl : url,
             environment: environment
         )
     }

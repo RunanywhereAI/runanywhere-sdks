@@ -166,8 +166,8 @@ class SDKInitParams {
 
   factory SDKInitParams.forDevelopment({String apiKey = ''}) {
     // The placeholder stands for "no URL given": commons replaces it with the
-    // backend URL baked into the binary. Mirrors Swift's
-    // `SDKInitParams(forDevelopmentWithAPIKey:)`.
+    // backend URL baked into the binary, or sends nothing when the build has
+    // none. Mirrors Swift's `SDKInitParams(forDevelopmentWithAPIKey:)`.
     return SDKInitParams(
       apiKey: apiKey,
       baseURL: Uri.parse(RADefaultsEnvironment.developmentPlaceholderUrl),

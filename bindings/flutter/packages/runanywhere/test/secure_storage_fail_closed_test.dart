@@ -151,7 +151,11 @@ void main() {
       final http = File(
         'lib/adapters/http_client_adapter.dart',
       ).readAsStringSync();
-      final httpShutdown = http.substring(http.indexOf('void shutdown() {'));
+      final shutdownStart = http.indexOf('void shutdown() {');
+      final httpShutdown = http.substring(
+        shutdownStart,
+        http.indexOf('\n  }', shutdownStart),
+      );
       expect(httpShutdown, contains("_apiKey = '';"));
       expect(httpShutdown, contains("_baseURL = '';"));
       expect(httpShutdown, contains('_accessToken = null;'));

@@ -6,12 +6,15 @@
 // registration and telemetry, both through `HTTPClientAdapter`.
 
 import 'dart:convert';
-import 'dart:io';
+import 'dart:io' show File;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/constants/sdk_constants.dart';
+import 'package:runanywhere/foundation/errors/sdk_exception.dart';
+import 'package:runanywhere/public/configuration/sdk_environment.dart';
+import 'package:runanywhere/public/runanywhere.dart';
 
 const _registerPath = '/api/v1/devices/register';
 const _telemetryPath = '/api/v2/sdk/telemetry/llm';
@@ -139,6 +142,15 @@ void main() {
       throwsA(isA<HttpClientException>()),
     );
     expect(requests, isEmpty);
+  });
+
+  test('an unspecified environment is refused, not read as development', () {
+    expect(
+      RunAnywhere.initialize(
+        environment: SDKEnvironment.SDK_ENVIRONMENT_UNSPECIFIED,
+      ),
+      throwsA(isA<SDKException>()),
+    );
   });
 
   // The senders need the native library, so their use of the adapter is checked
