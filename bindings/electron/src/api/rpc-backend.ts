@@ -51,7 +51,8 @@ export type RpcSend = (
 
 function isHostMark(value: unknown): value is HostMark {
   const mark = value as HostMark | null;
-  return typeof mark?.run === 'string' && mark.run !== '' && typeof mark.signOuts === 'number';
+  const isRun = typeof mark?.run === 'string' && mark.run !== '';
+  return isRun && Number.isSafeInteger(mark.signOuts) && mark.signOuts >= 0;
 }
 
 /** Renderer-side backend that forwards every operation to the utility host. */

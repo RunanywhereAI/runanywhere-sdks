@@ -259,6 +259,34 @@ for (const [signIn, started] of [
   });
 }
 
+for (const [call, last] of [
+  ['initialize', 'sign-in ends'],
+  ['clear', 'sign-out ends'],
+] as const) {
+  test(`reset(), initialize() and auth.clear() at once run in that order, up to ${call}()`, async () => {
+    const keys: string[] = [];
+    const { backend, calls } = host({ others: FACADE_READS });
+    const configure = backend.configureControlPlane.bind(backend);
+    backend.configureControlPlane = (request) => {
+      keys.push(request.apiKey);
+      return configure(request);
+    };
+    const window = createRunAnywhere(backend);
+    await window.initialize(ACCOUNT);
+    calls.length = 0;
+    const asked = [window.reset(), window.initialize({ ...ACCOUNT, apiKey: 'next-key' })];
+    if (call === 'clear') asked.push(window.auth.clear());
+    await Promise.all(asked);
+    assert.deepEqual(
+      calls.filter((name) => name.endsWith('begins')).slice(0, 3),
+      ['shutdown begins', 'native start begins', 'sign-in begins']
+    );
+    assert.equal(calls.at(-1), last);
+    assert.equal(window.isReady, true);
+    assert.deepEqual(keys, ['key', 'next-key']);
+  });
+}
+
 /** `window` starts, and `meanwhile` happens in another one while the native `call` is running. */
 async function startWhile(
   call: keyof NativeAddon,
@@ -306,12 +334,12 @@ for (const [moment, call] of [
     }
   });
 
-  test(`a start signs in when the app did so again while it ${moment}`, async () => {
+  test(`a start shares the sign-in that the app asked for again while it ${moment}`, async () => {
     const { window, calls } = await startWhile(call, ACCOUNT, async (app) => {
       await app.auth.clear();
       await app.auth.retry();
     });
-    assert.deepEqual(calls, ['sign-out begins', 'retry begins', 'sign-in begins']);
+    assert.deepEqual(calls, ['sign-out begins', 'retry begins']);
     assert.equal(window.isReady, true);
   });
 }
@@ -330,6 +358,17 @@ test('a second sign-out counts for a start that began after the first', async ()
   calls.length = 0;
   assert.equal(await messageOf(backend.configureControlPlane({ ...START, begun })), 'signed out');
   assert.equal(calls[0], 'start without a sign-in begins');
+});
+
+test('a start from before a sign-out leaves the account of the next one alone', async () => {
+  const { backend, calls } = host();
+  const begun = await backend.initialize();
+  await backend.clearAuth();
+  const next = { ...START, apiKey: 'next-key', begun: await backend.initialize() };
+  await backend.configureControlPlane(next);
+  calls.length = 0;
+  assert.equal(await messageOf(backend.configureControlPlane({ ...START, begun })), '');
+  assert.deepEqual(calls, []);
 });
 
 test('a start that began after a sign-out signs in', async () => {

@@ -260,14 +260,15 @@ export class NativeBackend implements RaBackend {
     }
     // Without a key there is no account, and phase 2 sends the telemetry.
     const hasAccount = Boolean(req.apiKey);
-    // An app that signed out stays signed out: only a start that began after that signs in. A
-    // window that signs in after this has its turn later.
+    // An app that signed out stays signed out: only a start that began after that signs in. An
+    // older one also leaves the account alone that another window signed in to since. A window that
+    // signs in after this has its turn later.
     const isOlderThanSignOut = begun !== undefined && begun.signOuts !== this.account.signOuts;
-    const staysSignedOut =
-      hasAccount && this.account.isSignedOut && (restoring || isOlderThanSignOut);
+    const isLate = restoring || (hasAccount && isOlderThanSignOut);
+    const staysSignedOut = hasAccount && isLate && this.account.isSignedOut;
     const start = () => this.startControlPlane(req, !staysSignedOut);
     let result: Uint8Array;
-    if (restoring || staysSignedOut) result = await this.account.restore(start);
+    if (isLate) result = await this.account.restore(start);
     else if (hasAccount) result = await this.account.signIn(start);
     else result = await this.account.start(start);
     // Another window can have signed out meanwhile.

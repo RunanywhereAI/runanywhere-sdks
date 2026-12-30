@@ -46,6 +46,7 @@ import type {
   VadNamespace,
   VoiceNamespace,
 } from './speech';
+import { StartOrder } from './start-order';
 import { createStorageNamespace } from './storage';
 import type { StorageNamespace } from './storage';
 import { createLoggingNamespace } from './logging';
@@ -628,6 +629,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   let version = '';
   let deviceId = '';
   let environment: Environment = Environment.PRODUCTION;
+  const order = new StartOrder();
   let initializing: Promise<void> | null = null;
   let resetting: Promise<void> | null = null;
   /** How the last sign-in went; null until there was one. */
@@ -692,7 +694,10 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     llmCancel: () => backend.llmCancelProto().then(() => undefined),
   });
 
-  async function initialize(options: InitializeOptions = {}): Promise<void> {
+  const initialize = (options: InitializeOptions = {}): Promise<void> =>
+    order.start(() => start(options));
+
+  async function start(options: InitializeOptions): Promise<void> {
     if (ready) return;
     if (initializing) return initializing;
     environment = resolveEnvironment(options);
@@ -807,13 +812,11 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   }
 
   /** Calls at the same moment share one shutdown, so none of them undoes a start after it. */
-  function reset(): Promise<void> {
-    resetting ??= shutDown().finally(() => (resetting = null));
-    return resetting;
-  }
+  const reset = (): Promise<void> =>
+    order.end(() => (resetting ??= shutDown().finally(() => (resetting = null))));
 
   async function shutDown(): Promise<void> {
-    // Wait for a start that is still running, however it ends.
+    // The sign-in of a start can still run while a later `initialize` is over already.
     await initializing?.catch(() => {});
     if (!ready) return;
     const { signal } = lastStart;
@@ -870,6 +873,15 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     return { ...state, status, message };
   }
 
+  async function signOut(): Promise<void> {
+    await initializing?.catch(() => {});
+    requireReady();
+    await backend.clearAuth();
+    if (controlPlane && controlPlane.status !== 'disabled') {
+      controlPlane = { ...controlPlane, ...SIGNED_OUT };
+    }
+  }
+
   const auth: AuthNamespace = {
     state: () => authInfo(),
     async retry() {
@@ -890,15 +902,8 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       }
       return authInfo(host);
     },
-    async clear() {
-      // The sign-in of a start that is still running would undo it.
-      await initializing?.catch(() => {});
-      requireReady();
-      await backend.clearAuth();
-      if (controlPlane && controlPlane.status !== 'disabled') {
-        controlPlane = { ...controlPlane, ...SIGNED_OUT };
-      }
-    },
+    // The sign-in of a start that is still running or due would undo it.
+    clear: () => order.afterStart(signOut),
   };
 
   const telemetry: TelemetryNamespace = {

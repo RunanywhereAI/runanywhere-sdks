@@ -20,6 +20,7 @@ import type { InitializeOptions } from '../api/facade';
 import type { SDKComponent } from '../api/model-abi';
 import { Environment } from '../api/types';
 import { RpcBackend } from '../api/rpc-backend';
+import { StartOrder } from '../api/start-order';
 import { catalogEntries } from '../catalog';
 import { SDKException, asSDKException } from '../errors';
 import type { RpcMessage } from './rpc';
@@ -70,8 +71,8 @@ function rejectAllPending(err: Error): void {
 // uninitialised: without this, one host crash leaves the app alive but every
 // feature failing "not initialized" until the user restarts it.
 let initOptions: InitializeOptions | null = null;
-/** The last start the page asked for; settled when none is running. */
-let start: Promise<void> = Promise.resolve();
+/** The starts and shutdowns the page asks for. */
+const order = new StartOrder();
 /** Where a replacement host stands that has to be started; null when none is due. */
 let restore: 'waiting' | 'running' | 'failed' | null = null;
 /** Counts the hosts that died. A host can get a second port, so the port does not identify it. */
@@ -231,6 +232,42 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 const backend = new RpcBackend(send);
 const { api: v3, started, continueFrom, forgetStart } = createFacade(backend);
 
+async function start(options: InitializeOptions): Promise<void> {
+  // `v3` counts as started, so it would not start a replacement host.
+  if (restore === 'failed' && initOptions) restoreHost(initOptions);
+  if (restore) return ready;
+  // Remembered so a re-forked host is initialised automatically (see above).
+  // Only the call that starts the SDK counts: another one changes nothing, also
+  // while the first is still running.
+  initOptions ??= options;
+  try {
+    await v3.initialize(options);
+  } catch (error) {
+    if (initOptions === options) {
+      initOptions = null;
+      // The next call starts the host itself, so nothing is due any more.
+      if (restore === 'failed') openGate();
+      restore = null;
+    }
+    throw error;
+  }
+}
+
+async function shutDown(): Promise<void> {
+  if (restore) await ready.catch(() => {});
+  // A host that did not start is still there, so it can be shut down.
+  if (restore === 'failed') openGate();
+  try {
+    await v3.reset();
+  } finally {
+    // Also when the shutdown failed: the next host must not start by itself then.
+    if (!v3.isReady) {
+      initOptions = null;
+      restore = null;
+    }
+  }
+}
+
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,
 
@@ -258,7 +295,8 @@ contextBridge.exposeInMainWorld('runanywhere', {
   logging: v3.logging,
   // Electron platform extras.
   secure: v3.secure,
-  auth: v3.auth,
+  // `v3` does not know of a start that waits here, which would undo the sign-out.
+  auth: { ...v3.auth, clear: () => order.afterStart(v3.auth.clear) },
   telemetry: v3.telemetry,
   // Input constructors: a renderer cannot `require` the package, so carrying
   // these is what lets page code build the same AudioInput / ImageInput /
@@ -268,22 +306,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
   ragDocument: v3.ragDocument,
 
   capabilities: () => v3.capabilities(),
-  reset: async (): Promise<void> => {
-    // Wait for a start that is running or due, however it ends.
-    await start.catch(() => {});
-    if (restore) await ready.catch(() => {});
-    // A host that did not start is still there, so it can be shut down.
-    if (restore === 'failed') openGate();
-    try {
-      await v3.reset();
-    } finally {
-      // Also when the shutdown failed: the next host must not start by itself then.
-      if (!v3.isReady) {
-        initOptions = null;
-        restore = null;
-      }
-    }
-  },
+  reset: (): Promise<void> => order.end(shutDown),
 
   // ---- core members, every one a FUNCTION ----
   // `isReady`, `deviceId`, `environment`, and `events` are GETTERS on the
@@ -331,9 +354,6 @@ contextBridge.exposeInMainWorld('runanywhere', {
    */
   events: () => v3.events,
   initialize: (secureDir?: string, baseDir?: string, controlPlane?: ControlPlaneOptions) => {
-    // `v3` counts as started, so it would not start a replacement host.
-    if (restore === 'failed' && initOptions) restoreHost(initOptions);
-    if (restore) return ready;
     const options: InitializeOptions = {
       secureDir,
       baseDir,
@@ -341,20 +361,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
       baseUrl: controlPlane?.baseUrl,
       environment: preloadEnvironment(controlPlane?.environment),
     };
-    // Remembered so a re-forked host is initialised automatically (see above).
-    // Only the call that starts the SDK counts: another one changes nothing, also
-    // while the first is still running.
-    initOptions ??= options;
-    start = v3.initialize(options).catch((error: unknown) => {
-      if (initOptions === options) {
-        initOptions = null;
-        // The next call starts the host itself, so nothing is due any more.
-        if (restore === 'failed') openGate();
-        restore = null;
-      }
-      throw error;
-    });
-    return start;
+    return order.start(() => start(options));
   },
 
   // ---- audio helpers (commons DSP via utility-host RPC) ----

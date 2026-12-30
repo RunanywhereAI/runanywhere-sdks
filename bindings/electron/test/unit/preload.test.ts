@@ -1203,7 +1203,8 @@ test('a replacement host that is over sends nothing into the start of another wi
 });
 
 test('a host that answers the start in an unknown form is not used', { skip: SKIP }, async () => {
-  for (const mark of [0, null, { run: '', signOuts: 0 }, { run: 'run-1' }]) {
+  const marks = [undefined, NaN, 0.5, -1].map((signOuts) => ({ run: 'run-1', signOuts }));
+  for (const mark of [0, null, { run: '', signOuts: 0 }, ...marks]) {
     const { exposed, state } = freshPreload();
     const api = exposed.runanywhere;
     const port = connect(state);
@@ -1391,6 +1392,121 @@ test('two reset() calls at the same moment do not undo the start after them', { 
   const second = connect(state);
   await pump(second, HOST_REPLIES);
   assert.deepEqual(keysOf(second), ['next-key'], 'the next host is started again');
+});
+
+for (const moment of ['is started', 'signs in', 'is restored'] as const) {
+  test(`reset() and at once initialize() with other options, while the host ${moment}`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    let port = connect(state);
+    const started = api.initialize('/sec', '/base', FIRST_ACCOUNT);
+    await pump(port, HOST_REPLIES, moment === 'signs in' ? 'v3.configureControlPlane' : undefined);
+    if (moment === 'is restored') {
+      state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+      port = connect(state);
+    }
+    const done = Promise.all([started, api.reset(), api.initialize('/sec', '/other', NEXT_ACCOUNT)]);
+    await Promise.all([done, pump(port, HOST_REPLIES), pump(port, HOST_REPLIES)]);
+    assert.equal((api.isReady as () => boolean)(), true);
+    assert.equal(keysOf(port).at(-1), 'next-key');
+
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    const next = connect(state);
+    await pump(next, SECOND_HOST);
+    assert.deepEqual(keysOf(next), ['next-key'], 'the next host gets the last options');
+  });
+}
+
+for (const [call, isBack] of [['v3.unload', true], ['v3.shutdown', false]] as const) {
+  test(`initialize() at once after a reset() that fails with ${call} fails too`, { skip: SKIP }, async () => {
+    const { exposed, state } = freshPreload();
+    const api = exposed.runanywhere;
+    const isReady = api.isReady as () => boolean;
+    const first = connect(state);
+    await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(first, HOST_REPLIES)]);
+    const failed = [api.reset(), api.initialize('/next', '/other', NEXT_ACCOUNT)].map((asked) =>
+      assert.rejects(asked, /exited unexpectedly/)
+    );
+    await pump(first, HOST_REPLIES, call);
+    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+    await Promise.all(failed); // also when there is no other host yet
+
+    const second = connect(state);
+    await pump(second, SECOND_HOST);
+    assert.equal(isReady(), isBack);
+    assert.deepEqual(keysOf(second), isBack ? ['first-key'] : []);
+    const again = [api.reset(), api.initialize('/next', '/other', NEXT_ACCOUNT)];
+    await Promise.all([...again, pump(second, SECOND_HOST), pump(second, SECOND_HOST)]);
+    assert.equal(isReady(), true);
+    assert.equal(keysOf(second).at(-1), 'next-key');
+    const starts = second.posts.filter(({ method }) => method === 'v3.initialize');
+    assert.deepEqual(starts.at(-1)?.args, [{ secureDir: '/next', baseDir: '/other' }]);
+  });
+}
+
+test('auth.clear() just before initialize() does not sign the new account out', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const signOut = assert.rejects((api.auth as AuthNamespace).clear(), /not initialized/i);
+  const start = api.initialize('/sec', '/base', FIRST_ACCOUNT);
+  await Promise.all([signOut, start, pump(first, HOST_REPLIES)]);
+  assert.equal(first.posts.some(({ method }) => method === 'v3.clearAuth'), false);
+});
+
+test('auth.clear() at once after reset() and initialize() signs the new account out', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(first, HOST_REPLIES)]);
+  const start = [api.reset(), api.initialize('/sec', '/other', NEXT_ACCOUNT)];
+  const signOut = (api.auth as AuthNamespace).clear();
+  await Promise.all([...start, signOut, pump(first, HOST_REPLIES), pump(first, HOST_REPLIES)]);
+  assert.deepEqual(keysOf(first), ['first-key', 'next-key']);
+  assert.equal(first.last().method, 'v3.clearAuth');
+});
+
+test('auth.clear() during a start that fails does not sign the next account out', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const start = api
+    .initialize('/sec', '/base', FIRST_ACCOUNT)
+    .catch(() => api.initialize('/sec', '/other', NEXT_ACCOUNT));
+  const signOut = assert.rejects((api.auth as AuthNamespace).clear(), /not initialized/i);
+  await tick();
+  const [{ id }] = first.posts.splice(0);
+  first.onmessage!({ data: { id, ok: false, error: { message: 'no such folder' } } });
+  await Promise.all([start, signOut, pump(first, HOST_REPLIES)]);
+  assert.deepEqual(keysOf(first), ['next-key']);
+  assert.equal(first.posts.some(({ method }) => method === 'v3.clearAuth'), false);
+});
+
+test('the first initialize() after reset() counts, not one that is made when the reset is over', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(first, HOST_REPLIES)]);
+  const later = api.reset().then(() => api.initialize('/late', '/late'));
+  const start = api.initialize('/sec', '/other', NEXT_ACCOUNT);
+  await Promise.all([later, start, pump(first, HOST_REPLIES), pump(first, HOST_REPLIES)]);
+  assert.deepEqual(keysOf(first), ['first-key', 'next-key']);
+});
+
+test('the last of several reset() and initialize() calls at once counts', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(first, HOST_REPLIES)]);
+  const calls = [api.reset(), api.initialize('/sec', '/other', NEXT_ACCOUNT), api.reset()];
+  await Promise.all([...calls, pump(first, HOST_REPLIES), pump(first, HOST_REPLIES)]);
+  assert.equal((api.isReady as () => boolean)(), false);
+  assert.equal(first.last().method, 'v3.shutdown');
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await pump(second, SECOND_HOST);
+  assert.deepEqual(second.posts, [], 'the next host does not start by itself');
 });
 
 test('reset() leaves a start alone that came after a shutdown in another window', { skip: SKIP }, async () => {
