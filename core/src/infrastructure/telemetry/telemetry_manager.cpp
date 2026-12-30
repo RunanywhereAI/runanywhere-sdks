@@ -87,7 +87,8 @@ struct rac_telemetry_manager {
     // Cap the poll-path HTTP queue (drop-oldest) — it was unbounded, so a
     // platform that never drains (Flutter isolate gone) grew it without limit.
     static constexpr size_t MAX_HTTP_QUEUE_SIZE = 64;
-    int64_t last_flush_time_ms = 0;  // Track last flush time for timeout
+    // For the timeout. A platform's timer flushes on another thread than the events come from.
+    std::atomic<int64_t> last_flush_time_ms{0};
 
     // Live device-state snapshot cached across events. Sampling goes through
     // the device manager's platform callback (JNI/Swift/FFI), so a short TTL
@@ -588,7 +589,7 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
 
     bool should_flush = false;
     size_t queue_size = 0;
-    int64_t current_time = get_current_timestamp_ms();
+    const int64_t since_last_flush = get_current_timestamp_ms() - manager->last_flush_time_ms;
 
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
@@ -610,11 +611,10 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                           queue_size, rac_telemetry_manager::BATCH_SIZE_PRODUCTION);
         }
         // Flush if timeout reached (5 seconds since last flush)
-        else if (manager->last_flush_time_ms > 0 && (current_time - manager->last_flush_time_ms) >=
-                                                        rac_telemetry_manager::BATCH_TIMEOUT_MS) {
+        else if (since_last_flush >= rac_telemetry_manager::BATCH_TIMEOUT_MS) {
             should_flush = true;
             RAC_LOG_DEBUG("Telemetry", "Auto-flushing: timeout reached (%lld ms since last flush)",
-                          current_time - manager->last_flush_time_ms);
+                          static_cast<long long>(since_last_flush));
         }
     }
 
