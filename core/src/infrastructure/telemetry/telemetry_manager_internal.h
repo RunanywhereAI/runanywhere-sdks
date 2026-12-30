@@ -13,9 +13,6 @@
 
 namespace rac::telemetry {
 
-/** The SDK is starting: send nothing until it is known whether the run has an account. */
-void wait_for_start(rac_telemetry_manager_t* manager);
-
 /**
  * Counts the starts of the SDK with another account than before. An event is only for the
  * account of the run it happened in.

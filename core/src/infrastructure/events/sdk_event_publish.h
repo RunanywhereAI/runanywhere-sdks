@@ -199,14 +199,6 @@ rac_result_t publish_initialization_refused(rac_result_t error_code, const char*
 #endif  // RAC_HAVE_PROTOBUF
 
 // ---------------------------------------------------------------------------
-// Called when a start begins, before its first event and before its key is
-// stored: the telemetry sink keeps what it gets until then, because the key
-// decides whether the events belong to an account. A sink of an app that never
-// starts the SDK sends at once.
-// ---------------------------------------------------------------------------
-void hold_telemetry_until_started();
-
-// ---------------------------------------------------------------------------
 // Called when a start has another key or backend than the last one, right before
 // these are stored: what is not sent yet belongs to the last account. Runs under the locks of
 // the auth and the SDK state, so nothing in here may use either.

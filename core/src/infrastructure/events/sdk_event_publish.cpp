@@ -8,6 +8,8 @@
 
 #include "infrastructure/events/sdk_event_publish.h"
 
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
+
 #if defined(RAC_HAVE_PROTOBUF)
 
 #include <atomic>
@@ -23,8 +25,6 @@
 #include "rac/core/rac_logger.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
-
-#include "infrastructure/telemetry/telemetry_manager_internal.h"
 
 namespace rac::events {
 
@@ -253,13 +253,6 @@ rac_result_t publish_with_session(runanywhere::v1::SDKComponent component,
     return publish(event, component, category);
 }
 
-void hold_telemetry_until_started() {
-    auto sink = acquire_telemetry_sink();
-    if (sink) {
-        rac::telemetry::wait_for_start(sink.get());
-    }
-}
-
 void drop_unsent_telemetry() {
     auto sink = acquire_telemetry_sink();
     rac::telemetry::start_run_of_another_account(sink.get());
@@ -304,8 +297,6 @@ extern "C" rac_result_t rac_events_flush_telemetry_sink(void) {
 }
 
 #else  // !RAC_HAVE_PROTOBUF
-
-void rac::events::hold_telemetry_until_started() {}
 
 void rac::events::drop_unsent_telemetry() {
     rac::telemetry::start_run_of_another_account(nullptr);

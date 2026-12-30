@@ -16,7 +16,6 @@
 #include <deque>
 #include <map>
 #include <mutex>
-#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -53,14 +52,12 @@ struct rac_telemetry_manager {
     // session/operation id, so the dashboard can group a run's telemetry and no
     // row has a blank Session Id. Generated at manager creation.
     std::string sdk_session_id;
-    // Whether the events of this run belong to an account; see find_account_need().
-    enum class AccountNeed { kUnknown, kNo, kYes };
-    std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
-    std::atomic<bool> waits_for_start{false};
-    // The run that the lists below belong to, see rac::telemetry::current_run(). Changed under all
-    // their locks, together with the lists. A list takes an event, or what a flush took out of
-    // it, only while this is still the run it is from; checked under the list's lock.
+    // The run that the lists below belong to; see drop_other_runs(). A list takes an event, or
+    // what a flush took out of it, only while the run that it is from goes on; checked under the
+    // list's lock.
     uint32_t run = rac::telemetry::current_run();
+    // The manager goes by the runs of the SDK since it was made; see rac::state::account_need().
+    const uint32_t made_at = rac::state::change_count();
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -415,7 +412,7 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
     rac_telemetry_manager::PendingHttpRequest req;
     {
         std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
-        if (manager->http_queue.empty()) {
+        if (manager->http_queue.empty() || manager->run != g_run) {
             return RAC_ERROR_NOT_FOUND;
         }
         req = std::move(manager->http_queue.front());
@@ -582,7 +579,7 @@ rac_result_t track_event(rac_telemetry_manager_t* manager, const rac_telemetry_p
     bool is_full = false;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
-        if (run != manager->run) {
+        if (run != g_run) {
             free_payload_strings(copy);
             return RAC_SUCCESS;
         }
@@ -1710,7 +1707,7 @@ void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::
     const uint32_t batch_id = next_batch_id();
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
-        if (run != manager->run) {
+        if (run != g_run) {
             return;
         }
         while (manager->inflight.size() >= rac_telemetry_manager::MAX_INFLIGHT) {
@@ -1727,7 +1724,7 @@ void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::
         bool is_full = false;
         {
             std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
-            if (run != manager->run) {
+            if (run != g_run) {
                 return;
             }
             is_full = manager->http_queue.size() >= rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE;
@@ -1751,26 +1748,6 @@ void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::
     }
 }
 
-using AccountNeed = rac_telemetry_manager::AccountNeed;
-
-/**
- * The SDK says it while it runs: an app can keep its manager for a start in another
- * environment. During a start the answer is unknown. After a shutdown the last one stands, so
- * unsent events of an account never go out without it. A manager that is used without the SDK
- * goes by its own environment.
- */
-AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
-    const auto to_need = [](bool needs_account) {
-        return needs_account ? AccountNeed::kYes : AccountNeed::kNo;
-    };
-    if (const std::optional<bool> needs_account = rac::state::needs_account()) {
-        manager->account_need = to_need(*needs_account);
-    } else if (!manager->waits_for_start && manager->account_need == AccountNeed::kUnknown) {
-        return to_need(rac_env_auth_expected(manager->environment, nullptr));
-    }
-    return manager->account_need;
-}
-
 void drop_other_runs(rac_telemetry_manager_t* manager) {
     // All at once, or a flush in between takes old events for those of the new run.
     const std::scoped_lock lock(manager->queue_mutex, manager->http_queue_mutex,
@@ -1790,11 +1767,6 @@ void drop_other_runs(rac_telemetry_manager_t* manager) {
 }
 
 }  // namespace
-
-void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
-    manager->waits_for_start = true;
-    manager->account_need = AccountNeed::kUnknown;
-}
 
 uint32_t rac::telemetry::current_run() {
     return g_run;
@@ -1836,9 +1808,13 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     // known, so it waits for the next one.
     const uint32_t run = rac::telemetry::current_run();
     drop_other_runs(manager);
-    const AccountNeed account = find_account_need(manager);
-    const bool requires_auth = account == AccountNeed::kYes;
-    if (account == AccountNeed::kUnknown || (requires_auth && !rac_auth_is_authenticated())) {
+    using rac::state::AccountNeed;
+    const AccountNeed need = rac::state::account_need(manager->made_at);
+    // An app can use the telemetry without the SDK, in the environment of its manager.
+    const bool requires_auth = need == AccountNeed::kNoRun
+                                   ? rac_env_auth_expected(manager->environment, nullptr)
+                                   : need == AccountNeed::kYes;
+    if (need == AccountNeed::kStarting || (requires_auth && !rac_auth_is_authenticated())) {
         size_t queued = 0;
         {
             std::lock_guard<std::mutex> lock(manager->queue_mutex);
@@ -1857,7 +1833,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         std::vector<rac_telemetry_manager::PendingBatch> due;
         {
             std::lock_guard<std::mutex> lock(manager->retry_mutex);
-            if (run != manager->run) {
+            if (run != g_run) {
                 return RAC_SUCCESS;  // the SDK started with another account: these are for that one
             }
             const int64_t now = get_current_timestamp_ms();
@@ -1876,7 +1852,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         for (auto& batch : due) {
             if (get_current_timestamp_ms() >= resend_until) {
                 std::lock_guard<std::mutex> lock(manager->retry_mutex);
-                if (run == manager->run) {
+                if (run == g_run) {
                     manager->retry_queue.push_back(std::move(batch));
                 }
                 continue;
@@ -1892,7 +1868,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     std::vector<rac_telemetry_payload_t> events;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
-        if (run != manager->run) {
+        if (run != g_run) {
             return RAC_SUCCESS;  // the SDK started with another account: these are for that one
         }
         events = std::move(manager->queue);
@@ -1960,7 +1936,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
         for (auto& event : events) {
             const std::string modality = event.modality ? event.modality : "system";
-            if (run == manager->run && failed_modalities.count(modality) > 0) {
+            if (run == g_run && failed_modalities.count(modality) > 0) {
                 manager->queue.push_back(event);  // shallow copy keeps owned strings
             } else {
                 free_payload_strings(event);

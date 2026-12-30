@@ -6,16 +6,29 @@
 #ifndef RAC_CORE_INTERNAL_SDK_STATE_INTERNAL_H
 #define RAC_CORE_INTERNAL_SDK_STATE_INTERNAL_H
 
-#include <optional>
+#include <cstdint>
 
 namespace rac::state {
 
+/** Whether the backend expects an account for what is sent. */
+enum class AccountNeed {
+    kNoRun,     // sent without the SDK
+    kStarting,  // not known before the key is stored
+    kNo,
+    kYes,
+};
+
+/** A start begins. Its first events are published before its key is stored. */
+void expect_start();
+
+/** Counts the starts and the shutdowns. */
+uint32_t change_count();
+
 /**
- * Whether the backend expects an account for what this run sends. Nothing while the SDK does
- * not run, except in a shutdown that still has the key for the last batch. Read in one step,
- * so a restart in between never makes a run with a key look like one without.
+ * That of this run, and after a shutdown that of the last one, for what could not be sent
+ * before. kNoRun when the SDK does not run and has not since change_count() was `since`.
  */
-std::optional<bool> needs_account();
+AccountNeed account_need(uint32_t since);
 
 }  // namespace rac::state
 

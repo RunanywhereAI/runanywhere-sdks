@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "core/internal/sdk_state_internal.h"
 #include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/model_management/model_assignment_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
@@ -556,7 +557,7 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     // duplicates): STARTED, then FAILED on every failure path or COMPLETED +
     // duration_ms on success. STARTED waits until the account of this run is
     // set, because telemetry sends it for that account.
-    rac::events::hold_telemetry_until_started();
+    rac::state::expect_start();
     const auto refuse = [out_RASdkInitResult](rac_result_t code, const char* message) {
         rac::events::publish_initialization_refused(code, message);
         return phase1_failure(code, message, out_RASdkInitResult);
