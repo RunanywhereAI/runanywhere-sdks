@@ -859,7 +859,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
 
 // configureControlPlane(env, apiKey, baseUrl, deviceId, platform, sdkVersion,
 //   sdkBinding, appIdentifier, appName, appVersion, phase1Bytes, phase2Bytes,
-//   signIn) -> Promise<Buffer>  (serialized SdkInitResult)
+//   signIn = true) -> Promise<Buffer>  (serialized SdkInitResult)
 // With signIn false, phase 2 and the sign-in wait for retryControlPlane().
 Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -867,12 +867,13 @@ Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
         Napi::Error::New(env, "not initialized").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-    if (info.Length() < 13 || !info[0].IsNumber() || !info[10].IsTypedArray() ||
-        !info[11].IsTypedArray() || !info[12].IsBoolean()) {
+    // info[12] is undefined when it was left out.
+    if (info.Length() < 12 || !info[0].IsNumber() || !info[10].IsTypedArray() ||
+        !info[11].IsTypedArray() || !(info[12].IsUndefined() || info[12].IsBoolean())) {
         Napi::TypeError::New(env,
                              "configureControlPlane(env, apiKey, baseUrl, deviceId, platform, "
                              "sdkVersion, sdkBinding, appIdentifier, appName, appVersion, "
-                             "phase1Bytes, phase2Bytes, signIn) bad args")
+                             "phase1Bytes, phase2Bytes, signIn?) bad args")
             .ThrowAsJavaScriptException();
         return env.Undefined();
     }
@@ -883,7 +884,7 @@ Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
     Napi::Uint8Array p2 = info[11].As<Napi::Uint8Array>();
     std::vector<uint8_t> phase1(p1.Data(), p1.Data() + p1.ByteLength());
     std::vector<uint8_t> phase2(p2.Data(), p2.Data() + p2.ByteLength());
-    const bool sign_in = info[12].As<Napi::Boolean>().Value();
+    const bool sign_in = info[12].IsUndefined() || info[12].As<Napi::Boolean>().Value();
     g_waiting_phase2.reset();
     if (!sign_in)
         g_waiting_phase2 = phase2;

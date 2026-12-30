@@ -72,7 +72,7 @@ export interface NativeAddon {
   // by `hasControlPlane`. `configureControlPlane` runs the two-phase init off the
   // JS thread and resolves the serialized SdkInitResult bytes. `environment` is a
   // rac_environment_t (0=dev, 2=prod); phase bytes are SdkInit{Phase1,Phase2}Request.
-  // With `signIn` false, phase 2 waits for `retryControlPlane`.
+  // With `signIn` false, phase 2 waits for `retryControlPlane`; omitted, it is true.
   readonly hasControlPlane?: boolean;
   devicePersistentId?(): string;
   devStagingBaseUrl?(): string;
@@ -89,7 +89,7 @@ export interface NativeAddon {
     appVersion: string,
     phase1Bytes: Uint8Array,
     phase2Bytes: Uint8Array,
-    signIn: boolean
+    signIn?: boolean
   ): Promise<Uint8Array>;
   /** Re-run the auth handshake a run that started offline skipped. SdkInitResult bytes. */
   retryControlPlane?(): Promise<Uint8Array>;

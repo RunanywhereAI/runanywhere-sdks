@@ -509,6 +509,34 @@ test('an offline start is reported, not swallowed, and recovers on retry',
   }
 );
 
+test('the native module signs in for a caller that does not know signIn',
+  { timeout: 180000, ...SKIP },
+  async () => {
+    const server = await startControlPlane();
+    const addon = nativeAddon();
+    const configure = addon.configureControlPlane as (...args: unknown[]) => Promise<Uint8Array>;
+    const sdk = createRunAnywhere(
+      new NativeBackend({
+        ...addon,
+        configureControlPlane: (...args: unknown[]) => configure(...args.slice(0, 12)),
+      })
+    );
+    try {
+      clearCatalog();
+      await sdk.initialize({
+        environment: 'development',
+        apiKey: API_KEY,
+        baseUrl: server.baseUrl,
+        baseDir: freshBaseDir('without-sign-in'),
+      });
+      assert.equal((await sdk.auth.state()).status, 'authenticated');
+    } finally {
+      await sdk.reset();
+      await server.close();
+    }
+  }
+);
+
 test('a host that replaces one the app signed out of asks for no token until retry',
   { timeout: 180000, ...SKIP },
   async () => {
