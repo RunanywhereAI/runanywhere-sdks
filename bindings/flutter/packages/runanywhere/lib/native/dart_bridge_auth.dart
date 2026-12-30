@@ -273,6 +273,9 @@ class _CommonsAccount implements AuthAccount {
   String? get baseURL => DartBridgeState.instance.baseURL;
 
   @override
+  String? get apiKey => DartBridgeState.instance.apiKey;
+
+  @override
   String? get accessToken => DartBridgeAuth.instance.getAccessToken();
 
   @override

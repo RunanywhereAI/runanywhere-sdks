@@ -24,9 +24,23 @@ class _FakeAccount implements AuthAccount {
   @override
   String? baseURL = 'https://backend.test';
   @override
-  String? accessToken = 'old';
+  String? apiKey = 'test-key';
   @override
   bool needsRefresh = true;
+
+  String? _accessToken = 'old';
+  int tokenReads = 0;
+
+  /// Another isolate does this just before the token is read for the second time.
+  void Function()? beforeSecondRead;
+
+  @override
+  String? get accessToken {
+    if (++tokenReads == 2) beforeSecondRead?.call();
+    return _accessToken;
+  }
+
+  set accessToken(String? token) => _accessToken = token;
 
   String? refreshRequest = 'refresh-request';
 
@@ -38,8 +52,15 @@ class _FakeAccount implements AuthAccount {
     accessToken = null;
   }
 
+  /// Another isolate does this just after the request is built.
+  void Function()? afterRefreshRequest;
+
   @override
-  String? buildRefreshRequest() => refreshRequest;
+  String? buildRefreshRequest() {
+    final request = refreshRequest;
+    afterRefreshRequest?.call();
+    return request;
+  }
 
   @override
   String? buildSignInRequest() => 'sign-in-request';
@@ -164,21 +185,53 @@ void main() {
     expect(held, hasLength(1));
   });
 
-  test('nothing goes to the backend of another account', () async {
-    account.baseURL = 'https://other.test';
-    await renewal.freshToken();
-    expect(requests, isEmpty);
+  // The HTTP client of this isolate still has the backend and the key from before.
+  for (final (name, start) in <(String, void Function(_FakeAccount))>[
+    ('backend', (account) => account.baseURL = 'https://other.test'),
+    ('key', (account) => account.apiKey = 'other-key'),
+  ]) {
+    test('nothing is sent when the SDK started with another $name', () async {
+      start(account);
+      expect(await renewal.freshToken(), isNull);
+      account.needsRefresh = false;
+      expect(await renewal.freshToken(), isNull, reason: 'it is not our token');
+      expect(requests, isEmpty);
+    });
 
-    // The SDK starts with another backend before the key signs in.
-    account.baseURL = 'https://backend.test';
-    final held = holdRequests();
-    unawaited(renewal.freshToken());
-    await pumpEventQueue();
-    account.baseURL = 'https://other.test';
-    held.single.complete(_response(401));
-    await pumpEventQueue();
-    expect(urls(), <String>[_refreshUrl]);
+    test('a start with another $name ends a renewal', () async {
+      final held = holdRequests();
+      unawaited(renewal.freshToken());
+      await pumpEventQueue();
+      start(account);
+      held.single.complete(_response(401));
+      await pumpEventQueue();
+      expect(urls(), <String>[_refreshUrl], reason: 'the key does not sign in');
+    });
+  }
+
+  test('a start with another account just before the token is read', () async {
+    account
+      ..needsRefresh = false
+      ..beforeSecondRead = () => account
+        ..sessionId += 1
+        ..apiKey = 'other-key'
+        ..accessToken = 'other';
+    expect(await renewal.freshToken(), isNull);
+    expect(account.tokenReads, 2);
   });
+
+  test(
+    'a start with our account just after a request for another one',
+    () async {
+      account
+        ..apiKey = 'other-key'
+        ..afterRefreshRequest = () => account
+          ..sessionId += 1
+          ..apiKey = 'test-key';
+      expect(await renewal.freshToken(), isNull);
+      expect(requests, isEmpty);
+    },
+  );
 
   test('each token that runs out is renewed', () async {
     for (final token in <String>['second', 'third']) {

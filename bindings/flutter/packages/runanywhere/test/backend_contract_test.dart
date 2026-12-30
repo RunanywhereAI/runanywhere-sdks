@@ -97,6 +97,7 @@ void main() {
       await adapter.send(method: 'POST', path: _telemetryPath, body: '{}');
     }
 
+    expect(requests, hasLength(3));
     expect(requests.map((request) => request.url).toSet(), <String>{
       'https://backend.test$_telemetryPath',
     });

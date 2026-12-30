@@ -11,8 +11,9 @@ abstract interface class AuthAccount {
   /// one.
   int get sessionId;
 
-  /// The backend that the account belongs to.
+  /// The backend and the API key that the account belongs to.
   String? get baseURL;
+  String? get apiKey;
 
   /// Null when nobody is signed in.
   String? get accessToken;
@@ -51,17 +52,18 @@ class TokenRenewal {
   ({int session, Future<void> done})? _running;
 
   /// The access token, renewed first when it is about to run out. After a
-  /// renewal that failed it is the token from before, and null when nobody is
-  /// signed in: the API key that is kept does not bring back an account that
-  /// signed out.
+  /// renewal that failed it is the token from before. It is null when nobody is
+  /// signed in, because the API key that is kept does not bring back an account
+  /// that signed out, and when commons has another account than the HTTP client.
   Future<String?> freshToken() async {
     final session = _account.sessionId;
     if (_account.accessToken != null && _account.needsRefresh) {
       await _renewOnce(session);
     }
+    final token = _account.accessToken;
     // The caller's request belongs to the account it asked for, not to the next
     // one.
-    return _account.sessionId == session ? _account.accessToken : null;
+    return _isOurAccount(session) ? token : null;
   }
 
   /// Runs [action] when no renewal is on its way. It is for what commons does
@@ -96,7 +98,7 @@ class TokenRenewal {
 
     final refreshRequest = _account.buildRefreshRequest();
     if (refreshRequest != null) {
-      final answer = await _post(_refreshPath, refreshRequest);
+      final answer = await _post(session, _refreshPath, refreshRequest);
       // A busy or broken backend says nothing about the refresh token.
       if (!isCurrent() || _isTemporaryFailure(answer.statusCode)) return;
       if (answer.isSuccess &&
@@ -110,7 +112,7 @@ class TokenRenewal {
     // The backend does not take the refresh token any more: sign in with the key.
     final signInRequest = _account.buildSignInRequest();
     if (signInRequest == null) return;
-    final answer = await _post(_signInPath, signInRequest);
+    final answer = await _post(session, _signInPath, signInRequest);
     if (!isCurrent()) return;
     if (answer.isSuccess) {
       _account.handleAnswer(session, answer.body, isRefresh: false);
@@ -121,12 +123,26 @@ class TokenRenewal {
     }
   }
 
+  /// Whether what commons gave out since [session] was read is for the HTTP client.
+  /// Commons is shared by the whole process, the client only by this isolate:
+  /// another one can start the SDK with another account at any moment. So the
+  /// session is compared last.
+  bool _isOurAccount(int session) {
+    final client = HTTPClientAdapter.shared;
+    return _account.baseURL == client.baseURL &&
+        _account.apiKey == client.apiKey &&
+        _account.sessionId == session;
+  }
+
   /// [body] is built before the check, so the credentials in it never go to the
-  /// backend of another account. Commons is shared by the whole process, the HTTP
-  /// client only by this isolate.
-  Future<HttpClientResponse> _post(String path, String body) async {
-    if (_account.baseURL != HTTPClientAdapter.shared.baseURL) {
-      throw StateError('The SDK was started with another backend');
+  /// backend of another account.
+  Future<HttpClientResponse> _post(
+    int session,
+    String path,
+    String body,
+  ) async {
+    if (!_isOurAccount(session)) {
+      throw StateError('The SDK was started with another account');
     }
     // The credentials must never be replayed to a redirect target.
     final response = await HTTPClientAdapter.shared.send(
