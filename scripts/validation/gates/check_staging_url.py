@@ -47,8 +47,8 @@ MAX_URL = 511  # bytes; the core cuts off the rest (g_base_url in environment.cp
 PLACEHOLDERS = ("your_", "<your", "replace_me", "placeholder")
 # The default in idl/sdk_defaults.proto: a host that does not exist.
 DEFAULT_HOST = "dev.runanywhere.local"
-# Names that never have an address (RFC 2606). The tests of this script use the fourth, .test.
-RESERVED_ENDS = (".example", ".invalid", ".localhost")
+# Names that never have an address (RFC 2606).
+RESERVED_ENDS = (".example", ".invalid", ".localhost", ".test")
 UNIVERSAL_MAGIC = b"\xca\xfe\xba\xbe"
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
 

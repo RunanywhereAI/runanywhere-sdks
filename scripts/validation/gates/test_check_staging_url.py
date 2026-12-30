@@ -16,7 +16,7 @@ from unittest import mock
 
 from check_staging_url import CORE_TEXT, MAX_URL, PLACEHOLDERS, URL_LABEL, architectures, main
 
-URL = "https://backend.example.test"
+URL = "https://backend.example.org"
 LONG_PART = "a" * 63
 CORE_SOURCES = Path(__file__).resolve().parents[3] / "core/src"
 
@@ -75,9 +75,9 @@ class CheckStagingUrlTest(unittest.TestCase):
 
     def test_accepts_the_url_it_is_given(self) -> None:
         for other in (
-            "https://other.example.test/base",
-            "https://a.b-2.example.test:8443",
-            f"https://{LONG_PART}.test",
+            "https://other.example.org/base",
+            "https://a.b-2.example.org:8443",
+            f"https://{LONG_PART}.org",
             f"{URL}/".ljust(MAX_URL, "a"),
         ):
             with self.subTest(url=other):
@@ -89,7 +89,7 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("librac_commons.so", BAD), 1)
 
     def test_refuses_an_empty_a_malformed_and_another_url(self) -> None:
-        for baked in ("", "backend.example.test", "https://", "https://other.example.test", f"{URL}.other.test"):
+        for baked in ("", "backend.example.org", "https://", "https://other.example.org", f"{URL}.other.org"):
             with self.subTest(baked=baked):
                 self.assertEqual(self.check("librac_commons.so", core(baked)), 1)
 
@@ -97,27 +97,28 @@ class CheckStagingUrlTest(unittest.TestCase):
         for url in (
             "",
             "YOUR_STAGING_BASE_URL",
-            "http://backend.example.test",
+            "http://backend.example.org",
             "https://",
-            "https://a b.test",
+            "https://a b.org",
             "https://127.0.0.1",
             "https://10.0.0.1:8443/base",
-            "https://-backend.example.test",
-            "https://backend-.example.test",
-            "https://backend.example.test-",
-            f"https://a{LONG_PART}.example.test",
+            "https://-backend.example.org",
+            "https://backend-.example.org",
+            "https://backend.example.org-",
+            f"https://a{LONG_PART}.example.org",
             f"https://{'.'.join([LONG_PART] * 4)}",
             f"{URL}/".ljust(MAX_URL + 1, "a"),
             f"{URL}/".ljust(MAX_URL, "é"),
-            "https://backend.example.test:0",
-            "https://backend.example.test:65536",
-            "https://backend.example.test/base?key=1",
-            "https://backend.example.test/base#part",
-            "https://placeholder.example.test",
+            "https://backend.example.org:0",
+            "https://backend.example.org:65536",
+            "https://backend.example.org/base?key=1",
+            "https://backend.example.org/base#part",
+            "https://placeholder.example.org",
+            "https://backend.test",
             "https://backend.invalid",
             "https://backend.EXAMPLE",
             "https://api.localhost:8443",
-            "https://backend.example.test/REPLACE_ME",
+            "https://backend.example.org/REPLACE_ME",
             "https://dev.runanywhere.local",
         ):
             with self.subTest(url=url):
@@ -171,7 +172,7 @@ class CheckStagingUrlTest(unittest.TestCase):
 
     def test_checks_every_architecture_of_a_universal_binary(self) -> None:
         self.assertEqual(self.check("librac_commons.dylib", universal(GOOD, GOOD)), 0)
-        for bad in (BAD, core("https://other.example.test"), core("")):
+        for bad in (BAD, core("https://other.example.org"), core("")):
             with self.subTest(bad=bad):
                 self.assertEqual(self.check("librac_commons.dylib", universal(GOOD, bad)), 1)
                 self.assertEqual(self.check("librac_commons.dylib", universal(bad, GOOD)), 1)
