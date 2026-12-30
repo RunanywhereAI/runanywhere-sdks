@@ -2,17 +2,27 @@
 """Tests for check_staging_url.py. Run: python3 scripts/validation/gates/test_check_staging_url.py"""
 from __future__ import annotations
 
+import contextlib
 import io
+import os
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from check_staging_url import CORE_MARKER, main
 
-GOOD = b"\x7fELF\0" + CORE_MARKER + b"\0https://backend.example.test\0"
-BAD = b"\x7fELF\0" + CORE_MARKER + b"\0YOUR_STAGING_BASE_URL\0"
+URL = "https://backend.example.test"
+
+
+def core(baked: str) -> bytes:
+    return b"\x7fELF\0" + CORE_MARKER + b"\0" + baked.encode() + b"\0"
+
+
+GOOD = core(URL)
+BAD = core("YOUR_STAGING_BASE_URL")
 
 
 def zipped(**files: bytes) -> bytes:
@@ -33,8 +43,14 @@ def tarred(name: str, data: bytes) -> bytes:
 
 
 class CheckStagingUrlTest(unittest.TestCase):
-    def check(self, name: str, data: bytes) -> int:
-        with tempfile.TemporaryDirectory() as folder:
+    def check(self, name: str, data: bytes, url: str = URL) -> int:
+        self.output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.dict(os.environ, {"STAGING_BASE_URL": url}),
+            contextlib.redirect_stdout(self.output),
+            contextlib.redirect_stderr(self.output),
+        ):
             path = Path(folder) / name
             path.write_bytes(data)
             return main([str(path)])
@@ -47,6 +63,21 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("kit.tar.gz", tarred("lib/librac_commons.a", BAD)), 1)
         self.assertEqual(self.check("librac_commons.so", BAD), 1)
 
+    def test_refuses_an_empty_a_malformed_and_another_url(self) -> None:
+        for baked in ("", "backend.example.test", "https://", "https://other.example.test"):
+            with self.subTest(baked=baked):
+                self.assertEqual(self.check("librac_commons.so", core(baked)), 1)
+
+    def test_needs_a_usable_url_to_compare_with(self) -> None:
+        for url in ("", "YOUR_STAGING_BASE_URL", "http://backend.example.test", "https://", "https://a b.test"):
+            with self.subTest(url=url):
+                self.assertEqual(self.check("librac_commons.so", core(url), url=url), 2)
+
+    def test_never_prints_the_url(self) -> None:
+        self.check("librac_commons.so", GOOD)
+        self.assertIn("ok", self.output.getvalue())
+        self.assertNotIn(URL, self.output.getvalue())
+
     def test_looks_into_an_archive_inside_an_archive(self) -> None:
         maven = zipped(sdk__aar=zipped(librac_commons__so=BAD))
         self.assertEqual(self.check("runanywhere-kotlin-maven.zip", maven), 1)
@@ -57,6 +88,13 @@ class CheckStagingUrlTest(unittest.TestCase):
     def test_ignores_text_that_names_the_placeholder(self) -> None:
         files = zipped(README__md=b"YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
         self.assertEqual(self.check("RACommons-ios.zip", files), 0)
+
+    def test_ignores_another_library_that_names_the_placeholder(self) -> None:
+        files = zipped(libother__a=b"\0YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
+        self.assertEqual(self.check("RACommons-ios.zip", files), 0)
+
+    def test_a_universal_binary_with_one_bad_slice_fails(self) -> None:
+        self.assertEqual(self.check("librac_commons.dylib", GOOD + BAD), 1)
 
     def test_refuses_to_pass_when_there_is_no_core(self) -> None:
         self.assertEqual(self.check("RABackendONNX-ios.zip", zipped(libonnx__a=b"\0onnx")), 1)

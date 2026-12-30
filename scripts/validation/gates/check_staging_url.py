@@ -9,7 +9,9 @@ hand and uploaded over the files from CI.
 
 Run it on the exact files that go on a GitHub Release, hand-built ones included:
 
-    check_staging_url.py FILE [FILE ...]
+    STAGING_BASE_URL=... check_staging_url.py FILE [FILE ...]
+
+Every build of the core must contain that URL. It is never printed.
 
 Reads .zip, .aar, .jar, .whl, .tar.gz and .tgz, archives inside archives too.
 Anything else is scanned as it is. Fails when no file contains the core at all,
@@ -18,6 +20,8 @@ because then nothing was checked.
 from __future__ import annotations
 
 import io
+import os
+import re
 import sys
 import tarfile
 import zipfile
@@ -29,6 +33,7 @@ from check_plugin_natives import PLACEHOLDER_STAGING_URL
 # An endpoint the core calls: a string in every build of it, WASM included, and in
 # nothing that merely links to it.
 CORE_MARKER = b"/api/v1/auth/sdk/authenticate"
+USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/\S*)?")
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
 
 
@@ -58,26 +63,31 @@ def main(paths: list[str]) -> int:
     if not paths:
         print(__doc__, file=sys.stderr)
         return 2
+    url = os.environ.get("STAGING_BASE_URL", "")
+    if not USABLE_URL.fullmatch(url):
+        print("STAGING_BASE_URL is not set to an https URL, so nothing can be checked.", file=sys.stderr)
+        return 2
     cores = 0
     bad: list[str] = []
     for path in map(Path, paths):
         for name, data in leaves(path.name, path.read_bytes()):
-            if not is_native(name, data):
+            if CORE_MARKER not in data or not is_native(name, data):
                 continue
-            if PLACEHOLDER_STAGING_URL in data:
+            # A universal binary can hold one good build and one with the placeholder.
+            if PLACEHOLDER_STAGING_URL in data or url.encode() not in data:
                 bad.append(name)
-            elif CORE_MARKER in data:
+            else:
                 cores += 1
                 print(f"  ok    {name}")
     for name in bad:
-        print(f"  FAIL  {name}: built without STAGING_BASE_URL")
+        print(f"  FAIL  {name}: does not contain the backend URL")
     if bad:
         print("Rebuild these with STAGING_BASE_URL set when CMake configures.", file=sys.stderr)
         return 1
     if cores == 0:
         print("None of these files contains the core, so nothing was checked.", file=sys.stderr)
         return 1
-    print(f"{cores} build(s) of the core, none with the placeholder.")
+    print(f"{cores} build(s) of the core, all with the backend URL.")
     return 0
 
 

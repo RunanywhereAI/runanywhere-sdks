@@ -136,8 +136,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [[ ! "${STAGING_BASE_URL}" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "::error::STAGING_BASE_URL must be an http(s) origin without whitespace (got '${STAGING_BASE_URL}')."
+          if [[ ! "${STAGING_BASE_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::STAGING_BASE_URL must be an https origin without whitespace (got '${STAGING_BASE_URL}')."
             exit 1
           fi
           echo "STAGING_BASE_URL is set and looks usable for release bake."
