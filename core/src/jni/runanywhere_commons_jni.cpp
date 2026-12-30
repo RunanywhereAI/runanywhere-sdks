@@ -37,6 +37,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -5149,6 +5150,75 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthGetOrganizationI
                                                                                   jclass /*cls*/) {
     const char* id = rac_auth_get_organization_id();
     return id ? env->NewStringUTF(id) : nullptr;
+}
+
+namespace {
+// The session that the last sign-in or renewal request was built in. Its answer is dropped
+// when the app signed out or switched the account meanwhile.
+constexpr uint64_t kNoAuthRequest = UINT64_MAX;
+std::atomic<uint64_t> g_auth_request_session{kNoAuthRequest};
+
+// Takes `json`. A request that could not be built leaves the last one as it is.
+jstring to_auth_request(JNIEnv* env, uint64_t session, char* json) {
+    if (!json) {
+        return nullptr;
+    }
+    g_auth_request_session = session;
+    jstring out = env->NewStringUTF(json);
+    free(json);  // C ABI says caller frees
+    return out;
+}
+
+jint handle_auth_response(JNIEnv* env, jstring jsonResponse, rac_bool_t is_refresh) {
+    const std::string json = getCString(env, jsonResponse);
+    const uint64_t session = g_auth_request_session.load();
+    return rac_auth_handle_session_response(
+        session == kNoAuthRequest ? rac_auth_get_session_id() : session, json.c_str(), is_refresh);
+}
+}  // namespace
+
+JNIEXPORT jstring JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildAuthenticateRequest(
+    JNIEnv* env, jclass /*cls*/, jstring apiKey, jstring baseUrl, jstring deviceId,
+    jstring platform, jstring sdkVersion, jint environment) {
+    // Maps Kotlin-side credentials to the C rac_sdk_config_t. Kotlin
+    // calls this with the AuthenticationRequest fields it already knows
+    // about; the C side builds the JSON request body.
+    std::string apiKeyStr = getCString(env, apiKey);
+    std::string baseUrlStr = getCString(env, baseUrl);
+    std::string deviceIdStr = getCString(env, deviceId);
+    std::string platformStr = getCString(env, platform);
+    std::string sdkVersionStr = getCString(env, sdkVersion);
+
+    rac_sdk_config_t cfg = {};
+    cfg.environment = static_cast<rac_environment_t>(environment);
+    cfg.api_key = apiKeyStr.empty() ? nullptr : apiKeyStr.c_str();
+    cfg.base_url = baseUrlStr.empty() ? nullptr : baseUrlStr.c_str();
+    cfg.device_id = deviceIdStr.empty() ? nullptr : deviceIdStr.c_str();
+    cfg.platform = platformStr.empty() ? nullptr : platformStr.c_str();
+    cfg.sdk_version = sdkVersionStr.empty() ? nullptr : sdkVersionStr.c_str();
+
+    const uint64_t session = rac_auth_get_session_id();
+    return to_auth_request(env, session, rac_auth_build_authenticate_request(&cfg));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildRefreshRequest(
+    JNIEnv* env, jclass /*cls*/) {
+    const uint64_t session = rac_auth_get_session_id();
+    return to_auth_request(env, session, rac_auth_build_refresh_request());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthHandleAuthenticateResponse(
+    JNIEnv* env, jclass /*cls*/, jstring jsonResponse) {
+    return handle_auth_response(env, jsonResponse, RAC_FALSE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthHandleRefreshResponse(
+    JNIEnv* env, jclass /*cls*/, jstring jsonResponse) {
+    return handle_auth_response(env, jsonResponse, RAC_TRUE);
 }
 
 // Returns a 2-element String[]: [token-or-null, "true"/"false" needs_refresh].
