@@ -117,6 +117,41 @@ void main() {
     expect(requests, isEmpty);
   });
 
+  test('a held token is used only when there is no current one', () async {
+    adapter.configure(baseURL: 'https://backend.test', apiKey: 'test-key');
+
+    for (final current in <String?>[null, 'jwt']) {
+      adapter.setTokenResolver(({required bool requiresAuth}) async => current);
+      await adapter.send(
+        method: 'POST',
+        path: _telemetryPath,
+        body: '{}',
+        requiresAuth: true,
+        heldToken: 'held',
+      );
+    }
+    await adapter.send(
+      method: 'POST',
+      path: _telemetryPath,
+      body: '{}',
+      heldToken: 'held',
+    );
+
+    expect(
+      requests.map((request) => request.headers['Authorization']),
+      <String?>['Bearer held', 'Bearer jwt', null],
+    );
+  });
+
+  // `DartBridge.shutdown` needs the native library as well.
+  test('shutdown keeps the token for the last batch', () {
+    final bridge = File('lib/native/dart_bridge.dart').readAsStringSync();
+    final hold = bridge.indexOf('DartBridgeTelemetry.holdToken(');
+
+    expect(hold, isNonNegative);
+    expect(hold, lessThan(bridge.indexOf('DartBridgeState.instance.shutdown(')));
+  });
+
   test('a 401 is retried once with the refreshed token', () async {
     adapter.configure(baseURL: 'https://backend.test', apiKey: 'test-key');
     adapter.setTokenResolver(({required bool requiresAuth}) async => 'old');

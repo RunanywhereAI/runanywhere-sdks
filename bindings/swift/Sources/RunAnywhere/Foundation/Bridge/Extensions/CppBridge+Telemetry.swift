@@ -313,15 +313,24 @@ private func telemetryHttpCallback(
     let needsAuth = requiresAuth == RAC_TRUE
     // Posts run side by side and can finish in any order.
     let batch = rac_telemetry_current_batch_id()
+    // A shutdown hands over its last batch and then clears the account at once.
+    let heldToken = needsAuth ? rac_auth_get_access_token().map { String(cString: $0) } : nil
 
     telemetryHTTPTasks.submit {
-        let error = await performTelemetryHTTP(path: path, json: json, requiresAuth: needsAuth)
+        let error = await performTelemetryHTTP(
+            path: path, json: json, requiresAuth: needsAuth, heldToken: heldToken
+        )
         CppBridge.Telemetry.complete(batch: batch, error: error)
     }
 }
 
 /// Post one batch. Returns nil once the backend accepted it, otherwise why not.
-private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool) async -> String? {
+private func performTelemetryHTTP(
+    path: String,
+    json: String,
+    requiresAuth: Bool,
+    heldToken: String?
+) async -> String? {
     let logger = SDKLogger(category: "CppBridge.Telemetry")
 
     let hasUsableConfiguration = await CppBridge.HTTP.hasUsableConfiguration
@@ -331,7 +340,9 @@ private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool
     }
 
     do {
-        _ = try await CppBridge.HTTP.shared.post(path, json: json, requiresAuth: requiresAuth)
+        _ = try await CppBridge.HTTP.shared.post(
+            path, json: json, requiresAuth: requiresAuth, heldToken: heldToken
+        )
         logger.debug("✅ Telemetry sent to \(path)")
         return nil
     } catch {

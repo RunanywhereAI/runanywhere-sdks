@@ -107,6 +107,28 @@ class BackendContractTest {
         }
 
     @Test
+    fun `the last batch is sent with the token it was made with`() =
+        runBlocking {
+            coEvery { platformResolveAuthToken() } returns null
+            HTTPClientAdapter.configure(BASE_URL, apiKey = API_KEY)
+
+            HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true, heldToken = "held-token")
+
+            assertEquals("Bearer held-token", sent.single().headers["Authorization"])
+        }
+
+    @Test
+    fun `a current token replaces the held one`() =
+        runBlocking {
+            coEvery { platformResolveAuthToken() } returns "jwt-token"
+            HTTPClientAdapter.configure(BASE_URL, apiKey = API_KEY)
+
+            HTTPClientAdapter.post(TELEMETRY_PATH, "{}", requiresAuth = true, heldToken = "held-token")
+
+            assertEquals("Bearer jwt-token", sent.single().headers["Authorization"])
+        }
+
+    @Test
     fun `an explicit development URL is kept`() {
         val params =
             RunAnywhere.resolveInitParams(

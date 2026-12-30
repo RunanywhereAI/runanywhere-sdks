@@ -107,12 +107,20 @@ public actor HTTPClientAdapter {
         try await execute(method: "GET", path: path, body: nil, requiresAuth: requiresAuth)
     }
 
-    /// Raw-JSON-string post. Used by telemetry and auth.
+    /// Raw-JSON-string post.
     public func post(_ path: String, json: String, requiresAuth: Bool = false) async throws -> Data {
+        try await post(path, json: json, requiresAuth: requiresAuth, heldToken: nil)
+    }
+
+    /// Post for telemetry. `heldToken` is the access token from when the batch was
+    /// made; it is used only when there is no current one, as after a shutdown.
+    func post(_ path: String, json: String, requiresAuth: Bool, heldToken: String?) async throws -> Data {
         guard let data = json.data(using: .utf8) else {
             throw SDKException(code: .validationFailed, message: "Invalid JSON string", category: .internal)
         }
-        return try await postRaw(path, data, requiresAuth: requiresAuth)
+        return try await execute(
+            method: "POST", path: path, body: data, requiresAuth: requiresAuth, heldToken: heldToken
+        )
     }
 
     // MARK: - One-shot URL fetch
@@ -138,13 +146,14 @@ public actor HTTPClientAdapter {
         method: String,
         path: String,
         body: Data?,
-        requiresAuth: Bool
+        requiresAuth: Bool,
+        heldToken: String? = nil
     ) async throws -> Data {
         guard let configuration else {
             throw SDKException(code: .serviceNotAvailable, message: "HTTP adapter not configured", category: .network)
         }
         let urlString = Self.buildURL(base: configuration.baseURL, path: path).absoluteString
-        let token = try await resolveToken(requiresAuth: requiresAuth)
+        let token = try await resolveToken(requiresAuth: requiresAuth) ?? heldToken
         if requiresAuth, token == nil {
             throw SDKException(code: .unauthorized, message: "Not signed in", category: .network)
         }

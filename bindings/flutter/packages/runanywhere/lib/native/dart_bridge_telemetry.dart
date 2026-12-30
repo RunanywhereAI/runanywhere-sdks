@@ -46,6 +46,7 @@ class DartBridgeTelemetry {
   static NativeCallable<Void Function(Pointer<Void>)>? _httpWakeup;
   static final Set<Future<void>> _inFlightHttpRequests = {};
   static bool _acceptingHttpRequests = false;
+  static String? _heldToken;
 
   // ============================================================================
   // Lifecycle
@@ -235,10 +236,14 @@ class DartBridgeTelemetry {
     }
   }
 
+  /// Keep [token] for the batches that [shutdown] still sends.
+  static void holdToken(String? token) => _heldToken = token;
+
   /// Shutdown telemetry manager
   static Future<void> shutdown() async {
     final managerPtr = _managerPtr;
     if (managerPtr == null) {
+      _heldToken = null;
       _isInitialized = false;
       _environment = null;
       _acceptingHttpRequests = false;
@@ -292,6 +297,7 @@ class DartBridgeTelemetry {
     } finally {
       if (managerDestroyed) {
         if (_managerPtr == managerPtr) _managerPtr = null;
+        _heldToken = null;
         _isInitialized = false;
         _environment = null;
         _acceptingHttpRequests = false;
@@ -478,6 +484,7 @@ Future<void> _sendTelemetryHttp(
       path: endpoint,
       body: body,
       requiresAuth: requiresAuth,
+      heldToken: DartBridgeTelemetry._heldToken,
     );
 
     if (response.isSuccess) {

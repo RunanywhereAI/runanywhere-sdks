@@ -135,6 +135,8 @@ internal object CppBridgeTelemetry {
                         requiresAuth: Boolean,
                         batchId: Int,
                     ) {
+                        // A shutdown hands over its last batch and then clears the account at once.
+                        val heldToken = if (requiresAuth) RunAnywhereBridge.racAuthGetAccessToken() else null
                         synchronized(lock) {
                             if (callbackLifetime !== lifetime) return
                             val managerHandle = telemetryManagerHandle
@@ -144,6 +146,7 @@ internal object CppBridgeTelemetry {
                                         path = endpoint,
                                         json = body,
                                         requiresAuth = requiresAuth,
+                                        heldToken = heldToken,
                                     )
                                 RunAnywhereBridge.racTelemetryManagerHttpComplete(managerHandle, batchId, error)
                             }
@@ -295,6 +298,7 @@ internal object CppBridgeTelemetry {
         path: String,
         json: String,
         requiresAuth: Boolean,
+        heldToken: String?,
     ): String? {
         if (telemetryHttpDisabled) {
             log(CppBridgePlatformAdapter.LogLevel.DEBUG, "Skipping telemetry $path: endpoint disabled")
@@ -308,7 +312,7 @@ internal object CppBridgeTelemetry {
             return "HTTP not configured"
         }
         return try {
-            HTTPClientAdapter.post(path, json, requiresAuth = requiresAuth)
+            HTTPClientAdapter.post(path, json, requiresAuth = requiresAuth, heldToken = heldToken)
             log(CppBridgePlatformAdapter.LogLevel.INFO, "Telemetry sent to $path")
             null
         } catch (e: Exception) {

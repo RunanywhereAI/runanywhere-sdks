@@ -280,6 +280,9 @@ class HTTPClientAdapter {
   }
 
   /// Send a request resolving SDK URL / auth / default header rules.
+  ///
+  /// [heldToken] is an access token the caller kept from earlier. It is used
+  /// only when there is no current one, as after a shutdown.
   Future<HttpClientResponse> send({
     required String method,
     required String path,
@@ -288,6 +291,7 @@ class HTTPClientAdapter {
     bool requiresAuth = false,
     int? timeoutMs,
     bool followRedirects = true,
+    String? heldToken,
   }) async {
     final snapshot = _snapshot();
     if (snapshot.baseURL.isEmpty) {
@@ -300,6 +304,7 @@ class HTTPClientAdapter {
       path: path,
       extra: headers,
       requiresAuth: requiresAuth,
+      heldToken: heldToken,
     );
     _requireCurrentConfiguration(snapshot.generation);
     final encodedBody = _encodeBody(body);
@@ -456,6 +461,7 @@ class HTTPClientAdapter {
     required String path,
     required Map<String, String>? extra,
     required bool requiresAuth,
+    required String? heldToken,
   }) async {
     // flutter-core-006: pull canonical SDK headers from commons via FFI
     // (`rac_http_default_headers`) so every SDK ships the same
@@ -465,12 +471,13 @@ class HTTPClientAdapter {
     final headers = defaultHeaders();
     headers['X-Platform'] = SDKConstants.platform;
 
-    final token = await resolveAccessToken(
+    final currentToken = await resolveAccessToken(
       requiresAuth: requiresAuth,
       cachedAccessToken: snapshot.accessToken,
       tokenResolver: snapshot.tokenResolver,
       onResolverError: (_) => _logger.debug('Token resolver failed'),
     );
+    final token = requiresAuth ? currentToken ?? heldToken : null;
     if (requiresAuth && (token == null || token.isEmpty)) {
       throw HttpClientException('Not signed in');
     }

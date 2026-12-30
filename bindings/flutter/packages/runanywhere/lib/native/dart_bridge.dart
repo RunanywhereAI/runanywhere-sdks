@@ -400,7 +400,9 @@ class DartBridge {
     // Commons owns the canonical native teardown. Keep the event subscription
     // plus telemetry, HTTP, and platform adapters alive until rac_shutdown has
     // published its terminal lifecycle event and released every borrowed
-    // callback pointer.
+    // callback pointer. It clears the account as well, before the last telemetry
+    // batch is sent, so keep the token for that.
+    DartBridgeTelemetry.holdToken(DartBridgeAuth.instance.getAccessToken());
     runCleanup(() {
       final invokedNativeShutdown = DartBridgeState.instance.shutdown(
         requireNative: nativeTeardownRequired,

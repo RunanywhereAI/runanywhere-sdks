@@ -90,6 +90,31 @@ final class BackendContractTests: XCTestCase {
         }
     }
 
+    func testTheLastBatchIsSentWithTheTokenItWasMadeWith() async throws {
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
+
+        _ = try await HTTPClientAdapter.shared.post(
+            Self.telemetryPath, json: "{}", requiresAuth: true, heldToken: "held-token"
+        )
+
+        XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer held-token")
+    }
+
+    func testACurrentTokenReplacesTheHeldOne() async throws {
+        let signIn = """
+        {"access_token":"jwt-token","refresh_token":"refresh","device_id":"device",\
+        "organization_id":"org","token_type":"bearer","expires_in":3600}
+        """
+        XCTAssertEqual(rac_auth_handle_authenticate_response(signIn), 0)
+        await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
+
+        _ = try await HTTPClientAdapter.shared.post(
+            Self.telemetryPath, json: "{}", requiresAuth: true, heldToken: "held-token"
+        )
+
+        XCTAssertEqual(try onlyRequest().value(forHTTPHeaderField: "Authorization"), "Bearer jwt-token")
+    }
+
     func testNoKeyAndNoURLMeansKeylessDevelopment() throws {
         for blank in [nil, "", " \n"] {
             let params = try RunAnywhere.resolveInitParams(apiKey: blank, baseUrl: blank, environment: .production)

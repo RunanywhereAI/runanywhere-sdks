@@ -148,16 +148,31 @@ public object HTTPClientAdapter {
         requiresAuth: Boolean,
     ): ByteArray = execute(method = "GET", path = path, body = null, requiresAuth = requiresAuth)
 
-    /**
-     * Post a JSON string. Mirrors Swift `post(_:json:requiresAuth:)` —
-     * used by telemetry and auth flows that already have a JSON-serialized
-     * body in hand.
-     */
+    /** Post a JSON string. Mirrors Swift `post(_:json:requiresAuth:)`. */
     public suspend fun post(
         path: String,
         json: String,
         requiresAuth: Boolean = false,
-    ): ByteArray = postRaw(path, json.encodeToByteArray(), requiresAuth = requiresAuth)
+    ): ByteArray = post(path, json, requiresAuth = requiresAuth, heldToken = null)
+
+    /**
+     * Post for telemetry. [heldToken] is the access token from when the batch
+     * was made; it is used only when there is no current one, as after a
+     * shutdown. Mirrors Swift `post(_:json:requiresAuth:heldToken:)`.
+     */
+    internal suspend fun post(
+        path: String,
+        json: String,
+        requiresAuth: Boolean,
+        heldToken: String?,
+    ): ByteArray =
+        execute(
+            method = "POST",
+            path = path,
+            body = json.encodeToByteArray(),
+            requiresAuth = requiresAuth,
+            heldToken = heldToken,
+        )
 
     /**
      * Fetch an absolute URL without requiring adapter configuration or
@@ -191,10 +206,11 @@ public object HTTPClientAdapter {
         path: String,
         body: ByteArray?,
         requiresAuth: Boolean,
+        heldToken: String? = null,
     ): ByteArray {
         val snapshot = configuration ?: throw SDKException.networkError("HTTP adapter not configured")
         val url = buildURL(base = snapshot.baseURL, path = path)
-        val token = resolveToken(requiresAuth = requiresAuth)
+        val token = resolveToken(requiresAuth = requiresAuth).ifEmpty { heldToken.orEmpty() }
         if (requiresAuth && token.isEmpty()) throw SDKException.networkError("Not signed in")
         requireCurrentConfiguration(snapshot)
 
