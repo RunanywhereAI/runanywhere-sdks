@@ -21,6 +21,7 @@
 #include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "infrastructure/network/base_url.h"
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_sdk_state.h"
@@ -217,6 +218,7 @@ class SDKState {
     // ==========================================================================
 
     void setDeviceRegistered(bool registered, const std::string* backend = nullptr) {
+        uint32_t run = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (is_device_registered_ == registered ||
@@ -224,8 +226,9 @@ class SDKState {
                 return;
             }
             is_device_registered_ = registered;
+            run = rac::telemetry::current_run();
         }
-        rac::events::publish_device_registration_state_changed(registered);
+        rac::events::publish_device_registration_state_changed(run, registered);
     }
 
     bool isDeviceRegistered() const {

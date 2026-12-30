@@ -24,6 +24,7 @@ namespace rac::auth {
 struct Session {
     uint64_t id = 0;
     std::string backend;  // its URL and the API key, if any, as a hash
+    uint32_t run = 0;     // what it reports belongs to this one, see rac::telemetry::current_run()
 
     bool operator==(const Session&) const = default;
 };
@@ -75,7 +76,8 @@ const char* fresh_access_token(const Session& session);
  * answer cannot be read or saved. A callback may wait for a token on another
  * thread, so a lock that thread needs has to be released there.
  *
- * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
+ * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then, and
+ *         nothing is reported.
  */
 rac_result_t handle_token_response(const char* json, bool refresh, const Session& session,
                                    const std::function<void()>& before_callbacks);

@@ -29,6 +29,7 @@
 
 #include "infrastructure/device/rac_device_live_state_internal.h"
 #include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -1597,29 +1598,36 @@ void run_start_during_the_whole_shutdown(const char* label, bool is_on_another_t
 /** Threads start with different keys. Whichever is last, the SDK runs with one of them only. */
 void run_starts_at_once() {
     std::fprintf(stdout, "-- starts at once --\n");
-    constexpr int kRounds = 50;
+    constexpr int kRounds = 200;  // without the lock, about 3 of 100 mix them
     constexpr int kThreads = 16;
+    const std::string kKeyPrefix = "key-of-start-";
     g_secure_storage.clear();
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
     int mixed = 0;
+    std::atomic<int> refused{0};
     for (int round = 0; round < kRounds; ++round) {
         std::atomic<int> waiting{kThreads};
         std::vector<std::thread> starts;
         for (int i = 0; i < kThreads; ++i) {
-            starts.emplace_back([&session, &waiting, key = "key-" + std::to_string(i)] {
+            starts.emplace_back([&, key = kKeyPrefix + std::to_string(i)] {
                 --waiting;
                 while (waiting > 0) {}
                 rac_proto_buffer_t out = session.run_phase_1(
                     ::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, key.c_str());
+                SdkInitResult result;
+                if (!result.ParseFromArray(out.data, static_cast<int>(out.size)) ||
+                    result.has_error())
+                    ++refused;
                 rac_proto_buffer_free(&out);
             });
         }
         for (std::thread& start : starts)
             start.join();
         const std::string config_key = rac_sdk_get_config()->api_key;
-        if (config_key != rac_state_get_api_key())
+        if (!config_key.starts_with(kKeyPrefix) || config_key != rac_state_get_api_key())
             ++mixed;
     }
+    CHECK(refused == 0, "every start succeeds");
     CHECK(mixed == 0, "the state and the configuration always have the same key");
 }
 
@@ -2027,6 +2035,49 @@ void run_switch_during_the_sign_in(const char* label, const char* api_key, const
           "to its backend, with its key");
 }
 
+/** What a sign-in reports is not sent for the account that started meanwhile. */
+void run_switch_before_a_sign_in_reports() {
+    std::fprintf(stdout, "-- another key before the sign-in reports --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    const auto start = [&](const char* api_key) {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, api_key, kBaseUrl, "contract-device");
+    };
+    const auto switch_account = [&] { start("another-key"); };
+    // What is sent when the first account signs in, and then the second one.
+    const auto count_after = [&](const char* event_type, const std::function<void()>& sign_in) {
+        g_telemetry.clear();
+        start(kApiKey);
+        sign_in();
+        retry_http();
+        session.flush_telemetry();
+        CHECK(rac_auth_is_authenticated(), "the second account signs in");
+        return count_telemetry(event_type);
+    };
+    // The answer to a renewal, so the second sign-in reports something else.
+    const auto renew = [&](const std::string& json) {
+        return rac::auth::handle_token_response(json.c_str(), true, rac::auth::current_session(),
+                                                switch_account);
+    };
+
+    CHECK(count_after("auth.failed",
+                      [&] {
+                          g_authenticate_answer = Answer::kMalformed;
+                          g_on_authenticate = switch_account;
+                          retry_http();
+                          g_authenticate_answer = Answer::kTokens;
+                      }) == 0,
+          "not a late answer that nobody can read");
+    CHECK(count_after("auth.token_refreshed",
+                      [&] {
+                          CHECK(renew(token_response("access-token")) == RAC_SUCCESS,
+                                "the first account gets its token");
+                      }) == 0,
+          "not the token of the first");
+    CHECK(count_after("auth.failed", [&] { (void)renew("no json"); }) == 0, "nor its failure");
+}
+
 /** The same during phase 2, which registers the device when it has signed in. */
 void run_switch_during_phase_2() {
     std::fprintf(stdout, "-- another key during the sign-in of phase 2 --\n");
@@ -2277,6 +2328,7 @@ int main() {
     run_assignments_of_another_account("another backend", kApiKey, "https://other.contract.test");
     run_switch_during_the_sign_in("another key", "another-api-key", kBaseUrl);
     run_switch_during_the_sign_in("another backend", kApiKey, "https://other.contract.test");
+    run_switch_before_a_sign_in_reports();
     run_switch_during_phase_2();
     run_start_without_a_token("offline", Answer::kUnreachable);
     run_start_without_a_token("a refused key", Answer::kRefused);

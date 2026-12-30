@@ -19,6 +19,7 @@
 
 #include "core/internal/sdk_state_internal.h"
 #include "infrastructure/device/device_registration_internal.h"
+#include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -92,17 +93,6 @@ bool remember_registered_account(DeviceManagerState& state, const std::string& a
     }
     state.registered_account = account;
     return true;
-}
-
-// Helper to emit device registered event (canonical proto stream; the
-// destination router forwards it to telemetry).
-void emit_device_registered(const char* device_id) {
-    rac::events::publish_device_registered(device_id);
-}
-
-// Helper to emit device registration failed event.
-void emit_device_registration_failed(rac_result_t error_code, const char* error_message) {
-    rac::events::publish_device_registration_failed(error_code, error_message);
 }
 
 }  // namespace
@@ -242,7 +232,7 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
             return RAC_ERROR_CANCELLED;
         }
         if (registered_device_id != nullptr && registered_device_id[0] != '\0') {
-            emit_device_registered(registered_device_id);
+            rac::events::publish_device_registered(session.run, registered_device_id);
         }
         return RAC_SUCCESS;
     }
@@ -261,7 +251,8 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
     const char* device_id = state.callbacks.get_device_id(state.callbacks.user_data);
     if (!device_id || strlen(device_id) == 0) {
         RAC_LOG_ERROR(LOG_CAT, "Failed to get device ID");
-        emit_device_registration_failed(RAC_ERROR_INVALID_STATE, "Failed to get device ID");
+        rac::events::publish_device_registration_failed(session.run, RAC_ERROR_INVALID_STATE,
+                                                        "Failed to get device ID");
         return RAC_ERROR_INVALID_STATE;
     }
     RAC_LOG_DEBUG(LOG_CAT, "Device identifier resolved for registration");
@@ -291,7 +282,8 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
 
     if (result != RAC_SUCCESS || !json_ptr) {
         RAC_LOG_ERROR(LOG_CAT, "Failed to build registration JSON");
-        emit_device_registration_failed(result, "Failed to build registration JSON");
+        rac::events::publish_device_registration_failed(session.run, result,
+                                                        "Failed to build registration JSON");
         return result;
     }
 
@@ -300,7 +292,8 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
     if (!endpoint) {
         RAC_LOG_ERROR(LOG_CAT, "Failed to get device registration endpoint");
         rac_free(json_ptr);
-        emit_device_registration_failed(RAC_ERROR_INVALID_STATE, "Failed to get endpoint");
+        rac::events::publish_device_registration_failed(session.run, RAC_ERROR_INVALID_STATE,
+                                                        "Failed to get endpoint");
         return RAC_ERROR_INVALID_STATE;
     }
     RAC_LOG_DEBUG(LOG_CAT, "Registration endpoint: %s", endpoint);
@@ -340,9 +333,9 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
             error_msg = error_msg + ": " + response.error_message;
         }
         RAC_LOG_ERROR(LOG_CAT, "%s", error_msg.c_str());
-        emit_device_registration_failed(result != RAC_SUCCESS ? result : response.result,
-                                        response.error_message ? response.error_message
-                                                               : "HTTP request failed");
+        rac::events::publish_device_registration_failed(
+            session.run, result != RAC_SUCCESS ? result : response.result,
+            response.error_message ? response.error_message : "HTTP request failed");
         return response_result;
     }
 
@@ -364,7 +357,7 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
     }
 
     // Step 11: Emit success event
-    emit_device_registered(device_id);
+    rac::events::publish_device_registered(session.run, device_id);
 
     RAC_LOG_INFO(LOG_CAT, "Device registration successful");
     return RAC_SUCCESS;

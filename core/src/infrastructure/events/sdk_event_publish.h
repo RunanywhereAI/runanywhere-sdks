@@ -211,6 +211,24 @@ rac_result_t publish_initialization_refused(rac_result_t error_code, const char*
 #endif  // RAC_HAVE_PROTOBUF
 
 // ---------------------------------------------------------------------------
+// What a token request or a device registration reports, for the telemetry run it began in.
+// Another start can end that run before the answer comes. The versions without a run, in
+// rac_sdk_event_stream.h, are for the current one.
+// ---------------------------------------------------------------------------
+rac_result_t publish_device_registered(uint32_t run, const char* device_id);
+rac_result_t publish_device_registration_failed(uint32_t run, rac_result_t error_code,
+                                                const char* message);
+rac_result_t publish_device_registration_state_changed(uint32_t run, bool registered);
+rac_result_t publish_auth_succeeded(uint32_t run, const char* subject_id, const char* provider,
+                                    const char* scope, const char* operation,
+                                    const char* device_id);
+rac_result_t publish_auth_token_refreshed(uint32_t run, const char* subject_id,
+                                          const char* provider, const char* scope,
+                                          const char* operation, const char* device_id);
+rac_result_t publish_auth_failed(uint32_t run, rac_result_t error_code, const char* message,
+                                 const char* provider, const char* scope, const char* operation);
+
+// ---------------------------------------------------------------------------
 // Called when a start has another key or backend than the last one, right before
 // these are stored: what is not sent yet belongs to the last account. Runs under the locks of
 // the auth and the SDK state, so nothing in here may use either.

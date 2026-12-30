@@ -14,6 +14,8 @@
 #include "../device/rac_device_live_state_internal.h"
 #include "core/internal/sdk_state_internal.h"
 #include "infrastructure/device/device_registration_internal.h"
+#include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_sdk_state.h"
@@ -86,7 +88,7 @@ static std::string current_account() {
 
 // Caller must hold g_auth_mutex.
 static rac::auth::Session current_session_locked() {
-    return {g_session, rac::auth::current_backend()};
+    return {g_session, rac::auth::current_backend(), rac::telemetry::current_run()};
 }
 
 static int64_t current_time_seconds() {
@@ -107,22 +109,22 @@ static const char* auth_subject_id(const rac_auth_response_t* response) {
     return nullptr;
 }
 
-static void publish_auth_success_event(const rac_auth_response_t* response, bool refresh) {
+static void publish_auth_success_event(uint32_t run, const rac_auth_response_t* response,
+                                       bool refresh) {
     const char* operation = refresh ? "auth.refresh" : "auth.authenticate";
     if (refresh) {
-        rac::events::publish_auth_token_refreshed(auth_subject_id(response), "runanywhere", "sdk",
-                                                  operation,
+        rac::events::publish_auth_token_refreshed(run, auth_subject_id(response), "runanywhere",
+                                                  "sdk", operation,
                                                   response ? response->device_id : nullptr);
     } else {
-        rac::events::publish_auth_succeeded(auth_subject_id(response), "runanywhere", "sdk",
+        rac::events::publish_auth_succeeded(run, auth_subject_id(response), "runanywhere", "sdk",
                                             operation, response ? response->device_id : nullptr);
     }
 }
 
-static void publish_auth_failure_event(const char* message, bool refresh,
+static void publish_auth_failure_event(uint32_t run, const char* message, bool refresh,
                                        rac_result_t code = RAC_ERROR_AUTHENTICATION_FAILED) {
-    rac::events::publish_auth_failed(code, message ? message : "Authentication failed",
-                                     "runanywhere", "sdk",
+    rac::events::publish_auth_failed(run, code, message, "runanywhere", "sdk",
                                      refresh ? "auth.refresh" : "auth.authenticate");
 }
 
@@ -392,17 +394,21 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
 rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
                                               const Session& session,
                                               const std::function<void()>& before_callbacks) {
-    if (!json) {
+    const auto refuse = [&](const char* message) -> rac_result_t {
+        if (session != current_session()) {
+            return RAC_ERROR_CANCELLED;
+        }
         before_callbacks();
-        publish_auth_failure_event("Authentication response body is missing", refresh);
+        publish_auth_failure_event(session.run, message, refresh);
         return -1;
+    };
+    if (!json) {
+        return refuse("Authentication response body is missing");
     }
 
     rac_auth_response_t response = {};
     if (rac_auth_response_from_json(json, &response) != 0) {
-        before_callbacks();
-        publish_auth_failure_event("Authentication response is invalid", refresh);
-        return -1;
+        return refuse("Authentication response is invalid");
     }
 
     // Registration heal: the authenticate response reports
@@ -452,7 +458,7 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
     // re-enter auth APIs (e.g. to log token state) so holding the mutex would
     // deadlock.
     if (result == RAC_SUCCESS) {
-        publish_auth_success_event(&response, refresh);
+        publish_auth_success_event(session.run, &response, refresh);
         // The first token: drain telemetry batches deferred by the pre-auth
         // flush gate (see rac_telemetry_manager_flush). Not after a renewal: a
         // batch can be what asked for it, and one more would ask again.
@@ -468,10 +474,11 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
         }
     } else {
         if (result == RAC_ERROR_SECURE_STORAGE_FAILED) {
-            publish_auth_failure_event("Failed to persist authentication state", refresh,
-                                       RAC_ERROR_SECURE_STORAGE_FAILED);
+            publish_auth_failure_event(session.run, "Failed to persist authentication state",
+                                       refresh, RAC_ERROR_SECURE_STORAGE_FAILED);
         } else {
-            publish_auth_failure_event("Failed to update authentication state", refresh);
+            publish_auth_failure_event(session.run, "Failed to update authentication state",
+                                       refresh);
         }
     }
 
@@ -573,7 +580,7 @@ rac::auth::Session rac::auth::start_session() {
     if (!account.empty() || rac_state_is_initialized()) {
         forget_other_accounts_locked(account);
     }
-    return {g_session, backend};
+    return {g_session, backend, rac::telemetry::current_run()};
 }
 
 const char* rac::auth::access_token(const Session& session) {
