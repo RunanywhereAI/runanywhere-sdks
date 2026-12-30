@@ -10,11 +10,70 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <string>
 #include <vector>
 
+#include "features/rag/bm25_index.h"
 #include "features/rag/rag_fusion.h"
 
+#if defined(__SANITIZE_ADDRESS__)
+#define RAG_FUSION_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RAG_FUSION_HAS_ASAN 1
+#endif
+#endif
+
+#if !defined(RAG_FUSION_HAS_ASAN) && !defined(_WIN32) && !defined(RAC_SHARED_BUILD)
+#define RAG_FUSION_TEST_ALLOC_INTERPOSE 1
+#endif
+
+#if defined(RAG_FUSION_TEST_ALLOC_INTERPOSE)
+namespace {
+// Countdown for injected std::bad_alloc failures (-1 = disabled).
+int g_fail_alloc_after = -1;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (g_fail_alloc_after >= 0) {
+        if (g_fail_alloc_after == 0) {
+            g_fail_alloc_after = -1;
+            throw std::bad_alloc();
+        }
+        --g_fail_alloc_after;
+    }
+    if (size == 0)
+        size = 1;
+    void* ptr = std::malloc(size);
+    if (!ptr)
+        throw std::bad_alloc();
+    return ptr;
+}
+
+void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+#endif
+
+using runanywhere::rag::BM25Index;
 using runanywhere::rag::fuse_rankings;
 using runanywhere::rag::parse_query_variants;
 using runanywhere::rag::SearchResult;
@@ -71,6 +130,51 @@ int main() {
               "fused score normalized to (0,1]");
     }
 
+    // --- bm25_k1 / bm25_b measurably change BM25 scores ---
+    {
+        BM25Index index;
+        index.add_chunk("short", "apple apple apple");
+        index.add_chunk("long", "apple banana cherry date elder fig grape honey iris jade kiwi lime");
+        const auto base = index.search("apple", 2, 1.2f, 0.75f);
+        const auto high_k1 = index.search("apple", 2, 3.0f, 0.75f);
+        const auto no_len_norm = index.search("apple", 2, 1.2f, 0.0f);
+        const bool sized = base.size() == 2 && high_k1.size() == 2 && no_len_norm.size() == 2;
+        CHECK(sized, "BM25 returns both matching chunks");
+        // Index only after the size check so a short result is a failure, not UB.
+        CHECK(sized && base[0].first == "short" && base[0].second != high_k1[0].second,
+              "bm25_k1 changes the term-frequency saturation score");
+        CHECK(sized && base[1].second != no_len_norm[1].second,
+              "bm25_b changes the document-length normalization score");
+    }
+
+    // --- equal BM25 scores break ties on chunk id before the top_k cut ---
+    {
+        BM25Index index;
+        index.add_chunk("chunk-c", "apple");
+        index.add_chunk("chunk-a", "apple");
+        index.add_chunk("chunk-d", "apple");
+        index.add_chunk("chunk-b", "apple");
+        const auto top = index.search("apple", 2);
+        CHECK(top.size() == 2, "tied BM25 scores return top_k chunks");
+        if (top.size() == 2) {
+            CHECK(top[0].first == "chunk-a" && top[1].first == "chunk-b",
+                  "tied BM25 scores keep the lowest chunk ids before top_k");
+        }
+    }
+
+    // --- custom rrf_k alters score decay and ranking weights ---
+    {
+        // Compare ranking score ratio between rank 1 and rank 2 under default rrf_k (60) vs small rrf_k (1).
+        // For rrf_k=60: rank1 = 1/61, rank2 = 1/62. Ratio = 62/61 ~= 1.016
+        // For rrf_k=1:  rank1 = 1/2,  rank2 = 1/3.  Ratio = 3/2  = 1.5
+        auto f_def = fuse_rankings({{"first", "second"}}, nullptr, 10, 60);
+        auto f_low = fuse_rankings({{"first", "second"}}, nullptr, 10, 1);
+        CHECK(f_def.size() == 2 && f_low.size() == 2, "rrf_k returns both items");
+        float ratio_def = f_def[0].score / f_def[1].score;
+        float ratio_low = f_low[0].score / f_low[1].score;
+        CHECK(ratio_low > ratio_def + 0.3f, "lower rrf_k gives steeper rank decay");
+    }
+
     // --- empty input ---
     {
         auto f = fuse_rankings({}, nullptr, 10);
@@ -99,6 +203,82 @@ int main() {
         auto v = parse_query_variants("- ok\n- a valid longer variant", "orig", 5);
         CHECK(v.size() == 1, "too-short variant dropped");
     }
+
+    // --- BM25 batch add + remove restores size and exact scores ---
+    {
+        BM25Index index;
+        index.add_chunk("base", "alpha beta gamma");
+        const size_t base_size = index.size();
+        const auto base_scores = index.search("alpha", 10);
+        CHECK(base_size == 1 && base_scores.size() == 1 && base_scores[0].first == "base",
+              "BM25 baseline chunk indexed");
+
+        index.add_chunks_batch({{"temp-1", "alpha delta epsilon"}, {"temp-2", "alpha zeta eta"}});
+        index.remove_chunk("temp-1");
+        index.remove_chunk("temp-2");
+        CHECK(index.size() == base_size && index.search("alpha", 10) == base_scores,
+              "BM25 batch rollback restores size and scores of earlier chunks");
+    }
+
+#if defined(RAG_FUSION_TEST_ALLOC_INTERPOSE)
+    // --- BM25 partial-chunk allocation failure leaves no dangling inverted_index_ ids ---
+    {
+        const std::vector<std::string> batch_terms = {
+            "alpha", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+        };
+        BM25Index index;
+        index.add_chunk("base",
+                        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
+        const size_t base_size = index.size();
+        std::vector<std::vector<std::pair<std::string, float>>> base_scores;
+        base_scores.reserve(batch_terms.size());
+        for (const auto& term : batch_terms) {
+            base_scores.push_back(index.search(term, 10));
+        }
+
+        const std::vector<std::pair<std::string, std::string>> batch = {
+            {"bad-1", "alpha delta epsilon zeta eta theta"},
+            {"bad-2", "alpha iota kappa lambda mu"},
+        };
+
+        bool saw_throw = false;
+        bool clean_after_every_failure = true;
+        bool completed = false;
+        for (int fail_after = 0; fail_after < 64; ++fail_after) {
+            bool threw = false;
+            g_fail_alloc_after = fail_after;
+            try {
+                index.add_chunks_batch(batch);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+                saw_throw = true;
+            }
+            g_fail_alloc_after = -1;
+
+            for (const auto& [id, _] : batch) {
+                index.remove_chunk(id);
+            }
+
+            if (index.size() != base_size) {
+                clean_after_every_failure = false;
+            }
+            for (size_t i = 0; i < batch_terms.size(); ++i) {
+                if (index.search(batch_terms[i], 10) != base_scores[i]) {
+                    clean_after_every_failure = false;
+                }
+            }
+
+            if (!threw) {
+                completed = true;
+                break;
+            }
+        }
+        CHECK(saw_throw, "BM25 allocation injection throws during batch insert");
+        CHECK(completed, "BM25 batch insert eventually succeeds past all allocation points");
+        CHECK(clean_after_every_failure,
+              "BM25 remove_chunk restores size and exact scores across all terms after every partial failure");
+    }
+#endif
 
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

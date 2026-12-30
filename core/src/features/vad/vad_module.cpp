@@ -63,6 +63,10 @@
 
 static constexpr float kDefaultModelVadThreshold = 0.5f;
 
+static bool is_valid_vad_threshold(float threshold) {
+    return std::isfinite(threshold) && threshold >= 0.0f && threshold <= 1.0f;
+}
+
 struct rac_vad_component {
     /** Energy VAD service handle (built-in fallback) */
     rac_energy_vad_handle_t vad_service;
@@ -513,37 +517,35 @@ static void vad_speech_activity_callback(rac_speech_activity_event_t event, void
     }
 }
 
-// Builds an energy VAD service from component->config. Caller holds component->mtx.
-static rac_result_t create_energy_vad_service(rac_vad_component* component,
-                                              rac_energy_vad_handle_t* out_service) {
+/**
+ * Creates an energy VAD that reports to @p component and is ready to process
+ * audio (it starts calibrating). Leaves @p out_vad untouched on failure.
+ */
+static rac_result_t create_energy_vad(rac_vad_component* component, const rac_vad_config_t& config,
+                                      rac_energy_vad_handle_t* out_vad) {
     rac_energy_vad_config_t vad_config = {};
-    vad_config.sample_rate = component->config.sample_rate;
-    vad_config.frame_length = component->config.frame_length;
-    vad_config.energy_threshold = component->config.energy_threshold;
+    vad_config.sample_rate = config.sample_rate;
+    vad_config.frame_length = config.frame_length;
+    vad_config.energy_threshold = config.energy_threshold;
 
-    rac_energy_vad_handle_t service = nullptr;
-    rac_result_t result = rac_energy_vad_create(&vad_config, &service);
+    rac_energy_vad_handle_t vad = nullptr;
+    rac_result_t result = rac_energy_vad_create(&vad_config, &vad);
     if (result != RAC_SUCCESS) {
         RAC_LOG_ERROR("VAD.Component", "Failed to create energy VAD service");
         return result;
     }
 
-    // Set speech callback
-    result = rac_energy_vad_set_speech_callback(service, vad_speech_activity_callback, component);
-    if (result != RAC_SUCCESS) {
-        rac_energy_vad_destroy(service);
-        return result;
+    result = rac_energy_vad_set_speech_callback(vad, vad_speech_activity_callback, component);
+    if (result == RAC_SUCCESS) {
+        result = rac_energy_vad_initialize(vad);
     }
-
-    // Initialize the VAD (starts calibration)
-    result = rac_energy_vad_initialize(service);
     if (result != RAC_SUCCESS) {
         RAC_LOG_ERROR("VAD.Component", "Failed to initialize energy VAD service");
-        rac_energy_vad_destroy(service);
+        rac_energy_vad_destroy(vad);
         return result;
     }
 
-    *out_service = service;
+    *out_vad = vad;
     return RAC_SUCCESS;
 }
 
@@ -583,7 +585,7 @@ extern "C" rac_result_t rac_vad_component_configure(rac_handle_t handle,
     // ==========================================================================
 
     // 1. Energy threshold range (Swift lines 64-69)
-    if (config->energy_threshold < 0.0f || config->energy_threshold > 1.0f) {
+    if (!is_valid_vad_threshold(config->energy_threshold)) {
         RAC_LOG_ERROR("VAD.Component",
                       "Energy threshold must be between 0 and 1.0. Recommended range: 0.01-0.05");
         return RAC_ERROR_INVALID_PARAMETER;
@@ -619,31 +621,26 @@ extern "C" rac_result_t rac_vad_component_configure(rac_handle_t handle,
 
     // ==========================================================================
 
-    const rac_vad_config_t previous_config = component->config;
-    component->config = *config;
-
-    // The energy detector copies its settings at creation, so rebuild a live one.
-    if (component->vad_service) {
-        rac_energy_vad_handle_t service = nullptr;
-        rac_result_t result = create_energy_vad_service(component, &service);
-        if (result == RAC_SUCCESS && component->is_running) {
-            result = rac_energy_vad_start(service);
-        } else if (result == RAC_SUCCESS && component->is_stopped) {
-            result = rac_energy_vad_stop(service);
-        }
-        if (result != RAC_SUCCESS && service) {
-            rac_energy_vad_destroy(service);
-        }
+    // A live detector copied its settings at creation, so rebuild it. Build the
+    // replacement first: on failure the current detector and config stay in use.
+    if (component->is_initialized) {
+        rac_energy_vad_handle_t replacement = nullptr;
+        const rac_result_t result = create_energy_vad(component, *config, &replacement);
         if (result != RAC_SUCCESS) {
-            component->config = previous_config;
             return result;
         }
-        // Stop under the lock, like process/stop/cleanup, so the old detector's
-        // SPEECH_ENDED reads the activity callback safely and precedes the new detector's events.
+        // A new detector starts active; keep an explicitly stopped one stopped.
+        if (component->is_stopped) {
+            rac_energy_vad_stop(replacement);
+        }
+        // stop() can emit a final speech-ended event, which reads the sample
+        // rate from component->config. Store the new config only after it.
         rac_energy_vad_stop(component->vad_service);
         rac_energy_vad_destroy(component->vad_service);
-        component->vad_service = service;
+        component->vad_service = replacement;
     }
+
+    component->config = *config;
 
     RAC_LOG_INFO("VAD.Component", "VAD component configured");
 
@@ -670,7 +667,8 @@ extern "C" rac_result_t rac_vad_component_initialize(rac_handle_t handle) {
         return RAC_SUCCESS;
     }
 
-    rac_result_t result = create_energy_vad_service(component, &component->vad_service);
+    const rac_result_t result =
+        create_energy_vad(component, component->config, &component->vad_service);
     if (result != RAC_SUCCESS) {
         return result;
     }
@@ -1124,7 +1122,7 @@ extern "C" rac_result_t rac_vad_component_set_energy_threshold(rac_handle_t hand
         return RAC_ERROR_INVALID_HANDLE;
 
     // Validation - Ported from Swift VADConfiguration.validate()
-    if (threshold < 0.0f || threshold > 1.0f) {
+    if (!is_valid_vad_threshold(threshold)) {
         RAC_LOG_ERROR("VAD.Component", "Threshold must be between 0.0 and 1.0");
         return RAC_ERROR_INVALID_PARAMETER;
     }
@@ -1339,11 +1337,8 @@ extern "C" rac_result_t rac_vad_component_process_proto(rac_handle_t handle,
         std::lock_guard<std::mutex> lock(component->mtx);
         sample_rate = component->config.sample_rate > 0 ? component->config.sample_rate
                                                         : RAC_VAD_DEFAULT_SAMPLE_RATE;
-        threshold = component->is_model_loaded
-                        ? component->model_threshold
-                        : (component->config.energy_threshold > 0.0f
-                               ? component->config.energy_threshold
-                               : RAC_VAD_DEFAULT_ENERGY_THRESHOLD);
+        threshold = component->is_model_loaded ? component->model_threshold
+                                               : component->config.energy_threshold;
     }
 
     const bool has_override = options.has_activation_threshold();
@@ -1709,6 +1704,11 @@ rac_result_t rac_vad_process_lifecycle_proto(const uint8_t* request_proto_bytes,
     float threshold = RAC_VAD_DEFAULT_ENERGY_THRESHOLD;
     if (request.has_options() && request.options().has_activation_threshold()) {
         threshold = request.options().activation_threshold();
+        if (!is_valid_vad_threshold(threshold)) {
+            return rac_proto_buffer_set_error(
+                out_result, RAC_ERROR_INVALID_PARAMETER,
+                "VADOptions.activation_threshold must be between 0.0 and 1.0");
+        }
     }
     const int32_t sample_rate = request.audio().sample_rate() > 0 ? request.audio().sample_rate()
                                                                   : RAC_VAD_DEFAULT_SAMPLE_RATE;
@@ -1824,6 +1824,11 @@ rac_result_t rac_vad_configure_lifecycle_proto(const uint8_t* request_proto_byte
                                     : static_cast<int32_t>(RAC_VAD_DEFAULT_FRAME_LENGTH * 1000.0f);
     const float threshold =
         proto.has_activation_threshold() ? proto.activation_threshold() : RAC_VAD_DEFAULT_ENERGY_THRESHOLD;
+    if (!is_valid_vad_threshold(threshold)) {
+        return rac_proto_buffer_set_error(
+            out_result, RAC_ERROR_INVALID_PARAMETER,
+            "VADConfiguration.activation_threshold must be between 0.0 and 1.0");
+    }
 
     rac::lifecycle::LifecycleVadRef ref;
     const bool have_model = rac::lifecycle::acquire_lifecycle_vad(&ref) == RAC_SUCCESS;
