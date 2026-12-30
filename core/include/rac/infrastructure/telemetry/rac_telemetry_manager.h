@@ -55,10 +55,11 @@ typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpo
 /**
  * @brief HTTP response callback from platform SDK to C++
  *
- * For a platform that makes the HTTP call inside the callback. The outcome goes
- * to the batch this thread was handed, or to the oldest one still open. A
- * platform that sends in the background has several batches open at once and
- * must use rac_telemetry_manager_http_complete_batch().
+ * For a platform that makes the HTTP call inside the callback: the outcome goes
+ * to the batch of that callback. Called anywhere else, it goes to the oldest
+ * batch still open, which is only right when batches finish in the order they
+ * were sent. A platform that sends in the background must use
+ * rac_telemetry_manager_http_complete_batch().
  *
  * @param manager The telemetry manager
  * @param success Whether HTTP call succeeded

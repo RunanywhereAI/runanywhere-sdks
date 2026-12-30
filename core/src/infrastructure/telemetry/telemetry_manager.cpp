@@ -117,9 +117,11 @@ struct rac_telemetry_manager {
 
 namespace {
 
-// The batch most recently handed to this thread; 0 when there is none. Platforms
-// read it through rac_telemetry_current_batch_id().
-thread_local uint32_t t_current_batch_id = 0;
+// The batch whose HTTP callback is running on this thread, and the one this
+// thread polled last; 0 when there is none. Platforms read them through
+// rac_telemetry_current_batch_id().
+thread_local uint32_t t_callback_batch_id = 0;
+thread_local uint32_t t_polled_batch_id = 0;
 
 // Ids are unique across managers: a late outcome from a destroyed manager must
 // not match a batch of the one that replaced it. 0 means "no batch".
@@ -383,7 +385,7 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
         req = std::move(manager->http_queue.front());
         manager->http_queue.pop_front();
     }
-    t_current_batch_id = req.batch_id;
+    t_polled_batch_id = req.batch_id;
 
     // Framing: [u8 requires_auth][u32 LE endpoint_len][endpoint utf8][json utf8].
     const uint32_t endpoint_len = static_cast<uint32_t>(req.endpoint.size());
@@ -1663,10 +1665,10 @@ void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoi
         }
         manager->http_wakeup(manager->http_wakeup_user_data);
     } else if (manager->http_callback) {
-        const uint32_t outer_batch_id = t_current_batch_id;
-        t_current_batch_id = batch_id;
+        const uint32_t outer_batch_id = t_callback_batch_id;
+        t_callback_batch_id = batch_id;
         manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len, RAC_TRUE);
-        t_current_batch_id = outer_batch_id;
+        t_callback_batch_id = outer_batch_id;
     }
 }
 
@@ -1808,12 +1810,12 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
 }
 
 uint32_t rac_telemetry_current_batch_id(void) {
-    return t_current_batch_id;
+    return t_callback_batch_id != 0 ? t_callback_batch_id : t_polled_batch_id;
 }
 
 void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
                                          const char* /*response_json*/, const char* error_message) {
-    rac_telemetry_manager_http_complete_batch(manager, t_current_batch_id, success, error_message);
+    rac_telemetry_manager_http_complete_batch(manager, t_callback_batch_id, success, error_message);
 }
 
 void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager, uint32_t batch_id,

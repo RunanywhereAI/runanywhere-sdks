@@ -341,6 +341,28 @@ int main() {
             CHECK(has(resent[1], "retry-model"), "retry: the one that failed last");
             CHECK(has(resent[1], "/api/v2/sdk/telemetry/llm"), "retry: same endpoint");
         }
+
+        // Polling two batches and then reporting both with the older call, which
+        // names no batch: the outcomes go to them in the order they were sent.
+        send_open_batch(mgr, cap, "first-model");
+        send_open_batch(mgr, cap, "second-model");
+        while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+            rac_proto_buffer_free(&request);
+            rac_proto_buffer_init(&request);
+        }
+        rac_telemetry_manager_http_complete(mgr, RAC_FALSE, nullptr, "simulated");
+        rac_telemetry_manager_http_complete(mgr, RAC_TRUE, nullptr, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+        rac_telemetry_manager_flush(mgr);
+        resent.clear();
+        while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+            resent.emplace_back(reinterpret_cast<const char*>(request.data), request.size);
+            rac_proto_buffer_free(&request);
+            rac_proto_buffer_init(&request);
+        }
+        CHECK(resent.size() == 1 && has(resent[0], "first-model"),
+              "older call: the first batch failed and is re-sent, the second is done");
+        rac_telemetry_manager_http_complete(mgr, RAC_TRUE, nullptr, nullptr);
         rac_telemetry_manager_set_http_wakeup(mgr, nullptr, nullptr);
     }
 

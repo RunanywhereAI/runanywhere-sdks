@@ -977,6 +977,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_telemetry_manager_set_http_callback"
     "_rac_telemetry_manager_track"
     "_rac_telemetry_manager_track_proto"
+    "_rac_telemetry_manager_http_complete"
     "_rac_telemetry_manager_http_complete_batch"
     "_rac_telemetry_manager_flush"
     "_rac_telemetry_payload_default"
