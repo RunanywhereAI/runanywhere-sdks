@@ -964,6 +964,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_auth_build_refresh_request"
     "_rac_auth_handle_authenticate_response"
     "_rac_auth_handle_refresh_response"
+    "_rac_auth_clear"
     "_rac_auth_get_user_id"
     "_rac_auth_get_organization_id"
     "_rac_auth_get_access_token"

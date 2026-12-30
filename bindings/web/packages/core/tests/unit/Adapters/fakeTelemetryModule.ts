@@ -83,6 +83,10 @@ export function createFakeTelemetryModule() {
     _rac_auth_build_authenticate_request: (config) => (config === CONFIG_PTR ? intern('sign-in') : 0),
     _rac_auth_handle_refresh_response: acceptTokens,
     _rac_auth_handle_authenticate_response: acceptTokens,
+    _rac_auth_clear: () => {
+      Object.assign(state, { accessToken: '', refreshToken: '', expiring: false });
+      return 0;
+    },
   };
 
   const fake = {

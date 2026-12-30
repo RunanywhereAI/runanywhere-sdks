@@ -22,13 +22,18 @@ export interface AuthModule {
   _rac_auth_build_authenticate_request?(configPtr: number): number;
   _rac_auth_handle_refresh_response?(jsonPtr: number): number;
   _rac_auth_handle_authenticate_response?(jsonPtr: number): number;
+  _rac_auth_clear?(): number;
 }
 
 /** The backend answered, and the answer was no. */
 export class BackendRefusal extends Error {
+  /** Whether the answer is about the credentials, and not about the request. */
+  readonly deniesAccess: boolean;
+
   constructor(status: number) {
     super(`HTTP ${status}`);
     this.name = 'BackendRefusal';
+    this.deniesAccess = status === 401 || status === 403;
   }
 }
 
@@ -98,7 +103,13 @@ export function createTokenRenewal(
       module._rac_sdk_get_config?.() ?? 0,
     ));
     if (!request) throw new Error('no sign-in request');
-    const answer = await send(AUTHENTICATE_ENDPOINT, request);
+    const answer = await send(AUTHENTICATE_ENDPOINT, request).catch((error: unknown) => {
+      // The backend takes neither the tokens nor the key.
+      if (error instanceof BackendRefusal && error.deniesAccess && isCurrent()) {
+        module._rac_auth_clear?.();
+      }
+      throw error;
+    });
     if (isCurrent() && !accepts(module._rac_auth_handle_authenticate_response, answer)) {
       throw new Error('the backend answer has no usable tokens');
     }

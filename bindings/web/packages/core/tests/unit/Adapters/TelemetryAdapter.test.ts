@@ -271,6 +271,31 @@ describe('TelemetryAdapter backend contract', () => {
       expect(bearers()).toEqual(['Bearer old-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
     });
 
+    it('ends the account when the backend refuses the key as well', async () => {
+      const fake = signedIn();
+      const refused = () => new Response('no', { status: 401 });
+      answer({ [REFRESH]: refused, [AUTHENTICATE]: refused });
+
+      fake.send();
+      await vi.waitFor(() => expect(fake.completions).toEqual([
+        { batchId: 1, success: false, error: 'not signed in yet' },
+      ]));
+      expect(fake.state.accessToken).toBe('');
+      expect(sent(ENDPOINT)).toHaveLength(0);
+    });
+
+    it.each([404, 503])('keeps the account when the sign-in with the key fails with %i', async (status) => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => new Response('no', { status: 401 }),
+        [AUTHENTICATE]: () => new Response('no', { status }),
+      });
+
+      fake.send();
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
+      expect(bearers()).toEqual(['Bearer old-jwt']);
+    });
+
     it('signs in with the key when there is nothing to refresh with', async () => {
       const fake = signedIn();
       fake.state.deviceId = '';
