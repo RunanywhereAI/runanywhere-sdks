@@ -69,9 +69,9 @@ static std::string json_escape(const char* src) {
                 escaped += "\\t";
                 break;
             default:
-                if (static_cast<unsigned char>(*s) < 0x20) {
+                if (const unsigned int code = static_cast<unsigned char>(*s); code < 0x20) {
                     char control[7];
-                    std::snprintf(control, sizeof(control), "\\u%04x", *s);
+                    std::snprintf(control, sizeof(control), "\\u%04x", code);
                     escaped += control;
                 } else {
                     escaped += *s;
