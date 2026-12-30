@@ -468,8 +468,6 @@ class SdkSession {
 
     void attach_manager() { rac_events_set_telemetry_sink(telemetry_); }
 
-    rac_telemetry_manager_t* manager() const { return telemetry_; }
-
     SdkSession(const SdkSession&) = delete;
     SdkSession& operator=(const SdkSession&) = delete;
 
@@ -1498,44 +1496,23 @@ void run_refused_start() {
     CHECK(count_telemetry("sdk.init.started") == 1, "only its own start");
 }
 
-/** The app starts with another key and back while a platform's own thread sends a batch. */
-void run_switch_and_back_while_a_batch_is_sent() {
-    std::fprintf(stdout, "-- another key and back while a batch is sent --\n");
+/** What a platform compares that sends on its own thread. */
+void run_count_of_accounts() {
+    std::fprintf(stdout, "-- the number of a run --\n");
     g_secure_storage.clear();
     g_token_lifetime_seconds = 3600;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
-    rac_telemetry_manager_t* manager = session.manager();
-    rac_telemetry_manager_set_http_wakeup(manager, [](void*) {}, nullptr);
-    const auto poll_batch = [&] {
-        session.track_event();
-        session.flush_telemetry();
-        rac_proto_buffer_t batch;
-        rac_proto_buffer_init(&batch);
-        rac_telemetry_manager_poll_http_request(manager, &batch);
-        rac_proto_buffer_free(&batch);
-        return rac_telemetry_current_batch_id();
-    };
-
-    const uint32_t first = poll_batch();
-    CHECK(rac_telemetry_manager_is_batch_open(manager, first) == RAC_TRUE, "it may be sent");
-    session.start_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
-    CHECK(rac_telemetry_manager_is_batch_open(manager, first) == RAC_TRUE,
-          "also after a start with the same account");
-    rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
-    CHECK(rac_telemetry_manager_is_batch_open(manager, first) == RAC_FALSE,
-          "but not with another key");
-    rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
-    CHECK(rac_telemetry_manager_is_batch_open(manager, first) == RAC_FALSE,
-          "and not when the first one is back");
-
+    const uint32_t first = rac_telemetry_current_run();
     session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
-    const uint32_t second = poll_batch();
-    rac_telemetry_manager_http_complete_batch(manager, second, RAC_TRUE, nullptr);
-    CHECK(second != 0 && rac_telemetry_manager_is_batch_open(manager, second) == RAC_FALSE,
-          "a batch that arrived is not sent again");
-    CHECK(rac_telemetry_manager_is_batch_open(manager, 0) == RAC_FALSE, "0 is no batch");
-    CHECK(rac_telemetry_manager_is_batch_open(nullptr, second) == RAC_FALSE,
-          "nor without a manager");
+    rac_state_shutdown();
+    CHECK(rac_telemetry_current_run() == first,
+          "a start with the same account and a shutdown keep it");
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+    const uint32_t second = rac_telemetry_current_run();
+    CHECK(second != first, "another key changes it");
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+    CHECK(rac_telemetry_current_run() != first && rac_telemetry_current_run() != second,
+          "and the way back does too");
 }
 
 /** An app that starts with another key when it hears that the SDK starts. */
@@ -2125,7 +2102,7 @@ int main() {
     run_new_manager_during_a_start_and_a_shutdown();
     run_refused_start();
     run_switch_inside_a_start();
-    run_switch_and_back_while_a_batch_is_sent();
+    run_count_of_accounts();
     run_restart_without_a_key("the same backend", kBaseUrl, 1);
     run_restart_without_a_key("another backend", "https://other.contract.test", 0);
     run_restart_during_the_shutdown("a start without a key", kApiKey, "");

@@ -1947,17 +1947,15 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     return RAC_SUCCESS;
 }
 
+uint32_t rac_telemetry_current_run(void) {
+    return rac::telemetry::current_run();
+}
+
 uint32_t rac_telemetry_current_batch_id(void) {
     return t_callback_batch_id != 0 ? t_callback_batch_id : t_polled_batch_id;
 }
 
 namespace {
-
-/** The open batch with this id, or the end. Call it with the lock of `retry_mutex`. */
-auto find_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id) {
-    return std::find_if(manager->inflight.begin(), manager->inflight.end(),
-                        [&](const auto& sent) { return sent.id == batch_id; });
-}
 
 // Close the open batch with this id; 0 means the oldest one.
 void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, rac_bool_t success,
@@ -1972,7 +1970,10 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
     // One lock for both lists: a restart in between would not see the batch.
     std::unique_lock<std::mutex> lock(manager->retry_mutex);
     auto& inflight = manager->inflight;
-    const auto it = batch_id == 0 ? inflight.begin() : find_open_batch(manager, batch_id);
+    const auto it = batch_id == 0
+                        ? inflight.begin()
+                        : std::find_if(inflight.begin(), inflight.end(),
+                                       [&](const auto& sent) { return sent.id == batch_id; });
     if (it == inflight.end()) {
         return;
     }
@@ -2019,16 +2020,4 @@ void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager,
     if (manager && batch_id != 0) {
         complete_open_batch(manager, batch_id, success, error_message);
     }
-}
-
-rac_bool_t rac_telemetry_manager_is_batch_open(rac_telemetry_manager_t* manager,
-                                               uint32_t batch_id) {
-    if (!manager) {
-        return RAC_FALSE;
-    }
-    drop_other_runs(manager);
-    const std::lock_guard<std::mutex> lock(manager->retry_mutex);
-    const bool is_open =
-        manager->run == g_run && find_open_batch(manager, batch_id) != manager->inflight.end();
-    return is_open ? RAC_TRUE : RAC_FALSE;
 }

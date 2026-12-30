@@ -38,6 +38,7 @@ constexpr milliseconds kSendTimeout{5'000};
 // A batch as rac_telemetry_manager_poll_http_request() frames it:
 // [u8 requires_auth][u32 LE endpoint length][endpoint][json].
 struct Batch {
+    uint32_t run = 0;  // see rac_telemetry_current_run()
     uint32_t id = 0;
     bool requires_auth = false;
     std::string endpoint;
@@ -83,9 +84,11 @@ class TelemetrySender {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         if (!manager_)
             return;
+        const uint32_t run = rac_telemetry_current_run();
         std::string url = text(rac_state_get_base_url());
         std::string token = text(rac_auth_get_access_token());
         std::lock_guard<std::mutex> lock(mutex_);
+        held_run_ = run;
         held_url_ = std::move(url);
         held_token_ = std::move(token);
     }
@@ -148,6 +151,7 @@ class TelemetrySender {
     bool next_batch(Batch& batch) {
         rac_proto_buffer_t framed;
         rac_proto_buffer_init(&framed);
+        batch.run = rac_telemetry_current_run();
         const rac_result_t rc = rac_telemetry_manager_poll_http_request(manager_, &framed);
         if (rc == RAC_SUCCESS) {
             const uint8_t* bytes = framed.data;
@@ -170,15 +174,17 @@ class TelemetrySender {
         const milliseconds timeout = time_left();  // after a renewal, which can take a while
         if (timeout <= milliseconds::zero())
             return "the SDK shut down first";
-        // Last: a start with another account closes it, so the URL and the token are its own.
-        if (rac_telemetry_manager_is_batch_open(manager_, batch.id) != RAC_TRUE)
+        // After the URL and the token were read: now they are from the account of the batch.
+        if (rac_telemetry_current_run() != batch.run)
             return "the account changed";
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (base_url.empty())
-                base_url = held_url_;
-            if (batch.requires_auth && token.empty())
-                token = held_token_;
+            if (held_run_ == batch.run) {
+                if (base_url.empty())
+                    base_url = held_url_;
+                if (batch.requires_auth && token.empty())
+                    token = held_token_;
+            }
         }
         if (batch.requires_auth && token.empty())
             return "not signed in";
@@ -240,6 +246,8 @@ class TelemetrySender {
     bool running_ = false;
     bool stopping_ = false;
     Clock::time_point deadline_;
+    // What hold_account() read, and the run it is from.
+    uint32_t held_run_ = 0;
     std::string held_url_;
     std::string held_token_;
 };
