@@ -178,6 +178,7 @@ class Runtime:
     def __init__(self) -> None:
         self._lock = _RuntimeLock()
         self._core: object | None = None
+        self._is_resetting = False
         self._environment = Environment.PRODUCTION
         self._device_id: Optional[str] = None
         # category -> (model id, handle wrapper)
@@ -201,6 +202,11 @@ class Runtime:
         with self._lock:
             if self._core is not None:
                 return
+            if self._is_resetting:
+                # Not a wait: the reset may wait for the caller, for example to read a stream.
+                raise SDKException.invalid_state(
+                    "reset() still shuts the runtime down: call initialize() again after it"
+                )
             core = _native.get_core()
             base = _home()
             core.initialize(os.path.join(base, "secure"), base)
@@ -306,16 +312,21 @@ class Runtime:
         with self._lock.changing_a_detector():
             with self._lock:
                 core = self._core
+                if core is None:
+                    return
                 resident = list(self._resident.values())
                 self._resident.clear()
                 self._core = None
-            for _model_id, handle in resident:
-                try:
-                    handle.unload()  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001 — one bad unload must not block teardown
-                    _LOG.debug("unload failed during reset", exc_info=True)
-            if core is not None:
+                self._is_resetting = True
+            try:
+                for _model_id, handle in resident:
+                    try:
+                        handle.unload()  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001 — one bad unload must not block teardown
+                        _LOG.debug("unload failed during reset", exc_info=True)
                 core.shutdown()  # type: ignore[attr-defined]
+            finally:
+                self._is_resetting = False
 
     @property
     def is_ready(self) -> bool:

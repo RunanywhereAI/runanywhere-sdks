@@ -250,6 +250,36 @@ def test_a_callback_does_not_wait_for_a_thread_that(other: str, tmp_path) -> Non
     run_python(USE_THE_RUNTIME_IN_THE_CALLBACK, other, home=tmp_path)
 
 
+START_DURING_A_RESET = (
+    START_A_FEED
+    + """
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+resetting = threading.Thread(target=ra.reset)
+resetting.start()
+resetting.join(0.2)
+assert resetting.is_alive(), "it did not wait for the callback"
+try:
+    ra.initialize()
+except ra.SDKException as error:
+    done.append(error.code)
+go_on.set()
+feeding.join()
+resetting.join()
+assert done == ["event", ra.ErrorCode.INVALID_STATE, "event"], done
+assert not ra.is_ready()
+ra.initialize()
+runtime.vad().process([0.0] * 1600)
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_start_during_a_reset_is_refused(tmp_path) -> None:
+    run_python(START_DURING_A_RESET, home=tmp_path)
+
+
 WAIT_IN_THE_CALLBACK = (
     START_A_FEED
     + """

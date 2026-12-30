@@ -182,7 +182,8 @@ def initialize(
     plane does neither.
 
     Raises:
-        SDKException: the native library cannot be loaded or initialized.
+        SDKException: the native library cannot be loaded or initialized, or ``reset()`` still
+            runs on another thread.
 
     Example:
         >>> import runanywhere
