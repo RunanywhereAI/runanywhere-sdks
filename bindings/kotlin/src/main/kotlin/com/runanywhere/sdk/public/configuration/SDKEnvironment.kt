@@ -129,7 +129,8 @@ data class SDKInitParams(
     companion object {
         /**
          * Stands for "no URL given" in development. The core replaces it with
-         * the backend URL baked into the binary; no request is ever sent to it.
+         * the backend URL baked into the binary, or sends nothing when the
+         * build has none. No request ever goes to the placeholder.
          * Mirrors Swift's `developmentPlaceholderURL`.
          */
         const val DEVELOPMENT_PLACEHOLDER_URL: String =
