@@ -71,7 +71,6 @@ describe('CommonsModule shutdown', () => {
       new URL('../../../src/Adapters/DeviceRegistrationAdapter.ts', import.meta.url),
       'utf8',
     );
-    expect(source).toContain("this.configuredBaseURL = '';");
     expect(source).toContain("this.configuredApiKey = '';");
   });
 });

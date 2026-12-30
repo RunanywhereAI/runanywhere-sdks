@@ -75,7 +75,8 @@ interface FakeModuleHandle {
   setNativeRegistered(value: boolean): void;
 }
 
-function createFakeModule(): FakeModuleHandle {
+/** `baseURL` is what the core resolved in phase 1. */
+function createFakeModule(baseURL = 'https://relay.test/control'): FakeModuleHandle {
   const memory = new ArrayBuffer(1 << 20);
   const heap = new Uint8Array(memory);
   const view = new DataView(memory);
@@ -107,6 +108,7 @@ function createFakeModule(): FakeModuleHandle {
     return decoder.decode(heap.subarray(ptr, end));
   };
   const deviceIdPtr = writeString('web-device-id');
+  const baseURLPtr = baseURL ? writeString(baseURL) : 0;
   const accessTokenPtr = writeString('test-access-token');
 
   const moduleShape: Partial<DeviceRegistrationModule> = {
@@ -151,6 +153,7 @@ function createFakeModule(): FakeModuleHandle {
       return 0;
     },
     _rac_device_manager_clear_callbacks(): void { lifecycle.push('clear'); },
+    _rac_state_get_base_url: () => baseURLPtr,
     _rac_state_get_device_id: () => deviceIdPtr,
     _rac_state_is_device_registered: () => nativeRegistered ? 1 : 0,
     _rac_state_set_device_registered(value: number): void { nativeRegistered = value !== 0; },
@@ -247,7 +250,6 @@ describe('DeviceRegistrationAdapter', () => {
   it('marshals browser metadata through compiler-provided offsets', () => {
     const handle = createFakeModule();
     const adapter = DeviceRegistrationAdapter.install(handle.module, {
-      baseURL: 'https://relay.test/control',
       apiKey: 'test-api-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
@@ -272,7 +274,6 @@ describe('DeviceRegistrationAdapter', () => {
 
   it('keeps registration runtime-local across restarts and credential changes', () => {
     const firstConfig = {
-      baseURL: 'https://relay.test/control',
       apiKey: 'first-test-api-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
@@ -316,7 +317,6 @@ describe('DeviceRegistrationAdapter', () => {
   it('posts production registration asynchronously with auth and a bounded timeout', async () => {
     const handle = createFakeModule();
     const adapter = DeviceRegistrationAdapter.install(handle.module, {
-      baseURL: 'https://relay.test/control',
       apiKey: 'test-api-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
@@ -354,9 +354,8 @@ describe('DeviceRegistrationAdapter', () => {
   });
 
   it('distinguishes HTTP rejection, development registration, and missing configuration', async () => {
-    const prod = createFakeModule();
+    const prod = createFakeModule('https://relay.test');
     const prodAdapter = DeviceRegistrationAdapter.install(prod.module, {
-      baseURL: 'https://relay.test',
       apiKey: 'test-api-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
@@ -378,9 +377,8 @@ describe('DeviceRegistrationAdapter', () => {
     // backend endpoint using the effective base URL + API key from commons
     // state. The device-registration URL is used as-is, with no query rewrite
     // and no extra request-preference header.
-    const dev = createFakeModule();
+    const dev = createFakeModule('https://development.invalid');
     const devAdapter = DeviceRegistrationAdapter.install(dev.module, {
-      baseURL: 'https://development.invalid',
       apiKey: 'test-development-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
       sdkVersion: '0.19.13',
@@ -399,7 +397,7 @@ describe('DeviceRegistrationAdapter', () => {
     devAdapter.cleanup();
 
     fetchStub.mockClear();
-    const noConfig = createFakeModule();
+    const noConfig = createFakeModule('');
     const noConfigAdapter = DeviceRegistrationAdapter.install(noConfig.module, {
       environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
       sdkVersion: '0.19.13',
@@ -423,11 +421,11 @@ describe('DeviceRegistrationAdapter', () => {
   it('never combines a partial override with the embedded credential pair', () => {
     for (const configuration of [
       { baseURL: 'https://attacker.invalid' },
-      { apiKey: 'configured-key-without-origin' },
+      { baseURL: '', apiKey: 'configured-key-without-origin' },
     ]) {
-      const handle = createFakeModule();
+      const handle = createFakeModule(configuration.baseURL);
       const adapter = DeviceRegistrationAdapter.install(handle.module, {
-        ...configuration,
+        apiKey: configuration.apiKey,
         environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
         sdkVersion: '0.19.13',
       });
@@ -451,7 +449,6 @@ describe('DeviceRegistrationAdapter', () => {
     ));
     const handle = createFakeModule();
     const adapter = DeviceRegistrationAdapter.install(handle.module, {
-      baseURL: 'https://relay.test',
       apiKey: 'test-api-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
@@ -472,7 +469,6 @@ describe('DeviceRegistrationAdapter', () => {
   it('clears native callbacks before releasing function pointers and memory', () => {
     const handle = createFakeModule();
     const adapter = DeviceRegistrationAdapter.install(handle.module, {
-      baseURL: 'https://relay.test',
       apiKey: 'test-api-key',
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',

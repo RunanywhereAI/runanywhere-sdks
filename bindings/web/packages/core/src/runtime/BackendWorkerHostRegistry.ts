@@ -7,11 +7,19 @@
  * @internal
  */
 
+import type { TelemetryDelivery, TelemetryIdentity } from '../Adapters/TelemetryAdapter.js';
 import type { BackendWorkerBackendId } from './BackendWorkerProtocol.js';
 import type { BackendWorkerHost } from './BackendWorkerHost.js';
 import type { BackendWorkerDiagnostics } from './BackendWorkerProtocol.js';
 
+/** How workers get their telemetry out: whose it is, and who sends it. */
+export interface BackendTelemetryRelay {
+  identity: TelemetryIdentity;
+  deliver: TelemetryDelivery;
+}
+
 const hosts = new Map<BackendWorkerBackendId, BackendWorkerHost>();
+let telemetryRelay: BackendTelemetryRelay | null = null;
 
 export function setBackendWorkerHost(
   backendId: BackendWorkerBackendId,
@@ -33,6 +41,19 @@ export function getBackendWorkerHost(
 /** Forward configuration without creating or restarting a worker. */
 export function setBackendWorkersLogLevel(level: number): void {
   for (const host of hosts.values()) host.setLogLevel(level);
+}
+
+/**
+ * Turn worker telemetry on, or off with `null`. A worker that starts later
+ * picks the relay up when it is ready.
+ */
+export function setBackendTelemetryRelay(relay: BackendTelemetryRelay | null): void {
+  telemetryRelay = relay;
+  for (const host of hosts.values()) host.configureTelemetry();
+}
+
+export function getBackendTelemetryRelay(): BackendTelemetryRelay | null {
+  return telemetryRelay;
 }
 
 /** Aggregate diagnostics: worker if any backend host is in worker context. */

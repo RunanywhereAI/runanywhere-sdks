@@ -1212,7 +1212,7 @@ export const SDKCore = {
         // `isInitialized` stays false.
         await CommonsModule.shared.ensureLoaded({
           apiKey: _initOptions.apiKey,
-          baseURL: _initOptions.baseURL,
+          deviceId: ensureDeviceId(),
           environment: env,
           sdkVersion: SDK_VERSION,
         });
@@ -1232,8 +1232,6 @@ export const SDKCore = {
         }
 
         _isInitialized = true;
-
-        ensureDeviceId();
 
         logger.info('RunAnywhere Web SDK initialized successfully');
         EventBus.shared.publish('sdk.initialized', EventCategory.EVENT_CATEGORY_INITIALIZATION, {

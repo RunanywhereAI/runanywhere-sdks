@@ -12,6 +12,7 @@ import type {
   BackendWorkerModality,
   BackendWorkerRequest,
   BackendWorkerResponse,
+  BackendWorkerTelemetryBatchResponse,
 } from './BackendWorkerProtocol.js';
 import {
   clearModelOwnedByBackendWorker,
@@ -25,6 +26,7 @@ function isWasmAbortMessage(message: string): boolean {
   return /Aborted\s*\(|RuntimeError:\s*Aborted/i.test(message);
 }
 import {
+  getBackendTelemetryRelay,
   getBackendWorkerHost,
   getRegisteredBackendWorkerDiagnostics,
   setBackendWorkerHost,
@@ -166,6 +168,7 @@ export class BackendWorkerHost {
         this.initResolve = null;
         this.initReject = null;
         this.executionContext = 'worker';
+        this.configureTelemetry();
         resolve();
       };
       this.initReject = (error: unknown) => {
@@ -203,6 +206,16 @@ export class BackendWorkerHost {
     } catch (error) {
       this.handleCrash(error);
     }
+  }
+
+  /** Pass the current telemetry relay on. A worker still starting gets it once ready. */
+  configureTelemetry(): void {
+    if (this.executionContext !== 'worker') return;
+    this.post({
+      type: 'configureTelemetry',
+      requestId: this.nextRequestId('telemetry'),
+      identity: getBackendTelemetryRelay()?.identity ?? null,
+    });
   }
 
   async loadModel(
@@ -400,7 +413,29 @@ export class BackendWorkerHost {
     this.worker.postMessage(request, transfer);
   }
 
+  private async deliverTelemetry(
+    { requestId, batch }: BackendWorkerTelemetryBatchResponse,
+  ): Promise<void> {
+    const worker = this.worker;
+    let error: string | undefined;
+    try {
+      const relay = getBackendTelemetryRelay();
+      if (!relay) throw new Error('telemetry is off');
+      await relay.deliver(batch);
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : String(reason);
+    }
+    // A replaced worker never sent this batch.
+    if (worker && worker === this.worker) {
+      worker.postMessage({ type: 'telemetryResult', requestId, error });
+    }
+  }
+
   private handleResponse(response: BackendWorkerResponse): void {
+    if (response.type === 'telemetryBatch') {
+      void this.deliverTelemetry(response);
+      return;
+    }
     if (response.type === 'ready') {
       this.initResolve?.();
       return;

@@ -39,6 +39,12 @@ import {
 import { ModelRegistryAdapter } from '../Adapters/ModelRegistryAdapter.js';
 import { TelemetryAdapter, type TelemetryModule } from '../Adapters/TelemetryAdapter.js';
 import {
+  createTelemetryDelivery,
+  type BackendStateModule,
+  type TelemetryConfiguration,
+} from '../Adapters/TelemetryDelivery.js';
+import { setBackendTelemetryRelay } from './BackendWorkerHostRegistry.js';
+import {
   getModuleForCapability,
   registerWasmModule,
   unregisterWasmModule,
@@ -104,6 +110,9 @@ interface CreateModuleOptions {
 }
 type CreateModuleFn = (options?: CreateModuleOptions) => Promise<CoreCommonsModule>;
 
+/** What the browser adapters need from the `initialize()` call. */
+export type CommonsConfiguration = DeviceRegistrationConfiguration & TelemetryConfiguration;
+
 // ---------------------------------------------------------------------------
 // CommonsModule — singleton WASM loader for the core racommons artifact.
 // ---------------------------------------------------------------------------
@@ -156,7 +165,7 @@ export class CommonsModule {
   // Loading
   // -----------------------------------------------------------------------
 
-  async ensureLoaded(configuration: DeviceRegistrationConfiguration): Promise<void> {
+  async ensureLoaded(configuration: CommonsConfiguration): Promise<void> {
     if (this._loaded) return;
     if (this._loading) {
       await this._loading;
@@ -179,6 +188,7 @@ export class CommonsModule {
 
     // Telemetry first: it flushes the final batch through the still-registered
     // fetch transport before the module + event sink are torn down.
+    setBackendTelemetryRelay(null);
     if (this._telemetryAdapter) {
       try {
         this._telemetryAdapter.uninstall();
@@ -252,7 +262,7 @@ export class CommonsModule {
     throw new AggregateError(failures, 'Multiple Commons teardown operations failed');
   }
 
-  private async _doLoad(configuration: DeviceRegistrationConfiguration): Promise<void> {
+  private async _doLoad(configuration: CommonsConfiguration): Promise<void> {
     // If a sibling backend has already registered for 'commons', reuse it —
     // the per-capability registry returns whichever module currently owns
     // the SDK-state surface. Avoids loading the core artifact twice when an
@@ -270,7 +280,7 @@ export class CommonsModule {
       this._storageAnalyzerAdapter = await BrowserStorageAnalyzerAdapter.install(
         existing as unknown as BrowserStorageAnalyzerModule,
       );
-      this._telemetryAdapter = TelemetryAdapter.install(existing as unknown as TelemetryModule, configuration);
+      this._installTelemetry(existing, configuration);
       this._loaded = true;
       return;
     }
@@ -324,10 +334,7 @@ export class CommonsModule {
       // manager before rac_sdk_init_phase1 for the same reason). The adapter
       // delivers batches over the browser fetch API, independent of any WASM
       // transport registration.
-      this._telemetryAdapter = TelemetryAdapter.install(
-        this._module as unknown as TelemetryModule,
-        configuration,
-      );
+      this._installTelemetry(this._module, configuration);
       // Lazy import to avoid a static circular dependency with
       // `../Public/RunAnywhere`.
       const { completeNativePhase1ForModule } = await import('../Public/SDKCore.js');
@@ -369,6 +376,20 @@ export class CommonsModule {
         `Failed to load Commons WASM module: ${message}`,
       );
     }
+  }
+
+  /** Report this module's events and those of every backend worker. */
+  private _installTelemetry(module: CoreCommonsModule, configuration: CommonsConfiguration): void {
+    const { deviceId, environment, sdkVersion } = configuration;
+    const identity = { deviceId, sdkVersion };
+    const deliver = createTelemetryDelivery(module as unknown as BackendStateModule, configuration);
+    this._telemetryAdapter = TelemetryAdapter.install(
+      module as unknown as TelemetryModule,
+      identity,
+      environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
+      deliver,
+    );
+    setBackendTelemetryRelay({ identity, deliver });
   }
 
   private async _initRACommons(): Promise<void> {

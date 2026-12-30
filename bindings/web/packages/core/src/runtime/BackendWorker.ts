@@ -4,6 +4,12 @@
  * @internal
  */
 
+import {
+  TelemetryAdapter,
+  type TelemetryDelivery,
+  type TelemetryIdentity,
+  type TelemetryModule,
+} from '../Adapters/TelemetryAdapter.js';
 import type {
   BackendWorkerInferenceKind,
   BackendWorkerLoadModelRequest,
@@ -22,6 +28,8 @@ export interface BackendWorkerScope {
 export interface BackendWorkerHandlers {
   init?(payload: unknown): Promise<void> | void;
   setLogLevel?(level: number): void;
+  /** The worker's WASM module, whose events are reported as telemetry. */
+  telemetryModule?(): TelemetryModule;
   loadModel?(
     modality: BackendWorkerModality,
     payload: unknown,
@@ -56,6 +64,26 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
       throw new Error('Backend worker logLevel must be an integer from 0 to 5');
     }
     handlers.setLogLevel?.(level);
+  };
+
+  let telemetry: TelemetryAdapter | null = null;
+  let batchCounter = 0;
+  const undeliveredBatches = new Map<string, (error?: string) => void>();
+  const deliverThroughHost: TelemetryDelivery = (batch) => new Promise((resolve, reject) => {
+    batchCounter += 1;
+    const requestId = `telemetry-${batchCounter}`;
+    undeliveredBatches.set(requestId, (error) => {
+      undeliveredBatches.delete(requestId);
+      if (error === undefined) resolve();
+      else reject(new Error(error));
+    });
+    scope.postMessage({ type: 'telemetryBatch', requestId, batch });
+  });
+  const configureTelemetry = (identity: TelemetryIdentity | null): void => {
+    telemetry?.uninstall();
+    telemetry = null;
+    const module = identity && handlers.telemetryModule?.();
+    if (module) telemetry = TelemetryAdapter.install(module, identity, false, deliverThroughHost);
   };
 
   const postError = (message: string, requestId?: string): void => {
@@ -98,12 +126,16 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
             setLogLevel(request.logLevel);
             scope.postMessage({ type: 'complete', requestId: request.requestId });
             return;
+          case 'telemetryResult':
+            undeliveredBatches.get(request.requestId)?.(request.error);
+            return;
           case 'health': {
             const health = await handlers.health?.() ?? { healthy: initialized };
             scope.postMessage({ type: 'health', requestId: request.requestId, ...health });
             return;
           }
           case 'teardown':
+            configureTelemetry(null);
             await handlers.teardown?.();
             initialized = false;
             scope.postMessage({ type: 'complete', requestId: request.requestId });
@@ -118,6 +150,10 @@ export function runBackendWorker(scope: BackendWorkerScope, handlers: BackendWor
         }
 
         switch (request.type) {
+          case 'configureTelemetry':
+            configureTelemetry(request.identity);
+            scope.postMessage({ type: 'complete', requestId: request.requestId });
+            return;
           case 'loadModel':
           case 'unloadModel':
             await runUnary(request);

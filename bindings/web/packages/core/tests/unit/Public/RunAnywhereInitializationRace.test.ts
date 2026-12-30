@@ -75,28 +75,22 @@ describe('RunAnywhere initialization lifetime', () => {
   });
 
   it('rolls back native state before reinitializing with a new configuration', async () => {
-    const configurations: Array<{ apiKey?: string; baseURL?: string }> = [];
+    const configurations: Array<{ apiKey?: string; deviceId: string }> = [];
+    let rejectLoad = true;
     vi.spyOn(CommonsModule.prototype, 'ensureLoaded').mockImplementation((configuration) => {
       configurations.push(configuration);
-      return Promise.resolve();
+      return rejectLoad ? Promise.reject(new Error('phase 1 failed')) : Promise.resolve();
     });
     const nativeShutdown = vi.spyOn(CommonsModule.prototype, 'shutdown');
-    let rejectPersistence = true;
-    vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
-      if (rejectPersistence) throw new Error('quota denied');
-      values.set(key, value);
-    });
 
     await expect(RunAnywhere.initialize({
       apiKey: 'first-key',
       baseURL: 'https://first.example',
-    })).rejects.toMatchObject({
-      proto: { message: expect.stringContaining('Failed to persist browser device identity') },
-    });
+    })).rejects.toThrow('phase 1 failed');
     expect(nativeShutdown).toHaveBeenCalledOnce();
     expect(RunAnywhere.isInitialized).toBe(false);
 
-    rejectPersistence = false;
+    rejectLoad = false;
     await RunAnywhere.initialize({
       apiKey: 'second-key',
       baseURL: 'https://second.example',
@@ -105,11 +99,11 @@ describe('RunAnywhere initialization lifetime', () => {
     expect(configurations).toHaveLength(2);
     expect(configurations[0]).toMatchObject({
       apiKey: 'first-key',
-      baseURL: 'https://first.example',
+      deviceId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     expect(configurations[1]).toMatchObject({
       apiKey: 'second-key',
-      baseURL: 'https://second.example',
+      deviceId: configurations[0]!.deviceId,
     });
     expect(RunAnywhere.isInitialized).toBe(true);
   });
