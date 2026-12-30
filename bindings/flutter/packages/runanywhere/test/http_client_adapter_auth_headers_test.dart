@@ -12,6 +12,7 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runanywhere/adapters/http_client_adapter.dart';
+import 'package:runanywhere/native/dart_bridge_auth.dart';
 
 void main() {
   group('buildAuthHeaders', () {
@@ -116,6 +117,54 @@ void main() {
 
       expect(token, isNull);
       expect(reportedError, isA<StateError>());
+    });
+  });
+
+  group('resolveRenewedToken', () {
+    Future<String?> resolve({
+      required String? stored,
+      required bool needsRefresh,
+      String? Function(String? stored)? renewed,
+    }) {
+      var token = stored;
+      return resolveRenewedToken(
+        readToken: () => token,
+        needsRefresh: () => needsRefresh,
+        renew: () async => token = renewed!(token),
+      );
+    }
+
+    test('a token that is still good is used without a renewal', () async {
+      expect(await resolve(stored: 'jwt', needsRefresh: false), 'jwt');
+    });
+
+    test('a token about to run out is renewed first', () async {
+      expect(
+        await resolve(
+          stored: 'old',
+          needsRefresh: true,
+          renewed: (_) => 'new',
+        ),
+        'new',
+      );
+    });
+
+    test('a renewal that failed leaves the old token', () async {
+      expect(
+        await resolve(
+          stored: 'old',
+          needsRefresh: true,
+          renewed: (stored) => stored,
+        ),
+        'old',
+      );
+    });
+
+    test('a token that commons dropped during the renewal is not used', () async {
+      expect(
+        await resolve(stored: 'old', needsRefresh: true, renewed: (_) => null),
+        isNull,
+      );
     });
   });
 

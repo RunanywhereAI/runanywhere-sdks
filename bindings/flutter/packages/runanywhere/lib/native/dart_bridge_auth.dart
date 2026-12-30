@@ -3,6 +3,7 @@
 import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
@@ -12,6 +13,23 @@ import 'package:runanywhere/native/dart_bridge_sdk_init.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
+
+/// The access token for a request, renewed first when it is about to run out.
+///
+/// It is read again after the renewal, also when that failed: the old token can
+/// be valid for a little longer, but commons drops it when the backend refused
+/// the account or the app signed out meanwhile.
+@visibleForTesting
+Future<String?> resolveRenewedToken({
+  required String? Function() readToken,
+  required bool Function() needsRefresh,
+  required Future<void> Function() renew,
+}) async {
+  final current = readToken();
+  if (current != null && current.isNotEmpty && !needsRefresh()) return current;
+  await renew();
+  return readToken();
+}
 
 // =============================================================================
 // Secure Storage Callbacks
@@ -257,27 +275,14 @@ class DartBridgeAuth {
 
   /// Token resolver consumed by [HTTPClientAdapter] to attach a valid
   /// bearer on `requiresAuth: true` requests. Returns null when no
-  /// token is available (adapter falls back to API key).
+  /// token is available (the adapter does not send the request then).
   Future<String?> _resolveToken({required bool requiresAuth}) async {
     if (!requiresAuth) return null;
-
-    final current = getAccessToken();
-    if (current != null && current.isNotEmpty && !needsRefresh()) {
-      return current;
-    }
-
-    final refreshed = await _retryHTTPViaCommons();
-    if (refreshed != null && refreshed.isNotEmpty) return refreshed;
-
-    // A proactive refresh just failed (init race / transient network). Prefer a
-    // still-usable live token over giving up — returning empty here makes the
-    // adapter fall back to `Bearer <apiKey>`, which is a guaranteed 401 on the
-    // JWT-only V2 telemetry endpoints. The adapter's 401-retry path
-    // (_refreshForAdapter) still handles the case where this token is truly
-    // expired, so we never strand an auth'd request that had a valid token.
-    if (current != null && current.isNotEmpty) return current;
-
-    return null;
+    return resolveRenewedToken(
+      readToken: getAccessToken,
+      needsRefresh: needsRefresh,
+      renew: _retryHTTPViaCommons,
+    );
   }
 
   /// Adapter-facing refresh hook. Returns the new access token, or
