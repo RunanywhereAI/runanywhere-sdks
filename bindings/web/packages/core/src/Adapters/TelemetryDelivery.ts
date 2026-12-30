@@ -52,10 +52,17 @@ export function createTelemetryRoute(
     return ptr ? module.UTF8ToString(ptr) : '';
   };
 
-  const post = async (endpoint: string, body: string, accessToken = ''): Promise<string> => {
-    // Read per request: the core learns the URL in phase 1 (it fills in the baked
-    // one for keyless development).
-    const url = resolveControlPlaneURL(readString(module._rac_state_get_base_url), endpoint);
+  // Read per request: the core learns the URL in phase 1 (it fills in the baked
+  // one for keyless development).
+  const readBaseURL = (): string => readString(module._rac_state_get_base_url);
+
+  const post = async (
+    baseURL: string,
+    endpoint: string,
+    body: string,
+    accessToken = '',
+  ): Promise<string> => {
+    const url = resolveControlPlaneURL(baseURL, endpoint);
     if (!url) throw new Error('telemetry base URL unavailable');
 
     // Not AbortSignal.timeout: the SDK supports browsers that lack it.
@@ -79,20 +86,27 @@ export function createTelemetryRoute(
       clearTimeout(timer);
     }
   };
-  const renewToken = createTokenRenewal(module, post);
+  const renewToken = createTokenRenewal(
+    module,
+    (endpoint, body) => post(readBaseURL(), endpoint, body),
+  );
   const readAccessToken = (): string => readString(module._rac_auth_get_access_token);
 
   const deliver: TelemetryDelivery = async ({ endpoint, body }) => {
+    const baseURL = readBaseURL();
     let accessToken = '';
     if (needsAccount) {
+      accessToken = readAccessToken();
       if (module._rac_auth_needs_refresh?.()) {
         // Without a new token the backend refuses the batch and the core retries it.
         await renewToken().catch(() => logger.warning('Access token not renewed.'));
+        // A shutdown clears the core's URL and token. Its last batches still go out,
+        // with the token they had.
+        if (readBaseURL()) accessToken = readAccessToken();
       }
-      accessToken = readAccessToken();
       if (!accessToken) throw new Error('not signed in yet');
     }
-    await post(endpoint, body, accessToken);
+    await post(baseURL, endpoint, body, accessToken);
   };
   return { isReady: () => !needsAccount || readAccessToken() !== '', deliver };
 }

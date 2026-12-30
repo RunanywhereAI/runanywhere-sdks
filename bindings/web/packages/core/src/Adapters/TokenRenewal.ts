@@ -9,9 +9,10 @@
 const REFRESH_ENDPOINT = '/api/v1/auth/sdk/refresh';
 const AUTHENTICATE_ENDPOINT = '/api/v1/auth/sdk/authenticate';
 
-// The core reports every answer as an event, and that is a batch of its own. When the
-// new token is about to run out as well, that batch must not ask for the next one.
-const PAUSE_AFTER_ANSWER_MS = 60_000;
+// The core reports every answer as an event, and its flush timer sends that a few
+// seconds later. When the new token is about to run out as well, that batch must not
+// ask for the next one. Shorter than a token lives, so none is used after its end.
+const PAUSE_AFTER_ANSWER_MS = 20_000;
 
 /** The core exports that hold the account. */
 export interface AuthModule {
@@ -51,8 +52,8 @@ export function backendError(status: number): Error {
  * `send` posts a body and returns the answer. It throws `BackendRefusal` when the
  * backend says no, and anything else when it could not be reached or cannot answer now.
  *
- * Callers that ask while a renewal is running share it. For a minute after the core got
- * an answer nothing is renewed, and the token stays the one that answer left.
+ * Callers that ask while a renewal is running share it. Shortly after the core got an
+ * answer nothing is renewed, and the token stays the one that answer left.
  */
 export function createTokenRenewal(
   module: AuthModule,

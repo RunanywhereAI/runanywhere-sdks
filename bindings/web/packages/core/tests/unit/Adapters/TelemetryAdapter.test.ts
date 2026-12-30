@@ -237,7 +237,7 @@ describe('TelemetryAdapter backend contract', () => {
       expect(bearers()).toEqual(['Bearer new-jwt', 'Bearer new-jwt', 'Bearer new-jwt']);
     });
 
-    it('waits a minute before it renews a token that is about to run out again', async () => {
+    it('does not renew a token that is about to run out again at once, but before it has', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       try {
         const fake = signedIn();
@@ -252,12 +252,32 @@ describe('TelemetryAdapter backend contract', () => {
         expect(sent(REFRESH)).toHaveLength(1);
         expect(new Set(bearers())).toEqual(new Set(['Bearer short-jwt']));
 
-        vi.setSystemTime(Date.now() + 60_000);
+        answer({ [REFRESH]: tokens('new-jwt', 'refresh-3') });
+        vi.setSystemTime(Date.now() + 23_000);
         fake.send();
-        await vi.waitFor(() => expect(sent(REFRESH)).toHaveLength(2));
+        await vi.waitFor(() => expect(fake.completions).toHaveLength(5));
+        expect(sent(REFRESH)).toHaveLength(2);
+        expect(bearers().slice(3)).toEqual(['Bearer new-jwt', 'Bearer new-jwt']);
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('still sends the last batch when the SDK shuts down during the renewal', async () => {
+      const fake = signedIn();
+      let answerRefresh: (response: Response) => void = () => undefined;
+      answer({ [REFRESH]: () => new Promise<Response>((resolve) => { answerRefresh = resolve; }) });
+
+      fake.send();
+      await vi.waitFor(() => expect(sent(REFRESH)).toHaveLength(1));
+      // What the core's shutdown leaves.
+      Object.assign(fake.state, { baseURL: '', accessToken: '', refreshToken: '' });
+      adapter?.uninstall();
+      answerRefresh(tokens('new-jwt', 'refresh-2')());
+
+      await vi.waitFor(() => expect(bearers()).toEqual(['Bearer old-jwt']));
+      expect(new URL(fetchStub.mock.calls.at(-1)?.[0] as string).origin).toBe('https://backend.test');
+      expect(fake.state.accessToken).toBe('');
     });
 
     it('signs in with the key when the refresh token is refused', async () => {

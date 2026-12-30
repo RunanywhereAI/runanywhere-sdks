@@ -4,6 +4,10 @@ import {
   DeviceRegistrationAdapter,
   type DeviceRegistrationModule,
 } from '../../../src/Adapters/DeviceRegistrationAdapter';
+import {
+  RAC_ENV_DEVELOPMENT,
+  RAC_ENV_PRODUCTION,
+} from '../../../src/Foundation/RACEnvironment';
 
 type Trampoline = (...args: number[]) => number | bigint | void;
 
@@ -260,10 +264,10 @@ function callback(handle: FakeModuleHandle, offset: number): Trampoline {
 }
 
 /** Register as the core does when the SDK starts, retries HTTP or renews its token. */
-function register(handle: FakeModuleHandle): number {
+function register(handle: FakeModuleHandle, environment = RAC_ENV_PRODUCTION): number {
   const run = handle.module._rac_device_manager_register_if_needed;
   if (!run) throw new Error('Missing native registration.');
-  return run(2, 0);
+  return run(environment, 0);
 }
 
 describe('DeviceRegistrationAdapter', () => {
@@ -418,7 +422,7 @@ describe('DeviceRegistrationAdapter', () => {
       environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
       sdkVersion: '0.19.13',
     });
-    register(dev);
+    register(dev, RAC_ENV_DEVELOPMENT);
     await DeviceRegistrationAdapter.waitForPendingRegistration(dev.module);
     expect(dev.registrations).toEqual([-100, 0]);
     expect(fetchStub.mock.calls[0][0]).toBe('https://development.invalid/api/v1/devices/register');
