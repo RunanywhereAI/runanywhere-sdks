@@ -95,11 +95,11 @@ export interface InitializeOptions {
  * - `disabled` — this build has no control plane, or no credentials were given.
  *   Local inference is fully usable; there is nothing to retry.
  * - `authenticated` — the handshake completed and the token is live.
- * - `offline` — the handshake ran and could not reach the backend, or the app
- *   called {@link AuthNamespace.clear}. {@link AuthNamespace.retry} is the fix.
- * - `rejected` — the backend answered and refused, at the start or when the token
- *   was renewed. Usually a bad API key, and retrying with the same credentials
- *   will fail the same way.
+ * - `offline` — not signed in: the handshake could not reach the backend, the
+ *   token was lost later, or the app called {@link AuthNamespace.clear}.
+ *   {@link AuthNamespace.retry} is the fix.
+ * - `rejected` — the backend answered and refused. Usually a bad API key, and
+ *   retrying with the same credentials will fail the same way.
  */
 export type AuthStatus = 'disabled' | 'authenticated' | 'offline' | 'rejected';
 
@@ -120,7 +120,7 @@ export interface AuthNamespace {
   state(): Promise<AuthInfo>;
   /** Re-run the HTTP setup an offline start skipped, then report the new state. */
   retry(): Promise<AuthInfo>;
-  /** Forget the stored tokens; the next `initialize` authenticates from scratch. */
+  /** Forget the stored tokens; `retry` or the next `initialize` authenticates from scratch. */
   clear(): Promise<void>;
 }
 
@@ -558,6 +558,8 @@ async function seedCatalog(backend: RaBackend): Promise<void> {
 export interface Facade {
   api: RunAnywhereApi;
   controlPlane(): ControlPlaneOutcome;
+  /** Whether the app called `auth.clear()` and has not signed in again. */
+  isSignedOut(): boolean;
   /** Keep how the last sign-in went, and tell the app when it failed. */
   reportControlPlane(outcome: ControlPlaneOutcome): void;
 }
@@ -581,6 +583,7 @@ export function createFacade(backend: RaBackend): Facade {
   let initializing: Promise<void> | null = null;
   /** How the last sign-in went; null until there was one. */
   let controlPlane: ControlPlaneOutcome | null = null;
+  let signedOut = false;
   let baseDir: string | undefined;
   let hasAccount = false;
 
@@ -640,6 +643,7 @@ export function createFacade(backend: RaBackend): Facade {
     baseDir = options.baseDir;
     hasAccount = Boolean(options.apiKey?.trim());
     controlPlane = null;
+    signedOut = false;
     initializing = (async () => {
       await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });
       version = await backend.version();
@@ -747,8 +751,7 @@ export function createFacade(backend: RaBackend): Facade {
     if (state.authenticated) return { ...state, status: 'authenticated', message: '' };
     const { status, message } = controlPlane ?? CONTROL_PLANE_DISABLED;
     if (status === 'authenticated') {
-      // Commons forgets a token only when the backend refuses the key as well.
-      return { ...state, status: 'rejected', message: 'the backend no longer accepts the apiKey' };
+      return { ...state, status: 'offline', message: 'the access token could not be renewed' };
     }
     return { ...state, status, message };
   }
@@ -758,6 +761,7 @@ export function createFacade(backend: RaBackend): Facade {
     async retry() {
       requireReady();
       if (!controlPlane || controlPlane.status === 'disabled') return authInfo();
+      signedOut = false;
       try {
         controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId, hasAccount);
       } catch (error) {
@@ -775,6 +779,7 @@ export function createFacade(backend: RaBackend): Facade {
       await backend.clearAuth();
       if (controlPlane && controlPlane.status !== 'disabled') {
         controlPlane = { ...controlPlane, status: 'offline', message: 'signed out' };
+        signedOut = true;
       }
     },
   };
@@ -833,6 +838,7 @@ export function createFacade(backend: RaBackend): Facade {
   return {
     api,
     controlPlane: () => controlPlane ?? CONTROL_PLANE_DISABLED,
+    isSignedOut: () => signedOut,
     reportControlPlane,
   };
 }

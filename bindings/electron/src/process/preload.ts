@@ -170,11 +170,14 @@ function restoreHost(options: InitializeOptions): void {
   // Creating a facade points the audio helpers at its backend.
   bindAudioBackend(backend);
   replacement.api.initialize(options).then(
-    () => {
+    async () => {
+      // The start signs in. An app that has signed out stays signed out: what cannot
+      // be deleted from the store is not used by this host.
+      if (isSignedOut()) await replacement.api.auth.clear().catch(() => {});
       // A host that died meanwhile left the gate to its own replacement.
       if (deadHosts !== deadBefore) return;
       restore = null;
-      reportControlPlane(replacement.controlPlane());
+      if (!isSignedOut()) reportControlPlane(replacement.controlPlane());
       markReady();
     },
     (error: Error) => {
@@ -199,7 +202,7 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 // namespaces the main process has without a second implementation. Everything
 // it returns is contextBridge-safe (see iter.ts's bridgeStream).
 const backend = new RpcBackend(send);
-const { api: v3, reportControlPlane } = createFacade(backend);
+const { api: v3, isSignedOut, reportControlPlane } = createFacade(backend);
 
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,

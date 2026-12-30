@@ -573,6 +573,30 @@ test('auth.state() tells how the sign-in of a replacement host went', { skip: SK
   assert.equal((await nextEvent).value.type, 'authFailed');
 });
 
+test('an app that signed out stays signed out when its host is replaced', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const auth = api.auth as AuthNamespace;
+  const first = connect(state);
+  const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
+  await Promise.all([api.initialize('/sec', '/base', account), pump(first, HOST_REPLIES)]);
+  await Promise.all([auth.clear(), pump(first, HOST_REPLIES)]);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const now = auth.state();
+  const second = connect(state);
+  await pump(second, { ...HOST_REPLIES, 'v3.authState': { authenticated: false } });
+  assert.deepEqual(second.posts.slice(-2).map((m) => m.method), ['v3.clearAuth', 'v3.authState']);
+  assert.equal((await now).message, 'signed out');
+
+  const signIn = auth.retry();
+  await pump(second, {
+    'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
+    'v3.authState': { authenticated: true },
+  });
+  assert.equal((await signIn).status, 'authenticated');
+});
+
 test('a host that dies late in its first start is replaced by one that is started', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;

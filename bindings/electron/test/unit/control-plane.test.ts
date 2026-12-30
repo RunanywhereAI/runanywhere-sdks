@@ -98,12 +98,14 @@ test('an explicit development environment keeps the key and the URL', async () =
   assert.equal(request.baseUrl, KEY.baseUrl);
 });
 
-test('auth.state() says so when the backend refuses to renew the token', async () => {
+test('auth.state() says so when the core lost the token later', async () => {
   const { sdk, loseToken } = await start(KEY);
   await loseToken();
-  const state = await sdk.auth.state();
-  assert.equal(state.status, 'rejected');
-  assert.match(state.message, /apiKey/);
+  const { status, message } = await sdk.auth.state();
+  assert.deepEqual(
+    { status, message },
+    { status: 'offline', message: 'the access token could not be renewed' }
+  );
 });
 
 test('auth.clear() signs out until the app signs in again', async () => {
