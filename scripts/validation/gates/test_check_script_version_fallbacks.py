@@ -858,6 +858,32 @@ def test_multiline_fallback_is_checked_and_reports_first_line(tmp_path):
     assert f"{relative}:{line}:" in result.stderr
     assert "1.12.18" in result.stderr
 
+def test_heredoc_substitution_comment_is_not_a_fallback(tmp_path):
+    relative = "scripts/setup/setup.sh"
+    sandbox = _mirror(tmp_path, writable={relative})
+    _append(
+        sandbox,
+        relative,
+        "cat <<EOF\n"
+        "$(echo ok # ${NDK_VERSION:-1.12.18})\n"
+        "EOF\n",
+    )
+    result = _run(sandbox)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_nested_parameter_expansion_in_single_quotes_is_literal(tmp_path):
+    relative = "scripts/setup/setup.sh"
+    sandbox = _mirror(tmp_path, writable={relative})
+    _append(
+        sandbox,
+        relative,
+        "X=\"${OTHER:-'${NDK_VERSION:-1.12.18}'}\"\n",
+    )
+    result = _run(sandbox)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 if __name__ == "__main__":
     tests = sorted(
         (name, value)

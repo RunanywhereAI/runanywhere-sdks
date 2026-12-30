@@ -260,30 +260,38 @@ def logical_lines(text):
     def scan_substitution(line, pos, line_no, terminator):
         quote = None
         depth = 1 if terminator == ")" else 0
+        prev = None
         while pos < len(line):
             ch = line[pos]
             if quote == "'":
                 append(ch, line_no, "'")
                 if ch == "'":
                     quote = None
+                prev = ch
                 pos += 1
                 continue
             if quote == '"':
                 if ch == "\\" and pos + 1 < len(line):
                     append(ch, line_no, '"')
                     append(line[pos + 1], line_no, '"', True)
+                    prev = line[pos + 1]
                     pos += 2
                     continue
                 append(ch, line_no, '"')
                 if ch == '"':
                     quote = None
+                prev = ch
                 pos += 1
                 continue
             if ch == "\\" and pos + 1 < len(line):
                 append(ch, line_no, None)
                 append(line[pos + 1], line_no, None, True)
+                prev = line[pos + 1]
                 pos += 2
                 continue
+            if ch == "#" and (prev is None or prev in " \t;|&()<>"):
+                return len(line)
+            prev = ch
             if ch == "'":
                 quote = "'"
                 append(ch, line_no, "'")
@@ -305,6 +313,7 @@ def logical_lines(text):
             elif ch == terminator:
                 append(ch, line_no, '"')
                 return pos + 1
+            prev = ch
             append(ch, line_no, None)
             pos += 1
         return pos
@@ -401,7 +410,12 @@ def logical_lines(text):
                 i += 1
                 continue
             if quote == '"':
-                if ch == "$" and i + 1 < len(line) and line[i + 1] == "{":
+                if (
+                    frame.get("param_depth", 0) == 0
+                    and ch == "$"
+                    and i + 1 < len(line)
+                    and line[i + 1] == "{"
+                ):
                     append(ch, line_no, '"')
                     append("{", line_no, '"')
                     frames[-1]["param_depth"] = 1
