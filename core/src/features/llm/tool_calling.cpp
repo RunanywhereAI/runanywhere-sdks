@@ -1682,7 +1682,7 @@ static ToolParseStatus parse_pythonic_single_call(const std::string& call_str,
         // `[a(x="1"), b(y="2")]` the last ')' belongs to b, not to a.
         size_t args_end = find_matching_paren(call_str, paren_pos);
         if (args_end == std::string::npos) {
-            args_end = call_str.size();
+            return ToolParseStatus::kNoMatch;
         }
         const std::string args_str = call_str.substr(args_start, args_end - args_start);
         if (!lfm2_arguments_to_json(args_str, &json_args)) {
