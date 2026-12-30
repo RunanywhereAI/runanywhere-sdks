@@ -48,8 +48,6 @@ internal object CppBridgeTelemetry {
 
     @Volatile private var telemetryManagerHandle: Long = 0
 
-    @Volatile private var _baseUrl: String? = null
-
     @Volatile private var _apiKey: String? = null
 
     @Volatile private var telemetryHttpDisabled: Boolean = false
@@ -138,12 +136,15 @@ internal object CppBridgeTelemetry {
                     ) {
                         synchronized(lock) {
                             if (callbackLifetime !== lifetime) return
+                            val managerHandle = telemetryManagerHandle
                             lifetime.scope.launch {
-                                performTelemetryHttp(
-                                    path = endpoint,
-                                    json = body,
-                                    requiresAuth = requiresAuth,
-                                )
+                                val error =
+                                    performTelemetryHttp(
+                                        path = endpoint,
+                                        json = body,
+                                        requiresAuth = requiresAuth,
+                                    )
+                                RunAnywhereBridge.racTelemetryManagerHttpComplete(managerHandle, error)
                             }
                         }
                     }
@@ -227,7 +228,6 @@ internal object CppBridgeTelemetry {
                 telemetryHttpDisabled = false
                 isRegistered = false
                 _apiKey = null
-                _baseUrl = null
             }
         }
 
@@ -263,15 +263,9 @@ internal object CppBridgeTelemetry {
     // Phase 1 init). Mirrors Swift, where the same values feed
     // `CppBridge.HTTP.configure(baseURL:apiKey:)`.
 
-    fun setBaseUrl(url: String) {
-        _baseUrl = url
-    }
-
     fun setApiKey(key: String) {
         _apiKey = key
     }
-
-    fun getBaseUrl(): String? = _baseUrl
 
     fun getApiKey(): String? = _apiKey
 
@@ -290,32 +284,32 @@ internal object CppBridgeTelemetry {
      * Forward a telemetry HTTP request from C++ through the canonical
      * [HTTPClientAdapter]. Mirrors Swift's `performTelemetryHTTP(...)`.
      *
-     * Skipped silently when the adapter has no usable configuration —
-     * matches Swift's `CppBridge.HTTP.hasUsableConfiguration` + `isConfigured`
-     * preflight. Every environment goes through this same gate; there is no
-     * dev-only config branch (mirrors Swift after the dev-config trim).
+     * Not sent when the adapter has no usable configuration — matches Swift's
+     * `CppBridge.HTTP.hasUsableConfiguration` preflight. Every environment goes
+     * through this same gate.
+     *
+     * @return null when the batch was delivered, otherwise why it was not.
      */
     private suspend fun performTelemetryHttp(
         path: String,
         json: String,
         requiresAuth: Boolean,
-    ) {
+    ): String? {
         if (telemetryHttpDisabled) {
             log(CppBridgePlatformAdapter.LogLevel.DEBUG, "Skipping telemetry $path: endpoint disabled")
-            return
+            return "telemetry endpoint disabled"
         }
-        if (!HTTPClientAdapter.hasUsableConfiguration || !HTTPClientAdapter.isConfigured) {
+        if (!HTTPClientAdapter.hasUsableConfiguration) {
             log(
                 CppBridgePlatformAdapter.LogLevel.WARN,
-                "Skipping telemetry $path: HTTPClientAdapter not configured " +
-                    "(hasUsableConfiguration=${HTTPClientAdapter.hasUsableConfiguration}, " +
-                    "isConfigured=${HTTPClientAdapter.isConfigured})",
+                "Telemetry $path not sent: HTTPClientAdapter not configured",
             )
-            return
+            return "HTTP not configured"
         }
-        try {
+        return try {
             HTTPClientAdapter.post(path, json, requiresAuth = requiresAuth)
             log(CppBridgePlatformAdapter.LogLevel.INFO, "Telemetry sent to $path")
+            null
         } catch (e: Exception) {
             if (isInvalidTelemetryEndpoint(path, e.message)) {
                 telemetryHttpDisabled = true
@@ -323,9 +317,10 @@ internal object CppBridgeTelemetry {
                     CppBridgePlatformAdapter.LogLevel.WARN,
                     "Disabling telemetry HTTP for this session; endpoint rejected $path",
                 )
-                return
+            } else {
+                log(CppBridgePlatformAdapter.LogLevel.WARN, "Telemetry HTTP failed for $path")
             }
-            log(CppBridgePlatformAdapter.LogLevel.WARN, "Telemetry HTTP failed for $path")
+            "telemetry POST failed"
         }
     }
 

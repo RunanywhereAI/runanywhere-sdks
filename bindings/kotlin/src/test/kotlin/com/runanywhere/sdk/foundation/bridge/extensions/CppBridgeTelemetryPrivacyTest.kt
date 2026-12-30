@@ -11,12 +11,10 @@ class CppBridgeTelemetryPrivacyTest {
     @Test
     fun `unregister clears copied credentials without a native manager`() {
         CppBridgeTelemetry.setApiKey("copied-secret")
-        CppBridgeTelemetry.setBaseUrl("https://private.example")
 
         CppBridgeTelemetry.unregister()
 
         assertNull(CppBridgeTelemetry.getApiKey())
-        assertNull(CppBridgeTelemetry.getBaseUrl())
     }
 
     @Test

@@ -893,6 +893,14 @@ object RunAnywhereBridge {
     @JvmStatic
     external fun racTelemetryManagerFlush(handle: Long): Int
 
+    /**
+     * Report the outcome of one telemetry POST. The core re-sends a failed
+     * batch with backoff. Ignored when [handle] is no longer the live manager.
+     * @param error Reason for the failure, or null when the POST succeeded.
+     */
+    @JvmStatic
+    external fun racTelemetryManagerHttpComplete(handle: Long, error: String?)
+
     // EVENT TELEMETRY SINK (rac_events_set_telemetry_sink)
 
     /**
