@@ -188,18 +188,8 @@ export class CommonsModule {
       failures.push(error);
     };
 
-    // Telemetry first: it flushes the final batch through the still-registered
-    // fetch transport before the module + event sink are torn down. Workers have
-    // handed over every event already; only a batch that failed is lost.
+    // Workers have handed over every event already; only a batch that failed is lost.
     setBackendTelemetryRelay(null);
-    if (this._telemetryAdapter) {
-      try {
-        this._telemetryAdapter.uninstall();
-        this._telemetryAdapter = null;
-      } catch (error) {
-        recordFailure('TelemetryAdapter uninstall', error);
-      }
-    }
     if (this._storageAnalyzerAdapter) {
       try {
         this._storageAnalyzerAdapter.cleanup();
@@ -222,6 +212,15 @@ export class CommonsModule {
         this._nativeShutdownComplete = true;
       } catch (error) {
         recordFailure('rac_shutdown', error);
+      }
+    }
+    // After the core: its shutdown sends the last events and the batches that failed.
+    if (this._telemetryAdapter) {
+      try {
+        this._telemetryAdapter.uninstall();
+        this._telemetryAdapter = null;
+      } catch (error) {
+        recordFailure('TelemetryAdapter uninstall', error);
       }
     }
     if (this._platformAdapter) {
