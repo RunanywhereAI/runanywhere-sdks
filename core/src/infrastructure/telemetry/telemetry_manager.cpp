@@ -111,8 +111,9 @@ struct rac_telemetry_manager {
     std::deque<PendingBatch> retry_queue;
     std::mutex retry_mutex;
     static constexpr int MAX_SEND_ATTEMPTS = 3;
-    static constexpr size_t MAX_RETRY_QUEUE = 16;
-    static constexpr size_t MAX_INFLIGHT = 16;
+    static constexpr size_t MAX_RETRY_QUEUE = MAX_HTTP_QUEUE_SIZE;
+    // Every batch in the HTTP queue is also in flight, as are those polled last.
+    static constexpr size_t MAX_INFLIGHT = MAX_HTTP_QUEUE_SIZE + 16;
     static constexpr int64_t RETRY_BASE_DELAY_MS = 5000;
 };
 
@@ -127,6 +128,14 @@ namespace {
 // rac_telemetry_current_batch_id().
 thread_local uint32_t t_callback_batch_id = 0;
 thread_local uint32_t t_polled_batch_id = 0;
+
+/**
+ * Sending a batch can ask for a token, and that publishes these events. A batch
+ * of their own would ask again, so they go with the next one.
+ */
+bool comes_from_token_request(const char* event_type) {
+    return std::strncmp(event_type, "auth.", 5) == 0;
+}
 
 // Ids are unique across managers: a late outcome from a destroyed manager must
 // not match a batch of the one that replaced it. 0 means "no batch".
@@ -559,6 +568,10 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
 
     // Use WARN level for production visibility (INFO is filtered in production)
     RAC_LOG_DEBUG("Telemetry", "Telemetry event queued: %s", payload->event_type);
+
+    if (comes_from_token_request(payload->event_type)) {
+        return RAC_SUCCESS;
+    }
 
     // Auto-flush logic
     if (!manager->http_callback && !manager->http_wakeup) {

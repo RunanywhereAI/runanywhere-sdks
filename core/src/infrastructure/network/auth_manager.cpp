@@ -3,7 +3,6 @@
  * @brief Authentication state management implementation
  */
 
-#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -37,7 +36,6 @@ static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
 static uint64_t g_session = 0;
-static int64_t g_refresh_window_seconds = 60;  // how long before its end a token is renewed
 
 // =============================================================================
 // Helpers
@@ -215,7 +213,9 @@ static bool needs_refresh_locked() {
         return false;  // Known-fresh expiry with nothing to refresh toward.
     }
 
-    return g_auth_state.token_expires_at - current_time_seconds() <= g_refresh_window_seconds;
+    // Check if token expires within 60 seconds
+    int64_t now = current_time_seconds();
+    return (g_auth_state.token_expires_at - now) < 60;
 }
 
 bool rac_auth_needs_refresh(void) {
@@ -354,9 +354,6 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
 
     // Calculate expiry timestamp
     g_auth_state.token_expires_at = current_time_seconds() + response->expires_in;
-    // A renewal is an event that is sent with the new token. If that one counted
-    // as expiring at once, renewals would never end.
-    g_refresh_window_seconds = std::min(60, response->expires_in / 2);
     g_auth_state.is_authenticated = true;
 
     return 0;
@@ -385,12 +382,14 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
                      strstr(json, "\"device_registered\": false") != nullptr);
 
     int result;
+    bool renewed;
     {
         std::lock_guard<std::mutex> lock(g_auth_mutex);
         if (session != g_session) {
             rac_auth_response_free(&response);
             return RAC_ERROR_CANCELLED;
         }
+        renewed = is_authenticated_locked();
         result = update_auth_state_from_response_locked(&response);
 
         // Save to secure storage atomically while still holding the lock so
@@ -421,9 +420,12 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh, ui
     // deadlock.
     if (result == RAC_SUCCESS) {
         publish_auth_success_event(&response, refresh);
-        // A token is now available — drain telemetry batches deferred by the
-        // pre-auth flush gate (see rac_telemetry_manager_flush).
-        rac_events_flush_telemetry_sink();
+        // The first token: drain telemetry batches deferred by the pre-auth
+        // flush gate (see rac_telemetry_manager_flush). Not after a renewal: a
+        // batch can be what asked for it, and one more would ask again.
+        if (!renewed) {
+            rac_events_flush_telemetry_sink();
+        }
         // The freshly minted token is now available: run the forced
         // registration immediately so the server's placeholder row upgrades
         // this session instead of on the next launch.

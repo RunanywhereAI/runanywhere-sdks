@@ -22,9 +22,10 @@ uint64_t current_session();
 /**
  * Applies the answer to a refresh or authenticate request.
  *
- * `before_callbacks` runs when the tokens are stored and before events and a
- * device registration call into the platform. A callback may wait for a token on
- * another thread, so a lock that thread needs has to be released there.
+ * `before_callbacks` runs before events and a device registration call into the
+ * platform: after the tokens are stored, or before the failure event when the
+ * answer cannot be read or saved. A callback may wait for a token on another
+ * thread, so a lock that thread needs has to be released there.
  *
  * @return RAC_ERROR_CANCELLED when `session` ended meanwhile; nothing changes then.
  */

@@ -365,6 +365,29 @@ int main() {
         CHECK(resent.size() == 1 && has(resent[0], "first-model"),
               "older call: the first batch failed and is re-sent, the second is done");
         rac_telemetry_manager_http_complete(mgr, RAC_TRUE, nullptr, nullptr);
+
+        // As many batches as the queue holds, all polled and then all failed.
+        constexpr size_t kQueued = 64;
+        const auto poll_all = [&] {
+            std::vector<uint32_t> ids;
+            while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+                ids.push_back(rac_telemetry_current_batch_id());
+                rac_proto_buffer_free(&request);
+                rac_proto_buffer_init(&request);
+            }
+            return ids;
+        };
+        for (size_t i = 0; i < kQueued; ++i) {
+            send_open_batch(mgr, cap, "queued-model");
+        }
+        const std::vector<uint32_t> polled = poll_all();
+        CHECK(polled.size() == kQueued, "full queue: every batch is polled");
+        for (const uint32_t id : polled) {
+            rac_telemetry_manager_http_complete_batch(mgr, id, RAC_FALSE, "simulated");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+        rac_telemetry_manager_flush(mgr);
+        CHECK(poll_all().size() == kQueued, "full queue: every failed batch is re-sent");
         rac_telemetry_manager_set_http_wakeup(mgr, nullptr, nullptr);
     }
 

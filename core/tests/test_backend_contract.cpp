@@ -91,7 +91,6 @@ std::vector<SentRequest> g_http;       // sent by the core through the transport
 std::vector<SentRequest> g_device;     // handed to the binding's device callback
 std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry callback
 bool g_callback_shuts_down = false;    // a second shutdown while the first one sends
-constexpr int kExpiresAtOnce = 0;
 int g_token_lifetime_seconds = 3600;
 bool g_telemetry_fails = false;  // the binding cannot send a batch
 
@@ -452,7 +451,7 @@ void run_shutdown() {
 void run_token_refresh(SDKEnvironment environment) {
     std::fprintf(stdout, "-- an expiring token is refreshed (environment %d) --\n", environment);
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     const SdkSession session(environment, kApiKey);
 
     retry_http();
@@ -475,9 +474,8 @@ void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
                        const char* expected_token, size_t expected_sign_ins) {
     std::fprintf(stdout, "-- renewal before a request: %s --\n", label);
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
-    // Development sends every event at once, so the auth events published while
-    // the token is renewed reach the telemetry callback in the middle of it.
+    g_token_lifetime_seconds = 1;
+    // Development sends every event at once.
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     g_http.clear();
     g_token_lifetime_seconds = 3600;
@@ -505,7 +503,7 @@ void run_token_renewal(const char* label, Answer refresh, Answer authenticate,
 void run_renewal_while_the_backend_is_down(const char* label, Answer refresh, Answer authenticate) {
     std::fprintf(stdout, "-- renewal while the backend is down: %s --\n", label);
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     g_refresh_answer = refresh;
     g_authenticate_answer = authenticate;
@@ -524,7 +522,7 @@ void run_renewal_while_the_backend_is_down(const char* label, Answer refresh, An
 void run_renewal_inside_a_registration() {
     std::fprintf(stdout, "-- renewal inside a device registration --\n");
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
     g_device.clear();
     g_token_lifetime_seconds = 3600;
@@ -548,7 +546,7 @@ void run_renewal_on_another_thread_for_a_registration() {
     g_token_lifetime_seconds = 3600;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
     rac_auth_clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     g_backend_knows_device = false;
 
     std::string token;
@@ -574,7 +572,7 @@ void run_renewal_on_another_thread_for_a_registration() {
 void run_two_renewals_at_once() {
     std::fprintf(stdout, "-- two threads need a new token --\n");
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
     g_http.clear();
 
@@ -619,7 +617,7 @@ void run_registration_while_the_device_is_read() {
 void run_refused_key_with_a_locked_storage() {
     std::fprintf(stdout, "-- the key is refused and the storage cannot delete --\n");
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
     g_refresh_answer = Answer::kRefused;
     g_authenticate_answer = Answer::kRefused;
@@ -672,13 +670,22 @@ void run_failed_batches_of_a_short_run() {
     CHECK(count_telemetry("contract.event") == 1, "but not when the SDK stops");
 }
 
-/** A token that lives shorter than the usual renewal window. */
-void run_short_lived_token() {
-    std::fprintf(stdout, "-- a token that lives for 30 seconds --\n");
+/** A batch asks for a token, so a renewal that sent one of its own would never end. */
+void run_renewal_sends_no_batch(const char* label, Answer answer, const char* event_type) {
+    std::fprintf(stdout, "-- a renewal sends no batch of its own: %s --\n", label);
     g_secure_storage.clear();
-    g_token_lifetime_seconds = 30;
-    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
-    CHECK(!rac_auth_needs_refresh(), "is not renewed at once");
+    g_token_lifetime_seconds = 1;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(count_telemetry("auth.succeeded") == 1, "the first sign-in does");
+    g_refresh_answer = answer;
+    g_authenticate_answer = answer;
+    g_telemetry.clear();
+
+    rac_sdk_get_fresh_access_token();
+    CHECK(count_http("/api/v1/auth/sdk/refresh") == 1, "it asks for a token");
+    CHECK(g_telemetry.empty(), "and sends nothing");
+    session.send_telemetry();
+    CHECK(count_telemetry(event_type) == 1, "its event goes with the next batch");
     g_token_lifetime_seconds = 3600;
 }
 
@@ -702,7 +709,7 @@ void run_sign_out_during_renewal(const char* label, Answer refresh, const char* 
                                  size_t expected_sign_ins) {
     std::fprintf(stdout, "-- sign-out during a renewal: %s --\n", label);
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
     CHECK(rac_auth_is_authenticated() && !g_secure_storage.empty(), "starts signed in");
     g_http.clear();
@@ -724,7 +731,7 @@ void run_sign_out_during_renewal(const char* label, Answer refresh, const char* 
 void run_catalog_refresh_with_an_expired_token() {
     std::fprintf(stdout, "-- catalog refresh after the token ran out --\n");
     g_secure_storage.clear();
-    g_token_lifetime_seconds = kExpiresAtOnce;
+    g_token_lifetime_seconds = 1;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
     CHECK(count_http("/api/v1/auth/sdk/refresh") == 0, "the start leaves the old token");
     g_http.clear();
@@ -815,7 +822,8 @@ int main() {
     run_refused_key_with_a_locked_storage();
     run_start_of_development_with_a_key();
     run_failed_batches_of_a_short_run();
-    run_short_lived_token();
+    run_renewal_sends_no_batch("the refresh succeeds", Answer::kTokens, "auth.token_refreshed");
+    run_renewal_sends_no_batch("the answers are malformed", Answer::kMalformed, "auth.failed");
     run_unsent_events_after_shutdown();
     run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);

@@ -203,8 +203,8 @@ void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_byt
 #endif  // RAC_HAVE_PROTOBUF
 
 // ---------------------------------------------------------------------------
-// rac_events_flush_telemetry_sink() for the end of a start and for a shutdown:
-// failed batches are sent again at once. The first ones of a start can fail only
+// Like rac_events_flush_telemetry_sink(), for the end of a start and for a
+// shutdown: failed batches are sent again at once. The first ones of a start can fail only
 // because the platform had no HTTP yet, and after a shutdown there is no later
 // try.
 // ---------------------------------------------------------------------------
