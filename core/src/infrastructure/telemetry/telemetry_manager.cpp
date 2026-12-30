@@ -27,6 +27,7 @@
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
+#include "telemetry_manager_internal.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include "component_types.pb.h"
@@ -52,6 +53,7 @@ struct rac_telemetry_manager {
     // Whether the events of this run belong to an account; see find_account_need().
     enum class AccountNeed { kUnknown, kNo, kYes };
     std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
+    std::atomic<bool> waits_for_start{false};
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -1682,8 +1684,9 @@ using AccountNeed = rac_telemetry_manager::AccountNeed;
 
 /**
  * A development run has an account only with a key, and the key is there only
- * while the SDK runs. Before the start the answer is unknown. After shutdown the
- * last answer stands, so unsent events of an account never go out without it.
+ * while the SDK runs. Before the start the answer is unknown, unless the manager
+ * is used without the SDK. After shutdown the last answer stands, so unsent
+ * events of an account never go out without it.
  */
 AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
     // Asked on both sides of the key: a start or a shutdown on another thread
@@ -1693,11 +1696,27 @@ AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
         manager->account_need = AccountNeed::kYes;
     } else if (was_running && rac_state_is_initialized()) {
         manager->account_need = AccountNeed::kNo;
+    } else if (!manager->waits_for_start) {
+        return AccountNeed::kNo;
     }
     return manager->account_need;
 }
 
 }  // namespace
+
+void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
+    manager->waits_for_start = true;
+}
+
+rac_result_t rac::telemetry::flush_with_failed_batches(rac_telemetry_manager_t* manager) {
+    {
+        std::lock_guard<std::mutex> lock(manager->retry_mutex);
+        for (auto& batch : manager->retry_queue) {
+            batch.next_attempt_ms = 0;
+        }
+    }
+    return rac_telemetry_manager_flush(manager);
+}
 
 rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     if (!manager) {

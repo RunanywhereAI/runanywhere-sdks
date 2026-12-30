@@ -48,6 +48,7 @@
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/lifecycle/rac_sdk_init.h"
 
+#include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "infrastructure/network/base_url.h"
 
@@ -735,7 +736,7 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
     // Step 4: Flush telemetry via the sink registered by the SDK.
     // flush_telemetry was deleted from SdkInitPhase2Request: commons always
     // flushes now, unconditionally, rather than gating on a per-call flag.
-    const rac_result_t flush_rc = rac_events_flush_telemetry_sink();
+    const rac_result_t flush_rc = rac::events::flush_telemetry_with_failed_batches();
     if (flush_rc != RAC_SUCCESS && flush_rc != RAC_ERROR_FEATURE_NOT_AVAILABLE) {
         append_warning(&result, warning_from_code("telemetry flush deferred", flush_rc));
     }

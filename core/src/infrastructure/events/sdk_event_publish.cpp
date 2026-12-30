@@ -24,6 +24,8 @@
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
+
 namespace rac::events {
 
 namespace {
@@ -247,6 +249,14 @@ rac_result_t publish_with_session(runanywhere::v1::SDKComponent component,
     return publish(event, component, category);
 }
 
+rac_result_t flush_telemetry_with_failed_batches() {
+    auto sink = acquire_telemetry_sink();
+    if (!sink) {
+        return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+    }
+    return rac::telemetry::flush_with_failed_batches(sink.get());
+}
+
 }  // namespace rac::events
 
 // ---------------------------------------------------------------------------
@@ -266,6 +276,9 @@ extern "C" void rac_events_set_telemetry_sink(void* telemetry_manager) {
     // the old borrowed manager.
     state.sink = nullptr;
     state.quiesced.wait(state_lock, [&state] { return state.in_flight == 0; });
+    if (replacement != nullptr) {
+        rac::telemetry::wait_for_start(replacement);
+    }
     state.sink = replacement;
 }
 
@@ -278,6 +291,10 @@ extern "C" rac_result_t rac_events_flush_telemetry_sink(void) {
 }
 
 #else  // !RAC_HAVE_PROTOBUF
+
+rac_result_t rac::events::flush_telemetry_with_failed_batches() {
+    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
+}
 
 // Without protobuf there is no proto event stream; the telemetry sink registration
 // is a no-op so the C ABI symbol still resolves for SDK builds.

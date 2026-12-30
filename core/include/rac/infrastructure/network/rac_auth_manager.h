@@ -120,7 +120,8 @@ RAC_API bool rac_auth_is_authenticated(void);
 /**
  * @brief Check if token needs refresh
  *
- * Returns true if token expires within 60 seconds.
+ * Returns true if token expires within 60 seconds, or within half its lifetime
+ * when that is shorter.
  *
  * @return true if token should be refreshed
  */

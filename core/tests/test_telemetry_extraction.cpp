@@ -25,7 +25,6 @@
 #include <thread>
 #include <vector>
 
-#include "rac/core/rac_sdk_state.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 
@@ -117,8 +116,6 @@ int main() {
     std::fprintf(stdout, "  skip: telemetry extraction tests (no protobuf)\n");
     return 0;
 #else
-    // Nothing is sent before the SDK has its configuration.
-    rac_state_initialize(RAC_ENV_DEVELOPMENT, "", "https://example.invalid", "test-device");
     rac_telemetry_manager_t* mgr =
         rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "test-device", "linux", "0.20.11");
     CHECK(mgr != nullptr, "telemetry manager created");

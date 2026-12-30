@@ -417,9 +417,9 @@ test('a stored token survives a process restart instead of re-authenticating',
 test('a near-expiry token refreshes without the caller seeing a failure',
   { timeout: 180000, ...SKIP },
   async () => {
-    // 30 seconds is inside commons' 60-second refresh window, so the token has to
-    // be exchanged before the first telemetry post, and again by the next run.
-    const server = await startControlPlane({ expiresIn: 30 });
+    // The token runs out as soon as it is issued, so it has to be renewed before
+    // it is used.
+    const server = await startControlPlane({ expiresIn: 0 });
     const baseDir = freshBaseDir('refresh');
     try {
       const first = await runInFreshProcess({

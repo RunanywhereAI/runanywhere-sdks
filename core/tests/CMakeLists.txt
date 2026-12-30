@@ -723,7 +723,7 @@ target_include_directories(test_backend_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/core/src
 )
-target_link_libraries(test_backend_contract PRIVATE rac_commons)
+target_link_libraries(test_backend_contract PRIVATE rac_commons Threads::Threads)
 rac_link_archive_deps(test_backend_contract)
 target_compile_features(test_backend_contract PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_backend_contract)

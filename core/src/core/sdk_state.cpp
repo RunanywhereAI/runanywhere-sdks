@@ -21,6 +21,7 @@
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/network/rac_environment.h"
 
+#include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/network/base_url.h"
 
 // =============================================================================
@@ -96,7 +97,7 @@ class SDKState {
         }
         rac::events::publish_shutdown();
         // The last batch needs the URL and key, so send it before they are cleared.
-        (void)rac_events_flush_telemetry_sink();
+        (void)rac::events::flush_telemetry_with_failed_batches();
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (is_initialized_) {

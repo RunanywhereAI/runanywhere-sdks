@@ -3,6 +3,7 @@
  * @brief Authentication state management implementation
  */
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -36,6 +37,7 @@ static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
 static uint64_t g_session = 0;
+static int64_t g_refresh_window_seconds = 60;  // how long before its end a token is renewed
 
 // =============================================================================
 // Helpers
@@ -213,9 +215,7 @@ static bool needs_refresh_locked() {
         return false;  // Known-fresh expiry with nothing to refresh toward.
     }
 
-    // Check if token expires within 60 seconds
-    int64_t now = current_time_seconds();
-    return (g_auth_state.token_expires_at - now) < 60;
+    return g_auth_state.token_expires_at - current_time_seconds() <= g_refresh_window_seconds;
 }
 
 bool rac_auth_needs_refresh(void) {
@@ -354,6 +354,9 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
 
     // Calculate expiry timestamp
     g_auth_state.token_expires_at = current_time_seconds() + response->expires_in;
+    // A renewal is an event that is sent with the new token. If that one counted
+    // as expiring at once, renewals would never end.
+    g_refresh_window_seconds = std::min(60, response->expires_in / 2);
     g_auth_state.is_authenticated = true;
 
     return 0;
