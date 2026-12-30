@@ -302,7 +302,9 @@ contextBridge.exposeInMainWorld('runanywhere', {
     // while the first is still running.
     initOptions ??= options;
     return v3.initialize(options).catch((error: unknown) => {
-      if (initOptions === options) initOptions = null;
+      // A host that died late in the start leaves `v3` started, so its
+      // replacement still needs the options.
+      if (initOptions === options && !v3.isReady) initOptions = null;
       throw error;
     });
   },
