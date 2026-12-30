@@ -49,6 +49,8 @@ struct rac_telemetry_manager {
     // session/operation id, so the dashboard can group a run's telemetry and no
     // row has a blank Session Id. Generated at manager creation.
     std::string sdk_session_id;
+    // Whether the events of this run belong to an account; see events_need_account().
+    std::atomic<bool> account_expected{false};
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -1675,6 +1677,20 @@ void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoi
     }
 }
 
+/**
+ * Whether the events belong to an account. A development run has one only with a
+ * key, and shutdown clears the key: what is still unsent then must not go out
+ * unauthenticated, so the last answer stands until the SDK starts again.
+ */
+bool events_need_account(rac_telemetry_manager_t* manager) {
+    if (rac_env_auth_expected(manager->environment, rac_state_get_api_key())) {
+        manager->account_expected = true;
+    } else if (rac_state_is_initialized()) {
+        manager->account_expected = false;
+    }
+    return manager->account_expected;
+}
+
 }  // namespace
 
 rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
@@ -1693,7 +1709,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     // kicks a flush the moment a token lands. Keyless staging never expects a
     // token: events flush unauthenticated and the backend attributes them to
     // the PUBLIC org.
-    const bool requires_auth = rac_env_auth_expected(manager->environment, rac_state_get_api_key());
+    const bool requires_auth = events_need_account(manager);
     if (requires_auth && !rac_auth_is_authenticated()) {
         size_t queued = 0;
         {
