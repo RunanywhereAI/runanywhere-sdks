@@ -27,10 +27,12 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "win32_platform_adapter.h"
@@ -1576,15 +1578,6 @@ void load_vad_model(int32_t handle, const std::string& model_path,
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "load_vad_model");
 }
 
-void unload_vad(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_vad_handles, handle);
-    }
-    if (h) rac_vad_component_destroy(h);
-}
-
 // =============================================================================
 // VAD streaming (rac_vad_stream_* — commons owns min-speech / silence / hangover).
 // =============================================================================
@@ -1607,41 +1600,37 @@ void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* ud
     }
 }
 
+// Both are used with the GIL held.
 std::unordered_map<int32_t, VadStreamCtx*> g_vad_stream_ctx;
+std::unordered_map<uint64_t, int32_t> g_vad_sessions;  // stream session -> its detector
+
+// Frees what a replaced or removed callback used. An event that is on its way needs the GIL
+// to finish, so the wait for it runs without.
+void free_vad_stream_ctx(std::unique_ptr<VadStreamCtx> ctx) {
+    if (!ctx) return;
+    py::gil_scoped_release release;
+    rac_vad_proto_quiesce();
+}
 
 void vad_set_stream_callback(int32_t handle, py::function on_event) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
+    rac_handle_t h = begin_op(g_vad_handles, handle);
     if (!h) throw std::runtime_error("invalid vad handle");
-    auto it = g_vad_stream_ctx.find(handle);
-    if (it != g_vad_stream_ctx.end()) {
-        rac_vad_unset_stream_proto_callback(h);
-        rac_vad_proto_quiesce();
-        delete it->second;
-        g_vad_stream_ctx.erase(it);
-    }
-    auto* ctx = new VadStreamCtx();
+    OpScope op(handle);
+    auto ctx = std::make_unique<VadStreamCtx>();
     ctx->on_event = std::move(on_event);
-    rac_result_t rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, ctx);
-    if (rc != RAC_SUCCESS) {
-        delete ctx;
-        raise_rac_error(rc, "vad_set_stream_callback");
-    }
-    g_vad_stream_ctx[handle] = ctx;
+    rac_result_t rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, ctx.get());
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_set_stream_callback");
+    free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(
+        std::exchange(g_vad_stream_ctx[handle], ctx.release())));
 }
 
 void vad_unset_stream_callback(int32_t handle) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    auto it = g_vad_stream_ctx.find(handle);
-    if (h) {
+    if (rac_handle_t h = begin_op(g_vad_handles, handle)) {
+        OpScope op(handle);
         rac_vad_unset_stream_proto_callback(h);
-        rac_vad_proto_quiesce();
-    } else {
-        rac_vad_proto_quiesce();
     }
-    if (it != g_vad_stream_ctx.end()) {
-        delete it->second;
-        g_vad_stream_ctx.erase(it);
-    }
+    auto entry = g_vad_stream_ctx.extract(handle);
+    if (entry) free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(entry.mapped()));
 }
 
 uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
@@ -1655,36 +1644,49 @@ uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
         throw std::runtime_error("invalid vad handle");
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_start");
+    g_vad_sessions[session_id] = handle;
     return session_id;
+}
+
+// Runs `call()` on a stream session whose detector no other thread can free meanwhile.
+template <typename Call>
+void with_vad_session(uint64_t session_id, const char* name, Call call) {
+    rac_result_t rc = RAC_ERROR_INVALID_ARGUMENT;  // as the core answers for an unknown session
+    const auto session = g_vad_sessions.find(session_id);
+    if (session != g_vad_sessions.end()) {
+        with_vad(session->second, [&](rac_handle_t) { rc = call(); });
+    }
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, name);
 }
 
 void vad_stream_feed(uint64_t session_id, py::bytes audio_bytes) {
     std::string buf = audio_bytes;
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_feed_audio_proto(
+    with_vad_session(session_id, "vad_stream_feed", [&] {
+        return rac_vad_stream_feed_audio_proto(
             session_id, reinterpret_cast<const uint8_t*>(buf.data()), buf.size());
-    }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_feed");
+    });
 }
 
 void vad_stream_stop(uint64_t session_id) {
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_stop_proto(session_id);
-    }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_stop");
+    with_vad_session(session_id, "vad_stream_stop",
+                     [&] { return rac_vad_stream_stop_proto(session_id); });
+    g_vad_sessions.erase(session_id);
 }
 
 void vad_stream_cancel(uint64_t session_id) {
-    rac_result_t rc;
+    with_vad_session(session_id, "vad_stream_cancel",
+                     [&] { return rac_vad_stream_cancel_proto(session_id); });
+    g_vad_sessions.erase(session_id);
+}
+
+void unload_vad(int32_t handle) {
     {
         py::gil_scoped_release release;
-        rc = rac_vad_stream_cancel_proto(session_id);
+        rac_handle_t h = take_handle_when_idle(g_vad_handles, handle);
+        if (h) rac_vad_component_destroy(h);
     }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_cancel");
+    std::erase_if(g_vad_sessions, [&](const auto& session) { return session.second == handle; });
+    vad_unset_stream_callback(handle);
 }
 
 // =============================================================================
@@ -2432,6 +2434,7 @@ void shutdown() {
 #endif
             g_inflight.clear();
         }
+        g_vad_sessions.clear();
 #ifdef RAC_PY_CONTROL_PLANE
         // Flush queued telemetry while the HTTP transport is still registered:
         // rac_shutdown() tears the transport down before its own terminal flush,

@@ -1,6 +1,6 @@
 # RunAnywhere Python SDK
 
-On-device AI for Python — LLM, VLM, STT, TTS, embeddings, and voice pipelines run entirely on the host. Inference needs no network; the network is used only to download models.
+On-device AI for Python — LLM, VLM, STT, TTS, embeddings, and voice pipelines run entirely on the host. Inference needs no network. The SDK uses it to download models and, with an `api_key` or `Environment.DEVELOPMENT`, to sign in and to send usage telemetry (see [Notes](#notes)).
 
 **Current release:** `0.20.37`
 
