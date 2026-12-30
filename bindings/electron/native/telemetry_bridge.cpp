@@ -44,6 +44,14 @@ struct Batch {
     std::string json;
 };
 
+// The backend and key that the SDK runs with.
+struct Account {
+    std::string base_url;
+    std::string api_key;
+
+    bool operator==(const Account&) const = default;
+};
+
 std::string text(const char* value) {
     return value ? value : "";
 }
@@ -67,7 +75,7 @@ class TelemetrySender {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = false;
             running_ = true;
-            held_url_.clear();
+            held_ = {};
             held_token_.clear();
         }
         thread_ = std::thread([this] { run(); });
@@ -82,10 +90,10 @@ class TelemetrySender {
     }
 
     void hold_account() {
-        std::string url = text(rac_state_get_base_url());
+        Account account = current_account();
         std::string token = text(rac_auth_get_access_token());
         std::lock_guard<std::mutex> lock(mutex_);
-        held_url_ = std::move(url);
+        held_ = std::move(account);
         held_token_ = std::move(token);
     }
 
@@ -132,10 +140,23 @@ class TelemetrySender {
         sent_changed_.notify_all();
     }
 
+    // After a shutdown the last account.
+    Account current_account() {
+        std::string api_key = text(rac_state_get_api_key());
+        // Second: a shutdown clears both at once, so a URL that is left has its key.
+        std::string base_url = text(rac_state_get_base_url());
+        if (!base_url.empty())
+            return {std::move(base_url), std::move(api_key)};
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_;
+    }
+
     void send_queue() {
         Batch batch;
-        while (next_batch(batch)) {
-            const char* error = send(batch);
+        // Read before the batch: when the account changes in between, the batch is
+        // from the new one, fails here and is sent again.
+        for (Account from = current_account(); next_batch(batch); from = current_account()) {
+            const char* error = send(batch, from);
             rac_telemetry_manager_http_complete_batch(manager_, batch.id,
                                                       error ? RAC_FALSE : RAC_TRUE, error);
         }
@@ -160,24 +181,23 @@ class TelemetrySender {
     }
 
     // Posts one batch. Returns why it was not accepted, or nullptr.
-    const char* send(const Batch& batch) {
-        std::string base_url = text(rac_state_get_base_url());
+    const char* send(const Batch& batch, const Account& from) {
         std::string token = batch.requires_auth ? text(rac_sdk_get_fresh_access_token()) : "";
         const milliseconds timeout = time_left();  // after a renewal, which can take a while
         if (timeout <= milliseconds::zero())
             return "the SDK shut down first";
-        {
+        // After the token was read, so that the token is from the same account too.
+        if (current_account() != from)
+            return "the account changed";
+        if (batch.requires_auth && token.empty()) {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (base_url.empty())
-                base_url = held_url_;
-            if (batch.requires_auth && token.empty())
-                token = held_token_;
+            token = held_token_;
         }
         if (batch.requires_auth && token.empty())
             return "not signed in";
         char url[2048] = {};
-        if (base_url.empty() ||
-            rac_build_url(base_url.c_str(), batch.endpoint.c_str(), url, sizeof(url)) < 0)
+        if (from.base_url.empty() ||
+            rac_build_url(from.base_url.c_str(), batch.endpoint.c_str(), url, sizeof(url)) < 0)
             return "no usable backend URL";
         if (rac_http_transport_is_registered() != RAC_TRUE)
             return "no HTTP transport";
@@ -233,7 +253,7 @@ class TelemetrySender {
     bool running_ = false;
     bool stopping_ = false;
     Clock::time_point deadline_;
-    std::string held_url_;
+    Account held_;
     std::string held_token_;
 };
 
