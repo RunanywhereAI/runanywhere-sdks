@@ -24,6 +24,7 @@ jest.mock('../../src/native/NitroModulesGlobalInit', () => ({
   initializeNitroModulesGlobally: jest.fn(() => Promise.resolve()),
 }));
 
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 import {
   RunAnywhere,
@@ -98,6 +99,18 @@ describe('RunAnywhere lifecycle serialization', () => {
     expect(
       JSON.parse(mockNative.initialize.mock.calls[0]![0])
     ).toMatchObject({ apiKey: '', baseURL: '', environment: 'development' });
+  });
+
+  test('refused options do not block the corrected call', async () => {
+    const baseUrl = 'http://127.0.0.1:8080';
+    await expect(RunAnywhere.initialize({ baseUrl })).rejects.toThrow(/HTTPS/);
+
+    await RunAnywhere.initialize({
+      baseUrl,
+      environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
+    });
+
+    expect(RunAnywhere.isReady).toBe(true);
   });
 
   test('reset invalidates and joins an in-flight Phase 1 before destroy', async () => {

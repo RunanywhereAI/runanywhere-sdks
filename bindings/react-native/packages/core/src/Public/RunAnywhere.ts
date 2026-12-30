@@ -229,167 +229,170 @@ async function initializeCore(options: InitializeOptions): Promise<void> {
 
   const generation = lifecycleGeneration;
 
-  initializingPromise = (async () => {
+  const operation = (async () => {
+    const environment = resolveEnvironment(options);
+    const effectiveBaseURL = resolveBaseURL(options.baseUrl, environment);
+    const effectiveApiKey = isUsableCredential(options.apiKey)
+      ? options.apiKey!.trim()
+      : '';
+    // Keyless development is valid: requests go out unauthenticated and the
+    // backend attributes them to the PUBLIC org. Only production demands
+    // credentials.
+    const requiresCredentials =
+      environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION;
+    if (
+      effectiveBaseURL !== '' &&
+      !isUsableHTTPURL(effectiveBaseURL, {
+        requireHTTPS:
+          environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
+      })
+    ) {
+      throw SDKException.validationFailed({
+        fieldPath: 'InitializeOptions.baseUrl',
+        message:
+          environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+            ? 'baseUrl must be an absolute HTTPS URL without embedded credentials, query, or fragment'
+            : 'baseUrl must be an absolute HTTP(S) URL without embedded credentials, query, or fragment',
+      });
+    }
+    if (requiresCredentials && !effectiveApiKey) {
+      throw SDKException.validationFailed({
+        fieldPath: 'InitializeOptions.apiKey',
+        message:
+          'apiKey must be non-empty and must not be a placeholder outside development',
+      });
+    }
+
+    const phase1Request: SdkInitPhase1RequestMessage =
+      SdkInitPhase1Request.create();
+    // `SdkInitEnvironment` (a separate enum) is deleted outright —
+    // `SdkInitPhase1Request.environment` now reuses model_types'
+    // `SDKEnvironment` directly, so no mapping is needed.
+    phase1Request.environment = environment;
+    phase1Request.apiKey = effectiveApiKey;
+    phase1Request.baseUrl = effectiveBaseURL;
+    phase1Request.deviceId = '';
+    phase1Request.platform = SDKConstants.platform;
+    phase1Request.sdkVersion = SDKConstants.version;
+
+    // `SdkInitPhase2Request` collapsed to `buildToken` alone —
+    // `forceRefreshAssignments`/`flushTelemetry`/`discoverDownloadedModels`/
+    // `rescanLocalModels` are deleted outright (commons now decides these
+    // itself rather than taking per-call hints).
+    const phase2Request: SdkInitPhase2RequestMessage =
+      SdkInitPhase2Request.create();
+    // The baked dev build token is gone; the backend is reached solely
+    // through the effective base URL. Keep the proto field, always empty.
+    phase2Request.buildToken = '';
+
+    const initParams: SDKInitOptions = {
+      apiKey: phase1Request.apiKey,
+      baseURL: phase1Request.baseUrl,
+      environment,
+      buildToken: phase2Request.buildToken,
+    };
+
+    logger.info('SDK initialization starting...');
+    ensureProtoTextEncoding();
+
     try {
-      const environment = resolveEnvironment(options);
-      const effectiveBaseURL = resolveBaseURL(options.baseUrl, environment);
-      const effectiveApiKey = isUsableCredential(options.apiKey)
-        ? options.apiKey!.trim()
-        : '';
-      // Keyless development is valid: requests go out unauthenticated and the
-      // backend attributes them to the PUBLIC org. Only production demands
-      // credentials.
-      const requiresCredentials =
-        environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION;
-      if (
-        effectiveBaseURL !== '' &&
-        !isUsableHTTPURL(effectiveBaseURL, {
-          requireHTTPS:
-            environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
-        })
-      ) {
-        throw SDKException.validationFailed({
-          fieldPath: 'InitializeOptions.baseUrl',
-          message:
-            environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
-              ? 'baseUrl must be an absolute HTTPS URL without embedded credentials, query, or fragment'
-              : 'baseUrl must be an absolute HTTP(S) URL without embedded credentials, query, or fragment',
-        });
-      }
-      if (requiresCredentials && !effectiveApiKey) {
-        throw SDKException.validationFailed({
-          fieldPath: 'InitializeOptions.apiKey',
-          message:
-            'apiKey must be non-empty and must not be a placeholder outside development',
-        });
-      }
+      await initializeNitroModulesGlobally();
+    } catch (error) {
+      logger.warning('NitroModules global initialization failed', { error });
+    }
 
-      const phase1Request: SdkInitPhase1RequestMessage =
-        SdkInitPhase1Request.create();
-      // `SdkInitEnvironment` (a separate enum) is deleted outright —
-      // `SdkInitPhase1Request.environment` now reuses model_types'
-      // `SDKEnvironment` directly, so no mapping is needed.
-      phase1Request.environment = environment;
-      phase1Request.apiKey = effectiveApiKey;
-      phase1Request.baseUrl = effectiveBaseURL;
-      phase1Request.deviceId = '';
-      phase1Request.platform = SDKConstants.platform;
-      phase1Request.sdkVersion = SDKConstants.version;
+    requireCurrentLifecycle(generation, 'initialization');
 
-      // `SdkInitPhase2Request` collapsed to `buildToken` alone —
-      // `forceRefreshAssignments`/`flushTelemetry`/`discoverDownloadedModels`/
-      // `rescanLocalModels` are deleted outright (commons now decides these
-      // itself rather than taking per-call hints).
-      const phase2Request: SdkInitPhase2RequestMessage =
-        SdkInitPhase2Request.create();
-      // The baked dev build token is gone; the backend is reached solely
-      // through the effective base URL. Keep the proto field, always empty.
-      phase2Request.buildToken = '';
+    if (!isNativeModuleAvailable()) {
+      logger.warning('Native module not available');
+      const nativeUnavailableError = SDKException.nativeModuleUnavailable();
+      initState = markInitializationFailed(initState, nativeUnavailableError);
+      throw nativeUnavailableError;
+    }
 
-      const initParams: SDKInitOptions = {
+    const native = requireNativeModule();
+
+    try {
+      // RN still crosses an async native bridge for Phase 1. The generated
+      // proto request objects are the call-site envelope; native fills the
+      // platform-owned device id before invoking the commons proto ABI.
+      //
+      // `native.initialize()` takes a hand-rolled JSON blob, not a
+      // proto-encoded buffer — its key set is an independent TS/C++
+      // contract (see `HybridRunAnywhereCore.cpp`'s `extractBoolValue`
+      // calls), not the (now-collapsed) `SdkInitPhase2Request` proto.
+      // These four literals reproduce the previous defaults directly since
+      // `SdkInitPhase2Request` no longer carries them.
+      const configJson = JSON.stringify({
         apiKey: phase1Request.apiKey,
         baseURL: phase1Request.baseUrl,
-        environment,
+        environment: environmentToConfigString(environment),
+        platform: phase1Request.platform,
+        sdkVersion: phase1Request.sdkVersion,
         buildToken: phase2Request.buildToken,
-      };
+        forceRefreshAssignments: false,
+        flushTelemetry: true,
+        discoverDownloadedModels: true,
+        rescanLocalModels: true,
+      });
 
-      logger.info('SDK initialization starting...');
-      ensureProtoTextEncoding();
-
-      try {
-        await initializeNitroModulesGlobally();
-      } catch (error) {
-        logger.warning('NitroModules global initialization failed', { error });
+      const initialized = await native.initialize(configJson);
+      if (initialized === false) {
+        throw SDKException.notInitialized('Native SDK initialization failed');
       }
+
+      LoggingManager.shared.applyEnvironmentConfiguration(environment);
+      // Return the native promise so LoggingManager can serialize level
+      // updates (last change wins, in order) and absorb rejections; a throw
+      // here is also caught there, since native logger failure is non-fatal.
+      setCommonsLogLevelSink((lvl: LogLevel) => {
+        if (!isNativeModuleAvailable()) return;
+        return requireNativeModule().loggerSetMinLevel(lvl);
+      });
+      // Registering the sink pushes the current level through the same
+      // queue; wait for it rather than issuing a second, unordered call.
+      await whenCommonsLogLevelSynced();
 
       requireCurrentLifecycle(generation, 'initialization');
+      initState = markCoreInitialized(initState, initParams);
 
-      if (!isNativeModuleAvailable()) {
-        logger.warning('Native module not available');
-        const nativeUnavailableError = SDKException.nativeModuleUnavailable();
-        initState = markInitializationFailed(initState, nativeUnavailableError);
-        throw nativeUnavailableError;
+      logger.info('SDK initialized successfully');
+
+      // The network phase runs in the background: local inference is already
+      // usable, and the services-ready guard joins this when an online call
+      // needs it.
+      void completeServicesInitialization().catch((err) => {
+        if (generation !== lifecycleGeneration) return;
+        logger.warning(
+          `Network phase failed (non-fatal): ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      });
+    } catch (error) {
+      const sdkError = await asNativeSDKException(error);
+      if (generation === lifecycleGeneration) {
+        // Initialization failures can originate in auth/config transports.
+        // Log only structured non-secret identifiers; the full exception is
+        // returned to the caller and must not be copied into device logs.
+        logger.error('SDK initialization failed', {
+          errorCode: sdkError.code,
+          errorCategory: sdkError.category,
+        });
+        initState = markInitializationFailed(initState, sdkError);
       }
-
-      const native = requireNativeModule();
-
-      try {
-        // RN still crosses an async native bridge for Phase 1. The generated
-        // proto request objects are the call-site envelope; native fills the
-        // platform-owned device id before invoking the commons proto ABI.
-        //
-        // `native.initialize()` takes a hand-rolled JSON blob, not a
-        // proto-encoded buffer — its key set is an independent TS/C++
-        // contract (see `HybridRunAnywhereCore.cpp`'s `extractBoolValue`
-        // calls), not the (now-collapsed) `SdkInitPhase2Request` proto.
-        // These four literals reproduce the previous defaults directly since
-        // `SdkInitPhase2Request` no longer carries them.
-        const configJson = JSON.stringify({
-          apiKey: phase1Request.apiKey,
-          baseURL: phase1Request.baseUrl,
-          environment: environmentToConfigString(environment),
-          platform: phase1Request.platform,
-          sdkVersion: phase1Request.sdkVersion,
-          buildToken: phase2Request.buildToken,
-          forceRefreshAssignments: false,
-          flushTelemetry: true,
-          discoverDownloadedModels: true,
-          rescanLocalModels: true,
-        });
-
-        const initialized = await native.initialize(configJson);
-        if (initialized === false) {
-          throw SDKException.notInitialized('Native SDK initialization failed');
-        }
-
-        LoggingManager.shared.applyEnvironmentConfiguration(environment);
-        // Return the native promise so LoggingManager can serialize level
-        // updates (last change wins, in order) and absorb rejections; a throw
-        // here is also caught there, since native logger failure is non-fatal.
-        setCommonsLogLevelSink((lvl: LogLevel) => {
-          if (!isNativeModuleAvailable()) return;
-          return requireNativeModule().loggerSetMinLevel(lvl);
-        });
-        // Registering the sink pushes the current level through the same
-        // queue; wait for it rather than issuing a second, unordered call.
-        await whenCommonsLogLevelSynced();
-
-        requireCurrentLifecycle(generation, 'initialization');
-        initState = markCoreInitialized(initState, initParams);
-
-        logger.info('SDK initialized successfully');
-
-        // The network phase runs in the background: local inference is already
-        // usable, and the services-ready guard joins this when an online call
-        // needs it.
-        void completeServicesInitialization().catch((err) => {
-          if (generation !== lifecycleGeneration) return;
-          logger.warning(
-            `Network phase failed (non-fatal): ${
-              err instanceof Error ? err.message : String(err)
-            }`
-          );
-        });
-      } catch (error) {
-        const sdkError = await asNativeSDKException(error);
-        if (generation === lifecycleGeneration) {
-          // Initialization failures can originate in auth/config transports.
-          // Log only structured non-secret identifiers; the full exception is
-          // returned to the caller and must not be copied into device logs.
-          logger.error('SDK initialization failed', {
-            errorCode: sdkError.code,
-            errorCategory: sdkError.category,
-          });
-          initState = markInitializationFailed(initState, sdkError);
-        }
-        throw sdkError;
-      }
-    } finally {
-      initializingPromise = null;
+      throw sdkError;
     }
   })();
+  initializingPromise = operation;
 
-  return initializingPromise;
+  try {
+    await operation;
+  } finally {
+    // Here and not in the operation: options it refuses at once would be
+    // cleared before they are stored, and every later call would get them.
+    if (initializingPromise === operation) initializingPromise = null;
+  }
 }
 
 function resetInternal(): Promise<void> {
