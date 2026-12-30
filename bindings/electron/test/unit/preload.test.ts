@@ -10,6 +10,7 @@ import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import { isSDKException, ErrorCodes } from '../../dist/errors';
 import { registerCatalog, clearCatalog } from '../../dist/catalog';
+import type { ControlPlaneRequest } from '../../dist/api/backend';
 import type { AuthNamespace } from '../../dist/api/facade';
 
 let electronPath: string | null = null;
@@ -586,7 +587,8 @@ test('an app that signed out stays signed out when its host is replaced', { skip
   const now = auth.state();
   const second = connect(state);
   await pump(second, { ...HOST_REPLIES, 'v3.authState': { authenticated: false } });
-  assert.deepEqual(second.posts.slice(-2).map((m) => m.method), ['v3.clearAuth', 'v3.authState']);
+  const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
+  assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, false);
   assert.equal((await now).message, 'signed out');
 
   const signIn = auth.retry();

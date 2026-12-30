@@ -9,13 +9,13 @@ import { SdkInitPhase1Request, SdkInitResult } from '@runanywhere/proto-ts/sdk_i
 
 import type { ControlPlaneRequest, RaBackend } from '../../dist/api/backend';
 import { createRunAnywhere } from '../../dist/api/facade';
-import type { InitializeOptions } from '../../dist/api/facade';
+import type { InitializeOptions, RunAnywhereApi } from '../../dist/api/facade';
 
 const BAKED_URL = 'https://baked.example.test';
 const KEY = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
 
 /** Start the SDK over a backend that accepts everything, and keep what it was asked. */
-async function start(options?: InitializeOptions, bakedUrl = BAKED_URL) {
+async function start(options?: InitializeOptions, bakedUrl = BAKED_URL, onSignIn?: (sdk: RunAnywhereApi) => void) {
   const requests: ControlPlaneRequest[] = [];
   let hasToken = false;
   const signIn = (): Uint8Array => {
@@ -36,6 +36,7 @@ async function start(options?: InitializeOptions, bakedUrl = BAKED_URL) {
     devStagingBaseUrl: async () => bakedUrl,
     configureControlPlane: async (request: ControlPlaneRequest) => {
       requests.push(request);
+      onSignIn?.(sdk);
       return signIn();
     },
     retryControlPlane: async () => signIn(),
@@ -114,6 +115,16 @@ test('auth.clear() signs out until the app signs in again', async () => {
   const { status, message } = await sdk.auth.state();
   assert.deepEqual({ status, message }, { status: 'offline', message: 'signed out' });
   assert.equal((await sdk.auth.retry()).status, 'authenticated');
+});
+
+test('auth.clear() during the first sign-in signs out after it', async () => {
+  let cleared: Promise<void> | undefined;
+  const { sdk } = await start(KEY, BAKED_URL, (starting) => {
+    cleared = starting.auth.clear();
+  });
+  await cleared;
+  const { authenticated, message } = await sdk.auth.state();
+  assert.deepEqual({ authenticated, message }, { authenticated: false, message: 'signed out' });
 });
 
 test('auth.clear() without an account changes nothing', async () => {

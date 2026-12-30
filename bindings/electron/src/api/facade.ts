@@ -394,6 +394,9 @@ const CONTROL_PLANE_DISABLED: ControlPlaneOutcome = {
   deviceId: null,
 };
 
+/** The app called `auth.clear()`. */
+const SIGNED_OUT = { status: 'offline', message: 'signed out' } as const;
+
 /** An explicit environment is kept. Otherwise a key or a URL means production, and
  * neither means keyless development, as in the other SDKs. */
 function resolveEnvironment(options: InitializeOptions): Environment {
@@ -447,6 +450,7 @@ async function runControlPlane(
   options: InitializeOptions,
   environment: Environment,
   version: string,
+  signIn: boolean,
   reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
   let deviceId = '';
@@ -504,8 +508,11 @@ async function runControlPlane(
       appVersion: version,
       phase1Bytes: phase1,
       phase2Bytes: phase2,
+      signIn,
     });
-    return outcomeOf(resultBytes, deviceId, apiKey !== '');
+    const outcome = outcomeOf(resultBytes, deviceId, apiKey !== '');
+    // Without the sign-in the result only tells whether the core refused the options.
+    return signIn || outcome.status === 'rejected' ? outcome : { ...outcome, ...SIGNED_OUT };
   } catch (error) {
     const failure = asSDKException(error);
     return {
@@ -534,11 +541,16 @@ async function seedCatalog(backend: RaBackend): Promise<void> {
       // better failure than refusing to initialize.
     }
   }
-  // Relink the rows whose files are already on disk from a previous run. A
-  // seeded row carries no local_path (see `catalogModelInfo`), so this is what
-  // turns "declared" into "downloaded" — commons walks its own storage layout
-  // and only links a row whose declared files are all present, which is why
-  // `downloaded` now tracks bytes rather than the fact of being catalogued.
+  await findDownloadedModels(abi);
+}
+
+/** Relink the rows whose files are already on disk from a previous run. A
+ * seeded row carries no local_path (see `catalogModelInfo`), so this is what
+ * turns "declared" into "downloaded" — commons walks its own storage layout
+ * and only links a row whose declared files are all present, which is why
+ * `downloaded` now tracks bytes rather than the fact of being catalogued.
+ * It also brings back the models an earlier run registered without a catalog. */
+async function findDownloadedModels(abi: ModelAbi): Promise<void> {
   try {
     await abi.discover({
       linkDownloaded: true,
@@ -569,7 +581,9 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   return createFacade(backend).api;
 }
 
-export function createFacade(backend: RaBackend): Facade {
+/** With `signIn: false`, `initialize` prepares the control plane and leaves the sign-in to
+ * `auth.retry()`. */
+export function createFacade(backend: RaBackend, { signIn = true } = {}): Facade {
   // Audio DSP + embeddings math are owned by whichever process holds the
   // native addon. Binding here means preload/RpcBackend never resolveAddon.
   bindAudioBackend(backend);
@@ -695,8 +709,11 @@ export function createFacade(backend: RaBackend): Facade {
         options,
         environment,
         version,
+        signIn,
         () => controlPlane
       );
+      // Otherwise phase 2 does it.
+      if (!signIn) await findDownloadedModels(modelAbi);
       if (outcome.deviceId) deviceId = outcome.deviceId;
       if (outcome !== controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
@@ -776,9 +793,11 @@ export function createFacade(backend: RaBackend): Facade {
     },
     async clear() {
       requireReady();
+      // The sign-in of a start that is still running would undo it.
+      await initializing?.catch(() => {});
       await backend.clearAuth();
       if (controlPlane && controlPlane.status !== 'disabled') {
-        controlPlane = { ...controlPlane, status: 'offline', message: 'signed out' };
+        controlPlane = { ...controlPlane, ...SIGNED_OUT };
         signedOut = true;
       }
     },

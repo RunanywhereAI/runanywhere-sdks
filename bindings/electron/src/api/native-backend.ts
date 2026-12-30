@@ -221,7 +221,8 @@ export class NativeBackend implements RaBackend {
       req.appName,
       req.appVersion,
       req.phase1Bytes,
-      req.phase2Bytes
+      req.phase2Bytes,
+      req.signIn
     );
   }
 

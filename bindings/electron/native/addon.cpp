@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -706,15 +707,20 @@ Napi::Value DevStagingBaseUrl(const Napi::CallbackInfo& info) {
     return Napi::String::New(env, "");
 }
 
+// The phase 2 request of a start without the sign-in. retryControlPlane() runs it.
+// JS thread only.
+std::optional<std::vector<uint8_t>> g_waiting_phase2;
+
 // Runs transport-register + state seed + telemetry sink + two-phase init off
-// the JS thread; resolves with the serialized SdkInitResult bytes.
+// the JS thread; resolves with the serialized SdkInitResult bytes. Without the
+// sign-in it stops after phase 1.
 class ControlPlaneWorker : public Napi::AsyncWorker {
    public:
     ControlPlaneWorker(Napi::Env env, int32_t environment, std::string api_key,
                        std::string base_url, std::string device_id, std::string platform,
                        std::string sdk_version, std::string sdk_binding, std::string app_identifier,
                        std::string app_name, std::string app_version, std::vector<uint8_t> phase1,
-                       std::vector<uint8_t> phase2)
+                       std::vector<uint8_t> phase2, bool sign_in)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           env_(environment),
@@ -728,7 +734,8 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
           app_name_(std::move(app_name)),
           app_version_(std::move(app_version)),
           phase1_(std::move(phase1)),
-          phase2_(std::move(phase2)) {}
+          phase2_(std::move(phase2)),
+          sign_in_(sign_in) {}
 
     Napi::Promise Promise() { return deferred_.Promise(); }
 
@@ -774,7 +781,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
         // Restore tokens from the previous run. A miss is first launch; anything
         // else is a real storage failure worth reporting, but not worth refusing
         // to start over — the handshake below just re-authenticates.
-        const int load_rc = rac_auth_load_stored_tokens();
+        const int load_rc = sign_in_ ? rac_auth_load_stored_tokens() : RAC_SUCCESS;
         if (load_rc != RAC_SUCCESS && load_rc != RAC_ERROR_FILE_NOT_FOUND) {
             RAC_LOG_WARNING("Electron", "stored auth tokens unreadable (%d); re-authenticating",
                             load_rc);
@@ -798,6 +805,11 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
             code_ = rc;
             details_ = current_rac_error_details();
             err_ = "sdk_init_phase1 failed: " + std::to_string(rc);
+            return;
+        }
+
+        if (!sign_in_) {
+            ok_ = true;
             return;
         }
 
@@ -838,6 +850,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
     std::string api_key_, base_url_, device_id_, platform_, sdk_version_, sdk_binding_;
     std::string app_identifier_, app_name_, app_version_;
     std::vector<uint8_t> phase1_, phase2_, result_;
+    bool sign_in_;
     std::string err_;
     std::string details_;
     bool ok_ = false;
@@ -845,20 +858,21 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
 };
 
 // configureControlPlane(env, apiKey, baseUrl, deviceId, platform, sdkVersion,
-//   sdkBinding, appIdentifier, appName, appVersion, phase1Bytes, phase2Bytes)
-//   -> Promise<Buffer>  (serialized SdkInitResult)
+//   sdkBinding, appIdentifier, appName, appVersion, phase1Bytes, phase2Bytes,
+//   signIn) -> Promise<Buffer>  (serialized SdkInitResult)
+// With signIn false, phase 2 and the sign-in wait for retryControlPlane().
 Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!g_initialized.load()) {
         Napi::Error::New(env, "not initialized").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-    if (info.Length() < 12 || !info[0].IsNumber() || !info[10].IsTypedArray() ||
-        !info[11].IsTypedArray()) {
+    if (info.Length() < 13 || !info[0].IsNumber() || !info[10].IsTypedArray() ||
+        !info[11].IsTypedArray() || !info[12].IsBoolean()) {
         Napi::TypeError::New(env,
                              "configureControlPlane(env, apiKey, baseUrl, deviceId, platform, "
                              "sdkVersion, sdkBinding, appIdentifier, appName, appVersion, "
-                             "phase1Bytes, phase2Bytes) bad args")
+                             "phase1Bytes, phase2Bytes, signIn) bad args")
             .ThrowAsJavaScriptException();
         return env.Undefined();
     }
@@ -869,10 +883,14 @@ Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
     Napi::Uint8Array p2 = info[11].As<Napi::Uint8Array>();
     std::vector<uint8_t> phase1(p1.Data(), p1.Data() + p1.ByteLength());
     std::vector<uint8_t> phase2(p2.Data(), p2.Data() + p2.ByteLength());
+    const bool sign_in = info[12].As<Napi::Boolean>().Value();
+    g_waiting_phase2.reset();
+    if (!sign_in)
+        g_waiting_phase2 = phase2;
 
     auto* worker = new ControlPlaneWorker(env, info[0].As<Napi::Number>().Int32Value(), str(1),
                                           str(2), str(3), str(4), str(5), str(6), str(7), str(8),
-                                          str(9), std::move(phase1), std::move(phase2));
+                                          str(9), std::move(phase1), std::move(phase2), sign_in);
     Napi::Promise promise = worker->Promise();
     worker->Queue();
     return promise;
@@ -883,12 +901,22 @@ Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
 // The recovery path for a run that started offline: commons re-runs the auth
 // handshake using the api key and base URL it already cached, then flushes the
 // telemetry queued during the offline window. Idempotent — an authenticated
-// process gets the fast path with no network round-trip.
+// process gets the fast path with no network round-trip. After a start without
+// the sign-in it runs phase 2, which also registers the device and fetches the
+// model assignments.
 Napi::Value RetryControlPlane(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!g_initialized.load()) {
         Napi::Error::New(env, "not initialized").ThrowAsJavaScriptException();
         return env.Undefined();
+    }
+    if (g_waiting_phase2) {
+        std::vector<uint8_t> phase2 = std::move(*g_waiting_phase2);
+        g_waiting_phase2.reset();
+        return rac_electron::RunProtoCall(
+            env, "sdk_init_phase2", [phase2 = std::move(phase2)](rac_proto_buffer_t* out) {
+                return rac_sdk_init_phase2_proto(phase2.data(), phase2.size(), out);
+            });
     }
     return rac_electron::RunProtoCall(env, "sdk_retry_http", [](rac_proto_buffer_t* out) {
         return rac_sdk_retry_http_proto(out);

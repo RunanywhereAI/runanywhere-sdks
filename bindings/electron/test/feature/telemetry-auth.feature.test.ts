@@ -26,6 +26,8 @@ import type { AddressInfo } from 'node:net';
 
 import { createRunAnywhere, NativeBackend, registerCatalog, clearCatalog } from '../../dist';
 import type { AuthInfo, SdkEvent } from '../../dist';
+import { createFacade } from '../../dist/api/facade';
+import { ModelInfo } from '@runanywhere/proto-ts/model_types';
 import { exists, nativeAddon } from './support';
 
 const NATIVE_PATH = process.env.RUNANYWHERE_NATIVE_PATH;
@@ -500,6 +502,52 @@ test('an offline start is reported, not swallowed, and recovers on retry',
         1,
         'retry ran the handshake the offline start could not'
       );
+    } finally {
+      await sdk.reset();
+      await server.close();
+    }
+  }
+);
+
+test('a host that replaces one the app signed out of asks for no token until retry',
+  { timeout: 180000, ...SKIP },
+  async () => {
+    const server = await startControlPlane();
+    const baseDir = freshBaseDir('signed-out');
+    const { api: sdk } = createFacade(new NativeBackend(nativeAddon()), { signIn: false });
+    try {
+      // The tokens of the last host are still there, as when the store could not delete them.
+      await runInFreshProcess({ baseDir, baseUrl: server.baseUrl, apiKey: API_KEY });
+      server.requests.length = 0;
+      const modelDir = path.join(baseDir, 'RunAnywhere', 'Models', 'LlamaCpp', 'registered-earlier');
+      fs.mkdirSync(modelDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(modelDir, '.rac-manifest.binpb'),
+        ModelInfo.encode(
+          ModelInfo.fromPartial({ id: 'registered-earlier', name: 'Registered earlier' })
+        ).finish()
+      );
+
+      clearCatalog();
+      await sdk.initialize({
+        environment: 'development',
+        apiKey: API_KEY,
+        baseUrl: server.baseUrl,
+        baseDir,
+      });
+      await sdk.telemetry.flush();
+      assert.deepEqual(server.requests.map((r) => r.url), []);
+      assert.equal((await sdk.auth.state()).message, 'signed out');
+      const listed = await sdk.models.list();
+      assert.ok(listed.some((model) => model.id === 'registered-earlier'), 'local models are found');
+
+      const state = await sdk.auth.retry();
+      assert.equal(state.status, 'authenticated', JSON.stringify(state));
+      assert.ok(server.pathsHit('/api/v1/model-assignments/').length > 0, 'phase 2 runs now');
+      await sdk.telemetry.flush();
+      const batches = server.pathsHit('/api/v2/sdk/telemetry/');
+      assert.ok(batches.length > 0, 'the events of the start are sent now');
+      for (const batch of batches) assert.match(batch.headers.authorization ?? '', /^Bearer access-token-/);
     } finally {
       await sdk.reset();
       await server.close();
