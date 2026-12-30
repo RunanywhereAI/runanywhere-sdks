@@ -243,6 +243,7 @@ private struct RequestSnapshot {
     let headers: [(name: String, value: String)]
     let body: Data?
     let timeoutMs: Int32
+    let followRedirects: Bool
 
     init?(_ req: rac_http_request_t) {
         guard let methodPtr = req.method, let urlPtr = req.url else {
@@ -273,6 +274,7 @@ private struct RequestSnapshot {
         self.headers = headerList
         self.body = bodyData
         self.timeoutMs = req.timeout_ms
+        self.followRedirects = req.follow_redirects == RAC_TRUE
     }
 
     func makeURLRequest(additionalRangeFromByte: UInt64 = 0) -> URLRequest {
@@ -405,6 +407,20 @@ private final class RedirectSanitizingDelegate: NSObject, URLSessionTaskDelegate
     }
 }
 
+/// Returns the 3xx itself, so credentials and bodies are never replayed to
+/// wherever the redirect points.
+private final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 // MARK: - RequestExecutor
 
 /// Sendable snapshot produced by URLSession before the waiting C adapter
@@ -460,6 +476,9 @@ private enum RequestExecutor { // swiftlint:disable:this unused_declaration
             }
             result.withLock { $0 = snapshot }
             semaphore.signal()
+        }
+        if !snapshot.followRedirects {
+            task.delegate = RedirectRefusingDelegate()
         }
         task.resume()
         semaphore.wait()

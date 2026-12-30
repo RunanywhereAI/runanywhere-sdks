@@ -449,6 +449,25 @@ didCompleteWithError:(NSError*)error {
 
 @end
 
+// -----------------------------------------------------------------------------
+// RedirectRefusingDelegate — returns the 3xx itself, so credentials and bodies
+// are never replayed to wherever the redirect points.
+// -----------------------------------------------------------------------------
+@interface RAC_URLS_OBJC(URLSessionRedirectRefusingDelegate) : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation RAC_URLS_OBJC(URLSessionRedirectRefusingDelegate)
+
+- (void)URLSession:(NSURLSession*)session
+                          task:(NSURLSessionTask*)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+                    newRequest:(NSURLRequest*)request
+             completionHandler:(void (^)(NSURLRequest*))completionHandler {
+    completionHandler(nil);
+}
+
+@end
+
 // =============================================================================
 // Vtable callbacks
 // =============================================================================
@@ -477,6 +496,9 @@ rac_result_t urlsession_request_send(void* /*user_data*/,
               capturedError = error;
               dispatch_semaphore_signal(sema);
           }];
+    if (!snap.followRedirects) {
+        task.delegate = [[RAC_URLS_OBJC(URLSessionRedirectRefusingDelegate) alloc] init];
+    }
     [task resume];
     dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
 
