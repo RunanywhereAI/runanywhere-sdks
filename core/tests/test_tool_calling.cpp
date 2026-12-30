@@ -332,6 +332,13 @@ int test_default_key_collision_scan_shapes() {
         "{\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{}}]}]</tool_call>";
     ASSERT_TRUE(default_call_has_repaired_key_collision(root_array_envelope_then_calls));
 
+    // A root-array element that only carries colliding tool_calls is still
+    // reported: the parser reads its keys even without an envelope.
+    const std::string root_array_calls =
+        "<tool_call>[{\"tool_calls\":[{\"name\":\"read_file\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}]}]</tool_call>";
+    ASSERT_TRUE(default_call_has_repaired_key_collision(root_array_calls));
+
     // A direct root-array call takes precedence over a later envelope element
     // the parser never decodes.
     const std::string root_array_direct =

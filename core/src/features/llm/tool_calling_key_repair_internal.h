@@ -277,7 +277,9 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         bool element_collides = false;
         bool element_direct_names_call = false;
         bool element_direct_collides = false;
+        bool element_has_envelope = false;
         bool element_envelope_collides = false;
+        bool element_calls_collides = false;
 
         // Objects: the parser level this object is reached at, and the tool
         // alias it was reached through when it is an envelope.
@@ -336,12 +338,23 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                         parent->element_direct_names_call || frame.element_direct_names_call;
                     parent->element_direct_collides =
                         parent->element_direct_collides || frame.element_direct_collides;
+                    parent->element_has_envelope =
+                        parent->element_has_envelope || frame.element_has_envelope;
                     parent->element_envelope_collides =
                         parent->element_envelope_collides || frame.element_envelope_collides;
+                    parent->element_calls_collides =
+                        parent->element_calls_collides || frame.element_calls_collides;
                 } else {
-                    return frame.element_direct_collides ||
-                           (!frame.element_direct_names_call &&
-                            frame.element_envelope_collides);
+                    if (frame.element_direct_collides) {
+                        return true;
+                    }
+                    if (frame.element_direct_names_call) {
+                        return false;
+                    }
+                    if (frame.element_has_envelope) {
+                        return frame.element_envelope_collides;
+                    }
+                    return frame.element_calls_collides;
                 }
             }
             return false;
@@ -373,8 +386,12 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                         parent->element_direct_collides =
                             parent->element_direct_collides || collides;
                     } else if (frame.envelope_match != kAbsent) {
+                        parent->element_has_envelope = true;
                         parent->element_envelope_collides =
                             parent->element_envelope_collides || collides;
+                    } else if (frame.calls_match) {
+                        parent->element_calls_collides =
+                            parent->element_calls_collides || collides;
                     }
                     return false;
                 }
