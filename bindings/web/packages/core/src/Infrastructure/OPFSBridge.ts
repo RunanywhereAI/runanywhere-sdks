@@ -457,6 +457,12 @@ export class OPFSBridge {
    */
   private static readonly suppressedPaths = new Map<string, SuppressedPersistentPath>();
   private static readonly pendingRemovals = new Map<string, Promise<void>>();
+  /**
+   * Tail promise of the in-flight restore for each root+path key. Restores
+   * mutate shared MEMFS state and unlink partial files on failure, so two
+   * overlapping attempts must run in order rather than racing each other.
+   */
+  private static readonly restoreLocks = new Map<string, Promise<void>>();
 
   /**
    * Above this size, `http_download` streams into OPFS and only installs a
@@ -594,6 +600,37 @@ export class OPFSBridge {
       ) {
         OPFSBridge.suppressedPaths.delete(key);
       }
+    }
+  }
+
+  /**
+   * Run one restore to completion before the next restore for the same
+   * persistent root + path starts. Restores mutate shared MEMFS files and
+   * unlink partial files on failure; without ordering, a failing attempt's
+   * cleanup can delete bytes another attempt already completed.
+   */
+  private static async withRestoreLock<T>(
+    path: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const key = scopedPathKey(persistentRootKey(persistentRootOverride), path);
+    const previous = OPFSBridge.restoreLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    OPFSBridge.restoreLocks.set(key, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      void tail.then(() => {
+        if (OPFSBridge.restoreLocks.get(key) === tail) {
+          OPFSBridge.restoreLocks.delete(key);
+        }
+      });
     }
   }
 
@@ -757,42 +794,41 @@ export class OPFSBridge {
       throw new Error(`Model load failed: '${path}' was deleted from browser storage`);
     }
 
-    let missingModules = OPFSBridge.modulesMissingPath(filesystemModules, path);
-    const anyMemfsDirectory = filesystemModules.some((module) => {
-      const fs = getFS(module);
-      return fs !== null && isMemfsDirectory(fs, path);
-    });
-    // Preserve the zero-I/O fast path for single-file models. Directories must
-    // still be compared against the complete OPFS tree because one surviving
-    // companion file does not prove the bundle is fully hydrated.
-    if (missingModules.length === 0 && !anyMemfsDirectory) return;
-
     // Detect whether the OPFS counterpart is a file or a directory (tar.gz
     // extract). Sherpa STT/TTS and VLM artifacts are directories; the
     // file-only restore path leaves MEMFS empty so the C++ backend fails
-    // with "Model path does not exist".
+    // with "Model path does not exist". Check this before the single-file
+    // fast path so a companion file in MEMFS cannot hide an incomplete bundle.
     const opfsSupported = isOPFSSupported();
-    if (opfsSupported) {
-      if (await OPFSBridge.isOPFSDirectory(segments)) {
-        await OPFSBridge.restoreDirectoryToMemfsAll(filesystemModules, path);
-        return;
-      }
+    if (opfsSupported && await OPFSBridge.isOPFSDirectory(segments)) {
+      await OPFSBridge.restoreDirectoryToMemfsAll(filesystemModules, path);
+      return;
     }
+
+    // A non-empty MEMFS copy is not proof of a complete one: an interrupted
+    // restore leaves leading chunks behind. Read the persisted size before
+    // deciding the fast path so every copy is compared against it; a stale or
+    // truncated copy is repaired, while matching copies stay untouched.
+    const opfsExists = opfsSupported ? await OPFSBridge.exists(path) : false;
+    const opfsSize = opfsExists ? await OPFSBridge.fileSize(path) : 0;
+    let missingModules = OPFSBridge.modulesMissingPath(
+      filesystemModules,
+      path,
+      opfsSize,
+    );
 
     // Each Emscripten artifact owns a private MEMFS. A surviving sibling may
     // retain model bytes after an acceleration switch while the replacement
     // llama.cpp module is empty, so only return when every FS-bearing module
-    // has the artifact.
+    // has a complete copy matching the persisted size.
     if (missingModules.length === 0) return;
 
-    if (opfsSupported && !(await OPFSBridge.exists(path))) {
+    if (opfsSupported && !opfsExists) {
       throw new Error(
         `Model load failed: '${path}' not found in browser storage. `
         + 'The download may have been interrupted — tap Retry to finish downloading.',
       );
     }
-
-    const opfsSize = opfsSupported ? await OPFSBridge.fileSize(path) : 0;
     if (opfsSupported && opfsSize <= 0) {
       throw new Error(
         `Model load failed: '${path}' is empty in browser storage. `
@@ -800,12 +836,6 @@ export class OPFSBridge {
       );
     }
 
-    // Now that the persisted size is known, treat a non-empty but truncated
-    // MEMFS copy as missing too. Readiness can then no longer mistake the
-    // leading chunks left by an interrupted restore for a hydrated model.
-    if (opfsSize > 0) {
-      missingModules = OPFSBridge.modulesMissingPath(filesystemModules, path, opfsSize);
-    }
     await OPFSBridge.restoreToMemfsAll(missingModules, path);
     missingModules = OPFSBridge.modulesMissingPath(
       filesystemModules,
@@ -842,6 +872,16 @@ export class OPFSBridge {
    * entries are read from OPFS and written via FS.writeFile.
    */
   static async restoreDirectoryToMemfsAll(
+    modules: ModuleLike[],
+    dirPath: string,
+  ): Promise<void> {
+    return OPFSBridge.withRestoreLock(
+      dirPath,
+      () => OPFSBridge.restoreDirectoryToMemfsAllLocked(modules, dirPath),
+    );
+  }
+
+  private static async restoreDirectoryToMemfsAllLocked(
     modules: ModuleLike[],
     dirPath: string,
   ): Promise<void> {
@@ -1037,6 +1077,13 @@ export class OPFSBridge {
    * Returns the number of bytes restored, or 0 in any of those cases.
    */
   static async restoreToMemfs(module: ModuleLike, path: string): Promise<number> {
+    return OPFSBridge.withRestoreLock(
+      path,
+      () => OPFSBridge.restoreToMemfsLocked(module, path),
+    );
+  }
+
+  private static async restoreToMemfsLocked(module: ModuleLike, path: string): Promise<number> {
     const fs = getFS(module);
     if (!fs) return 0;
     if (OPFSBridge.isSuppressed(path)) return 0;
@@ -1109,6 +1156,13 @@ export class OPFSBridge {
    * surface.
    */
   static async restoreToMemfsAll(modules: ModuleLike[], path: string): Promise<number> {
+    return OPFSBridge.withRestoreLock(
+      path,
+      () => OPFSBridge.restoreToMemfsAllLocked(modules, path),
+    );
+  }
+
+  private static async restoreToMemfsAllLocked(modules: ModuleLike[], path: string): Promise<number> {
     if (modules.length === 0) return 0;
     if (OPFSBridge.isSuppressed(path)) return 0;
     const segments = pathToOPFSSegments(path);
