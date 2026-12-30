@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { toProtoLlmOptions } from '../../../../src/Public/API/Mapping';
+import { toProtoLlmOptions } from '../../../../src/Public/API/Mapping.js';
 
 describe('toProtoLlmOptions parallelToolCalls forwarding', () => {
   it('defaults to serial tool calls when unset', () => {
@@ -36,8 +36,9 @@ describe('toProtoLlmOptions parallelToolCalls forwarding', () => {
     expect(proto.toolCalling?.parallelToolCalls).toBe(true);
   });
 
-  it('leaving parallelToolCalls out still builds no toolCalling submessage without tool options', () => {
-    const proto = toProtoLlmOptions({ autoExecute: false });
-    expect(proto.toolCalling).toBeUndefined();
+  it('parallelToolCalls = false builds a toolCalling submessage from the option alone', () => {
+    const proto = toProtoLlmOptions({ parallelToolCalls: false });
+    expect(proto.toolCalling).toBeDefined();
+    expect(proto.toolCalling?.parallelToolCalls).toBe(false);
   });
 });
