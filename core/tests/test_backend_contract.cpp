@@ -1294,6 +1294,33 @@ void run_switch_while_tokens_are_stored() {
     CHECK(count_telemetry("contract.event") == 0, "but not one from before it was set");
 }
 
+/** The app makes a telemetry manager while a start waits for the stored tokens. */
+void run_new_manager_during_a_start() {
+    std::fprintf(stdout, "-- a manager made while a start has not set its key yet --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_state_shutdown();
+    std::promise<void> begins;
+    std::thread next_start;
+    g_on_secure_store = [&] {
+        next_start = std::thread([&] {
+            begins.set_value();
+            rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+        });
+        begins.get_future().wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        session.replace_manager();
+        session.send_telemetry();
+    };
+    rac_auth_save_tokens();
+    CHECK(next_start.joinable(), "the start waits");
+    next_start.join();
+    CHECK(g_telemetry.empty(), "nothing is sent before the key is known");
+    session.flush_telemetry();
+    CHECK(g_telemetry.size() == 1 && g_telemetry.back().requires_auth, "then with the account");
+}
+
 /** The stages of the start that the app was told about. */
 std::vector<int> poll_init_stages() {
     std::vector<int> stages;
@@ -1584,9 +1611,9 @@ void run_switch_while_a_refresh_waits(const char* label, const std::function<boo
     g_token_lifetime_seconds = 3600;
     const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     g_http.clear();
+    std::promise<void> requested;
     std::future<bool> waiting;
     g_on_assignments = [&] {
-        std::promise<void> requested;
         g_on_assignments_requested = [&] { requested.set_value(); };
         waiting = std::async(std::launch::async, send);
         CHECK(requested.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
@@ -1595,6 +1622,7 @@ void run_switch_while_a_refresh_waits(const char* label, const std::function<boo
     };
     CHECK(!refresh_catalog(), "the first one says it was stopped");
     CHECK(waiting.valid() && !waiting.get(), "and so does the one that waited");
+    g_on_assignments_requested = nullptr;
     CHECK(count_http("/api/v1/model-assignments/for-sdk") == 1, "which sends nothing");
 }
 
@@ -1861,6 +1889,7 @@ int main() {
     run_restart_before_phase_2_with_a_late_manager();
     run_switch_while_the_app_is_told_of_an_event();
     run_switch_while_tokens_are_stored();
+    run_new_manager_during_a_start();
     run_refused_start();
     run_restart_without_a_key("the same backend", kBaseUrl, 1);
     run_restart_without_a_key("another backend", "https://other.contract.test", 0);
