@@ -50,6 +50,22 @@ export function isCallReply(message: unknown): message is RpcCallReply {
   );
 }
 
+/** Set for a utility host that replaces one the app had signed out of. */
+export const SIGNED_OUT_ENV = 'RUNANYWHERE_SIGNED_OUT';
+
+/** utility host -> main process: the app signed out (true) or in (false). */
+export interface SignOutReport {
+  signedOut: boolean;
+}
+
+export function isSignOutReport(message: unknown): message is SignOutReport {
+  return (
+    typeof message === 'object' &&
+    message !== null &&
+    typeof (message as SignOutReport).signedOut === 'boolean'
+  );
+}
+
 /**
  * Methods whose last logical argument is a per-event callback the host injects:
  * generate/generateVlm stream tokens; downloadModel streams progress objects. The

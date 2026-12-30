@@ -76,8 +76,6 @@ let start: Promise<void> = Promise.resolve();
 let restore: 'waiting' | 'running' | 'failed' | null = null;
 /** Counts the hosts that died. A host can get a second port, so the port does not identify it. */
 let deadHosts = 0;
-/** Whether the app called `auth.clear()`, in any window, and has not signed in again. */
-let signedOut = false;
 
 ipcRenderer.on('runanywhere-port', (event) => {
   port = event.ports[0];
@@ -132,10 +130,6 @@ ipcRenderer.on('runanywhere-host-exited', (_e, code?: number) => {
   );
 });
 
-ipcRenderer.on('runanywhere-signed-out', (_e, value: boolean) => {
-  signedOut = value;
-});
-
 /** Let calls through to a host that did not start. */
 function openGate(): void {
   armReady();
@@ -172,8 +166,7 @@ function restoreHost(options: InitializeOptions): void {
   const deadBefore = deadHosts;
   restore = 'running';
   armReady();
-  // An app that signed out stays signed out.
-  const replacement = createFacade(new RpcBackend(post), { signIn: () => !signedOut });
+  const replacement = createFacade(new RpcBackend(post), { restoring: true });
   // Creating a facade points the audio helpers at its backend.
   bindAudioBackend(backend);
   replacement.api.initialize(options).then(

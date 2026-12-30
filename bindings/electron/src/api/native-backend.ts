@@ -20,7 +20,9 @@ import {
 } from '../download';
 import type { DownloadProgress, ModelKind, ResolvedModel } from '../download';
 import { setHuggingFaceToken } from './hf';
+import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 import { StorageDeleteRequest, StorageInfoRequest } from '@runanywhere/proto-ts/storage_types';
+import { AccountSession, SIGNED_OUT_MESSAGE } from './account-session';
 import { StorageAbi } from './storage-abi';
 import type {
   NativeDiarizationOptions,
@@ -132,6 +134,14 @@ function llmLoadConfig(
 }
 
 /** In-process backend over the N-API addon. */
+/** A start without the sign-in only tells whether the core refused the options. */
+function signedOutResult(resultBytes: Uint8Array): Uint8Array {
+  if (SdkInitResult.decode(resultBytes).error) return resultBytes;
+  return SdkInitResult.encode(
+    SdkInitResult.fromPartial({ httpApplicable: true, warning: SIGNED_OUT_MESSAGE })
+  ).finish();
+}
+
 export class NativeBackend implements RaBackend {
   private readonly slots = new Map<LoadSlot, Slot>();
   private vadHandle: number | null = null;
@@ -143,7 +153,10 @@ export class NativeBackend implements RaBackend {
   private downloadWatchDone: (() => void) | null = null;
   private loggingWatchDone: (() => void) | null = null;
 
-  constructor(private readonly addon: NativeAddon) {}
+  constructor(
+    private readonly addon: NativeAddon,
+    private readonly account = new AccountSession()
+  ) {}
 
   // ---- lifecycle ----
 
@@ -206,6 +219,16 @@ export class NativeBackend implements RaBackend {
   }
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
+    // Without a key there is no account, and phase 2 sends the telemetry.
+    if (!req.apiKey) return this.startControlPlane(req, true);
+    if (!req.restoring) return this.account.signIn(() => this.startControlPlane(req, true));
+    return this.account.restore(async (signIn) => {
+      const result = await this.startControlPlane(req, signIn);
+      return signIn ? result : signedOutResult(result);
+    });
+  }
+
+  private async startControlPlane(req: ControlPlaneRequest, signIn: boolean): Promise<Uint8Array> {
     if (!this.addon.configureControlPlane) {
       throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
     }
@@ -222,15 +245,17 @@ export class NativeBackend implements RaBackend {
       req.appVersion,
       req.phase1Bytes,
       req.phase2Bytes,
-      req.signIn
+      signIn
     );
   }
 
   async retryControlPlane(): Promise<Uint8Array> {
-    if (!this.addon.retryControlPlane) {
-      throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
-    }
-    return this.addon.retryControlPlane();
+    return this.account.signIn(async () => {
+      if (!this.addon.retryControlPlane) {
+        throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
+      }
+      return this.addon.retryControlPlane();
+    });
   }
 
   async authState(): Promise<AuthState> {
@@ -249,7 +274,7 @@ export class NativeBackend implements RaBackend {
   }
 
   async clearAuth(): Promise<void> {
-    await this.addon.clearAuth?.();
+    await this.account.signOut(async () => this.addon.clearAuth?.());
   }
 
   async telemetryFlush(): Promise<void> {

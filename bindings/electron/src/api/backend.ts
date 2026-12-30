@@ -188,8 +188,8 @@ export interface MemoryInfo {
 
 /** Inputs for {@link RaBackend.configureControlPlane}. Phase bytes are serialized
  * SdkInit{Phase1,Phase2}Request; `environment` is a rac_environment_t (0=dev, 2=prod).
- * With `signIn: false`, phase 2 waits for {@link RaBackend.retryControlPlane}; omitted, it is
- * true. */
+ * With `restoring`, a host that the app signed out of asks for no token: phase 2 waits for
+ * {@link RaBackend.retryControlPlane}. */
 export interface ControlPlaneRequest {
   environment: number;
   apiKey: string;
@@ -203,7 +203,8 @@ export interface ControlPlaneRequest {
   appVersion: string;
   phase1Bytes: Uint8Array;
   phase2Bytes: Uint8Array;
-  signIn?: boolean;
+  /** The start of an earlier host is run again, on the one that replaced it. */
+  restoring?: boolean;
 }
 
 /** What the auth manager and rac_state currently hold. All fields are reads,

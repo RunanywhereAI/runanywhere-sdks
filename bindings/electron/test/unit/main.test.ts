@@ -276,21 +276,35 @@ test('child exit sends runanywhere-host-exited to every connected renderer', { s
   }
 });
 
-test('a sign-out or a sign-in that the host reports reaches every connected renderer', { skip: SKIP }, () => {
+for (const [name, messages, signedOut] of [
+  ['signed out of', [{ ready: true }, { signedOut: true }], '1'],
+  ['signed in to again', [{ signedOut: true }, { signedOut: false }], undefined],
+  ['never signed out of', [null, 'signedOut', { signedOut: 'yes' }], undefined],
+] as const) {
+  test(`a host that the app ${name} tells the next one`, { skip: SKIP }, () => {
+    const { RunAnywhereMain, state } = freshMain();
+    const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+    m.connect(asWebContents(fakeWebContents()));
+    for (const message of messages) state.forks[0].child.emit('message', message);
+    for (const next of [1, 2]) {
+      state.forks[next - 1].child.emit('exit', 1);
+      m.connect(asWebContents(fakeWebContents()));
+      assert.equal(state.forks[next].opts.env.RUNANYWHERE_SIGNED_OUT, signedOut);
+    }
+  });
+}
+
+test('a killed host does not undo the sign-out of the one that replaced it', { skip: SKIP }, () => {
   const { RunAnywhereMain, state } = freshMain();
   const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
-  const windows = [fakeWebContents(), fakeWebContents()];
-  for (const wc of windows) m.connect(asWebContents(wc));
-  const host = state.forks[0].child;
-  host.emit('message', { ready: true });
-  host.emit('message', { signedOut: true });
-  host.emit('message', { signedOut: false });
-  for (const wc of windows) {
-    assert.deepEqual(wc.sent, [
-      { channel: 'runanywhere-signed-out', args: [true] },
-      { channel: 'runanywhere-signed-out', args: [false] },
-    ]);
-  }
+  m.connect(asWebContents(fakeWebContents()));
+  m.kill();
+  m.connect(asWebContents(fakeWebContents()));
+  state.forks[1].child.emit('message', { signedOut: true });
+  state.forks[0].child.emit('message', { signedOut: false });
+  m.kill();
+  m.connect(asWebContents(fakeWebContents()));
+  assert.equal(state.forks[2].opts.env.RUNANYWHERE_SIGNED_OUT, '1');
 });
 
 test('a destroyed renderer is not notified on host exit', { skip: SKIP }, () => {

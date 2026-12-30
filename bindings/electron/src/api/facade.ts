@@ -8,6 +8,7 @@
 import { catalogEntries, catalogModelInfo } from '../catalog';
 import { ErrorCategory, SDKException, asSDKException } from '../errors';
 import { bindAudioBackend } from '../audio';
+import { SIGNED_OUT_MESSAGE } from './account-session';
 import { ModelAbi } from './model-abi';
 import type { ComponentLifecycleSnapshot, SDKComponent } from './model-abi';
 import {
@@ -395,11 +396,7 @@ const CONTROL_PLANE_DISABLED: ControlPlaneOutcome = {
 };
 
 /** The app called `auth.clear()`. */
-const SIGNED_OUT = { status: 'offline', message: 'signed out' } as const;
-
-function isSignedOut({ status, message }: ControlPlaneOutcome): boolean {
-  return status === SIGNED_OUT.status && message === SIGNED_OUT.message;
-}
+const SIGNED_OUT = { status: 'offline', message: SIGNED_OUT_MESSAGE } as const;
 
 /** An explicit environment is kept. Otherwise a key or a URL means production, and
  * neither means keyless development, as in the other SDKs. */
@@ -454,7 +451,7 @@ async function runControlPlane(
   options: InitializeOptions,
   environment: Environment,
   version: string,
-  signIn: () => boolean,
+  restoring: boolean,
   reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
   let deviceId = '';
@@ -499,8 +496,6 @@ async function runControlPlane(
     // Last, because any call above may have waited for that host. It has signed in.
     const replacement = reported();
     if (replacement) return replacement;
-    // As late: another window can sign in or out meanwhile. Without a key there is no account.
-    const signsIn = !apiKey || signIn();
     const resultBytes = await backend.configureControlPlane({
       environment: isProd ? 2 : 0,
       apiKey,
@@ -514,11 +509,9 @@ async function runControlPlane(
       appVersion: version,
       phase1Bytes: phase1,
       phase2Bytes: phase2,
-      signIn: signsIn,
+      restoring,
     });
-    const outcome = outcomeOf(resultBytes, deviceId, apiKey !== '');
-    // Without the sign-in the result only tells whether the core refused the options.
-    return signsIn || outcome.status === 'rejected' ? outcome : { ...outcome, ...SIGNED_OUT };
+    return outcomeOf(resultBytes, deviceId, apiKey !== '');
   } catch (error) {
     const failure = asSDKException(error);
     return {
@@ -585,12 +578,9 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   return createFacade(backend).api;
 }
 
-/** When `signIn` says no, `initialize` prepares the control plane and leaves the sign-in to
- * `auth.retry()`. It is asked right before the sign-in. */
-export function createFacade(
-  backend: RaBackend,
-  { signIn = () => true }: { signIn?: () => boolean } = {}
-): Facade {
+/** With `restoring`, `initialize` runs the start of an earlier host again: when the app has
+ * signed out since, the sign-in waits for `auth.retry()`. */
+export function createFacade(backend: RaBackend, { restoring = false } = {}): Facade {
   // Audio DSP + embeddings math are owned by whichever process holds the
   // native addon. Binding here means preload/RpcBackend never resolveAddon.
   bindAudioBackend(backend);
@@ -613,7 +603,7 @@ export function createFacade(
 
   function reportControlPlane(outcome: ControlPlaneOutcome): void {
     controlPlane = outcome;
-    if (isSignedOut(outcome)) return;
+    if (outcome.message === SIGNED_OUT_MESSAGE) return; // the app asked for it
     if (outcome.status === 'offline' || outcome.status === 'rejected') {
       hub.emit({ type: 'authFailed', status: outcome.status, message: outcome.message });
     }
@@ -715,11 +705,11 @@ export function createFacade(
         options,
         environment,
         version,
-        signIn,
+        restoring,
         () => controlPlane
       );
-      // Otherwise phase 2 does it.
-      if (isSignedOut(outcome)) await findDownloadedModels(modelAbi);
+      // Phase 2 does it too, but it does not run when the app signed out or the start failed.
+      if (restoring) await findDownloadedModels(modelAbi);
       if (outcome.deviceId) deviceId = outcome.deviceId;
       if (outcome !== controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });

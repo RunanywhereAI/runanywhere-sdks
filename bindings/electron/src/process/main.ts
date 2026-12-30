@@ -17,6 +17,7 @@ import {
   RUNANYWHERE_PLUGIN_PATHS_ENV,
   backendPluginPathsEnvValue,
 } from '../backend/plugin-registry';
+import { SIGNED_OUT_ENV, isSignOutReport } from './rpc';
 
 export interface RunAnywhereMainOptions {
   /** Path to the compiled utility host (defaults to ./host.js beside this file). */
@@ -43,6 +44,8 @@ export interface RunAnywhereMainOptions {
 export class RunAnywhereMain {
   private child: UtilityProcess | undefined;
   private readonly connected = new Set<WebContents>();
+  /** Whether the app signed out, as the last host reported it. The next one starts with it. */
+  private signedOut = false;
   private readonly hostPath: string;
   private readonly nativePath?: string;
   private readonly catalogPath?: string;
@@ -88,12 +91,8 @@ export class RunAnywhereMain {
   private retire(child: UtilityProcess, code?: number): void {
     if (this.child !== child) return;
     this.child = undefined; // the next connect() forks a new one
-    this.tellRenderers('runanywhere-host-exited', code);
-  }
-
-  private tellRenderers(channel: string, value: unknown): void {
     for (const wc of this.connected) {
-      if (!wc.isDestroyed()) wc.send(channel, value);
+      if (!wc.isDestroyed()) wc.send('runanywhere-host-exited', code);
     }
   }
 
@@ -107,12 +106,12 @@ export class RunAnywhereMain {
         ? this.pluginPaths.join(path.delimiter)
         : backendPluginPathsEnvValue();
     if (pluginPaths) env[RUNANYWHERE_PLUGIN_PATHS_ENV] = pluginPaths;
+    if (this.signedOut) env[SIGNED_OUT_ENV] = '1';
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
-    // Every window prepares the next host, so each has to know when one of them signs out.
-    child.on('message', (message: { signedOut?: boolean }) => {
-      if (message.signedOut !== undefined) {
-        this.tellRenderers('runanywhere-signed-out', message.signedOut);
-      }
+    child.on('message', (message: unknown) => {
+      // The host that took over knows better than the one it replaced.
+      if (this.child && this.child !== child) return;
+      if (isSignOutReport(message)) this.signedOut = message.signedOut;
     });
     child.on('exit', (code) => {
       this.retire(child, code);

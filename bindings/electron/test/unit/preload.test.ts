@@ -415,6 +415,13 @@ const HOST_REPLIES = {
   version: '9.9.9',
 };
 
+/** The arguments with which the next host is configured. */
+function restoring(configured: PostedRequest | undefined): unknown[] {
+  const request = configured?.args[0] as ControlPlaneRequest;
+  assert.equal(request.restoring, false);
+  return [{ ...request, restoring: true }];
+}
+
 for (const credentials of [undefined, { apiKey: 'key', baseUrl: 'https://backend.example.test' }]) {
   const name = credentials ? 'the account' : 'keyless telemetry';
   test(`a replacement host gets ${name} back before queued calls run`, { skip: SKIP }, async () => {
@@ -434,7 +441,7 @@ for (const credentials of [undefined, { apiKey: 'key', baseUrl: 'https://backend
     assert.equal(methods[0], 'v3.initialize');
     assert.deepEqual(second.posts[0].args, first.posts[0].args);
     const restored = second.posts.find((m) => m.method === 'v3.configureControlPlane');
-    assert.deepEqual(restored?.args, configured.args, 'with the same request as before');
+    assert.deepEqual(restored?.args, restoring(configured), 'with the same request as before');
     assert.equal(methods.at(-1), 'version', 'the queued call runs last');
     assert.equal(await queued, '9.9.9');
   });
@@ -460,7 +467,7 @@ test('a replacement host gets the options that were applied, not later ignored o
 
   assert.deepEqual(second.posts[0].args, first.posts[0].args);
   const restored = second.posts.find((m) => m.method === 'v3.configureControlPlane');
-  assert.deepEqual(restored?.args, configured[0].args);
+  assert.deepEqual(restored?.args, restoring(configured[0]));
 });
 
 test('an ignored initialize() during the sign-in does not replace the options', { skip: SKIP }, async () => {
@@ -481,7 +488,7 @@ test('an ignored initialize() during the sign-in does not replace the options', 
   assert.deepEqual(second.posts[0].args, first.posts[0].args);
   assert.deepEqual(
     second.posts.find((m) => m.method === 'v3.configureControlPlane')?.args,
-    first.posts.find((m) => m.method === 'v3.configureControlPlane')?.args
+    restoring(first.posts.find((m) => m.method === 'v3.configureControlPlane'))
   );
 });
 
@@ -574,71 +581,39 @@ test('auth.state() tells how the sign-in of a replacement host went', { skip: SK
   assert.equal((await nextEvent).value.type, 'authFailed');
 });
 
-for (const [moment, signOutBeforeTheNextHost] of [
-  ['before its host dies', true],
-  ['while the next host starts', false],
-] as const) {
-  test(`an app that signs out ${moment} stays signed out, also in another window`, { skip: SKIP }, async () => {
-    const { exposed, state } = freshPreload();
-    const api = exposed.runanywhere;
-    const auth = api.auth as AuthNamespace;
-    const events = (api.events as () => AsyncIterableIterator<{ type: string }>)();
-    const firstEvent = events.next();
-    const first = connect(state);
-    const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
-    await Promise.all([api.initialize('/sec', '/base', account), pump(first, HOST_REPLIES)]);
-    assert.equal((await firstEvent).value.type, 'ready');
-    const signOut = () => state.ipcOn['runanywhere-signed-out']!({ ports: [] }, true);
-    if (signOutBeforeTheNextHost) signOut();
-
-    state.ipcOn['runanywhere-host-exited']!({ ports: [] });
-    const now = auth.state();
-    const second = connect(state);
-    if (!signOutBeforeTheNextHost) signOut();
-    await pump(second, { ...HOST_REPLIES, 'v3.authState': { authenticated: false } });
-    const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
-    assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, false);
-    assert.equal((await now).message, 'signed out');
-
-    const signIn = auth.retry();
-    await pump(second, {
-      'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
-      'v3.authState': { authenticated: true },
-    });
-    assert.equal((await signIn).status, 'authenticated');
-    const nextEvent = events.next();
-    await events.return!();
-    assert.equal((await nextEvent).done, true, 'a sign-out is no failed sign-in');
-  });
-}
-
-test('an app that signed in again is signed in on the next host', { skip: SKIP }, async () => {
+test('an app that signed out stays signed out on the next host', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
+  const auth = api.auth as AuthNamespace;
+  const events = (api.events as () => AsyncIterableIterator<{ type: string }>)();
+  const firstEvent = events.next();
   const first = connect(state);
   const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
   await Promise.all([api.initialize('/sec', '/base', account), pump(first, HOST_REPLIES)]);
-  for (const signedOut of [true, false]) {
-    state.ipcOn['runanywhere-signed-out']!({ ports: [] }, signedOut);
-  }
-  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
-  const second = connect(state);
-  await pump(second, HOST_REPLIES);
-  const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
-  assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, true);
-});
+  assert.equal((await firstEvent).value.type, 'ready');
 
-test('without an account, a sign-out does not stop the telemetry of the next host', { skip: SKIP }, async () => {
-  const { exposed, state } = freshPreload();
-  const api = exposed.runanywhere;
-  const first = connect(state);
-  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
-  state.ipcOn['runanywhere-signed-out']!({ ports: [] }, true);
   state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const now = auth.state();
   const second = connect(state);
-  await pump(second, HOST_REPLIES);
-  const configured = second.posts.find((m) => m.method === 'v3.configureControlPlane');
-  assert.equal((configured?.args[0] as ControlPlaneRequest).signIn, true);
+  const signedOut = SdkInitResult.encode(
+    SdkInitResult.fromPartial({ httpApplicable: true, warning: 'signed out' })
+  ).finish();
+  await pump(second, {
+    ...HOST_REPLIES,
+    'v3.configureControlPlane': signedOut,
+    'v3.authState': { authenticated: false },
+  });
+  assert.equal((await now).message, 'signed out');
+
+  const signIn = auth.retry();
+  await pump(second, {
+    'v3.retryControlPlane': HOST_REPLIES['v3.configureControlPlane'],
+    'v3.authState': { authenticated: true },
+  });
+  assert.equal((await signIn).status, 'authenticated');
+  const nextEvent = events.next();
+  await events.return!();
+  assert.equal((await nextEvent).done, true, 'a sign-out is no failed sign-in');
 });
 
 test('a host that dies late in its first start is replaced by one that is started', { skip: SKIP }, async () => {

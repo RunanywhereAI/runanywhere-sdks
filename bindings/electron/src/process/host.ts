@@ -7,12 +7,14 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { AccountSession } from '../api/account-session';
 import { NativeBackend } from '../api/native-backend';
 import { addon } from '../bridge';
 import { isCatalogId, registerCatalog } from '../catalog';
 import { resolveModel, isRemoteSource, assertRemoteSupported, ModelKind, modelStatus, pathExists } from '../download';
 import { dispatch, DuplexCalls } from './dispatch';
-import { isCallReply, RpcRequest } from './rpc';
+import { isCallReply, RpcRequest, SIGNED_OUT_ENV } from './rpc';
+import type { SignOutReport } from './rpc';
 
 // Catalog registration is per process, and this is the process that resolves and
 // downloads models. RunAnywhereMain passes the app's catalog module through
@@ -138,7 +140,11 @@ const parentPort = (process as unknown as { parentPort: ParentPort }).parentPort
 // The v3 surface's single source of native state. The renderer's RpcBackend
 // forwards each `v3.<op>` call straight to a method on this instance, so every
 // integer handle stays inside this process.
-const v3Backend = new NativeBackend(addon) as unknown as Record<
+const account = new AccountSession(process.env[SIGNED_OUT_ENV] === '1', (signedOut) => {
+  const report: SignOutReport = { signedOut };
+  parentPort.postMessage(report);
+});
+const v3Backend = new NativeBackend(addon, account) as unknown as Record<
   string,
   (...a: unknown[]) => unknown
 >;
@@ -172,7 +178,6 @@ const deps = {
   getVersion: () => addon.version,
   resolveLoadArgs,
   duplex,
-  reportSignedOut: (signedOut: boolean) => parentPort.postMessage({ signedOut }),
 };
 
 parentPort.on('message', (e) => {

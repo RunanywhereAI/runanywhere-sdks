@@ -5,7 +5,6 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { BACKEND_METHODS, rpcMethodFor } from '../api/backend';
-import type { ControlPlaneRequest } from '../api/backend';
 import {
   DUPLEX_METHODS,
   RpcCallReply,
@@ -36,8 +35,6 @@ export interface DispatchDeps {
   duplexMethods?: Set<string>;
   /** Tracks host-initiated calls awaiting a client reply. Required for duplex methods. */
   duplex?: DuplexCalls;
-  /** Told before a request signs the app out (true) or in (false). */
-  reportSignedOut?: (signedOut: boolean) => void;
 }
 
 /**
@@ -120,20 +117,6 @@ export const ALLOWED_RPC_METHODS: ReadonlySet<string> = new Set([
   ...BACKEND_METHODS.map(rpcMethodFor),
 ]);
 
-/** Whether a request signs the app out (true) or in (false); null when it does neither. */
-function signedOutBy(method: string, args: unknown[]): boolean | null {
-  switch (method) {
-    case rpcMethodFor('clearAuth'):
-      return true;
-    case rpcMethodFor('retryControlPlane'):
-      return false;
-    case rpcMethodFor('configureControlPlane'):
-      return (args[0] as ControlPlaneRequest | undefined)?.signIn === false ? null : false;
-    default:
-      return null;
-  }
-}
-
 /** Retain native SDK error fields and proto bytes across the utility-process boundary. */
 function rpcError(e: unknown): string | RpcErrorPayload {
   if (typeof e === 'string') return e;
@@ -204,8 +187,6 @@ export function dispatch(port: DispatchPort, req: RpcRequest, deps: DispatchDeps
       });
       return;
     }
-    const signedOut = signedOutBy(method, args);
-    if (signedOut !== null) deps.reportSignedOut?.(signedOut);
     const duplexMethods = deps.duplexMethods ?? DUPLEX_METHODS;
     if (duplexMethods.has(method)) {
       const duplex = deps.duplex;

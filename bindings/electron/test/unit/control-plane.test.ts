@@ -9,7 +9,7 @@ import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { SdkInitPhase1Request, SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import type { ControlPlaneRequest, RaBackend } from '../../dist/api/backend';
-import { createRunAnywhere } from '../../dist/api/facade';
+import { createFacade, createRunAnywhere } from '../../dist/api/facade';
 import type { InitializeOptions, RunAnywhereApi } from '../../dist/api/facade';
 
 const BAKED_URL = 'https://baked.example.test';
@@ -161,4 +161,29 @@ test('auth.clear() without an account changes nothing', async () => {
   const { sdk, state } = await start();
   await sdk.auth.clear();
   assert.deepEqual(await sdk.auth.state(), state);
+});
+
+test('a restored start that fails still finds the local models', async () => {
+  let searches = 0;
+  const { api } = createFacade(
+    {
+      initialize: async () => undefined,
+      version: async () => '0.0.0',
+      secureGet: async () => null,
+      devicePersistentId: async () => 'device-1',
+      hasControlPlane: async () => true,
+      configureControlPlane: async () => {
+        throw new Error('refused');
+      },
+      modelRegistryDiscover: async () => {
+        searches += 1;
+        return new Uint8Array();
+      },
+      authState: async () => ({ authenticated: false }),
+    } as unknown as RaBackend,
+    { restoring: true }
+  );
+  await api.initialize(KEY);
+  assert.equal((await api.auth.state()).message, 'refused');
+  assert.equal(searches, 1);
 });
