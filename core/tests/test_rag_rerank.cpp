@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "features/llm/utf8_internal.h"
 #include "features/rag/rag_rerank.h"
 #include "features/rag/vector_store_usearch.h"
 
@@ -175,6 +176,50 @@ int main() {
         CHECK(is_valid_utf8(truncated), "sub-character result is valid UTF-8");
     }
 
+    // --- flatten_and_truncate: a sequence cut short is dropped like any other bad byte ---
+    {
+        // 0xE4 starts a 3-byte sequence, but "Z" follows; only the 0xE4 goes,
+        // at the end of the text as in the middle (#1193).
+        std::string cut_mid = "xy\xE4Zzz";
+        CHECK(flatten_and_truncate(cut_mid, kMaxChunkChars) == "xyZzz",
+              "cut-short sequence mid-text drops only its lead byte");
+        std::string cut_end = "xy\xE4Z";
+        CHECK(flatten_and_truncate(cut_end, kMaxChunkChars) == "xyZ",
+              "cut-short sequence at the end drops only its lead byte");
+        std::string cut_tail = "xy\xE6\x9C";
+        CHECK(flatten_and_truncate(cut_tail, kMaxChunkChars) == "xy",
+              "a code point cut off at the end of the text is dropped");
+    }
+
+    // --- one set of UTF-8 rules: rerank keeps exactly what the LLM sanitizer keeps (#1193) ---
+    {
+        const std::string fffd = "\xEF\xBF\xBD";
+        const std::vector<std::string> corpus = {
+            "plain ascii",
+            "caf\xC3\xA9 \xE6\x9C\xBA\xE5\x99\xA8 \xF0\x9F\x98\x80",
+            "lone\x80 continuation",
+            "overlong\xC0\xAF two\xC1\xBF bytes",
+            "overlong\xE0\x80\xAF three\xE0\x9F\xBF bytes",
+            "overlong\xF0\x80\x80\xAF four",
+            "surrogate\xED\xA0\x80 high\xED\xBF\xBF low",
+            "max\xED\x9F\xBF below",
+            "above\xF4\x90\x80\x80 max\xF5\x80\x80\x80 lead",
+            "edge\xF4\x8F\xBF\xBF max",
+            "cut\xE4Z short\xF0\x9F\x98Z",
+            "\xFF\xFE\xC2",
+            "end\xF0\x9F",
+        };
+        for (const auto& text : corpus) {
+            std::string kept = rac::llm::sanitize_utf8(text);
+            for (size_t pos = kept.find(fffd); pos != std::string::npos;
+                 pos = kept.find(fffd, pos)) {
+                kept.erase(pos, fffd.size());
+            }
+            CHECK(flatten_and_truncate(text, text.size()) == kept,
+                  "rerank truncation and LLM sanitizer agree on which bytes are valid");
+        }
+    }
+
     // --- flatten_and_truncate: reject malformed UTF-8 sequences ---
     {
         // Lone continuation byte (0x80..0xBF)
@@ -265,16 +310,29 @@ int main() {
     }
 
 #ifdef RAC_HAVE_PROTOBUF
-    // The dedicated cross-encoder reranker path previously gated here via
-    // RAGConfiguration.reranker_model_id was deleted from rag.proto outright
-    // (idl/rag.proto: RAGConfiguration no longer declares that field, not even
-    // reserved -- confirmed by grep). rac_rag_proto_abi's matching
-    // RAC_ERROR_NOT_IMPLEMENTED rejection was removed with it: rerank_results
-    // (LLM-pointwise reranking with the session LLM) is now the only reranking
-    // path, and it is fully wired via rag_pipeline_graph with no rejection
-    // branch left to test here. There is nothing left for this RAG-gated case
-    // to exercise; test_rerank.cpp still covers the standalone rerank
-    // primitive/component contract independently of RAG.
+    // --- session create: reranker_model_id is rejected until it is wired ---
+    {
+        // Neither id is registered: the rejection runs before model lookup.
+        runanywhere::v1::RAGConfiguration config;
+        config.set_embedding_model_id("rag.embedding.does-not-exist");
+        config.set_reranker_model_id("rag.reranker.does-not-exist");
+        std::string bytes;
+        CHECK(config.SerializeToString(&bytes), "reranker RAGConfiguration serializes");
+
+        rac_handle_t session = nullptr;
+        rac_result_t rc = rac_rag_session_create_proto(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &session);
+        CHECK(rc == RAC_ERROR_NOT_IMPLEMENTED, "reranker_model_id -> NOT_IMPLEMENTED");
+        CHECK(session == nullptr, "rejected reranker_model_id creates no session");
+
+        // An empty id means no cross-encoder, so create continues to model lookup.
+        config.set_reranker_model_id("");
+        CHECK(config.SerializeToString(&bytes), "empty-reranker RAGConfiguration serializes");
+        rc = rac_rag_session_create_proto(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                          bytes.size(), &session);
+        CHECK(rc == RAC_ERROR_MODEL_NOT_FOUND, "empty reranker_model_id is not rejected");
+        CHECK(session == nullptr, "unknown embedding id creates no session");
+    }
 #endif  // RAC_HAVE_PROTOBUF
 
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);

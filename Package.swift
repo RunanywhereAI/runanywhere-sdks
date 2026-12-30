@@ -121,15 +121,12 @@ let homebrewPrefix = ProcessInfo.processInfo.environment["RUNANYWHERE_HOMEBREW_P
     ?? ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"]
     ?? "/opt/homebrew"
 
-// The MLX stack is canonical-first: RunAnywhere forks track the current Apple
-// and Blaizzy repositories and carry only the Bonsai/Prism kernels, native
-// Maple graph, and dependency-identity alignment needed by this SDK. Exact
-// fork-local tags ensure every direct and transitive SwiftPM edge resolves the
-// same MLX core instead of silently substituting the public package identity.
+// All three MLX packages are RunAnywhere forks, because SwiftPM allows one URL per
+// package. mlx-swift adds faster 1-bit kernels for the Bonsai models, mlx-swift-lm
+// adds Maple and the decision models, and mlx-audio-swift only changes its
+// mlx-swift pin. Exact pins keep every build on the same MLX core.
 let mlxAudioPackageDependencies: [Package.Dependency] = [
-    // 0.1.9 carries mlx-swift-lm 3.31.11. The tag is what the distribution
-    // repo can consume (it refuses revision pins).
-    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.1.9"),
+    .package(url: "https://github.com/RunanywhereAI/mlx-audio-swift.git", exact: "0.2.101"),
 ]
 let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
@@ -137,8 +134,8 @@ let mlxAudioRuntimeDependencies: [Target.Dependency] = [
     .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
 ]
 
-let runAnywhereMLXSwiftVersion: Version = "0.31.8"
-let runAnywhereMLXSwiftLMVersion: Version = "3.31.11"
+let mlxSwiftVersion: Version = "0.33.101"
+let runAnywhereMLXSwiftLMVersion: Version = "3.33.105"
 
 // Local development only: build against an mlx-swift-lm checkout instead of the
 // pinned tag, so a runtime change can be tested end to end before it is released.
@@ -210,26 +207,22 @@ let package = Package(
         // a Package.swift edit. Version floors are mirrored in
         // bindings/swift/Sources/RunAnywhere/Generated/Versions.swift
         // (RAVersions) — keep both in sync via scripts/release/sync-versions.sh.
-        // Floor bumped 3.0.0 → 3.15.1 (latest stable 3.x at bump time).
-        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "3.15.1")),
+        // Newest 4.x. 5.x cannot resolve: swift-transformers (through 1.4.0)
+        // requires swift-crypto "3.0.0"..<"5.0.0".
+        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMinor(from: "4.5.2")),
         .package(url: "https://github.com/JohnSundell/Files.git", .upToNextMinor(from: "4.3.0")),
-        // Floor bumped 5.6.0 → 5.8.0 (latest stable at bump time).
-        .package(url: "https://github.com/devicekit/DeviceKit.git", .upToNextMinor(from: "5.8.0")),
         // swift-protobuf for idl/*.proto generated types consumed by
         // bindings/swift/Sources/RunAnywhere/Generated/*.pb.swift.
-        // Floor bumped 1.27.0 → 1.38.0 (latest stable). The earlier
-        // .upToNextMajor exception (needed because generated code uses
-        // SwiftProtobuf._NameMap(bytecode:) from 1.28.0+) is now resolved by
-        // floor >= 1.38.0, so we re-tighten to .upToNextMinor in line with
-        // the policy applied to the other deps.
-        .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.38.0")),
+        // Floor 1.44.0 (latest stable at bump time). Generated code needs 1.28.0+
+        // for SwiftProtobuf._NameMap(bytecode:), which this floor covers, so it
+        // follows the same .upToNextMinor policy as the other deps.
+        .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.44.0")),
         .package(
             url: "https://github.com/RunanywhereAI/mlx-swift.git",
-            exact: runAnywhereMLXSwiftVersion
+            exact: mlxSwiftVersion
         ),
         mlxSwiftLMDependency,
-        // mlx-audio-swift requires Swift 6.2+ and enables MLX STT/TTS/VAD/diarization.
-        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.3.0")),
+        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.4.0")),
         //
         // grpc-swift intentionally NOT wired. The *.grpc.swift files under
         // Sources/RunAnywhere/Generated/ are excluded from the RunAnywhere
@@ -327,7 +320,6 @@ let package = Package(
             dependencies: [
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "Files", package: "Files"),
-                .product(name: "DeviceKit", package: "DeviceKit"),
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
                 "CRACommons",
                 "RACommonsBinary",

@@ -194,17 +194,19 @@ final class SolutionsSurfaceTests: XCTestCase {
         let solution = try await RunAnywhere.solutions.run(yaml: solutionYAML)
         defer { solution.destroy() }
 
-        // Observe the native RAG completion event. RetrieveNode calls
-        // rac_rag_query_proto on the attached session; reaching this event with
-        // operation_id == "rag.query" proves the worker traversed that live
-        // session rather than merely accepting the handle at attach time.
-        let queryCompleted = expectation(description: "RAG solution query completed")
+        // Observe the native RAG completion event. RetrieveNode runs a
+        // retrieval-only search on the attached session; reaching this event
+        // with operation_id == "rag.search" proves the worker traversed that
+        // live session rather than merely accepting the handle at attach time.
+        // The direct search above publishes "rag.search" too, so subscribe only
+        // after it: events are delivered synchronously on the publishing thread.
+        let searchCompleted = expectation(description: "RAG solution search completed")
         var completionSubscription: AnyCancellable?
         completionSubscription = RunAnywhere.eventBus.ragEvents.sink { event in
-            guard event.operationID == "rag.query",
+            guard event.operationID == "rag.search",
                   case .capability(let capability)? = event.event,
                   capability.kind == .ragQueryCompleted else { return }
-            queryCompleted.fulfill()
+            searchCompleted.fulfill()
         }
         defer { completionSubscription?.cancel() }
 
@@ -213,7 +215,7 @@ final class SolutionsSurfaceTests: XCTestCase {
         try solution.feed(question)
         try solution.closeInput()
 
-        await fulfillment(of: [queryCompleted], timeout: 120.0)
+        await fulfillment(of: [searchCompleted], timeout: 120.0)
     }
 
     /// Build the RAG configuration the live-session test feeds to the pipeline.

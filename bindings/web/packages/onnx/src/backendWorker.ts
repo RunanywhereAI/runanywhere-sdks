@@ -5,6 +5,7 @@ import {
   type BackendWorkerScope,
   type EmscriptenRunanywhereModule,
 } from '@runanywhere/web/backend';
+import { createRAGCallQueue } from './ragCallQueue.js';
 import { WorkerOnnxRuntime, type WorkerOnnxModule } from './workerOnnxRuntime.js';
 
 interface WorkerLoadPayload {
@@ -23,6 +24,7 @@ interface RAGSessionPayload {
 }
 
 const runtime = new WorkerOnnxRuntime();
+const runRAGSerialized = createRAGCallQueue();
 let activeStreamCancel: (() => void) | null = null;
 
 async function withHeapBytes<T>(
@@ -367,6 +369,7 @@ interface WorkerInitPayload {
 
 const workerScope = self as unknown as BackendWorkerScope;
 runBackendWorker(workerScope, {
+  setLogLevel: (level) => runtime.setLogLevel(level),
   async init(payload?: unknown): Promise<void> {
     const options = (payload ?? {}) as WorkerInitPayload;
     await runtime.ensureLoaded({
@@ -397,33 +400,35 @@ runBackendWorker(workerScope, {
 
   async infer(kind, payload: unknown): Promise<unknown> {
     if (kind.startsWith('rag.')) {
-      const body = payload as RAGSessionPayload;
-      const module = runtime.requireModule();
-      if (kind === 'rag.sessionCreate') {
-        if (!body?.requestBytes) throw new Error('rag.sessionCreate requires requestBytes');
-        return { session: await callRAGSessionCreate(module, body.requestBytes) };
-      }
-      if (!body || !body.session) throw new Error(`${kind} requires a session handle`);
-      if (kind === 'rag.sessionDestroy') {
-        const destroy = module._rac_rag_session_destroy_proto as ((session: number) => void) | undefined;
-        if (!destroy) throw new Error('Worker WASM missing rac_rag_session_destroy_proto');
-        destroy(body.session);
-        return { ok: true };
-      }
-      if (kind === 'rag.ingest' || kind === 'rag.query' || kind === 'rag.search') {
-        if (!body.requestBytes) throw new Error(`${kind} requires requestBytes`);
-        const exportName = kind === 'rag.ingest'
-          ? 'rac_rag_ingest_proto'
-          : kind === 'rag.search'
-            ? 'rac_rag_search_proto'
-            : 'rac_rag_query_proto';
-        return { resultBytes: await callRAGWithRequest(module, exportName, body.session, body.requestBytes) };
-      }
-      if (kind === 'rag.clear' || kind === 'rag.stats') {
-        const exportName = kind === 'rag.clear' ? 'rac_rag_clear_proto' : 'rac_rag_stats_proto';
-        return { resultBytes: await callRAGStats(module, exportName, body.session) };
-      }
-      throw new Error(`Unsupported ONNX infer kind: ${kind}`);
+      return runRAGSerialized(async () => {
+        const body = payload as RAGSessionPayload;
+        const module = runtime.requireModule();
+        if (kind === 'rag.sessionCreate') {
+          if (!body?.requestBytes) throw new Error('rag.sessionCreate requires requestBytes');
+          return { session: await callRAGSessionCreate(module, body.requestBytes) };
+        }
+        if (!body || !body.session) throw new Error(`${kind} requires a session handle`);
+        if (kind === 'rag.sessionDestroy') {
+          const destroy = module._rac_rag_session_destroy_proto as ((session: number) => void) | undefined;
+          if (!destroy) throw new Error('Worker WASM missing rac_rag_session_destroy_proto');
+          destroy(body.session);
+          return { ok: true };
+        }
+        if (kind === 'rag.ingest' || kind === 'rag.query' || kind === 'rag.search') {
+          if (!body.requestBytes) throw new Error(`${kind} requires requestBytes`);
+          const exportName = kind === 'rag.ingest'
+            ? 'rac_rag_ingest_proto'
+            : kind === 'rag.search'
+              ? 'rac_rag_search_proto'
+              : 'rac_rag_query_proto';
+          return { resultBytes: await callRAGWithRequest(module, exportName, body.session, body.requestBytes) };
+        }
+        if (kind === 'rag.clear' || kind === 'rag.stats') {
+          const exportName = kind === 'rag.clear' ? 'rac_rag_clear_proto' : 'rac_rag_stats_proto';
+          return { resultBytes: await callRAGStats(module, exportName, body.session) };
+        }
+        throw new Error(`Unsupported ONNX infer kind: ${kind}`);
+      });
     }
     // VAD session verbs carry no request payload — the detector they act on is
     // the one this worker's lifecycle already owns.

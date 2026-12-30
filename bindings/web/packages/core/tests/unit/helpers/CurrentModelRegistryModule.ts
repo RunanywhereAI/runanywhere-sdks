@@ -12,7 +12,7 @@ interface TestWasmMemoryModule {
   ) => void;
 }
 
-type CurrentRegistryExports = Pick<ModelRegistryModule,
+export type CurrentRegistryExports = Pick<ModelRegistryModule,
   | '_rac_get_model_registry'
   | '_rac_model_registry_refresh_proto'
   | '_rac_model_registry_register_proto'
