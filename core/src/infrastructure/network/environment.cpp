@@ -24,7 +24,7 @@ static rac_sdk_config_t g_sdk_config = {};
 static std::mutex g_sdk_state_mutex;
 
 // Static storage for config strings (to avoid dangling pointers)
-static char g_api_key[256] = {0};
+static char g_api_key[2048] = {0};
 static char g_base_url[512] = {0};
 static char g_device_id[128] = {0};
 static char g_platform[32] = {0};
