@@ -1,0 +1,4 @@
+# The repository does not track the generated bindings, but the package does not compile without them.
+# `package-sdk.sh` generates them first and then checks that they are in the published file list.
+!lib/generated/
+!android/src/main/kotlin/com/runanywhere/sdk/generated/

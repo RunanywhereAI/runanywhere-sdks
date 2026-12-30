@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+from fractions import Fraction
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -32,6 +33,7 @@ from runanywhere import (  # noqa: E402
     RagQueryOptions,
     RagResult,
     RagRetrievalOptions,
+    RagVectorStore,
     RagSession,
     ReasoningMode,
     ReasoningOptions,
@@ -241,6 +243,62 @@ def test_query_accepts_rag_query_options_with_retrieval_overrides(rag_core) -> N
     assert query.generation.max_output_tokens == 64
 
 
+def test_query_threads_bm25_rrf_and_vector_store_into_the_proto(rag_core) -> None:
+    session = _open(rag_core)
+    session.ingest(RagDocument("Paris is the capital of France."))
+    session.query(
+        "Capital of France?",
+        RagQueryOptions(
+            retrieval=RagRetrievalOptions(
+                bm25_k1=1.5, bm25_b=0.8, rrf_k=30, vector_store=RagVectorStore.USEARCH
+            ),
+        ),
+    )
+    retrieval = rag_core.last_query.retrieval
+    assert retrieval.bm25_k1 == pytest.approx(1.5)
+    assert retrieval.bm25_b == pytest.approx(0.8)
+    assert retrieval.rrf_k == 30
+    assert retrieval.vector_store == RagVectorStore.USEARCH
+
+
+@pytest.mark.parametrize(
+    ("retrieval", "named"),
+    [
+        # Fractional / non-finite: int() would have laundered these into 0, 2 or a bare
+        # ValueError; the error names the value the caller actually passed.
+        (RagRetrievalOptions(rrf_k=-0.5), r"rrf_k.*-0\.5"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(rrf_k=2.5), r"rrf_k.*2\.5"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(rrf_k=float("nan")), r"rrf_k.*nan"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(rrf_k=2**31), r"rrf_k.*int32"),
+        (RagRetrievalOptions(rrf_k=10**5000), r"rrf_k.*int32"),
+        (RagRetrievalOptions(vector_store=7), r"vector_store"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(vector_store=True), r"vector_store"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(vector_store=1), r"vector_store"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(bm25_k1=True), r"bm25_k1"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(bm25_b="0.5"), r"bm25_b"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(top_k=2.5), r"top_k"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(rrf_k=Fraction(10**5000, 3)), r"rrf_k.*Fraction"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(vector_store=10**5000), r"vector_store must be"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(bm25_k1=10**400), r"bm25_k1.*too large"),
+    ],
+)
+def test_query_rejects_malformed_retrieval_knobs_before_serializing(
+    rag_core, retrieval, named
+) -> None:
+    session = _open(rag_core)
+    with pytest.raises(SDKException, match=named):
+        session.query("Capital of France?", RagQueryOptions(retrieval=retrieval))
+    assert rag_core.last_query is None
+
+
+def test_query_accepts_numpy_integer_rrf_k(rag_core) -> None:
+    np = pytest.importorskip("numpy")
+    session = _open(rag_core)
+    session.ingest(RagDocument("Paris is the capital of France."))
+    session.query("Capital?", RagQueryOptions(retrieval=RagRetrievalOptions(rrf_k=np.int64(30))))
+    assert rag_core.last_query.retrieval.rrf_k == 30
+
+
 def test_query_forwards_every_rag_generation_knob(rag_core) -> None:
     session = _open(rag_core)
     session.ingest(RagDocument("Paris is the capital of France."))
@@ -296,6 +354,14 @@ def test_search_returns_only_matches(rag_core) -> None:
     assert rag_core.last_search.query == "capital"
     assert rag_core.last_search.retrieval.top_k == 2
     assert rag_core.last_query is None
+
+
+@pytest.mark.parametrize("top_k", [2.5, True, float("nan"), 2**31])
+def test_search_rejects_a_malformed_top_k_before_serializing(rag_core, top_k) -> None:
+    session = _open(rag_core)
+    with pytest.raises(SDKException, match=r"top_k"):
+        session.search("capital", top_k=top_k)
+    assert rag_core.last_search is None
 
 
 def test_search_requires_retrieval_abi(rag_core, monkeypatch) -> None:

@@ -28,13 +28,15 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -222,7 +224,7 @@ class HandleStreamAdapterTest {
         runBlocking {
             val registerCount = AtomicInteger(0)
             val unregisterCount = AtomicInteger(0)
-            val failuresRemaining = AtomicInteger(1)
+            val releaseInstall = CountDownLatch(1)
             val handle = UniqueHandle()
             val streamKey = uniqueStreamKey()
 
@@ -231,10 +233,12 @@ class HandleStreamAdapterTest {
                     handle = handle,
                     streamKey = streamKey,
                     register = { _, _ ->
-                        registerCount.incrementAndGet()
-                        val shouldFail = failuresRemaining.getAndUpdate { if (it > 0) it - 1 else it } > 0
-                        // INVALID_CALLBACK_ID (0) signals failure; non-zero is success.
-                        if (shouldFail) HandleStreamAdapter.INVALID_CALLBACK_ID else 7L
+                        if (registerCount.incrementAndGet() == 1) {
+                            check(releaseInstall.await(5, TimeUnit.SECONDS))
+                            HandleStreamAdapter.INVALID_CALLBACK_ID
+                        } else {
+                            7L
+                        }
                     },
                     unregister = { _, _ ->
                         unregisterCount.incrementAndGet()
@@ -244,10 +248,24 @@ class HandleStreamAdapterTest {
                     isTerminalEvent = null,
                 )
 
-            // Drive the failing install; the for-await must drain to zero
-            // because the rollback closes the channel.
-            val received = adapter.stream().toList()
-            assertEquals("failed install must not deliver any events", 0, received.size)
+            val collectors =
+                List(2) {
+                    launch(Dispatchers.IO) {
+                        try {
+                            adapter.stream().collect { throw AssertionError("Unexpected event") }
+                            throw AssertionError("Registration refusal completed normally")
+                        } catch (error: IllegalStateException) {
+                            assertTrue(error.message.orEmpty().contains("INVALID_CALLBACK_ID"))
+                        }
+                    }
+                }
+            try {
+                val joined = waitFor { HandleStreamAdapter.fanOutForTesting<ChatMessage>(streamKey, handle)?.collectorCount() == 2 }
+                assertTrue("both collectors must join the same install", joined)
+            } finally {
+                releaseInstall.countDown()
+            }
+            withTimeout(5000) { collectors.forEach { it.join() } }
             assertEquals("register must run exactly once on first install attempt", 1, registerCount.get())
             assertEquals(
                 "unregister must NOT fire when install never reached INSTALLED",
@@ -255,17 +273,17 @@ class HandleStreamAdapterTest {
                 unregisterCount.get(),
             )
 
-            // A second subscriber must reach register() — proving the state
+            // A subsequent subscriber must reach register() — proving the state
             // machine rolled back to NOT_INSTALLED.
-            val secondConsumer =
+            val retryConsumer =
                 launch(Dispatchers.Default) {
                     adapter.stream().collect { /* never delivered */ }
                 }
             val retried = waitFor { registerCount.get() == 2 }
             assertTrue("state machine must reset so a retry re-enters register()", retried)
 
-            secondConsumer.cancel()
-            secondConsumer.join()
+            retryConsumer.cancel()
+            retryConsumer.join()
             val torn = waitFor { unregisterCount.get() == 1 }
             assertTrue("successful install + cancel must fire unregister exactly once", torn)
         }

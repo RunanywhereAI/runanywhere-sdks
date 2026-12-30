@@ -37,10 +37,29 @@ public enum Cloud {
 
     // MARK: - Registration
 
+    private enum RegistrationState {
+        case unregistered
+        /// A native call is running or its result is being logged. Calls made meanwhile, also from
+        /// an app's own log destination, do nothing. Only the caller that started it ends it.
+        case changing
+        case registered
+    }
+
     /// Guards the one-time plugin registration. Per AGENTS.md NSLock is
     /// forbidden — `OSAllocatedUnfairLock` only.
     private static let registrationState =
-        OSAllocatedUnfairLock<Bool>(initialState: false)
+        OSAllocatedUnfairLock<RegistrationState>(initialState: .unregistered)
+
+    /// Moves from `state` to `.changing` and returns true, or returns false in any other state.
+    /// The caller then makes the native call and logs without the lock, because an app's own log
+    /// destination may call back into this type, and sets the next state last.
+    private static func beginChange(from state: RegistrationState) -> Bool {
+        registrationState.withLock { current in
+            guard current == state else { return false }
+            current = .changing
+            return true
+        }
+    }
 
     /// Register the cloud backend with the commons plugin registry.
     ///
@@ -56,41 +75,36 @@ public enum Cloud {
     /// binaries. The registration result is logged rather than thrown so a host
     /// without the engine still boots.
     public static func register() {
-        let alreadyRegistered = registrationState.withLock { state -> Bool in
-            if state { return true }
-            state = true
-            return false
-        }
-        guard !alreadyRegistered else {
-            logger.debug("Cloud already registered, returning")
-            return
-        }
-
+        guard beginChange(from: .unregistered) else { return }
         logger.info("Registering cloud backend with commons registry...")
         let result = rac_backend_cloud_register()
-
-        if result != RAC_SUCCESS && result != RAC_ERROR_MODULE_ALREADY_REGISTERED {
-            // Roll back the flag so a later retry (e.g. after the engine is
-            // linked in) can re-attempt registration.
-            registrationState.withLock { $0 = false }
+        let registered = result == RAC_SUCCESS || result == RAC_ERROR_MODULE_ALREADY_REGISTERED
+        if registered {
+            logger.info("cloud backend registered (cloud STT, default provider \(defaultProvider))")
+        } else {
             let message = String(cString: rac_error_message(result))
             logger.error("Cloud registration failed: \(message)")
-            return
         }
-
-        logger.info("cloud backend registered (cloud STT, default provider \(defaultProvider))")
+        registrationState.withLock { $0 = registered ? .registered : .unregistered }
     }
 
     /// Unregister the cloud backend from the commons registry.
     public static func unregister() {
-        let wasRegistered = registrationState.withLock { state -> Bool in
-            let old = state
-            state = false
-            return old
+        guard beginChange(from: .registered) else { return }
+        let result = rac_backend_cloud_unregister()
+        let unregistered = result == RAC_SUCCESS || result == RAC_ERROR_MODULE_NOT_FOUND
+        if unregistered {
+            logger.info("cloud backend unregistered")
+        } else if result == RAC_ERROR_PLUGIN_BUSY {
+            logger.warning(
+                "cloud backend still leased by a loaded model; unload it and retry unregistration"
+            )
+        } else {
+            let message = String(cString: rac_error_message(result))
+            logger.error("cloud backend unregistration failed: \(message)")
         }
-        guard wasRegistered else { return }
-        _ = rac_backend_cloud_unregister()
-        logger.info("cloud backend unregistered")
+        // Only a confirmed unregister ends the registration, so a later retry can finish the teardown.
+        registrationState.withLock { $0 = unregistered ? .unregistered : .registered }
     }
 
     // MARK: - Credential / model registry

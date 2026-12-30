@@ -426,6 +426,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     # Plugin registry / loader
     "_rac_plugin_api_version"
     "_rac_registry_load_plugin"
+    "_rac_registry_load_plugin_named"
     "_rac_registry_unload_plugin"
     "_rac_registry_plugin_count"
     "_rac_registry_list_plugins"
@@ -803,6 +804,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     # `rac_solution_create_from_proto` consumes a serialized
     # `runanywhere.v1.SolutionConfig` (or PipelineSpec) message; the
     # lifecycle verbs operate on the returned opaque handle.
+    "_rac_solution_classify_yaml"
     "_rac_solution_create_from_proto"
     "_rac_solution_create_from_yaml"
     "_rac_solution_start"

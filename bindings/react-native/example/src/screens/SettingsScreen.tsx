@@ -1076,8 +1076,8 @@ export const SettingsScreen: React.FC = () => {
             />
           </View>
           <ToggleRow
-            label="Streaming"
-            description="Show the reply token-by-token"
+            label="Thinking Mode"
+            description="Show model reasoning when supported"
             value={thinkingModeEnabled}
             onChange={setThinkingModeEnabled}
           />

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "pipeline_limits.hpp"
 #include "rac/core/rac_error.h"
 #include "rac/graph/graph_scheduler.hpp"
 #include "rac/graph/pipeline_node.hpp"
@@ -24,7 +25,6 @@ namespace rac::solutions {
 namespace {
 
 constexpr std::uint32_t kDefaultEdgeCapacity = 16;
-constexpr std::uint32_t kMaxEdgeCapacity = 1u << 20;
 
 struct EndpointRef {
     std::string op;
