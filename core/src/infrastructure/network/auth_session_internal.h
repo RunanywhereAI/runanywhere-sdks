@@ -63,6 +63,10 @@ Session start_session();
  */
 const char* access_token(const Session& session);
 
+/** The same, after it renewed a token that is about to run out. See
+ *  rac_sdk_get_fresh_access_token(). */
+const char* fresh_access_token(const Session& session);
+
 /**
  * Applies the answer to a refresh or authenticate request.
  *

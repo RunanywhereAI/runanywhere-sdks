@@ -789,10 +789,15 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
 }
 
 const char* rac_sdk_get_fresh_access_token(void) {
+    return rac::auth::fresh_access_token(rac::auth::start_session());
+}
+
+}  // extern "C"
+
+const char* rac::auth::fresh_access_token(const Session& session) {
     // Not in the browser: HTTP suspends the module there, and the callers do not
     // expect that. The Web SDK renews the token itself.
 #if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
-    const rac::auth::Session session = rac::auth::start_session();
     if (!has_nonempty_string(rac_state_get_api_key())) {
         return nullptr;  // a run without a key is anonymous
     }
@@ -803,11 +808,7 @@ const char* rac_sdk_get_fresh_access_token(void) {
             RAC_LOG_WARNING("SDKInit", "Access token not renewed (rc=%d)", rc);
         }
     }
-    // The caller's request belongs to the account it asked for, not to the next one.
-    return rac::auth::access_token(session);
-#else
-    return rac_auth_get_access_token();
 #endif
+    // The caller's request belongs to the account it asked for, not to the next one.
+    return access_token(session);
 }
-
-}  // extern "C"

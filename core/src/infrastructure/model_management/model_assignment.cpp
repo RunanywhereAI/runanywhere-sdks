@@ -30,7 +30,6 @@
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
-#include "rac/lifecycle/rac_sdk_init.h"
 
 #ifdef RAC_HAVE_PROTOBUF
 #include "model_types.pb.h"
@@ -114,7 +113,7 @@ static bool lock_with_fresh_token(std::unique_lock<std::mutex>& lock,
         return true;
     }
     lock.unlock();
-    (void)rac_sdk_get_fresh_access_token();
+    (void)rac::auth::fresh_access_token(session);
     if (!lock_for_session(lock, session)) {
         return false;
     }
