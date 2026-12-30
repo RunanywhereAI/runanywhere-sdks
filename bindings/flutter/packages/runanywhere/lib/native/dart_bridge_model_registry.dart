@@ -10,6 +10,7 @@ import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/model_types.pb.dart' as model_pb;
 import 'package:runanywhere/generated/ra_result_codes.dart';
+import 'package:runanywhere/native/dart_bridge_auth.dart';
 import 'package:runanywhere/native/dart_bridge_proto_utils.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 
@@ -547,6 +548,10 @@ class DartBridgeModelRegistry {
     required bool includeRemoteCatalog,
     required bool pruneOrphans,
   }) async {
+    if (includeRemoteCatalog) {
+      // Commons would send the refresh token that a running renewal has sent.
+      await DartBridgeAuth.instance.finishRenewal();
+    }
     final handle = _registryHandle;
     if (handle == null) return false;
     final fn = RacNative.bindings.rac_model_registry_refresh_proto;

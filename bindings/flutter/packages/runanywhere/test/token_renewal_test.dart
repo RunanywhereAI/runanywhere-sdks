@@ -296,7 +296,7 @@ void main() {
     expect(held, hasLength(1));
   });
 
-  test('shutdown can wait for the renewal', () async {
+  test('others can wait for the renewal', () async {
     await renewal.finish();
 
     final held = holdRequests();
@@ -332,6 +332,21 @@ void main() {
       'DartBridgeState.instance.shutdown(',
     ]) {
       expect(wait, lessThan(bridge.indexOf(later)));
+    }
+  });
+
+  test('commons does not renew while a renewal is running', () {
+    for (final (path, request) in <(String, String)>[
+      ('lib/public/runanywhere.dart', 'DartBridgeSdkInit.retryHTTP()'),
+      (
+        'lib/native/dart_bridge_model_registry.dart',
+        'bindings.rac_model_registry_refresh_proto;',
+      ),
+    ]) {
+      final source = File(path).readAsStringSync();
+      final wait = source.indexOf('finishRenewal();');
+      expect(wait, isNonNegative, reason: path);
+      expect(wait, lessThan(source.indexOf(request)), reason: path);
     }
   });
 }
