@@ -68,6 +68,7 @@ def _http_post(
     headers: list,
     body: bytes,
     timeout_ms: int,
+    follow_redirects: bool,
 ) -> Optional[Tuple[int, list, bytes]]:
     """stdlib-urllib HTTP transport backing the control plane (auth + telemetry).
 
@@ -75,16 +76,24 @@ def _http_post(
     including 4xx/5xx, which are real responses the caller inspects. Returns
     ``None`` on a connect/DNS/TLS/timeout failure so commons maps it to a network
     error. No third-party client: urllib only, matching the SDK's HTTP rule.
+
+    urllib repeats every header, the API key included, to a redirect target. Without
+    ``follow_redirects`` the 3xx itself is the response.
     """
     import urllib.error
     import urllib.request
 
+    class StayOnThisHost(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args):  # type: ignore[override]
+            return None
+
+    opener = urllib.request.build_opener(*(() if follow_redirects else (StayOnThisHost,)))
     request = urllib.request.Request(url, data=bytes(body) if body else None, method=method or "GET")
     for name, value in headers:
         request.add_header(name, value)
     timeout = (timeout_ms / 1000.0) if timeout_ms and timeout_ms > 0 else None
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 — configured backend URL
+        with opener.open(request, timeout=timeout) as resp:  # noqa: S310 — configured backend URL
             return (resp.status, list(resp.headers.items()), resp.read())
     except urllib.error.HTTPError as e:
         return (e.code, list(e.headers.items()) if e.headers else [], e.read() or b"")

@@ -229,8 +229,9 @@ raises rather than being silently ignored.
 - Prompts, responses, audio, and images never leave the host during inference.
 - Pass `api_key` + `base_url` (production) and `initialize` runs the two-phase control-plane
   handshake — authenticate, then flush telemetry. HTTP uses a stdlib-`urllib` transport (no
-  libcurl / third-party client), so the wheel stays dependency-free. With no credentials
-  `initialize` does no network work.
+  libcurl / third-party client), so the wheel stays dependency-free. Without credentials
+  `initialize` does no network work, unless you pass `environment=Environment.DEVELOPMENT`:
+  that sends usage telemetry without an account. Both need the `rag` extra (protobuf).
 
 ## Support
 

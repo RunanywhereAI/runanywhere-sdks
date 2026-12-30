@@ -475,7 +475,7 @@ char* http_dup(const std::string& s) {
 
 // rac_http_transport_ops_t::request_send — the one HTTP primitive commons routes
 // every request through. Marshals to the Python urllib poster:
-//   poster(method, url, [(k,v)...], body: bytes, timeout_ms) ->
+//   poster(method, url, [(k,v)...], body: bytes, timeout_ms, follow_redirects: bool) ->
 //       (status: int, [(k,v)...], body: bytes)  |  None on a network/connect error
 // Per the transport contract, ANY HTTP response (incl. 4xx/5xx) is RAC_SUCCESS with
 // out->status set; only connect/DNS/TLS/timeout failures return an error code.
@@ -495,7 +495,7 @@ rac_result_t py_http_request_send(void* /*ud*/, const rac_http_request_t* req,
                        req->body_len);
         py::object r = g_http_poster(std::string(req->method ? req->method : "GET"),
                                      std::string(req->url ? req->url : ""), headers, body,
-                                     req->timeout_ms);
+                                     req->timeout_ms, req->follow_redirects != RAC_FALSE);
         if (r.is_none()) return RAC_ERROR_NETWORK_ERROR;  // connect/DNS/TLS/timeout
         py::tuple t = r.cast<py::tuple>();
         out->status = t[0].cast<int32_t>();
@@ -557,10 +557,13 @@ void py_telemetry_http_callback(void* user_data, const char* endpoint, const cha
     std::string auth_value;
     if (requires_auth == RAC_TRUE) {
         const char* token = rac_sdk_get_fresh_access_token();
-        if (token && token[0] != '\0') {
-            auth_value = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", auth_value.c_str()});
+        if (!token || token[0] == '\0') {
+            if (manager)
+                rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr, "not signed in");
+            return;
         }
+        auth_value = std::string("Bearer ") + token;
+        headers.push_back({"Authorization", auth_value.c_str()});
     }
 
     rac_http_client_t* client = nullptr;
