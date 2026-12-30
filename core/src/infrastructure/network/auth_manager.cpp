@@ -585,15 +585,13 @@ static void use_backend_locked(const std::string& backend) {
     }
 }
 
-// Caller must hold g_auth_mutex. `account` is empty for a run without a key.
+// Caller must hold g_auth_mutex. `account` is empty for a run without a key. The stored tokens
+// stay, with the name of their account: the storage can still be the one of an older start, and
+// Flutter's must not be called from another isolate. Loading them for another account deletes
+// them, and the next sign-in replaces them.
 static void forget_other_accounts_locked(const std::string& account) {
-    if (!is_authenticated_locked() || (!account.empty() && g_account == account)) {
-        return;
-    }
-    reset_auth_state_locked();
-    // A run without a key is anonymous, and leaves the stored tokens to the next one with it.
-    if (!account.empty()) {
-        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+    if (is_authenticated_locked() && (account.empty() || g_account != account)) {
+        reset_auth_state_locked();
     }
 }
 

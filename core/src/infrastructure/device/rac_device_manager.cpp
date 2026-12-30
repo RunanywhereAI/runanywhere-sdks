@@ -182,8 +182,8 @@ static thread_local rac::auth::Session t_registration_session;
 struct RegistrationScope {
     RegistrationScope(std::atomic<bool>& running, const rac::auth::Session& session)
         : running_(running) {
+        t_registration_session = session;  // first, because the copy can throw
         running_ = true;
-        t_registration_session = session;
     }
     ~RegistrationScope() {
         running_ = false;

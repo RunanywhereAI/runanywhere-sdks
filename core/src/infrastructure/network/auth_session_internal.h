@@ -54,7 +54,7 @@ void change_account(const std::string& base_url, const std::string& api_key,
  * before the key and URL are known.
  *
  * Tokens stored by a version that did not note their account count as another one. A run
- * without a key has no account, and keeps what is stored.
+ * without a key has no account. What is stored stays: see rac_auth_load_stored_tokens().
  */
 Session start_session();
 

@@ -298,8 +298,10 @@ void fake_telemetry_post(void* manager, const char* endpoint, const char* json, 
 // Secure storage that outlives an SDK lifetime, like a Keychain.
 std::map<std::string, std::string> g_secure_storage;
 std::function<void()> g_on_secure_write;
+int g_secure_storage_calls = 0;
 
 int fake_secure_store(const char* key, const char* value, void*) {
+    ++g_secure_storage_calls;
     if (const auto hook = std::exchange(g_on_secure_write, nullptr))
         hook();
     g_secure_storage[key] = value;
@@ -307,6 +309,7 @@ int fake_secure_store(const char* key, const char* value, void*) {
 }
 
 int fake_secure_retrieve(const char* key, char* out, size_t size, void*) {
+    ++g_secure_storage_calls;
     const auto it = g_secure_storage.find(key);
     if (it == g_secure_storage.end())
         return RAC_ERROR_FILE_NOT_FOUND;
@@ -317,6 +320,7 @@ int fake_secure_retrieve(const char* key, char* out, size_t size, void*) {
 }
 
 int fake_secure_delete(const char* key, void*) {
+    ++g_secure_storage_calls;
     if (const auto hook = std::exchange(g_on_secure_write, nullptr))
         hook();
     if (g_delete_fails)
@@ -1605,15 +1609,18 @@ void run_late_token_answer(const char* label, const std::function<void()>& end_s
     CHECK(rac_auth_get_session_id() == signed_in, "and the session goes on");
 
     end_session();
+    const auto stored = g_secure_storage;
+    const std::string late_answer = token_response("later-token");
     rac_sdk_event_clear_queue();
     for (const rac_bool_t is_refresh : {RAC_TRUE, RAC_FALSE}) {
-        CHECK(rac_auth_handle_session_response(signed_in, answer.c_str(), is_refresh) ==
+        CHECK(rac_auth_handle_session_response(signed_in, late_answer.c_str(), is_refresh) ==
                   RAC_ERROR_CANCELLED,
               "a late one is refused");
     }
     CHECK(rac_auth_handle_session_response(signed_in, "no answer", RAC_TRUE) == RAC_ERROR_CANCELLED,
           "also when it is not usable");
-    CHECK(!rac_auth_is_authenticated() && g_secure_storage.empty(), "and gives no account a token");
+    CHECK(!rac_auth_is_authenticated() && g_secure_storage == stored,
+          "and gives no account a token");
     rac_proto_buffer_t event;
     rac_proto_buffer_init(&event);
     CHECK(rac_sdk_event_poll(&event) != RAC_SUCCESS, "the app hears nothing of it");
@@ -2323,10 +2330,15 @@ void run_switch_before_phase_1(const char* next_key, int token_lifetime_seconds)
     g_token_lifetime_seconds = token_lifetime_seconds;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     g_http.clear();
+    g_secure_storage_calls = 0;
     rac_state_initialize(RAC_ENV_DEVELOPMENT, next_key, kBaseUrl, "contract-device");
     CHECK(rac_sdk_get_fresh_access_token() == nullptr, "it does not get the old account's");
     CHECK(g_http.empty(), "and the old account is not renewed");
-    CHECK(g_secure_storage.empty() == (next_key[0] != '\0'), "only a run without a key keeps it");
+    CHECK(g_secure_storage_calls == 0, "nor is its storage called, which can be another isolate's");
+
+    CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_FILE_NOT_FOUND && !rac_auth_is_authenticated(),
+          "the stored tokens are not the next account's");
+    CHECK(g_secure_storage.empty() == (next_key[0] != '\0'), "only a run without a key keeps them");
 }
 
 /** The app sets another key or backend, or no key, and signs in again before phase 1 has run. */
