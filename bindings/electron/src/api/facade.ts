@@ -729,7 +729,8 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     hasAccount = Boolean(options.apiKey?.trim());
     controlPlane = null;
     lastStart = new AbortController();
-    const host = callsUntil(lastStart.signal, backend);
+    const { signal } = lastStart;
+    const host = callsUntil(signal, backend);
     initializing = (async () => {
       const mark = await host.initialize({
         baseDir: options.baseDir,
@@ -756,7 +757,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       // list or load. Commons' registry is in-memory per process, so this runs on
       // every start — the same reseed Swift does in ModelCatalogBootstrap.
       await seedCatalog(host);
-      await requireSameRun(host);
+      await requireSameRun(host, signal);
       // READY IS SET HERE, AFTER SEEDING — not before it.
       //
       // `ready` was set immediately after `backend.version()`, which made
@@ -797,7 +798,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       // Phase 2 does it too, but it does not run when the app signed out or the start failed.
       if (restoring) await findDownloadedModels(modelAbi);
       if (outcome.deviceId) deviceId = outcome.deviceId;
-      await requireSameRun(host);
+      await requireSameRun(host, signal);
       // A host that replaced the first one has signed in itself.
       if (!controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
@@ -818,8 +819,8 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     );
 
   /** Another window can shut the host down at any moment of a start, which undoes the start. */
-  async function requireSameRun(host: RaBackend): Promise<void> {
-    lastStart.signal.throwIfAborted();
+  async function requireSameRun(host: RaBackend, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
     if (!begun) return; // the host tells nothing about its runs
     // When the host dies in this call, the second one waits for the next host.
     const runNow = await host.hostRun?.().catch(() => host.hostRun?.());
@@ -828,6 +829,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
 
   function forgetStart(): void {
     lastStart.abort(startUndone());
+    lastStart = new AbortController(); // for calls that need no start, like models.register()
     begun = undefined;
     ready = false;
     version = '';

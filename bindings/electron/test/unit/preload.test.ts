@@ -25,6 +25,7 @@ import type { Catalog } from '../../dist/catalog';
 import type { LoraNamespace, ModelsNamespace } from '../../dist/api/assets';
 import type { ControlPlaneRequest } from '../../dist/api/backend';
 import type { AuthNamespace } from '../../dist/api/facade';
+import { ModelCategory } from '../../dist/api/types';
 
 let electronPath: string | null = null;
 try {
@@ -1233,13 +1234,25 @@ test('models changes nothing in a window that has not started the SDK', { skip: 
     assert.throws(() => models.download('model'), /not initialized/i);
     return Promise.all(changes.map((change) => assert.rejects(change, /not initialized/i)));
   };
+  /** An app may list its models before it starts the SDK. */
+  const registerOne = async () => {
+    const registration = {
+      id: 'model',
+      name: 'Model',
+      category: ModelCategory.LANGUAGE,
+      url: 'https://models.example.test/a.gguf',
+    };
+    models.register(registration).catch(() => {}); // its answer is not looked at
+    await tick();
+    assert.deepEqual(port.posts.map(({ method }) => method), ['v3.modelRegisterFromUrl']);
+  };
   await refuseAll();
+  await registerOne();
   await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(port, HOST_REPLIES)]);
   shutDown(state, 'run-1');
   port.posts.length = 0;
   await refuseAll();
-  await assert.rejects(models.list(), /call initialize\(\) again/);
-  assert.equal(port.posts.length, 0);
+  await registerOne();
 });
 
 /** A window that waits for the progress of a download, and the port of its host. */
