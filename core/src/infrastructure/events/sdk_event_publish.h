@@ -200,15 +200,15 @@ rac_result_t publish_with_session(
 void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_bytes,
            size_t serialized_size);
 
+#endif  // RAC_HAVE_PROTOBUF
+
 // ---------------------------------------------------------------------------
-// Called when a start begins, before its first event: the telemetry sink keeps
-// what it gets until the start has stored the key, which decides whether the
-// events belong to an account. A sink of an app that never starts the SDK sends
-// at once.
+// Called when a start begins, before its first event and before its key is
+// stored: the telemetry sink keeps what it gets until then, because the key
+// decides whether the events belong to an account. What an earlier run left is
+// dropped. A sink of an app that never starts the SDK sends at once.
 // ---------------------------------------------------------------------------
 void hold_telemetry_until_started();
-
-#endif  // RAC_HAVE_PROTOBUF
 
 // ---------------------------------------------------------------------------
 // Like rac_events_flush_telemetry_sink(), for the end of a start and for a

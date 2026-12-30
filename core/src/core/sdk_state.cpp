@@ -49,6 +49,8 @@ class SDKState {
     // including validation — and the duration_ms payload.
     rac_result_t initialize(rac_environment_t env, const char* api_key, const char* base_url,
                             const char* device_id) {
+        rac::events::hold_telemetry_until_started();  // an app can start without phase 1
+
         std::lock_guard<std::mutex> lock(mutex_);
         environment_ = rac_env_normalize(env);
         api_key_ = api_key ? api_key : "";

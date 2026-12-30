@@ -305,7 +305,11 @@ class SdkSession {
                                          "contract-device", "ios", "0.0.0");
         rac_telemetry_manager_set_http_callback(telemetry_, fake_telemetry_post, telemetry_);
         rac_events_set_telemetry_sink(telemetry_);
+        start(environment, api_key);
+    }
 
+    /** The two phases, with the telemetry manager this session has. */
+    void start(SDKEnvironment environment, const char* api_key) {
         SdkInitPhase1Request request;
         request.set_environment(environment);
         request.set_api_key(api_key);
@@ -338,12 +342,16 @@ class SdkSession {
 
     void send_telemetry() {
         g_telemetry.clear();
+        track_event();
+        flush_telemetry();
+    }
+
+    void track_event() {
         rac_telemetry_payload_t event = rac_telemetry_payload_default();
         event.id = "contract-event";
         event.event_type = "contract.event";
         event.modality = "system";
         rac_telemetry_manager_track(telemetry_, &event);
-        flush_telemetry();
     }
 
     void flush_telemetry() { rac_telemetry_manager_flush(telemetry_); }
@@ -717,6 +725,37 @@ void run_unsent_events_after_shutdown() {
     CHECK(g_telemetry.empty(), "and none goes out without the account");
 }
 
+/** An app that keeps its telemetry manager when it starts the SDK again. */
+void run_restart_with_the_same_manager() {
+    std::fprintf(stdout, "-- a start without a key after a run with one, same manager --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_telemetry_fails = true;
+    session.send_telemetry();
+    rac_state_shutdown();
+    session.track_event();
+    CHECK(count_telemetry("contract.event") == 0, "the first run could not send its events");
+
+    // Some bindings store the key before phase 1.
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "", kBaseUrl, "contract-device");
+    session.flush_telemetry();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    session.flush_telemetry();
+    CHECK(count_telemetry("contract.event") == 0, "the second one does not send them for it");
+    CHECK(count_telemetry("sdk.init.started") == 1 && count_telemetry("sdk.init.completed") == 1,
+          "but its own events");
+    session.send_telemetry();
+    CHECK(count_telemetry("contract.event") == 1, "and those that follow");
+
+    rac_state_shutdown();
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "", kBaseUrl, "contract-device");
+    g_telemetry_fails = true;
+    session.send_telemetry();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    CHECK(count_telemetry("contract.event") == 1, "also what comes just before phase 1");
+}
+
 /** The app signs out while a renewal waits for its answer. */
 void run_sign_out_during_renewal(const char* label, Answer refresh, const char* during,
                                  size_t expected_sign_ins) {
@@ -838,6 +877,7 @@ int main() {
     run_renewal_sends_no_batch("the refresh succeeds", Answer::kTokens, "auth.token_refreshed");
     run_renewal_sends_no_batch("the answers are malformed", Answer::kMalformed, "auth.failed");
     run_unsent_events_after_shutdown();
+    run_restart_with_the_same_manager();
     run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("while signing in with the key", Answer::kRefused,

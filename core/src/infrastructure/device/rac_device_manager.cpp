@@ -262,7 +262,7 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
         const rac_result_t response_result = result != RAC_SUCCESS ? result : response.result;
         if (response_result == RAC_ERROR_NOT_INITIALIZED) {
             // Browser callbacks start a bounded fetch on the event loop and
-            // return this sentinel. The Web facade awaits it and invokes this
+            // return this sentinel. The Web adapter awaits it and invokes this
             // operation once more with the prepared response; do not emit a
             // false registration-failed event while that request is pending.
             RAC_LOG_DEBUG(LOG_CAT, "Device registration request pending platform completion");

@@ -296,6 +296,8 @@ extern "C" rac_result_t rac_events_flush_telemetry_sink(void) {
 
 #else  // !RAC_HAVE_PROTOBUF
 
+void rac::events::hold_telemetry_until_started() {}
+
 rac_result_t rac::events::flush_telemetry_with_failed_batches() {
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 }

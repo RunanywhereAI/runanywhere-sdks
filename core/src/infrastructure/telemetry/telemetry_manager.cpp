@@ -54,6 +54,8 @@ struct rac_telemetry_manager {
     enum class AccountNeed { kUnknown, kNo, kYes };
     std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
     std::atomic<bool> waits_for_start{false};
+    // Whether a run got through its start or its shutdown since the last wait_for_start().
+    std::atomic<bool> has_run{false};
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -1716,13 +1718,38 @@ AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
     return manager->account_need;
 }
 
+/** Forget every event and batch that is not delivered yet, also those being sent. */
+void drop_unsent(rac_telemetry_manager_t* manager) {
+    {
+        std::lock_guard<std::mutex> lock(manager->queue_mutex);
+        for (auto& event : manager->queue) {
+            free_payload_strings(event);
+        }
+        manager->queue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
+        manager->http_queue.clear();
+    }
+    std::lock_guard<std::mutex> lock(manager->retry_mutex);
+    manager->retry_queue.clear();
+    manager->inflight.clear();
+}
+
 }  // namespace
 
 void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
     manager->waits_for_start = true;
+    if (manager->has_run.exchange(false)) {
+        // The rest of an earlier run belongs to its account. This start can have
+        // another one, or none, and the shutdown was the last try for it.
+        manager->account_need = AccountNeed::kUnknown;
+        drop_unsent(manager);
+    }
 }
 
 rac_result_t rac::telemetry::flush_with_failed_batches(rac_telemetry_manager_t* manager) {
+    manager->has_run = true;
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
         for (auto& batch : manager->retry_queue) {
