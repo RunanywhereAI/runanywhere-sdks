@@ -49,9 +49,10 @@ export class AccountSession {
   }
 
   /** The host shuts down, and the next window starts it again. */
-  end(): void {
-    void this.inTurn(async () => {
+  end(run: () => Promise<void>): Promise<void> {
+    return this.inTurn(() => {
       this.answer = null;
+      return run();
     });
   }
 

@@ -180,8 +180,7 @@ export class NativeBackend implements RaBackend {
     for (const session of [...this.voiceSessions.keys()]) {
       await this.voiceClose(session).catch(() => undefined);
     }
-    this.account.end();
-    await this.addon.shutdown();
+    await this.account.end(() => this.addon.shutdown());
   }
 
   async memoryInfo(): Promise<MemoryInfo> {

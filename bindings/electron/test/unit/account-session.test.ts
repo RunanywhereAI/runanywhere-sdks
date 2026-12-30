@@ -109,6 +109,24 @@ test('a host that was shut down is started again', async () => {
   );
 });
 
+test('a shutdown waits for a sign-in, and a window that comes back after it starts the host', async () => {
+  const { backend, calls } = host();
+  await backend.configureControlPlane(RESTORE);
+  await Promise.all([
+    backend.retryControlPlane(),
+    backend.shutdown(),
+    backend.configureControlPlane(RESTORE),
+  ]);
+  assert.deepEqual(calls.slice(2), [
+    'retry begins',
+    'retry ends',
+    'shutdown begins',
+    'shutdown ends',
+    'sign-in begins',
+    'sign-in ends',
+  ]);
+});
+
 test('a sign-out in one window comes after a start that another one restores', async () => {
   const { backend, calls, reports } = host();
   const restored = backend.configureControlPlane(RESTORE);
