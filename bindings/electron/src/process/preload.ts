@@ -70,6 +70,8 @@ function rejectAllPending(err: Error): void {
 // uninitialised: without this, one host crash leaves the app alive but every
 // feature failing "not initialized" until the user restarts it.
 let initOptions: InitializeOptions | null = null;
+/** The last start the page asked for; settled when none is running. */
+let start: Promise<void> = Promise.resolve();
 /** Where a replacement host stands that has to be started; null when none is due. */
 let restore: 'waiting' | 'running' | 'failed' | null = null;
 
@@ -234,7 +236,8 @@ contextBridge.exposeInMainWorld('runanywhere', {
 
   capabilities: () => v3.capabilities(),
   reset: async (): Promise<void> => {
-    // Wait for a start that is due or running, however it ends.
+    // Wait for a start that is running or due, however it ends.
+    await start.catch(() => {});
     if (restore) await ready.catch(() => {});
     // A host that did not start is still there, so it can be shut down.
     if (restore === 'failed') openGate();
@@ -302,7 +305,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
     // Only the call that starts the SDK counts: another one changes nothing, also
     // while the first is still running.
     initOptions ??= options;
-    return v3.initialize(options).catch((error: unknown) => {
+    start = v3.initialize(options).catch((error: unknown) => {
       if (initOptions === options) {
         initOptions = null;
         // The next call starts the host itself, so nothing is due any more.
@@ -311,6 +314,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
       }
       throw error;
     });
+    return start;
   },
 
   // ---- audio helpers (commons DSP via utility-host RPC) ----

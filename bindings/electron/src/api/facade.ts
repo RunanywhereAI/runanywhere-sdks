@@ -668,6 +668,8 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   }
 
   async function reset(): Promise<void> {
+    // Wait for a start that is still running, however it ends.
+    await initializing?.catch(() => {});
     if (!ready) return;
     await backend.unload();
     await backend.shutdown();

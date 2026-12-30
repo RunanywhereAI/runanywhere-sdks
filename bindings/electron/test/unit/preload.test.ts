@@ -701,6 +701,40 @@ for (const connected of [false, true]) {
   });
 }
 
+test('reset() during the first start waits for it and shuts the host down', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const start = api.initialize('/sec', '/base');
+  await Promise.all([start, api.reset(), pump(first, HOST_REPLIES)]);
+  assert.deepEqual(first.posts.slice(-2).map((m) => m.method), ['v3.unload', 'v3.shutdown']);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await Promise.all([api.initialize('/sec', '/other'), pump(second, HOST_REPLIES)]);
+  assert.deepEqual(second.posts[0].args, [{ baseDir: '/other', secureDir: '/sec' }]);
+});
+
+test('reset() during a first start whose host died settles when the next host fails too', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const start = api.initialize('/sec', '/base');
+  start.catch(() => {});
+  await pump(first, HOST_REPLIES, 'v3.secureGet');
+  const reset = api.reset();
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await tick();
+  second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
+  await Promise.all([reset, pump(second, HOST_REPLIES)]);
+
+  second.posts.length = 0;
+  await Promise.all([api.initialize('/sec', '/other'), pump(second, HOST_REPLIES)]);
+  assert.deepEqual(second.posts[0].args, [{ baseDir: '/other', secureDir: '/sec' }]);
+});
+
 test('a host replaced after reset() is not started again', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
