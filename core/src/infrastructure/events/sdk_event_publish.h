@@ -200,6 +200,13 @@ rac_result_t publish_with_session(
 void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_bytes,
            size_t serialized_size);
 
+// ---------------------------------------------------------------------------
+// STARTED and FAILED of a start whose configuration was refused, for the app
+// only. Such a start has no account, so telemetry could send them only for the
+// last one or the next one.
+// ---------------------------------------------------------------------------
+rac_result_t publish_initialization_refused(rac_result_t error_code, const char* message);
+
 #endif  // RAC_HAVE_PROTOBUF
 
 // ---------------------------------------------------------------------------
@@ -211,8 +218,9 @@ void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_byt
 void hold_telemetry_until_started();
 
 // ---------------------------------------------------------------------------
-// Called when a start has another key or backend than the last one, before
-// these are stored: what is not sent yet belongs to the last account.
+// Called when a start has another key or backend than the last one, right before
+// these are stored: what is not sent yet belongs to the last account. Runs under the locks of
+// the auth and the SDK state, so nothing in here may use either.
 // ---------------------------------------------------------------------------
 void drop_unsent_telemetry();
 

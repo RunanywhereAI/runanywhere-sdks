@@ -55,25 +55,26 @@ class SDKState {
         const std::string key = api_key ? api_key : "";
         const std::string url = rac::network::resolve_base_url(environment, base_url);
         const std::string account = rac::auth::account_id(url, key);
-        std::string last_account;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            last_account = std::exchange(account_, account);
-        }
+        bool emit_device_unregistered = false;
 
-        // Nothing of the last account may be sent with the new key and URL.
         rac::events::hold_telemetry_until_started();  // an app can start without phase 1
-        if (!last_account.empty() && last_account != account) {
-            rac::events::drop_unsent_telemetry();
-        }
         rac::auth::change_account(url, key, [&] {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (!account_.empty() && account_ != account) {
+                // Nothing of the last account may be sent with the new key and URL.
+                rac::events::drop_unsent_telemetry();
+                emit_device_unregistered = std::exchange(is_device_registered_, false);
+            }
+            account_ = account;
             environment_ = environment;
             api_key_ = key;
             base_url_ = url;
             device_id_ = device_id ? device_id : "";
             is_initialized_ = true;
         });
+        if (emit_device_unregistered) {
+            rac::events::publish_device_registration_state_changed(false);
+        }
         return RAC_SUCCESS;
     }
 

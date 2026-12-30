@@ -189,6 +189,28 @@ void populate_error(runanywhere::v1::SDKError* error, rac_result_t code, const c
     error->set_retryable(retryable);
 }
 
+runanywhere::v1::SDKEvent initialization_started_event() {
+    runanywhere::v1::SDKEvent event;
+    populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
+                      runanywhere::v1::ERROR_SEVERITY_INFO);
+    event.mutable_initialization()->set_stage(runanywhere::v1::INITIALIZATION_STAGE_STARTED);
+    return event;
+}
+
+runanywhere::v1::SDKEvent initialization_failed_event(rac_result_t error_code,
+                                                      const char* message) {
+    runanywhere::v1::SDKEvent event;
+    populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
+                      runanywhere::v1::ERROR_SEVERITY_ERROR);
+    auto* init = event.mutable_initialization();
+    init->set_stage(runanywhere::v1::INITIALIZATION_STAGE_FAILED);
+    if (message)
+        init->set_error(message);
+    populate_error(event.mutable_error(), error_code, message,
+                   runanywhere::v1::SDK_COMPONENT_UNSPECIFIED);
+    return event;
+}
+
 rac_result_t publish_message(const runanywhere::v1::SDKEvent& event) {
     const size_t size = event.ByteSizeLong();
     std::vector<uint8_t> bytes(size);
@@ -368,11 +390,7 @@ namespace rac::events {
 
 rac_result_t publish_initialization_started() {
 #if defined(RAC_HAVE_PROTOBUF)
-    runanywhere::v1::SDKEvent event;
-    populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
-                      runanywhere::v1::ERROR_SEVERITY_INFO);
-    event.mutable_initialization()->set_stage(runanywhere::v1::INITIALIZATION_STAGE_STARTED);
-    return publish_message(event);
+    return publish_message(initialization_started_event());
 #else
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 #endif
@@ -396,22 +414,24 @@ rac_result_t publish_initialization_completed(int64_t duration_ms) {
 
 rac_result_t publish_initialization_failed(rac_result_t error_code, const char* message) {
 #if defined(RAC_HAVE_PROTOBUF)
-    runanywhere::v1::SDKEvent event;
-    populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
-                      runanywhere::v1::ERROR_SEVERITY_ERROR);
-    auto* init = event.mutable_initialization();
-    init->set_stage(runanywhere::v1::INITIALIZATION_STAGE_FAILED);
-    if (message)
-        init->set_error(message);
-    populate_error(event.mutable_error(), error_code, message,
-                   runanywhere::v1::SDK_COMPONENT_UNSPECIFIED);
-    return publish_message(event);
+    return publish_message(initialization_failed_event(error_code, message));
 #else
     (void)error_code;
     (void)message;
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 #endif
 }
+
+#if defined(RAC_HAVE_PROTOBUF)
+rac_result_t publish_initialization_refused(rac_result_t error_code, const char* message) {
+    runanywhere::v1::SDKEvent started = initialization_started_event();
+    started.set_destination(runanywhere::v1::EVENT_DESTINATION_PUBLIC);
+    (void)publish_message(started);
+    runanywhere::v1::SDKEvent failed = initialization_failed_event(error_code, message);
+    failed.set_destination(runanywhere::v1::EVENT_DESTINATION_PUBLIC);
+    return publish_message(failed);
+}
+#endif
 
 rac_result_t publish_shutdown() {
 #if defined(RAC_HAVE_PROTOBUF)

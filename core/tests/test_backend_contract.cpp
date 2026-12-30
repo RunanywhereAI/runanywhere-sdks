@@ -29,6 +29,7 @@
 #include "infrastructure/device/rac_device_live_state_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/device/rac_device_manager.h"
@@ -42,6 +43,7 @@
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include "model_types.pb.h"
+#include "sdk_events.pb.h"
 #include "sdk_init.pb.h"
 #endif
 
@@ -102,12 +104,16 @@ Answer g_assignments_answer = Answer::kTokens;
 bool g_callback_reads_token = false;
 const char* g_sign_out_during = nullptr;  // the app signs out before this path is answered
 bool g_backend_knows_device = true;
+bool g_backend_says_registered = true;  // an older one leaves the field out
 bool g_delete_fails = false;  // the secure storage cannot delete
 // Each runs once, inside the callback.
 std::function<void()> g_on_contract_event;
 std::function<void()> g_on_device_info;
 std::function<void()> g_on_device_post;
+std::function<void()> g_on_set_registered;
 int g_registered = 0;  // how often the platform stored that the device is registered
+bool g_registered_flag = false;
+bool g_flag_is_kept = false;  // whether the platform can read that again
 std::function<void()> g_on_refresh;
 std::function<void()> g_on_authenticate;
 std::function<void()> g_on_assignments;
@@ -139,11 +145,13 @@ size_t count_telemetry(const char* event_type) {
 }
 
 std::string token_response(const char* access_token) {
+    const std::string registered =
+        std::string(",\"device_registered\":") + (g_backend_knows_device ? "true" : "false");
     return std::string("{\"access_token\":\"") + access_token +
            "\",\"refresh_token\":\"refresh-token\",\"device_id\":\"backend-device\","
            "\"organization_id\":\"org\",\"token_type\":\"bearer\",\"expires_in\":" +
            std::to_string(g_token_lifetime_seconds) +
-           ",\"device_registered\":" + (g_backend_knows_device ? "true" : "false") + "}";
+           (g_backend_says_registered ? registered : "") + "}";
 }
 
 rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_response_t* response) {
@@ -211,11 +219,15 @@ const char* fake_device_id(void*) {
 }
 
 rac_bool_t fake_is_registered(void*) {
-    return RAC_FALSE;
+    return g_flag_is_kept && g_registered_flag ? RAC_TRUE : RAC_FALSE;
 }
 
-void fake_set_registered(rac_bool_t, void*) {
-    ++g_registered;
+void fake_set_registered(rac_bool_t registered, void*) {
+    if (const auto hook = std::exchange(g_on_set_registered, nullptr))
+        hook();
+    g_registered_flag = registered == RAC_TRUE;
+    if (g_registered_flag)
+        ++g_registered;
 }
 
 rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t requires_auth,
@@ -267,8 +279,11 @@ void fake_telemetry_post(void* manager, const char* endpoint, const char* json, 
 
 // Secure storage that outlives an SDK lifetime, like a Keychain.
 std::map<std::string, std::string> g_secure_storage;
+std::function<void()> g_on_secure_store;
 
 int fake_secure_store(const char* key, const char* value, void*) {
+    if (const auto hook = std::exchange(g_on_secure_store, nullptr))
+        hook();
     g_secure_storage[key] = value;
     return 0;
 }
@@ -288,6 +303,23 @@ int fake_secure_delete(const char* key, void*) {
         return RAC_ERROR_SECURE_STORAGE_FAILED;
     g_secure_storage.erase(key);
     return 0;
+}
+
+/** The same storage as the platform adapter gives it to the core. */
+void use_platform_storage() {
+    static rac_platform_adapter_t adapter = {};
+    adapter.secure_get = [](const char* key, char** out, void*) -> rac_result_t {
+        const auto it = g_secure_storage.find(key);
+        if (it == g_secure_storage.end())
+            return RAC_ERROR_FILE_NOT_FOUND;
+        *out = rac_strdup(it->second.c_str());
+        return RAC_SUCCESS;
+    };
+    adapter.secure_set = [](const char* key, const char* value, void*) -> rac_result_t {
+        g_secure_storage[key] = value;
+        return RAC_SUCCESS;
+    };
+    rac_set_platform_adapter(&adapter);
 }
 
 /** One SDK lifetime: the real two-phase init against the fakes above. */
@@ -341,6 +373,11 @@ class SdkSession {
     }
 
     void start_phase_1(SDKEnvironment environment, const char* api_key) {
+        rac_proto_buffer_t out = run_phase_1(environment, api_key);
+        check_success(out, "phase 1 succeeds");
+    }
+
+    rac_proto_buffer_t run_phase_1(SDKEnvironment environment, const char* api_key) {
         SdkInitPhase1Request request;
         request.set_environment(environment);
         request.set_api_key(api_key);
@@ -353,7 +390,7 @@ class SdkSession {
         rac_proto_buffer_init(&out);
         rac_sdk_init_phase1_proto(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
                                   &out);
-        check_success(out, "phase 1 succeeds");
+        return out;
     }
 
     void set_base_url(const char* base_url) { base_url_ = base_url; }
@@ -683,6 +720,71 @@ void run_switch_during_a_registration(const char* label, std::function<void()>& 
     CHECK(g_registered == 1, "until that one has registered it");
 }
 
+/** The platform only stores that the device is registered, and the backend says nothing. */
+void run_registration_for_another_account() {
+    std::fprintf(stdout, "-- the device is registered for another account --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    g_registered_flag = false;
+    g_flag_is_kept = true;
+    g_backend_says_registered = false;
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+        CHECK(g_device.size() == 1, "an account registers the device");
+    }
+    {
+        SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+        CHECK(g_device.empty() && rac_device_manager_is_registered() == RAC_TRUE,
+              "which counts at its next start");
+        rac_state_set_device_registered(true);
+        rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
+        CHECK(rac_device_manager_is_registered() == RAC_FALSE && !rac_state_is_device_registered(),
+              "but not for another account");
+        session.start(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+        CHECK(g_device.size() == 1, "which registers the device as well");
+    }
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+        CHECK(g_device.size() == 1, "also after a restart of the app");
+    }
+
+    // An install from before the account was stored.
+    g_secure_storage.clear();
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+        CHECK(g_device.empty(), "a registration from before the update counts");
+    }
+    {
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+        CHECK(g_device.size() == 1, "for the first account only");
+    }
+    g_flag_is_kept = false;
+    g_backend_says_registered = true;
+}
+
+/** The app starts with another key while the platform stores that the device is registered. */
+void run_switch_while_the_registration_is_stored() {
+    std::fprintf(stdout, "-- another key while the registration is stored --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    g_registered_flag = false;
+    g_flag_is_kept = true;
+    g_backend_says_registered = false;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    rac_device_manager_clear_registration();
+    g_on_set_registered = [] {
+        rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
+    };
+    CHECK(rac_device_manager_register_if_needed(RAC_ENV_PRODUCTION, nullptr) == RAC_ERROR_CANCELLED,
+          "the registration says it was stopped");
+    CHECK(rac_device_manager_is_registered() == RAC_FALSE, "it does not count for the new account");
+    g_device.clear();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+    CHECK(g_device.size() == 1, "which registers the device itself");
+    g_flag_is_kept = false;
+    g_backend_says_registered = true;
+}
+
 /** The backend refuses the key, and the stored tokens cannot be deleted. */
 void run_refused_key_with_a_locked_storage() {
     std::fprintf(stdout, "-- the key is refused and the storage cannot delete --\n");
@@ -837,6 +939,88 @@ void run_restart_before_phase_2(const char* label, const char* next_key, const c
     session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, next_key);
     CHECK(count_telemetry("contract.event") == expected, "only its own account gets it");
     CHECK(count_telemetry("sdk.init.started") > 0, "the next run sends its own events");
+}
+
+/** The app starts without a key while the device is read for an event of the last account. */
+void run_switch_while_an_event_is_tracked() {
+    std::fprintf(stdout, "-- a start without a key while an event is tracked --\n");
+    rac_telemetry_enable_live_platform_sampling();
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    session.replace_manager();  // the device is read again for the first event
+    g_telemetry.clear();
+    g_on_device_info = [] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, "", kBaseUrl, "contract-device");
+    };
+    session.track_event();
+    CHECK(g_on_device_info == nullptr, "the app starts again in between");
+    session.flush_telemetry();
+    CHECK(count_telemetry("contract.event") == 0, "the event is not sent for the new run");
+    session.send_telemetry();
+    CHECK(count_telemetry("contract.event") == 1, "the next one is");
+}
+
+/** The app starts with another key, which waits for the stored tokens, and tracks an event. */
+void run_switch_while_tokens_are_stored() {
+    std::fprintf(stdout, "-- another key and an event while the tokens are stored --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+    std::thread next_start;
+    g_on_secure_store = [&] {
+        next_start = std::thread([] {
+            rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        session.track_event();
+    };
+    rac_auth_save_tokens();
+    next_start.join();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "another-key");
+    CHECK(count_telemetry("sdk.init.started") > 0, "the new account sends its events");
+    CHECK(count_telemetry("contract.event") == 0, "but not one from before it was set");
+}
+
+/** The stages of the start that the app was told about. */
+std::vector<int> poll_init_stages() {
+    std::vector<int> stages;
+    rac_proto_buffer_t bytes;
+    rac_proto_buffer_init(&bytes);
+    while (rac_sdk_event_poll(&bytes) == RAC_SUCCESS && bytes.data) {
+        ::runanywhere::v1::SDKEvent event;
+        if (event.ParseFromArray(bytes.data, static_cast<int>(bytes.size)) &&
+            event.has_initialization())
+            stages.push_back(event.initialization().stage());
+        rac_proto_buffer_free(&bytes);
+    }
+    return stages;
+}
+
+/** A start whose configuration is refused has no account. */
+void run_refused_start() {
+    std::fprintf(stdout, "-- a refused start --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_state_shutdown();
+    session.flush_telemetry();
+    g_telemetry.clear();
+    rac_sdk_event_clear_queue();
+
+    rac_proto_buffer_t out = session.run_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, "");
+    SdkInitResult result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)) &&
+              result.has_error(),
+          "production without a key is refused");
+    rac_proto_buffer_free(&out);
+    CHECK((poll_init_stages() == std::vector<int>{::runanywhere::v1::INITIALIZATION_STAGE_STARTED,
+                                                  ::runanywhere::v1::INITIALIZATION_STAGE_FAILED}),
+          "and the app is told");
+
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(count_telemetry("sdk.init.failed") == 0, "the next account does not report it");
+    CHECK(count_telemetry("sdk.init.started") == 1, "only its own start");
 }
 
 /** The same with a manager made after the state is set, as in React Native, Electron and Python. */
@@ -1291,6 +1475,8 @@ int main() {
                                "https://other.contract.test", 0);
     run_restart_before_phase_2("a start with the same account", kApiKey, kBaseUrl, 1);
     run_restart_before_phase_2_with_a_late_manager();
+    run_switch_while_tokens_are_stored();
+    run_refused_start();
     run_restart_without_a_key("the same backend", kBaseUrl, 1);
     run_restart_without_a_key("another backend", "https://other.contract.test", 0);
     run_restart_during_the_shutdown("a start without a key", kApiKey, "");
@@ -1349,6 +1535,11 @@ int main() {
     run_retry_before_phase_1("another backend", kApiKey, "https://other.contract.test");
     run_retry_before_phase_1("no key", "", kBaseUrl);
     run_switch_during_a_renewal();
+    // These change the process for all that follow.
+    run_switch_while_an_event_is_tracked();
+    use_platform_storage();
+    run_registration_for_another_account();
+    run_switch_while_the_registration_is_stored();
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif

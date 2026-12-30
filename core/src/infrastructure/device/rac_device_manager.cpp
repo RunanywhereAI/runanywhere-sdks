@@ -42,6 +42,9 @@ struct DeviceManagerState {
     std::atomic<bool> server_unregistered{false};
     // A registration holds the mutex, on this thread or another one.
     std::atomic<bool> registering{false};
+    // The platform's flag only says that the device is registered. This is for whom, see
+    // rac::auth::account_id(). Empty while it is not known.
+    std::string registered_account;
     std::mutex mutex;
 };
 
@@ -52,6 +55,34 @@ DeviceManagerState& get_state() {
 
 // Logging category
 static const char* LOG_CAT = "DeviceManager";
+
+constexpr const char* kRegisteredAccountKey = "com.runanywhere.sdk.device.registeredAccount";
+
+// Whether the platform's flag is for another account. An install from before the account was
+// stored does not know, and its flag counts for this one. Caller must hold state.mutex.
+bool registered_for_other_account(DeviceManagerState& state, const std::string& account) {
+    const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
+    char* stored = nullptr;
+    if (state.registered_account.empty() && adapter && adapter->secure_get &&
+        adapter->secure_get(kRegisteredAccountKey, &stored, adapter->user_data) == RAC_SUCCESS &&
+        stored) {
+        state.registered_account = stored;
+    }
+    rac_free(stored);
+    return !state.registered_account.empty() && state.registered_account != account;
+}
+
+// Caller must hold state.mutex.
+void remember_registered_account(DeviceManagerState& state, const std::string& account) {
+    if (state.registered_account == account) {
+        return;
+    }
+    state.registered_account = account;
+    const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
+    if (adapter && adapter->secure_set) {
+        adapter->secure_set(kRegisteredAccountKey, account.c_str(), adapter->user_data);
+    }
+}
 
 // Helper to emit device registered event (canonical proto stream; the
 // destination router forwards it to telemetry).
@@ -99,6 +130,7 @@ void rac_device_manager_clear_callbacks(void) {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.callbacks = {};
     state.callbacks_set = false;
+    state.registered_account.clear();
     RAC_LOG_INFO(LOG_CAT, "Device manager callbacks cleared");
 }
 
@@ -166,6 +198,10 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
     }
     // What is read, sent and answered below belongs to one account.
     const rac::auth::Session session = rac::auth::current_session();
+    const auto stopped = [&session] { return session != rac::auth::current_session(); };
+    if (registered_for_other_account(state, session.backend)) {
+        state.callbacks.set_registered(RAC_FALSE, state.callbacks.user_data);
+    }
 
     // Step 1: Check if already registered
     // Production behavior: Skip if already registered (performance, network efficiency)
@@ -182,6 +218,7 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
         // Skip the network round-trip, but still emit the device.registered
         // telemetry so the dashboard reflects the active device on every launch
         // (not only the first-ever registration).
+        remember_registered_account(state, session.backend);
         const char* registered_device_id = state.callbacks.get_device_id(state.callbacks.user_data);
         if (registered_device_id != nullptr && registered_device_id[0] != '\0') {
             emit_device_registered(registered_device_id);
@@ -254,15 +291,14 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
 
     // Step 8: Make HTTP request via callback
     rac_device_http_response_t response = {};
-    result = session == rac::auth::current_session()
-                 ? state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
-                                             state.callbacks.user_data)
-                 : RAC_ERROR_CANCELLED;
+    result = stopped() ? RAC_ERROR_CANCELLED
+                       : state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
+                                                   state.callbacks.user_data);
 
     // Free JSON after use
     rac_free(json_ptr);
 
-    if (result == RAC_ERROR_CANCELLED || session != rac::auth::current_session()) {
+    if (result == RAC_ERROR_CANCELLED || stopped()) {
         RAC_LOG_INFO(LOG_CAT, "Device registration stopped by a sign-out or another account");
         return RAC_ERROR_CANCELLED;  // the next account registers itself
     }
@@ -289,9 +325,14 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
         return response_result;
     }
 
-    // Step 10: Mark as registered (server placeholder, if any, is now upgraded)
+    // Step 10: Mark as registered (server placeholder, if any, is now upgraded). With the
+    // account, so that the flag does not count for another one that starts right now.
+    remember_registered_account(state, session.backend);
     state.callbacks.set_registered(RAC_TRUE, state.callbacks.user_data);
     state.server_unregistered = false;
+    if (stopped()) {
+        return RAC_ERROR_CANCELLED;
+    }
 
     // Step 11: Emit success event
     emit_device_registered(device_id);
@@ -329,7 +370,11 @@ rac_bool_t rac_device_manager_is_registered(void) {
         return RAC_FALSE;
     }
 
-    return state.callbacks.is_registered(state.callbacks.user_data);
+    const rac_bool_t registered = state.callbacks.is_registered(state.callbacks.user_data);
+    return registered == RAC_TRUE &&
+                   !registered_for_other_account(state, rac::auth::current_session().backend)
+               ? RAC_TRUE
+               : RAC_FALSE;
 }
 
 void rac_device_manager_clear_registration(void) {

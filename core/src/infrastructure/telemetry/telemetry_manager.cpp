@@ -54,8 +54,9 @@ struct rac_telemetry_manager {
     enum class AccountNeed { kUnknown, kNo, kYes };
     std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
     std::atomic<bool> waits_for_start{false};
-    // Raised before the lists below are cleared for another account. A list takes back what a
-    // flush took out of it only while this is still the same; checked under the list's lock.
+    // Raised when the lists below are cleared for another account, under all their locks. A list
+    // takes an event, or what a flush took out of it, only while this is still the run it is
+    // from; checked under the list's lock.
     std::atomic<uint32_t> run{0};
 
     // HTTP callback
@@ -526,12 +527,12 @@ void stamp_live_device_state(rac_telemetry_manager_t* manager, rac_telemetry_pay
     copy.online_core_count = rac_cpu_online_core_count();
 }
 
-}  // namespace
-
-rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
-                                         const rac_telemetry_payload_t* payload) {
+// `run` is read when the event comes in: the app can start with another account while the
+// device is read, and the event is not for that one.
+rac_result_t track_event(rac_telemetry_manager_t* manager, const rac_telemetry_payload_t* payload,
+                         uint32_t run) {
     // The backend refuses a whole batch for one event without a type.
-    if (!manager || !payload || !payload->event_type || payload->event_type[0] == '\0') {
+    if (!payload || !payload->event_type || payload->event_type[0] == '\0') {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
@@ -565,6 +566,10 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
 
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
+        if (run != manager->run) {
+            free_payload_strings(copy);
+            return RAC_SUCCESS;
+        }
         if (manager->queue.size() >= rac_telemetry_manager::MAX_QUEUE_SIZE) {
             RAC_LOG_WARNING("Telemetry", "Queue full (%zu events), dropping oldest",
                             manager->queue.size());
@@ -625,6 +630,13 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
     }
 
     return RAC_SUCCESS;
+}
+
+}  // namespace
+
+rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
+                                         const rac_telemetry_payload_t* payload) {
+    return manager ? track_event(manager, payload, manager->run) : RAC_ERROR_INVALID_ARGUMENT;
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -977,6 +989,7 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
     if (!manager) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+    const uint32_t run = manager->run;
 
     SDKEvent ev;
     if (sdk_event_bytes != nullptr && len > 0 &&
@@ -1635,7 +1648,7 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
         }
     }
 
-    rac_result_t result = rac_telemetry_manager_track(manager, &payload);
+    rac_result_t result = track_event(manager, &payload, run);
 
     if (result == RAC_SUCCESS && manager->environment != RAC_ENV_DEVELOPMENT && is_completion &&
         (manager->http_callback || manager->http_wakeup)) {
@@ -1736,19 +1749,15 @@ void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
 }
 
 void rac::telemetry::drop_unsent(rac_telemetry_manager_t* manager) {
+    // All at once, or a flush in between takes old events for those of the new run.
+    const std::scoped_lock lock(manager->queue_mutex, manager->http_queue_mutex,
+                                manager->retry_mutex);
     ++manager->run;
-    {
-        std::lock_guard<std::mutex> lock(manager->queue_mutex);
-        for (auto& event : manager->queue) {
-            free_payload_strings(event);
-        }
-        manager->queue.clear();
+    for (auto& event : manager->queue) {
+        free_payload_strings(event);
     }
-    {
-        std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
-        manager->http_queue.clear();
-    }
-    std::lock_guard<std::mutex> lock(manager->retry_mutex);
+    manager->queue.clear();
+    manager->http_queue.clear();
     manager->retry_queue.clear();
     manager->inflight.clear();
 }

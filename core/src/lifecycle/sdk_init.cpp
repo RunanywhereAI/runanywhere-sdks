@@ -526,15 +526,12 @@ extern "C" {
 namespace {
 
 /**
- * Phase-1 failure: publish the lifecycle FAILED event (the single source of
- * INITIALIZATION_STAGE_* emits — platform SDKs no longer hand-emit
- * duplicates) and serialize the failed SdkInitResult. SdkInitResult was cut
- * to 5 fields (idl/sdk_init.proto): `phase` and `duration_ms` are gone, along
- * with the SdkInitPhase enum, so this no longer stamps either.
+ * Serialize the failed SdkInitResult. SdkInitResult was cut to 5 fields
+ * (idl/sdk_init.proto): `phase` and `duration_ms` are gone, along with the
+ * SdkInitPhase enum, so this no longer stamps either.
  */
 rac_result_t phase1_failure(rac_result_t code, const char* message,
                             rac_proto_buffer_t* out_result) {
-    rac::events::publish_initialization_failed(code, message);
     SdkInitResult result;
     set_error_from_code(&result, code, message);
     return serialize_result(result, out_result);
@@ -556,12 +553,13 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
 #else
     const int64_t start_ms = rac_monotonic_now_ms();
 
-    // Single source of SDK lifecycle events: STARTED, then FAILED on every
-    // failure path or COMPLETED + duration_ms on success. STARTED waits until the
-    // account of this run is set, because telemetry sends it for that account.
+    // Single source of SDK lifecycle events (platform SDKs no longer hand-emit
+    // duplicates): STARTED, then FAILED on every failure path or COMPLETED +
+    // duration_ms on success. STARTED waits until the account of this run is
+    // set, because telemetry sends it for that account.
     rac::events::hold_telemetry_until_started();
     const auto refuse = [out_RASdkInitResult](rac_result_t code, const char* message) {
-        rac::events::publish_initialization_started();
+        rac::events::publish_initialization_refused(code, message);
         return phase1_failure(code, message, out_RASdkInitResult);
     };
 
@@ -627,9 +625,9 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
 
     const rac_validation_result_t sdk_config_rc = rac_sdk_init(&sdk_config);
     if (sdk_config_rc != RAC_VALIDATION_OK) {
-        return phase1_failure(RAC_ERROR_INVALID_CONFIGURATION,
-                              rac_validation_error_message(sdk_config_rc),
-                              out_RASdkInitResult);
+        const char* message = rac_validation_error_message(sdk_config_rc);
+        rac::events::publish_initialization_failed(RAC_ERROR_INVALID_CONFIGURATION, message);
+        return phase1_failure(RAC_ERROR_INVALID_CONFIGURATION, message, out_RASdkInitResult);
     }
 
     // Phase 1 complete. The INITIALIZATION_COMPLETED event still carries its
