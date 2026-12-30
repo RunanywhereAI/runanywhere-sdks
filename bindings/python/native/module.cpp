@@ -2446,6 +2446,10 @@ void shutdown() {
             g_inflight.clear();
         }
         g_vad_sessions.clear();
+        // Out of the map first: a finalizer of a callback may unload its detector.
+        for (auto& entry : std::exchange(g_vad_stream_ctx, {})) {
+            free_vad_stream_ctx(std::unique_ptr<VadStreamCtx>(entry.second));
+        }
 #ifdef RAC_PY_CONTROL_PLANE
         // Flush queued telemetry while the HTTP transport is still registered:
         // rac_shutdown() tears the transport down before its own terminal flush,

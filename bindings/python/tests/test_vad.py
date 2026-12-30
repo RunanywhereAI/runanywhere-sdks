@@ -37,7 +37,7 @@ core.vad_set_stream_callback(detector, on_event)
 session = core.vad_stream_start(detector, b"")
 feeding = threading.Thread(target=core.vad_stream_feed, args=(session, bytes(3200)))
 feeding.start()
-in_event.wait()
+assert in_event.wait(5), "the callback did not run"
 call()
 done.append("call")
 feeding.join()
@@ -55,6 +55,7 @@ def test_a_call_that_ends_a_stream_callback_waits_for_its_event(call: str, tmp_p
 
 
 UNLOAD_IN_A_FINALIZER = """
+import sys
 import weakref
 
 import runanywhere as ra
@@ -69,15 +70,26 @@ def on_event(event):
     pass
 
 
-unloaded = weakref.finalize(on_event, core.unload_vad, detector)
+def unload():
+    core.unload_vad(detector)
+    unloaded.append(detector)
+
+
+unloaded = []
+weakref.finalize(on_event, unload)
 core.vad_set_stream_callback(detector, on_event)
 del on_event
-core.vad_set_stream_callback(detector, print)
-assert not unloaded.alive
+free_callback = {
+    "replaced": lambda: core.vad_set_stream_callback(detector, print),
+    "still set at a reset": ra.reset,
+}[sys.argv[1]]
+free_callback()
+assert unloaded == [detector], unloaded
 ra.reset()
 """
 
 
 @requires_native
-def test_a_replaced_callback_can_unload_the_detector(tmp_path) -> None:
-    run_python(UNLOAD_IN_A_FINALIZER, home=tmp_path)
+@pytest.mark.parametrize("callback", ["replaced", "still set at a reset"])
+def test_a_callback_is_freed_and_can_unload_the_detector(callback: str, tmp_path) -> None:
+    run_python(UNLOAD_IN_A_FINALIZER, callback, home=tmp_path)
