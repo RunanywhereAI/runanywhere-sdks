@@ -41,6 +41,7 @@
 
 #include "core/internal/sdk_state_internal.h"
 #include "desktop/desktop_internal.h"
+#include "infrastructure/device/device_registration_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
@@ -260,8 +261,8 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     state.response_error.clear();
     *out_response = {};
 
-    // The URL, the key and the token belong to one session.
-    const rac::auth::Session session = rac::auth::start_session();
+    // The URL, the key and the token belong to the session of the registration.
+    const rac::auth::Session session = rac::device::registration_session();
     const char* base_url = rac_state_get_base_url();
     if (base_url == nullptr || base_url[0] == '\0' ||
         rac_http_transport_is_registered() != RAC_TRUE) {

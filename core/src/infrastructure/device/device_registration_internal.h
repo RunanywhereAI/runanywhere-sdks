@@ -28,6 +28,13 @@ rac_result_t register_if_needed(const rac::auth::Session& session, rac_environme
  */
 rac_result_t register_unless_busy(const rac::auth::Session& session, rac_environment_t env);
 
+/**
+ * The session of the registration that runs on this thread. A callback of the core that sends it
+ * uses this one, because another account can start before the callback runs. With no registration
+ * on this thread it is a session that has no token.
+ */
+const rac::auth::Session& registration_session();
+
 }  // namespace rac::device
 
 #endif  // RAC_INFRASTRUCTURE_DEVICE_DEVICE_REGISTRATION_INTERNAL_H

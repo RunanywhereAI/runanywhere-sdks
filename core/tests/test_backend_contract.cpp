@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "infrastructure/device/device_registration_internal.h"
 #include "infrastructure/device/rac_device_live_state_internal.h"
 #include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/network/auth_session_internal.h"
@@ -766,6 +767,27 @@ void run_switch_during_a_registration(const char* label, std::function<void()>& 
 
     session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
     CHECK(g_registered == 1, "until that one has registered it");
+}
+
+/** The desktop's callback reads the token itself, after another account can have started. */
+void run_registration_knows_its_session() {
+    std::fprintf(stdout, "-- the session of a device registration --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    const rac::auth::Session first = rac::auth::current_session();
+    bool is_the_first = false;
+    g_on_device_post = [&] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+        is_the_first =
+            rac::device::registration_session() == first && first != rac::auth::current_session();
+    };
+    CHECK(rac_device_manager_register_if_needed(RAC_ENV_DEVELOPMENT, nullptr) ==
+              RAC_ERROR_CANCELLED,
+          "the registration says it was stopped");
+    CHECK(is_the_first, "its callback gets the session that it belongs to");
+    CHECK(rac::auth::access_token(first) == nullptr, "which has no token any more");
+    CHECK(rac::device::registration_session() == rac::auth::Session{}, "and later there is none");
 }
 
 /** Starts with an empty storage and registers the device for the first account. */
@@ -2461,6 +2483,7 @@ int main() {
     run_registration_while_the_device_is_read();
     run_switch_during_a_registration("the device is read", g_on_device_info, 0);
     run_switch_during_a_registration("the device is registered", g_on_device_post, 1);
+    run_registration_knows_its_session();
     run_refused_key_with_a_locked_storage();
     run_start_of_development_with_a_key();
     run_failed_batches_of_a_short_run();

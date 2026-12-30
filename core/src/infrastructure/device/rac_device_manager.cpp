@@ -177,9 +177,18 @@ rac_result_t rac_device_manager_sample_live_state(rac_device_live_state_t* out) 
     return RAC_SUCCESS;
 }
 
+static thread_local rac::auth::Session t_registration_session;
+
 struct RegistrationScope {
-    explicit RegistrationScope(std::atomic<bool>& running) : running_(running) { running_ = true; }
-    ~RegistrationScope() { running_ = false; }
+    RegistrationScope(std::atomic<bool>& running, const rac::auth::Session& session)
+        : running_(running) {
+        running_ = true;
+        t_registration_session = session;
+    }
+    ~RegistrationScope() {
+        running_ = false;
+        t_registration_session = {};
+    }
 
    private:
     std::atomic<bool>& running_;
@@ -189,7 +198,7 @@ struct RegistrationScope {
 static rac_result_t register_if_needed_locked(DeviceManagerState& state,
                                               const rac::auth::Session& session,
                                               rac_environment_t env, const char* build_token) {
-    const RegistrationScope scope(state.registering);
+    const RegistrationScope scope(state.registering, session);
     if (!state.callbacks_set) {
         // Benign during early init: the platform adapter may bind callbacks
         // after the first register-attempt (Web SDK ordering). Caller surfaces
@@ -428,6 +437,10 @@ rac_result_t rac::device::register_if_needed(const rac::auth::Session& session,
     auto& state = get_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     return register_if_needed_locked(state, session, env, build_token);
+}
+
+const rac::auth::Session& rac::device::registration_session() {
+    return t_registration_session;
 }
 
 rac_result_t rac::device::register_unless_busy(const rac::auth::Session& session,
