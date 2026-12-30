@@ -106,10 +106,12 @@ RAC_API uint32_t rac_telemetry_current_run(void);
 /**
  * @brief The rac_telemetry_current_run() that the batch of rac_telemetry_current_batch_id() is from
  *
+ * Read it where you read the id, on the same thread, and keep it with the batch.
+ *
  * The app can start the SDK with another account while a batch is on its way to
  * the platform. Read the backend URL, the API key and the access token first, and
- * then compare this with rac_telemetry_current_run(). When they are the same, all
- * of it is from one account. Otherwise do not send, and report a failure.
+ * then compare the run of the batch with rac_telemetry_current_run(). When they are
+ * the same, all of it is from one account. Otherwise do not send, and report a failure.
  *
  * @return The run of the batch; without meaning when this thread was not handed one
  */
