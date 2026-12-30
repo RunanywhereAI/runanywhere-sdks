@@ -47,7 +47,8 @@ export function createFakeTelemetryModule() {
         state.accessToken = text('access_token');
         state.refreshToken = text('refresh_token');
         state.deviceId = text('device_id');
-        const lifetime = Number(fields.get('expires_in') ?? 0);
+        const seconds = fields.get('expires_in');
+        const lifetime = typeof seconds === 'number' && Number.isFinite(seconds) ? Math.trunc(seconds) : 0;
         state.expiring = lifetime < 60;
         state.expiresAt = Math.floor(Date.now() / 1000) + lifetime;
         accepted = true;

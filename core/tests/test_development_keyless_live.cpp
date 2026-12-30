@@ -34,8 +34,16 @@ int64_t now_ms() {
         .count();
 }
 
-size_t discard_body(char*, size_t size, size_t nmemb, void*) {
+size_t append_body(char* data, size_t size, size_t nmemb, void* body) {
+    static_cast<std::string*>(body)->append(data, size * nmemb);
     return size * nmemb;
+}
+
+/** A count in the backend's answer, or -1 when it is not there. */
+int read_count(const std::string& answer, const char* field) {
+    const std::string key = std::string("\"") + field + "\":";
+    const size_t at = answer.find(key);
+    return at == std::string::npos ? -1 : std::atoi(answer.c_str() + at + key.size());
 }
 
 void http_send(void*, const char* endpoint, const char* json_body, size_t json_length,
@@ -51,14 +59,19 @@ void http_send(void*, const char* endpoint, const char* json_body, size_t json_l
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_length));
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_body);
+    std::string answer;
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
     const CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    std::printf("POST %s requires_auth=%d -> curl=%d http=%ld\n", endpoint,
-                static_cast<int>(requires_auth), static_cast<int>(rc), status);
-    (rc == CURLE_OK && status == 200) ? g_ok++ : g_failed++;
+    const int stored = read_count(answer, "events_stored");
+    const int skipped = read_count(answer, "events_skipped");
+    std::printf("POST %s requires_auth=%d -> curl=%d http=%ld stored=%d skipped=%d\n", endpoint,
+                static_cast<int>(requires_auth), static_cast<int>(rc), status, stored, skipped);
+    // Every modality has a batch of its own, with one event.
+    (rc == CURLE_OK && status == 200 && stored == 1 && skipped == 0) ? g_ok++ : g_failed++;
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 }
