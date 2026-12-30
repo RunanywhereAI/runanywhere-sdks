@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { BackendWorkerScope } from '../../../src/runtime/BackendWorker';
+import type { BackendWorkerScope } from '../../../src/runtime/BackendWorker.js';
 import type {
   BackendWorkerRequest,
   BackendWorkerResponse,
-} from '../../../src/runtime/BackendWorkerProtocol';
+} from '../../../src/runtime/BackendWorkerProtocol.js';
 
 const harness = vi.hoisted(() => {
   interface PendingCall {
@@ -75,7 +75,7 @@ const harness = vi.hoisted(() => {
 });
 
 vi.mock('@runanywhere/web/backend', async () => {
-  const actual = await import('../../../src/runtime/BackendWorker');
+  const actual = await import('../../../src/runtime/BackendWorker.js');
   return {
     runBackendWorker: actual.runBackendWorker,
     callEmscriptenAsyncNumber: harness.callAsync,
@@ -200,6 +200,12 @@ describe('ONNX backend worker call serialization', () => {
     harness.pending[0]!.resolve(0);
     await scope.waitFor(() => harness.pending.length === 2);
     harness.pending[1]!.resolve(0);
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'stream-1' && r.type === 'complete'),
+    );
+    await scope.waitFor((responses) =>
+      responses.some((r) => r.requestId === 'embed-2' && r.type === 'result'),
+    );
   });
 
   it('queues unloadModel behind an in-flight call and answers teardown', async () => {
