@@ -18,7 +18,9 @@ export function createFakeTelemetryModule() {
   let nextPtr = 1;
   let callback: HttpCallback | null = null;
   // Empty until phase 1 has run, like the real module.
-  const state = { baseURL: '', accessToken: '', refreshToken: '', deviceId: '', expiring: false };
+  const state = {
+    baseURL: '', accessToken: '', refreshToken: '', deviceId: '', expiring: false, expiresAt: 0,
+  };
   const createdWith: string[] = [];
   const completions: Array<{ batchId: number; success: boolean; error: string }> = [];
   let batchId = 0;
@@ -45,7 +47,9 @@ export function createFakeTelemetryModule() {
         state.accessToken = text('access_token');
         state.refreshToken = text('refresh_token');
         state.deviceId = text('device_id');
-        state.expiring = !(Number(fields.get('expires_in')) >= 60);
+        const lifetime = Number(fields.get('expires_in') ?? 0);
+        state.expiring = lifetime < 60;
+        state.expiresAt = Math.floor(Date.now() / 1000) + lifetime;
         accepted = true;
       }
     } catch { /* not JSON */ }
@@ -76,6 +80,7 @@ export function createFakeTelemetryModule() {
     _rac_state_get_base_url: () => (state.baseURL ? intern(state.baseURL) : 0),
     _rac_auth_get_access_token: () => (state.accessToken ? intern(state.accessToken) : 0),
     _rac_auth_needs_refresh: () => (state.expiring ? 1 : 0),
+    _rac_auth_get_token_expires_at: () => BigInt(state.expiresAt),
     _rac_sdk_get_config: () => CONFIG_PTR,
     _rac_auth_build_refresh_request: () => (
       state.refreshToken && state.deviceId ? intern(`refresh:${state.refreshToken}`) : 0
@@ -84,7 +89,9 @@ export function createFakeTelemetryModule() {
     _rac_auth_handle_refresh_response: acceptTokens,
     _rac_auth_handle_authenticate_response: acceptTokens,
     _rac_auth_clear: () => {
-      Object.assign(state, { accessToken: '', refreshToken: '', deviceId: '', expiring: false });
+      Object.assign(state, {
+        accessToken: '', refreshToken: '', deviceId: '', expiring: false, expiresAt: 0,
+      });
       return 0;
     },
   };

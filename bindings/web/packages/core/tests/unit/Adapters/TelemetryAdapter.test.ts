@@ -266,6 +266,23 @@ describe('TelemetryAdapter backend contract', () => {
       }
     });
 
+    it('does not renew at every batch when the answer does not say how long the token lives', async () => {
+      const fake = signedIn();
+      answer({
+        [REFRESH]: () => new Response(
+          '{"access_token":"new-jwt","refresh_token":"refresh-2","device_id":"backend-device"}',
+        ),
+      });
+
+      fake.send();
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(2));
+      fake.send();
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(3));
+
+      expect(sent(REFRESH)).toHaveLength(1);
+      expect(new Set(bearers())).toEqual(new Set(['Bearer new-jwt']));
+    });
+
     it('still sends the last batch when the SDK shuts down during the renewal', async () => {
       const fake = signedIn();
       let answerRefresh: (response: Response) => void = () => undefined;

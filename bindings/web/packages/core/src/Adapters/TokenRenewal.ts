@@ -11,7 +11,8 @@ const AUTHENTICATE_ENDPOINT = '/api/v1/auth/sdk/authenticate';
 
 // The core reports every answer as an event, and its flush timer sends that a few
 // seconds later. When the new token is about to run out as well, that batch must not
-// ask for the next one. A token that ends sooner ends the pause as well.
+// ask for the next one. A token that ends sooner ends the pause as well, unless it
+// had already run out when it came.
 const PAUSE_AFTER_ANSWER_MS = 20_000;
 
 /** The core exports that hold the account. */
@@ -23,6 +24,8 @@ export interface AuthModule {
   stringToUTF8(value: string, ptr: number, maxBytes: number): void;
   _rac_sdk_get_config?(): number;
   _rac_auth_get_access_token?(): number;
+  /** Unix seconds. */
+  _rac_auth_get_token_expires_at?(): bigint;
   _rac_auth_build_refresh_request?(): number;
   _rac_auth_build_authenticate_request?(configPtr: number): number;
   _rac_auth_handle_refresh_response?(jsonPtr: number): number;
@@ -46,16 +49,6 @@ export class BackendRefusal extends Error {
 export function backendError(status: number): Error {
   const isTemporary = status === 408 || status === 429 || status >= 500;
   return isTemporary ? new Error(`HTTP ${status}`) : new BackendRefusal(status);
-}
-
-/** How long the token in a backend answer lives, or Infinity when it does not say. */
-function tokenLifetimeMs(answer: string): number {
-  try {
-    const { expires_in: seconds } = JSON.parse(answer) as { expires_in?: unknown };
-    return typeof seconds === 'number' ? seconds * 1000 : Infinity;
-  } catch {
-    return Infinity;
-  }
 }
 
 /**
@@ -85,15 +78,18 @@ export function createTokenRenewal(
   };
   /** Whether the core took the tokens out of a backend answer. */
   const accepts = (handler: ((jsonPtr: number) => number) | undefined, answer: string): boolean => {
-    pausedUntil = Date.now() + Math.min(tokenLifetimeMs(answer), PAUSE_AFTER_ANSWER_MS);
+    pausedUntil = Date.now() + PAUSE_AFTER_ANSWER_MS;
     const size = module.lengthBytesUTF8(answer) + 1;
     const answerPtr = module._malloc(size);
     try {
       module.stringToUTF8(answer, answerPtr, size);
-      return handler?.call(module, answerPtr) === 0;
+      if (handler?.call(module, answerPtr) !== 0) return false;
     } finally {
       module._free(answerPtr);
     }
+    const tokenEndsAt = Number(module._rac_auth_get_token_expires_at?.() ?? 0) * 1000;
+    if (tokenEndsAt > Date.now()) pausedUntil = Math.min(pausedUntil, tokenEndsAt);
+    return true;
   };
 
   /** Resolves to false when there is no refresh token the backend still takes. */
