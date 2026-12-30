@@ -11,8 +11,10 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import subprocess
 import sys
 import threading
+import time
 from typing import Iterator, List, Optional
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +34,7 @@ API_KEY = "contract-test-api-key"
 BASE_URL = "https://backend.contract.test"
 STAGING_URL = "https://staging.contract.test"
 SIGN_IN_PATH = "/api/v1/auth/sdk/authenticate"
+REFRESH_PATH = "/api/v1/auth/sdk/refresh"
 TELEMETRY_PATH = "/api/v2/sdk/telemetry"
 SIGNED_IN = {
     "access_token": "contract-jwt",
@@ -48,14 +51,20 @@ HEADERS = [("Content-Type", "application/json"), ("apikey", API_KEY)]
 class Backend:
     """A local HTTP server that records what it gets."""
 
-    def __init__(self, status: int = 200, location: Optional[str] = None) -> None:
+    def __init__(
+        self, status: int = 200, location: Optional[str] = None, token_lifetime: int = 3600
+    ) -> None:
         self.requests: List[dict] = []
         backend = self
+        answers = {
+            SIGN_IN_PATH: {**SIGNED_IN, "expires_in": token_lifetime},
+            REFRESH_PATH: {**SIGNED_IN, "access_token": "renewed-jwt"},
+        }
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
-                body = json.dumps(SIGNED_IN if self.path == SIGN_IN_PATH else {}).encode()
+                body = json.dumps(answers.get(self.path, {})).encode()
                 backend.requests.append(
                     {
                         "method": self.command,
@@ -64,6 +73,8 @@ class Backend:
                         "body": self.rfile.read(length),
                     }
                 )
+                if self.path == REFRESH_PATH:
+                    time.sleep(0.5)  # long enough for the other threads to need the token too
                 self.send_response(status)
                 if location is not None:
                     self.send_header("Location", location)
@@ -231,3 +242,55 @@ def test_production_refuses_an_http_backend(backend: Backend, monkeypatch, tmp_p
     ra.reset()
 
     assert backend.requests == []
+
+
+# In a process of its own: when threads wait for each other here, all of Python stops.
+TWO_DETECTORS = """
+import sys
+import threading
+
+import numpy as np
+
+import runanywhere as ra
+from runanywhere._runtime import runtime
+
+ra.initialize(api_key=sys.argv[1], base_url=sys.argv[2], environment=ra.Environment.DEVELOPMENT)
+core = runtime.core()
+detectors = [core.create_vad(0.01), core.create_vad(0.01)]
+silence = np.zeros(1600, np.float32)
+speech = np.sin(np.arange(1600) * 0.1).astype(np.float32)
+
+
+def listen(detector):
+    for frame in [silence] * 40 + [speech] * 20:
+        core.vad_process(detector, frame)
+        for other in detectors:
+            core.vad_is_active(other)
+
+
+threads = [threading.Thread(target=listen, args=(detector,)) for detector in detectors]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+ra.reset()
+"""
+
+
+@requires_native
+def test_threads_that_need_a_new_token_at_once_do_not_block_python(tmp_path) -> None:
+    server = Backend(token_lifetime=1)
+    try:
+        subprocess.run(
+            [sys.executable, "-c", TWO_DETECTORS, API_KEY, server.url],
+            env={**os.environ, "PYTHONPATH": _PKG_PARENT, "RUNANYWHERE_HOME": str(tmp_path)},
+            check=True,
+            timeout=30,
+        )
+    finally:
+        server.close()
+
+    paths = [request["path"] for request in server.requests]
+    assert paths.count(REFRESH_PATH) == 1
+    speech = [r for r in server.requests if b"vad.speech.started" in r["body"]]
+    assert [header(request, "Authorization") for request in speech] == ["Bearer renewed-jwt"] * 2

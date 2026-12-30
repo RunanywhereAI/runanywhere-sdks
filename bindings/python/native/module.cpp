@@ -526,10 +526,20 @@ rac_result_t py_http_request_send(void* /*ud*/, const rac_http_request_t* req,
 rac_http_transport_ops_t g_py_transport_ops = {py_http_request_send, nullptr, nullptr, nullptr,
                                                nullptr};
 
+// The access token, renewed first when it is about to run out. One thread renews and
+// the others wait for it. The renewal needs the GIL for its request, so a thread that
+// holds the GIL gives it up for the wait.
+std::string fresh_access_token() {
+    std::optional<py::gil_scoped_release> release;
+    if (PyGILState_Check()) release.emplace();
+    const char* token = rac_sdk_get_fresh_access_token();
+    return token ? token : "";
+}
+
 // Delivers a queued telemetry batch over the registered HTTP transport. Wired via
 // rac_telemetry_manager_set_http_callback (user_data = the manager); reports the
-// outcome back through rac_telemetry_manager_http_complete. Runs on commons'
-// telemetry thread — pure C++, never touches Python state or the GIL.
+// outcome back through rac_telemetry_manager_http_complete. Runs on the thread that
+// reported the event, with or without the GIL.
 void py_telemetry_http_callback(void* user_data, const char* endpoint, const char* json_body,
                                 size_t json_length, rac_bool_t requires_auth) {
     auto* manager = static_cast<rac_telemetry_manager_t*>(user_data);
@@ -556,13 +566,13 @@ void py_telemetry_http_callback(void* user_data, const char* endpoint, const cha
     }
     std::string auth_value;
     if (requires_auth == RAC_TRUE) {
-        const char* token = rac_sdk_get_fresh_access_token();
-        if (!token || token[0] == '\0') {
+        const std::string token = fresh_access_token();
+        if (token.empty()) {
             if (manager)
                 rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr, "not signed in");
             return;
         }
-        auth_value = std::string("Bearer ") + token;
+        auth_value = "Bearer " + token;
         headers.push_back({"Authorization", auth_value.c_str()});
     }
 
@@ -723,6 +733,7 @@ void telemetry_teardown() {
         g_telemetry_manager = nullptr;
     }
     if (mgr) {
+        py::gil_scoped_release release;  // waits for a batch that another thread sends
         rac_events_set_telemetry_sink(nullptr);
         rac_telemetry_manager_destroy(mgr);
     }
@@ -1508,33 +1519,47 @@ int32_t create_vad(std::optional<float> threshold) {
     return register_handle(g_vad_handles, h);
 }
 
+// Runs `call(handle)` on a detector that no other thread can free meanwhile. False when
+// the id is unknown. Without the GIL: the component stays locked while it sends the
+// telemetry of a speech event, and sending needs the GIL.
+template <typename Call>
+bool with_vad(int32_t handle, Call call) {
+    rac_handle_t h = begin_op(g_vad_handles, handle);
+    if (!h) return false;
+    OpScope op(handle);
+    py::gil_scoped_release release;
+    call(h);
+    return true;
+}
+
 // vad_process(handle, float32 ndarray) -> bool (speech in this frame).
 bool vad_process(int32_t handle, py::array_t<float, py::array::c_style | py::array::forcecast> samples) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
     auto buf = samples.request();
     const float* data = static_cast<const float*>(buf.ptr);
     size_t count = static_cast<size_t>(buf.size);
     rac_bool_t is_speech = RAC_FALSE;
-    rac_result_t rc = rac_vad_component_process(h, data, count, &is_speech);
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_component_process(h, data, count, &is_speech);
+        })) {
+        throw std::runtime_error("invalid vad handle");
+    }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad process");
     return is_speech == RAC_TRUE;
 }
 
 bool vad_is_active(int32_t handle) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) return false;
-    return rac_vad_component_is_speech_active(h) == RAC_TRUE;
+    rac_bool_t is_active = RAC_FALSE;
+    with_vad(handle, [&](rac_handle_t h) { is_active = rac_vad_component_is_speech_active(h); });
+    return is_active == RAC_TRUE;
 }
 
 void vad_set_threshold(int32_t handle, float threshold) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (h) rac_vad_component_set_energy_threshold(h, threshold);
+    with_vad(handle, [&](rac_handle_t h) { rac_vad_component_set_energy_threshold(h, threshold); });
 }
 
 void vad_reset(int32_t handle) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (h) rac_vad_component_reset(h);
+    with_vad(handle, [](rac_handle_t h) { rac_vad_component_reset(h); });
 }
 
 
@@ -1553,7 +1578,11 @@ void load_vad_model(int32_t handle, const std::string& model_path,
 }
 
 void unload_vad(int32_t handle) {
-    rac_handle_t h = take_handle_when_idle(g_vad_handles, handle);
+    rac_handle_t h;
+    {
+        py::gil_scoped_release release;
+        h = take_handle_when_idle(g_vad_handles, handle);
+    }
     if (h) rac_vad_component_destroy(h);
 }
 
@@ -2352,8 +2381,7 @@ void shutdown() {
             // its component — otherwise destroy / rac_shutdown() could race a live rac_* call on
             // a worker or executor thread (use-after-free). Normally client.shutdown() has already
             // unloaded each model (each unload_*() waited + freed), so this drains only stragglers.
-            // RAG ingest/query/stream/clear/stats take g_inflight leases; VAD unload waits via
-            // take_handle_when_idle (vad_process itself holds the GIL for the whole call).
+            // RAG ingest/query/stream/clear/stats and the VAD calls take g_inflight leases.
             py::gil_scoped_release release;
             std::unique_lock<std::mutex> lock(g_handles_mutex);
             g_inflight_cv.wait(lock, [] {
@@ -2411,8 +2439,8 @@ void shutdown() {
         // rac_shutdown() tears the transport down before its own terminal flush,
         // which would otherwise drop the last batch ("transport unavailable").
         {
-            std::lock_guard<std::mutex> lock(g_handles_mutex);
-            if (g_telemetry_manager) rac_events_flush_telemetry_sink();
+            py::gil_scoped_release release;
+            rac_events_flush_telemetry_sink();
         }
 #endif
         rac_shutdown();
