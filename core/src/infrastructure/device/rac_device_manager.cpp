@@ -254,15 +254,15 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
 
     // Step 8: Make HTTP request via callback
     rac_device_http_response_t response = {};
-    if (session == rac::auth::current_session()) {
-        result = state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
-                                           state.callbacks.user_data);
-    }
+    result = session == rac::auth::current_session()
+                 ? state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
+                                             state.callbacks.user_data)
+                 : RAC_ERROR_CANCELLED;
 
     // Free JSON after use
     rac_free(json_ptr);
 
-    if (session != rac::auth::current_session()) {
+    if (result == RAC_ERROR_CANCELLED || session != rac::auth::current_session()) {
         RAC_LOG_INFO(LOG_CAT, "Device registration stopped by a sign-out or another account");
         return RAC_ERROR_CANCELLED;  // the next account registers itself
     }
