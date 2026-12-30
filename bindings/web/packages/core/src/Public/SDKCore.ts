@@ -151,7 +151,6 @@ interface SdkInitModule extends EmscriptenRunanywhereModule {
   _rac_auth_get_user_id?(): number;
   _rac_auth_get_organization_id?(): number;
   _rac_state_is_device_registered?(): number;
-  _rac_device_manager_register_if_needed?(environment: number, buildTokenPtr: number): number;
 }
 
 /** Generate (and cache) a stable device ID, matching Swift's UUID-style. */
@@ -206,25 +205,6 @@ function ensureDeviceId(): string {
         error instanceof Error ? error.message : String(error)
       }`,
     );
-  }
-}
-
-/**
- * `_rac_device_manager_register_if_needed` is a raw WASM export taking the
- * C `rac_environment_t` enum value directly (RAC_ENV_DEVELOPMENT=0,
- * RAC_ENV_PRODUCTION=2; rac_environment.h) -- not the proto
- * `SdkInitEnvironment`, which was deleted outright
- * (idl/sdk_init.proto: "model_types.proto's SDKEnvironment is the single
- * environment vocabulary"). This maps the proto `SDKEnvironment` onto that
- * raw C ABI numeric value for this one non-proto call site.
- */
-function mapToRacEnvironment(env: SDKEnvironment): number {
-  switch (env) {
-    case SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION:
-      return 2; // RAC_ENV_PRODUCTION
-    case SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT:
-    default:
-      return 0; // RAC_ENV_DEVELOPMENT
   }
 }
 
@@ -299,54 +279,6 @@ async function invokeSdkResultProtoAsync(
     (outResult) => asyncCcall(functionName, 'number', ['number'], [outResult], { async: true }),
     functionName,
   );
-}
-
-async function completePendingDeviceRegistration(
-  module: SdkInitModule,
-  environment: SDKEnvironment,
-  buildToken: string,
-  lifecycleGeneration: number,
-): Promise<void> {
-  if (!(await DeviceRegistrationAdapter.waitForPendingRegistration(module))) return;
-  if (lifecycleGeneration !== _lifecycleGeneration) return;
-  const register = module._rac_device_manager_register_if_needed;
-  if (typeof register !== 'function') {
-    logger.warning(
-      'WASM module cannot finalize asynchronous device registration; rebuild the Web artifact.',
-    );
-    return;
-  }
-
-  const token = environment === SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT
-    ? buildToken.trim()
-    : '';
-  let tokenPtr = 0;
-  try {
-    if (token) {
-      const size = module.lengthBytesUTF8(token) + 1;
-      tokenPtr = module._malloc(size);
-      if (!tokenPtr) {
-        logger.warning('Device registration build-token allocation failed.');
-        return;
-      }
-      module.stringToUTF8(token, tokenPtr, size);
-    }
-    // Device registration hits the network; on the main thread it must enter
-    // through ccall({async:true}) so ASYNCIFY can suspend around the fetch. A
-    // synchronous call corrupts memory when the transport suspends.
-    const result = await asyncCcallOf(module)(
-      'rac_device_manager_register_if_needed',
-      'number',
-      ['number', 'number'],
-      [mapToRacEnvironment(environment), tokenPtr],
-      { async: true },
-    );
-    if (result !== 0) {
-      logger.warning(`Device registration remained deferred (code ${result}).`);
-    }
-  } finally {
-    if (tokenPtr) module._free(tokenPtr);
-  }
 }
 
 function normalizeMetadataString(value: string | null | undefined): string | null {
@@ -1343,7 +1275,6 @@ export const SDKCore = {
 
         let httpConfigured = false;
         if (typeof module._rac_sdk_init_phase2_proto === 'function') {
-          const environment = _initOptions?.environment ?? SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
           const bytes = SdkInitPhase2Request.encode({
             // No released SDK bakes or forwards a build token; the backend is
             // reached only through the effective base URL (keyless staging).
@@ -1357,12 +1288,7 @@ export const SDKCore = {
           // run through ASYNCIFY so main-thread emscripten_fetch resolves.
           const result = await invokeSdkInitProtoAsync(module, bytes, 'rac_sdk_init_phase2_proto');
           throwIfSdkInitFailed(result, 'SDK Phase 2');
-          await completePendingDeviceRegistration(
-            module,
-            environment,
-            '',
-            lifecycleGeneration,
-          );
+          await DeviceRegistrationAdapter.waitForPendingRegistration(module);
           if (lifecycleGeneration !== _lifecycleGeneration) return;
           httpConfigured = result?.hasCompletedHttpSetup ?? false;
           const linkedModelsCount = result?.linkedModelsCount ?? 0;

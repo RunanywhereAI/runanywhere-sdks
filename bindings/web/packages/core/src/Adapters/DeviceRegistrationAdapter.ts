@@ -8,6 +8,7 @@
  * module lifetime.
  */
 
+import { RAC_ENV_DEVELOPMENT, RAC_ENV_PRODUCTION } from '../Foundation/RACEnvironment.js';
 import {
   RAC_ERROR_HTTP_ERROR,
   RAC_ERROR_INVALID_CONFIGURATION,
@@ -23,7 +24,7 @@ import {
   resolveControlPlaneURL,
 } from './ControlPlaneRequest.js';
 import type { EmscriptenRunanywhereModule } from '../runtime/EmscriptenModule.js';
-import type { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { networkDefaults } from '@runanywhere/proto-ts/defaults/pool';
 
 const logger = new SDKLogger('DeviceRegistrationAdapter');
@@ -449,7 +450,6 @@ export class DeviceRegistrationAdapter {
   private readonly requestTimeoutMs: number;
   private pendingRequest: Promise<void> | null = null;
   private preparedRequest: PreparedHTTPRequest | null = null;
-  private nativeRetryRequired = false;
   private activeRequestController: AbortController | null = null;
   private disposed = false;
 
@@ -480,20 +480,9 @@ export class DeviceRegistrationAdapter {
     return adapter;
   }
 
-  /**
-   * Wait for a browser registration request that the synchronous native
-   * callback started on the event loop. The caller must then invoke
-   * `rac_device_manager_register_if_needed` once more so native state is only
-   * committed after the bounded fetch has actually completed.
-   */
-  static async waitForPendingRegistration(
-    module: DeviceRegistrationModule,
-  ): Promise<boolean> {
-    const adapter = DeviceRegistrationAdapter.installedAdapters.get(module);
-    if (!adapter || !adapter.nativeRetryRequired || adapter.disposed) return false;
-    const pending = adapter.pendingRequest;
-    if (pending) await pending;
-    return adapter.nativeRetryRequired && !adapter.disposed;
+  /** Resolves when no registration is under way, whether or not the last one succeeded. */
+  static async waitForPendingRegistration(module: DeviceRegistrationModule): Promise<void> {
+    await DeviceRegistrationAdapter.installedAdapters.get(module)?.pendingRequest;
   }
 
   cleanup(): void {
@@ -502,7 +491,6 @@ export class DeviceRegistrationAdapter {
     this.activeRequestController = null;
     this.pendingRequest = null;
     this.preparedRequest = null;
-    this.nativeRetryRequired = false;
     this.configuredApiKey = '';
     if (DeviceRegistrationAdapter.installedAdapters.get(this.module) === this) {
       DeviceRegistrationAdapter.installedAdapters.delete(this.module);
@@ -747,7 +735,6 @@ export class DeviceRegistrationAdapter {
       if (this.preparedRequest?.key === requestKey) {
         const prepared = this.preparedRequest;
         this.preparedRequest = null;
-        this.nativeRetryRequired = false;
         if (prepared.result !== RAC_OK) {
           return this.writeHTTPFailure(
             outResponsePtr,
@@ -765,20 +752,16 @@ export class DeviceRegistrationAdapter {
         return RAC_OK;
       }
 
-      if (!this.pendingRequest) {
-        this.nativeRetryRequired = true;
-        const pending = this.prepareHTTPRequest({
-          key: requestKey,
-          url,
-          jsonBody,
-          apiKey,
-          accessToken,
-        });
-        this.pendingRequest = pending;
-        void pending.finally(() => {
-          if (this.pendingRequest === pending) this.pendingRequest = null;
-        });
-      }
+      this.pendingRequest ??= this.prepareHTTPRequest({
+        key: requestKey,
+        url,
+        jsonBody,
+        apiKey,
+        accessToken,
+      }).then(() => {
+        this.finishRegistration();
+        this.pendingRequest = null;
+      });
       return this.writeHTTPFailure(
         outResponsePtr,
         RAC_ERROR_NOT_INITIALIZED,
@@ -793,6 +776,27 @@ export class DeviceRegistrationAdapter {
         'Device registration request failed.',
       );
     }
+  }
+
+  /**
+   * Run the native registration again, which now finds the response. Whatever
+   * asked for it (the start, an HTTP retry, a sign-in during a token renewal)
+   * got "pending" and does not come back for it. Nothing in the call suspends the
+   * module, so it needs no async entry.
+   */
+  private finishRegistration(): void {
+    if (this.disposed) return;
+    const environment = this.configuration.environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+      ? RAC_ENV_PRODUCTION
+      : RAC_ENV_DEVELOPMENT;
+    try {
+      const result = this.module._rac_device_manager_register_if_needed?.(environment, 0);
+      if (result !== RAC_OK) logger.warning(`Device registration did not finish (code ${result}).`);
+    } catch {
+      logger.warning('Device registration could not be finished.');
+    }
+    // The next registration has to send a request of its own.
+    this.preparedRequest = null;
   }
 
   private writeHTTPFailure(

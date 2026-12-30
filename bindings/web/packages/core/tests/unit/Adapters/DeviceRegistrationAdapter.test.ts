@@ -73,6 +73,10 @@ interface FakeModuleHandle {
   readI32(ptr: number): number;
   readI64(ptr: number): number;
   setNativeRegistered(value: boolean): void;
+  /** What each native registration returned: -100 is "pending". */
+  registrations: number[];
+  /** The response the last registration was given. */
+  lastResponse(): { statusCode: number; errorMessage: string };
 }
 
 /** `baseURL` is what the core resolved in phase 1. */
@@ -89,6 +93,8 @@ function createFakeModule(baseURL = 'https://relay.test/control'): FakeModuleHan
   let nextTrampoline = 10_000;
   let callbacksPtr = 0;
   let nativeRegistered = false;
+  let callbacksSet = false;
+  const registrations: number[] = [];
 
   const allocate = (size: number): number => {
     const ptr = nextPtr;
@@ -110,6 +116,13 @@ function createFakeModule(baseURL = 'https://relay.test/control'): FakeModuleHan
   const deviceIdPtr = writeString('web-device-id');
   const baseURLPtr = baseURL ? writeString(baseURL) : 0;
   const accessTokenPtr = writeString('test-access-token');
+  const endpointPtr = writeString('/api/v1/devices/register');
+  const responsePtr = allocate(RESPONSE.size);
+  const callbackAt = (offset: number): Trampoline => {
+    const fn = trampolines.get(view.getInt32(callbacksPtr + offset, true));
+    if (!fn) throw new Error(`Missing callback at offset ${offset}`);
+    return fn;
+  };
 
   const moduleShape: Partial<DeviceRegistrationModule> = {
     HEAPU8: heap,
@@ -149,10 +162,29 @@ function createFakeModule(baseURL = 'https://relay.test/control'): FakeModuleHan
 
     _rac_device_manager_set_callbacks(ptr: number): number {
       callbacksPtr = ptr;
+      callbacksSet = true;
       lifecycle.push('register');
       return 0;
     },
-    _rac_device_manager_clear_callbacks(): void { lifecycle.push('clear'); },
+    _rac_device_manager_clear_callbacks(): void {
+      callbacksSet = false;
+      lifecycle.push('clear');
+    },
+    /** The steps of the core that matter here (rac_device_manager.cpp). */
+    _rac_device_manager_register_if_needed(environment: number): number {
+      if (!callbacksSet) return -100;
+      if (callbackAt(CALLBACK.isRegistered)(0) && environment !== 0) {
+        registrations.push(0);
+        return 0;
+      }
+      const body = `{"device_id":"web-device-id","last_seen_at_ms":${registrations.length}}`;
+      const result = Number(
+        callbackAt(CALLBACK.httpPost)(endpointPtr, writeString(body), 1, responsePtr, 0),
+      );
+      if (result === 0) callbackAt(CALLBACK.setRegistered)(1, 0);
+      registrations.push(result);
+      return result;
+    },
     _rac_state_get_base_url: () => baseURLPtr,
     _rac_state_get_device_id: () => deviceIdPtr,
     _rac_state_is_device_registered: () => nativeRegistered ? 1 : 0,
@@ -208,6 +240,14 @@ function createFakeModule(baseURL = 'https://relay.test/control'): FakeModuleHan
     readI32: (ptr) => view.getInt32(ptr, true),
     readI64: (ptr) => view.getUint32(ptr, true) + view.getUint32(ptr + 4, true) * 0x100000000,
     setNativeRegistered: (value) => { nativeRegistered = value; },
+    registrations,
+    lastResponse: () => {
+      const messagePtr = view.getInt32(responsePtr + RESPONSE.errorMessage, true);
+      return {
+        statusCode: view.getInt32(responsePtr + RESPONSE.statusCode, true),
+        errorMessage: messagePtr ? readString(messagePtr) : '',
+      };
+    },
   };
   return handle;
 }
@@ -217,6 +257,13 @@ function callback(handle: FakeModuleHandle, offset: number): Trampoline {
   const fn = handle.trampolines.get(ptr);
   if (!fn) throw new Error(`Missing callback at table index ${ptr}`);
   return fn;
+}
+
+/** Register as the core does when the SDK starts, retries HTTP or renews its token. */
+function register(handle: FakeModuleHandle): number {
+  const run = handle.module._rac_device_manager_register_if_needed;
+  if (!run) throw new Error('Missing native registration.');
+  return run(2, 0);
 }
 
 describe('DeviceRegistrationAdapter', () => {
@@ -321,33 +368,20 @@ describe('DeviceRegistrationAdapter', () => {
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
     });
-    const endpointPtr = handle.allocateString('/api/v1/devices/register');
-    const bodyPtr = handle.allocateString('{"device_id":"web-device-id"}');
-    const responsePtr = handle.allocateString(' '.repeat(RESPONSE.size));
 
-    const firstResult = callback(handle, CALLBACK.httpPost)(endpointPtr, bodyPtr, 1, responsePtr, 0);
+    expect(register(handle)).toBe(-100);
+    expect(handle.nativeRegistered).toBe(false);
+    await DeviceRegistrationAdapter.waitForPendingRegistration(handle.module);
 
-    expect(firstResult).toBe(-100);
-    expect(await DeviceRegistrationAdapter.waitForPendingRegistration(handle.module)).toBe(true);
-    const retryBodyPtr = handle.allocateString(
-      '{"device_id":"web-device-id","last_seen_at_ms":2}',
-    );
-    const result = callback(handle, CALLBACK.httpPost)(
-      endpointPtr,
-      retryBodyPtr,
-      1,
-      responsePtr,
-      0,
-    );
-    expect(result).toBe(0);
-    expect(handle.readI32(responsePtr + RESPONSE.result)).toBe(0);
-    expect(handle.readI32(responsePtr + RESPONSE.statusCode)).toBe(201);
+    expect(handle.registrations).toEqual([-100, 0]);
+    expect(handle.nativeRegistered).toBe(true);
+    expect(handle.lastResponse()).toEqual({ statusCode: 201, errorMessage: '' });
     expect(fetchStub).toHaveBeenCalledOnce();
     expect(fetchStub.mock.calls[0][0]).toBe('https://relay.test/control/api/v1/devices/register');
     const request = fetchStub.mock.calls[0][1] as RequestInit;
     const headers = new Headers(request.headers);
     expect(request.method).toBe('POST');
-    expect(request.body).toBe('{"device_id":"web-device-id"}');
+    expect(request.body).toBe('{"device_id":"web-device-id","last_seen_at_ms":0}');
     expect(request.redirect).toBe('error');
     expect(headers.get('apikey')).toBe('test-api-key');
     expect(headers.get('authorization')).toBe('Bearer test-access-token');
@@ -361,15 +395,15 @@ describe('DeviceRegistrationAdapter', () => {
       environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
       sdkVersion: '0.19.13',
     });
-    const prodEndpoint = prod.allocateString('/api/v1/devices/register');
-    const prodBody = prod.allocateString('{}');
-    const prodResponse = prod.allocateString(' '.repeat(RESPONSE.size));
     fetchStub.mockResolvedValueOnce({ ok: false, status: 403 } as Response);
-    expect(callback(prod, CALLBACK.httpPost)(prodEndpoint, prodBody, 1, prodResponse, 0)).toBe(-100);
+    register(prod);
     await DeviceRegistrationAdapter.waitForPendingRegistration(prod.module);
-    expect(callback(prod, CALLBACK.httpPost)(prodEndpoint, prodBody, 1, prodResponse, 0)).toBe(-157);
-    const errorPtr = prod.readI32(prodResponse + RESPONSE.errorMessage);
-    expect(prod.readString(errorPtr)).toBe('Device registration request was rejected.');
+    expect(prod.registrations).toEqual([-100, -157]);
+    expect(prod.nativeRegistered).toBe(false);
+    expect(prod.lastResponse()).toEqual({
+      statusCode: 403,
+      errorMessage: 'Device registration request was rejected.',
+    });
     prodAdapter.cleanup();
 
     fetchStub.mockClear();
@@ -384,12 +418,9 @@ describe('DeviceRegistrationAdapter', () => {
       environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
       sdkVersion: '0.19.13',
     });
-    const devEndpoint = dev.allocateString('/api/v1/devices/register');
-    const devBody = dev.allocateString('{}');
-    const devResponse = dev.allocateString(' '.repeat(RESPONSE.size));
-    expect(callback(dev, CALLBACK.httpPost)(devEndpoint, devBody, 1, devResponse, 0)).toBe(-100);
+    register(dev);
     await DeviceRegistrationAdapter.waitForPendingRegistration(dev.module);
-    expect(callback(dev, CALLBACK.httpPost)(devEndpoint, devBody, 1, devResponse, 0)).toBe(0);
+    expect(dev.registrations).toEqual([-100, 0]);
     expect(fetchStub.mock.calls[0][0]).toBe('https://development.invalid/api/v1/devices/register');
     const devHeaders = new Headers((fetchStub.mock.calls[0][1] as RequestInit).headers);
     expect(devHeaders.get('apikey')).toBe('test-development-key');
@@ -455,16 +486,57 @@ describe('DeviceRegistrationAdapter', () => {
       sdkVersion: '0.19.13',
       requestTimeoutMs: 1,
     });
-    const endpoint = handle.allocateString('/api/v1/devices/register');
-    const body = handle.allocateString('{}');
-    const response = handle.allocateString(' '.repeat(RESPONSE.size));
 
-    expect(callback(handle, CALLBACK.httpPost)(endpoint, body, 1, response, 0)).toBe(-100);
+    register(handle);
     await DeviceRegistrationAdapter.waitForPendingRegistration(handle.module);
-    expect(callback(handle, CALLBACK.httpPost)(endpoint, body, 1, response, 0)).toBe(-151);
-    const errorPtr = handle.readI32(response + RESPONSE.errorMessage);
-    expect(handle.readString(errorPtr)).toBe('Device registration request timed out.');
+    expect(handle.registrations).toEqual([-100, -151]);
+    expect(handle.lastResponse().errorMessage).toBe('Device registration request timed out.');
     adapter.cleanup();
+  });
+
+  it('finishes a registration nobody waits for, and sends a new request for the next one', async () => {
+    const handle = createFakeModule();
+    const adapter = DeviceRegistrationAdapter.install(handle.module, {
+      apiKey: 'test-api-key',
+      environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
+      sdkVersion: '0.19.13',
+    });
+
+    // A token renewal registers the device again and returns at once.
+    fetchStub.mockResolvedValueOnce({ ok: false, status: 503 } as Response);
+    register(handle);
+    await vi.waitFor(() => { expect(handle.registrations).toEqual([-100, -157]); });
+
+    // The old answer must not be used for the next registration.
+    register(handle);
+    await vi.waitFor(() => { expect(handle.registrations).toEqual([-100, -157, -100, 0]); });
+    expect(fetchStub).toHaveBeenCalledTimes(2);
+    expect(handle.nativeRegistered).toBe(true);
+    adapter.cleanup();
+  });
+
+  it('does not touch the native registration after a shutdown', async () => {
+    let answer!: (response: Response) => void;
+    fetchStub.mockImplementationOnce(() => new Promise<Response>((resolve) => { answer = resolve; }));
+    const handle = createFakeModule();
+    const configuration = {
+      apiKey: 'test-api-key',
+      environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
+      sdkVersion: '0.19.13',
+    };
+    const adapter = DeviceRegistrationAdapter.install(handle.module, configuration);
+    register(handle);
+    const pending = DeviceRegistrationAdapter.waitForPendingRegistration(handle.module);
+    adapter.cleanup();
+
+    // The module lives on, with a new adapter for the next start.
+    const next = DeviceRegistrationAdapter.install(handle.module, configuration);
+    answer({ ok: true, status: 201 } as Response);
+    await pending;
+
+    expect(handle.registrations).toEqual([-100]);
+    expect(handle.nativeRegistered).toBe(false);
+    next.cleanup();
   });
 
   it('clears native callbacks before releasing function pointers and memory', () => {

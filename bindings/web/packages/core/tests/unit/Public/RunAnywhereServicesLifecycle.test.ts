@@ -94,10 +94,9 @@ function fakeSdkModule() {
     removeFunction: vi.fn(),
     _rac_sdk_init_phase1_proto: vi.fn(() => 0),
     _rac_sdk_init_phase2_proto: vi.fn(() => 0),
-    _rac_device_manager_register_if_needed: vi.fn(() => 0),
   };
   // Mirror Emscripten's ccall: the async control-plane path (phase1/phase2/
-  // retry/device-reg) enters through module.ccall(name, …, { async: true }),
+  // retry) enters through module.ccall(name, …, { async: true }),
   // which dispatches to the matching `_name` export. Dispatching here keeps the
   // per-export vi.fn spies (asserted by these tests) accurate.
   mod.ccall = vi.fn((name: string, _ret: unknown, _types: unknown, args?: unknown[]) => {
@@ -128,17 +127,17 @@ describe('RunAnywhere services lifecycle', () => {
 
     const module = fakeSdkModule();
     runtimeState.module = module;
-    registrationState.waitForPendingRegistration.mockResolvedValue(false);
+    registrationState.waitForPendingRegistration.mockResolvedValue(undefined);
     await RunAnywhere.completeServicesInitialization();
 
     expect(module._rac_sdk_init_phase2_proto).toHaveBeenCalledOnce();
     expect(RunAnywhere.areServicesReady).toBe(true);
   });
 
-  it('does not let registration completion from a shut-down lifetime mutate a reinitialize', async () => {
-    let releaseRegistration!: (pending: boolean) => void;
+  it('does not let a start that a shutdown ended mark the next one ready', async () => {
+    let releaseRegistration!: () => void;
     registrationState.waitForPendingRegistration.mockReturnValueOnce(
-      new Promise<boolean>((resolve) => { releaseRegistration = resolve; }),
+      new Promise<void>((resolve) => { releaseRegistration = resolve; }),
     );
     const oldModule = fakeSdkModule();
     runtimeState.module = oldModule;
@@ -154,15 +153,14 @@ describe('RunAnywhere services lifecycle', () => {
     });
     await Promise.resolve();
     expect(shutdownSettled).toBe(false);
-    releaseRegistration(true);
+    releaseRegistration();
     await Promise.all([oldServices, shutdown]);
 
-    expect(oldModule._rac_device_manager_register_if_needed).not.toHaveBeenCalled();
     expect(RunAnywhere.areServicesReady).toBe(false);
 
     const newModule = fakeSdkModule();
     runtimeState.module = newModule;
-    registrationState.waitForPendingRegistration.mockResolvedValueOnce(false);
+    registrationState.waitForPendingRegistration.mockResolvedValueOnce(undefined);
     await RunAnywhere.completeServicesInitialization();
 
     expect(newModule._rac_sdk_init_phase2_proto).toHaveBeenCalledOnce();
@@ -171,7 +169,7 @@ describe('RunAnywhere services lifecycle', () => {
 
   it('retries HTTP setup only through the current proto API', async () => {
     protoState.hasCompletedHttpSetup = false;
-    registrationState.waitForPendingRegistration.mockResolvedValue(false);
+    registrationState.waitForPendingRegistration.mockResolvedValue(undefined);
     const retry = vi.fn(() => 0);
     const legacyAuthProbe = vi.fn(() => 1);
     // Mutate (not spread) so the module's ccall dispatcher sees these exports.
@@ -190,7 +188,7 @@ describe('RunAnywhere services lifecycle', () => {
 
   it('rejects a stale WASM artifact without the current HTTP retry API', async () => {
     protoState.hasCompletedHttpSetup = false;
-    registrationState.waitForPendingRegistration.mockResolvedValue(false);
+    registrationState.waitForPendingRegistration.mockResolvedValue(undefined);
     const legacyAuthProbe = vi.fn(() => 1);
     runtimeState.module = {
       ...fakeSdkModule(),

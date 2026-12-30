@@ -10,13 +10,10 @@
  * needs its own adapter: the core module and every backend worker.
  */
 
+import { RAC_ENV_DEVELOPMENT, RAC_ENV_PRODUCTION } from '../Foundation/RACEnvironment.js';
 import { SDKLogger } from '../Foundation/SDKLogger.js';
 
 const logger = new SDKLogger('TelemetryAdapter');
-
-// rac_environment_t (rac_environment.h): DEVELOPMENT=0, PRODUCTION=2.
-const RAC_ENV_DEVELOPMENT = 0;
-const RAC_ENV_PRODUCTION = 2;
 
 // Commons has no flush timer of its own. Finished operations flush at once;
 // this picks up everything else, including batches waiting for a retry.
