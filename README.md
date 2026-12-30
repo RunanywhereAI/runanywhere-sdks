@@ -563,7 +563,7 @@ The Console is the control plane for on-device AI fleets. SDKs authenticate with
 - **Analytics**: usage, latency, and errors per modality across the fleet.
 - **Benchmarks**: compare local models against hosted providers.
 
-The Console is optional. Every SDK runs fully offline without an API key, and telemetry is scoped per modality when enabled.
+The Console is optional: inference runs on the device with or without an API key, and works offline. Without a key, the SDKs send usage telemetry without an account (model names, timings, token counts, error messages and device details, not prompts, responses, audio or images). The Python SDK sends nothing without a key.
 
 ---
 
