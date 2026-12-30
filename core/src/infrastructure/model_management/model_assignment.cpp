@@ -1367,6 +1367,10 @@ rac_result_t rac_model_assignment_set_callbacks(const rac_assignment_callbacks_t
 
 rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info_t*** out_models,
                                         size_t* out_count) {
+    if (!out_models || !out_count) {
+        RAC_LOG_ERROR(LOG_CAT, "out_models or out_count is NULL");
+        return RAC_ERROR_NULL_POINTER;
+    }
     const rac::auth::Session session =
         begin_request(/*asks_backend=*/true, force_refresh == RAC_TRUE);
     return rac::infra::model_assignment::fetch(session, force_refresh, out_models, out_count);
@@ -1380,11 +1384,6 @@ rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& sessi
 
     std::lock_guard<std::mutex> lock(g_mutex);
     char msg[256];
-
-    if (!out_models || !out_count) {
-        RAC_LOG_ERROR(LOG_CAT, "out_models or out_count is NULL");
-        return RAC_ERROR_NULL_POINTER;
-    }
 
     if (!continue_session_locked(session)) {
         return RAC_ERROR_CANCELLED;
