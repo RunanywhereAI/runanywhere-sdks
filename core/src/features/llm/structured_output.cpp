@@ -554,7 +554,8 @@ static const char* json_root_hint(const json& schema) {
 
     // Without an explicit container type, alternatives can permit scalar answers.
     if (schema.contains("type") || schema.contains("oneOf") || schema.contains("anyOf") ||
-        schema.contains("allOf") || schema.contains("enum") || schema.contains("const")) {
+        schema.contains("allOf") || schema.contains("enum") || schema.contains("const") ||
+        schema.contains("$ref")) {
         return "value";
     }
     if (schema.contains("items") && !schema.contains("properties")) {

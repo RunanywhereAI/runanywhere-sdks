@@ -928,7 +928,7 @@ int test_schema_system_prompt(rac_model_registry_handle_t registry) {
         rac_proto_buffer_free(&prepared);
     }
     for (const auto* schema :
-         {R"({"$ref":"#/$defs/any","$defs":{"any":true}})",
+         {R"({"$ref":"#/$defs/missing"})", R"({"$ref":"#/$defs/any","$defs":{"any":true}})",
           R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",
           R"({"anyOf":[{"type":"string"},{"type":"null"}]})",
           R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
