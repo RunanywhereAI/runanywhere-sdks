@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_sdk_state.h"
@@ -153,6 +154,26 @@ void run_loads_during_a_switch(const FakeSecureStorage& stored) {
     CHECK(stored.values.count(RAC_KEY_ACCESS_TOKEN) == 1, "the stored account is kept for the key");
     rac_state_shutdown();
     rac_auth_reset();
+}
+
+/** Some platforms restore before the start says which account it is. */
+void run_restore_before_a_start(FakeSecureStorage& stored) {
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
+    CHECK(rac_auth_handle_authenticate_response(kAuthResponse) == RAC_SUCCESS, "signed in");
+    rac_state_shutdown();
+    rac_auth_reset();
+    CHECK(rac_auth_load_stored_tokens() == RAC_SUCCESS, "what was stored together is restored");
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
+    CHECK(rac_auth_is_authenticated(), "and a start with the same account keeps it");
+    rac_state_shutdown();
+    rac_auth_reset();
+
+    const std::string refresh_token =
+        std::exchange(stored.values[RAC_KEY_REFRESH_TOKEN], "of-another-account");
+    CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_FILE_NOT_FOUND, "a mix is not");
+    CHECK(!rac_auth_is_authenticated(), "and signs nobody in");
+    stored.values[RAC_KEY_REFRESH_TOKEN] = refresh_token;
+    CHECK(rac_auth_load_stored_tokens() == RAC_SUCCESS, "until the other process has stored all");
 }
 
 }  // namespace
@@ -308,6 +329,7 @@ int main() {
     rac_auth_clear();
     run_reads_during_a_switch();
     run_loads_during_a_switch(fake);
+    run_restore_before_a_start(fake);
 
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;

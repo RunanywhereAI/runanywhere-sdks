@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 
@@ -135,6 +136,19 @@ static bool is_authenticated_locked() {
            g_auth_state.access_token[0] != '\0';
 }
 
+// What RAC_KEY_ACCOUNT holds: the account, and a hash of the credentials stored with it. Each is
+// a write of its own, so two processes that share the storage can leave the credentials of one
+// account with the name of another.
+static std::string account_record(const std::string& account,
+                                  std::initializer_list<const char*> credentials) {
+    std::string stored_together = account;
+    for (const char* value : credentials) {
+        stored_together += '\n';
+        stored_together += value ? value : "";
+    }
+    return account + ':' + runanywhere::sha256_hex(stored_together);
+}
+
 // Caller must hold g_auth_mutex. Mirrors rac_auth_save_tokens(); extracted so
 // handle_auth_response() can persist atomically without releasing the lock.
 static int save_tokens_locked() {
@@ -159,7 +173,10 @@ static int save_tokens_locked() {
     persist(RAC_KEY_DEVICE_ID, g_auth_state.device_id);
     persist(RAC_KEY_USER_ID, g_auth_state.user_id);
     persist(RAC_KEY_ORGANIZATION_ID, g_auth_state.organization_id);
-    persist(RAC_KEY_ACCOUNT, g_account.empty() ? nullptr : g_account.c_str());
+    const std::string record = account_record(
+        g_account, {g_auth_state.access_token, g_auth_state.refresh_token, g_auth_state.device_id,
+                    g_auth_state.user_id, g_auth_state.organization_id});
+    persist(RAC_KEY_ACCOUNT, g_account.empty() ? nullptr : record.c_str());
 
     return result;
 }
@@ -638,7 +655,7 @@ int rac_auth_load_stored_tokens(void) {
     char* loaded_device_id = nullptr;
     char* loaded_user_id = nullptr;
     char* loaded_organization_id = nullptr;
-    char* loaded_account = nullptr;
+    char* loaded_record = nullptr;
 
     const auto free_loaded = [&]() {
         free(loaded_access_token);
@@ -646,7 +663,7 @@ int rac_auth_load_stored_tokens(void) {
         free(loaded_device_id);
         free(loaded_user_id);
         free(loaded_organization_id);
-        free(loaded_account);
+        free(loaded_record);
     };
 
     const auto retrieve = [&](const char* key, bool required, char** out_value) -> int {
@@ -692,14 +709,25 @@ int rac_auth_load_stored_tokens(void) {
         result = retrieve(RAC_KEY_ORGANIZATION_ID, false, &loaded_organization_id);
     }
     if (result == RAC_SUCCESS) {
-        result = retrieve(RAC_KEY_ACCOUNT, false, &loaded_account);
+        result = retrieve(RAC_KEY_ACCOUNT, false, &loaded_record);
     }
     if (result != RAC_SUCCESS) {
         free_loaded();
         return result;
     }
 
-    const std::string account = loaded_account ? loaded_account : "";
+    const std::string record = loaded_record ? loaded_record : "";
+    const std::string account = record.substr(0, record.find(':'));
+    const bool stored_together =
+        record.empty() ||
+        record ==
+            account_record(account, {loaded_access_token, loaded_refresh_token, loaded_device_id,
+                                     loaded_user_id, loaded_organization_id});
+    if (!stored_together) {
+        // Nothing is deleted: another process may be storing them right now.
+        free_loaded();
+        return RAC_ERROR_FILE_NOT_FOUND;
+    }
     if (rac_state_is_initialized() && account != current_account()) {
         free_loaded();
         (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
@@ -715,7 +743,7 @@ int rac_auth_load_stored_tokens(void) {
     g_auth_state.device_id = loaded_device_id;
     g_auth_state.user_id = loaded_user_id;
     g_auth_state.organization_id = loaded_organization_id;
-    free(loaded_account);
+    free(loaded_record);
     g_account = account;
     g_auth_state.is_authenticated = true;
     // Token expiry is unknown when loading, so it will trigger refresh on first use.

@@ -2067,6 +2067,24 @@ void run_start_with_another_account(const char* label, const char* api_key, cons
     CHECK(g_secure_storage.empty(), "and removes them");
 }
 
+/** Two processes that share the storage can mix what they write. */
+void run_start_with_credentials_of_two_accounts() {
+    std::fprintf(stdout, "-- a start with stored credentials of two accounts --\n");
+    constexpr const char* kForeign = "of-another-account";
+    for (const char* key : {RAC_KEY_ACCESS_TOKEN, RAC_KEY_REFRESH_TOKEN, RAC_KEY_DEVICE_ID,
+                            RAC_KEY_USER_ID, RAC_KEY_ORGANIZATION_ID, RAC_KEY_ACCOUNT}) {
+        g_secure_storage.clear();
+        g_token_lifetime_seconds = 3600;
+        { const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey); }
+        g_secure_storage[key] = kForeign;
+
+        const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+        CHECK(find_http("/api/v1/auth/sdk/refresh") == nullptr, key);
+        CHECK(find_http("/api/v1/auth/sdk/authenticate") != nullptr, "it signs in instead");
+        CHECK(g_secure_storage.at(RAC_KEY_ACCESS_TOKEN) != kForeign, "and stores its own");
+    }
+}
+
 /** The next account of the same process does not get the assigned models of the last one. */
 void run_assignments_of_another_account(const char* label, const char* api_key,
                                         const char* base_url) {
@@ -2417,6 +2435,7 @@ int main() {
     run_start_with_another_account("another key", "another-api-key", kBaseUrl);
     run_start_with_another_account("another backend", kApiKey, "https://other.contract.test");
     run_start_with_another_account("tokens of an older version", kApiKey, kBaseUrl, true);
+    run_start_with_credentials_of_two_accounts();
     run_assignments_of_another_account("another key", "another-api-key", kBaseUrl);
     run_assignments_of_another_account("another backend", kApiKey, "https://other.contract.test");
     run_switch_during_the_sign_in("another key", "another-api-key", kBaseUrl);
