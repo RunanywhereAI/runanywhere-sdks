@@ -56,7 +56,7 @@ class SDKState {
         const std::string url = rac::network::resolve_base_url(environment, base_url);
         const std::string account = rac::auth::account_id(url, key);
 
-        expectStart();  // an app can start without phase 1
+        expectStart();
         rac::auth::change_account(url, key, [&] {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!account_.empty() && account_ != account) {
@@ -70,6 +70,7 @@ class SDKState {
             base_url_ = url;
             device_id_ = device_id ? device_id : "";
             is_initialized_ = true;
+            is_active_ = true;
             account_need_ = rac_env_auth_expected(environment, key.c_str())
                                 ? rac::state::AccountNeed::kYes
                                 : rac::state::AccountNeed::kNo;
@@ -106,7 +107,6 @@ class SDKState {
 
             is_device_registered_ = false;
             is_initialized_ = false;
-            ++change_count_;
         }
 
         if (emit_device_unregistered) {
@@ -127,6 +127,8 @@ class SDKState {
         api_key_.clear();
         base_url_.clear();
         device_id_.clear();
+        is_active_ = false;
+        ++change_count_;
     }
 
     // ==========================================================================
@@ -165,16 +167,7 @@ class SDKState {
         return tl_device_id.c_str();
     }
 
-    // See sdk_state_internal.h for these three.
-    void expectStart() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        // A shutdown on another thread still has the key while it sends the last batch.
-        if (!is_initialized_ && api_key_.empty()) {
-            account_need_ = rac::state::AccountNeed::kStarting;
-            ++change_count_;
-        }
-    }
-
+    // See sdk_state_internal.h.
     uint32_t changeCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return change_count_;
@@ -182,8 +175,8 @@ class SDKState {
 
     rac::state::AccountNeed accountNeed(uint32_t since) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return is_initialized_ || change_count_ != since ? account_need_
-                                                         : rac::state::AccountNeed::kNoRun;
+        return is_active_ || change_count_ != since ? account_need_
+                                                    : rac::state::AccountNeed::kNoRun;
     }
 
     // ==========================================================================
@@ -210,9 +203,19 @@ class SDKState {
     SDKState() = default;
     ~SDKState() = default;
 
+    // The key is stored only when the tokens of the last account are gone, which can take a while.
+    void expectStart() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!is_active_) {
+            account_need_ = rac::state::AccountNeed::kStarting;
+            ++change_count_;
+        }
+    }
+
     // State
     mutable std::mutex mutex_;
     bool is_initialized_ = false;
+    bool is_active_ = false;  // also in a shutdown, until its last batch is sent
 
     // Environment
     rac_environment_t environment_ = RAC_ENV_DEVELOPMENT;
@@ -227,10 +230,6 @@ class SDKState {
     // Device
     bool is_device_registered_ = false;
 };
-
-void rac::state::expect_start() {
-    SDKState::instance().expectStart();
-}
 
 uint32_t rac::state::change_count() {
     return SDKState::instance().changeCount();

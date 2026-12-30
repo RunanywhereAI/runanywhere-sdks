@@ -18,9 +18,6 @@ enum class AccountNeed {
     kYes,
 };
 
-/** A start begins. Its first events are published before its key is stored. */
-void expect_start();
-
 /** Counts the starts and the shutdowns. */
 uint32_t change_count();
 
