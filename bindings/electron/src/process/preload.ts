@@ -58,7 +58,7 @@ function rejectAllPending(err: Error): void {
   pending.clear();
 }
 
-// The options of the last successful initialize(), replayed onto a REPLACEMENT host.
+// The options the SDK was initialised with, replayed onto a REPLACEMENT host.
 // The native addon's initialised state is per-process, so a re-forked host starts
 // uninitialised: without this, one host crash leaves the app alive but every
 // feature failing "not initialized" until the user restarts it.
@@ -268,7 +268,8 @@ contextBridge.exposeInMainWorld('runanywhere', {
     };
     return v3.initialize(options).then(() => {
       // Remembered so a re-forked host is initialised automatically (see above).
-      initOptions = options;
+      // A second initialize() changes nothing, so the first one's options stay.
+      initOptions ??= options;
     });
   },
 

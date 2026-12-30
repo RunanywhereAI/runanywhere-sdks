@@ -432,6 +432,29 @@ for (const credentials of [undefined, { apiKey: 'key', baseUrl: 'https://backend
   });
 }
 
+test('a replacement host gets the options that were applied, not later ignored ones', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  const account = (apiKey: string) => ({ apiKey, baseUrl: 'https://backend.example.test' });
+  await Promise.all([
+    api.initialize('/sec', '/base', account('first-key')),
+    api.initialize('/other', '/other', account('second-key')),
+    pump(first, HOST_REPLIES),
+  ]);
+  await Promise.all([api.initialize('/late', '/late', account('late-key')), pump(first, HOST_REPLIES)]);
+  const configured = first.posts.filter((m) => m.method === 'v3.configureControlPlane');
+  assert.equal(configured.length, 1, 'only the first initialize() configures the host');
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  const second = connect(state);
+  await pump(second, HOST_REPLIES);
+
+  assert.deepEqual(second.posts[0].args, first.posts[0].args);
+  const restored = second.posts.find((m) => m.method === 'v3.configureControlPlane');
+  assert.deepEqual(restored?.args, configured[0].args);
+});
+
 test('a host that dies while it is being restored leaves the calls waiting for the next one', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
