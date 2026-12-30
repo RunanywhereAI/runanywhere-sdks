@@ -639,10 +639,9 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
     g_http_poster = http_poster;
     rac_http_transport_register(&g_py_transport_ops, nullptr);
 
-    // Runtime state first (the auth/device/telemetry paths read env + creds from
-    // rac_state), then the copied SDK configuration + client info.
-    rac_state_initialize(env, api_key.c_str(), base_url.c_str(), device_id.c_str());
-
+    // The copied configuration first, because it is what checks the URL and the
+    // key: a key must not go to an http:// backend in production. Then the
+    // runtime state, which auth, device and telemetry read them from.
     rac_sdk_config_t sdk_config = {};
     sdk_config.environment = env;
     sdk_config.api_key = api_key.c_str();
@@ -654,7 +653,11 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
     sdk_config.client_info.app_identifier = app_identifier.c_str();
     sdk_config.client_info.app_name = app_name.c_str();
     sdk_config.client_info.app_version = app_version.c_str();
-    rac_sdk_init(&sdk_config);
+    const rac_validation_result_t validation = rac_sdk_init(&sdk_config);
+    if (validation != RAC_VALIDATION_OK) {
+        raise_rac_error(RAC_ERROR_INVALID_CONFIGURATION, rac_validation_error_message(validation));
+    }
+    rac_state_initialize(env, api_key.c_str(), base_url.c_str(), device_id.c_str());
 
     // Per-run auth (NULL secure storage: tokens aren't persisted across runs,
     // like rcli). Authentication still runs when Phase 2 expects a key.
@@ -685,6 +688,8 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
         rac_proto_buffer_init(&phase1_out);
         rc = rac_sdk_init_phase1_proto(reinterpret_cast<const uint8_t*>(phase1_bytes.data()),
                                        phase1_bytes.size(), &phase1_out);
+        // Phase 1 answers with an empty result, or with the error that stopped it.
+        if (rc == RAC_SUCCESS && phase1_out.size > 0) rc = RAC_ERROR_INITIALIZATION_FAILED;
         rac_proto_buffer_free(&phase1_out);
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "sdk_init_phase1");

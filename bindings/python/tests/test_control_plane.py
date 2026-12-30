@@ -1,13 +1,15 @@
 """What the Python SDK sends to the RunAnywhere backend, and when.
 
 The core builds every path and body and decides who signs in;
-``core/tests/test_backend_contract.cpp`` covers that. This file covers the two parts that
-are Python: the ``urllib`` transport, and whether ``initialize`` starts the control plane.
+``core/tests/test_backend_contract.cpp`` covers that. This file covers the parts that are
+Python: the ``urllib`` transport, whether ``initialize`` starts the control plane, and, when
+the native module is built, what a whole run sends.
 """
 
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import sys
 import threading
@@ -24,9 +26,21 @@ from runanywhere import Environment  # noqa: E402
 from runanywhere._proto import model_types_pb2, sdk_init_pb2  # noqa: E402
 from runanywhere._runtime import _http_post  # noqa: E402
 
+from conftest import requires_native  # noqa: E402
+
 API_KEY = "contract-test-api-key"
 BASE_URL = "https://backend.contract.test"
 STAGING_URL = "https://staging.contract.test"
+SIGN_IN_PATH = "/api/v1/auth/sdk/authenticate"
+TELEMETRY_PATH = "/api/v2/sdk/telemetry"
+SIGNED_IN = {
+    "access_token": "contract-jwt",
+    "refresh_token": "contract-refresh",
+    "device_id": "contract-device",
+    "organization_id": "contract-org",
+    "token_type": "bearer",
+    "expires_in": 3600,
+}
 HEADERS = [("Content-Type", "application/json"), ("apikey", API_KEY)]
 
 
@@ -41,6 +55,7 @@ class Backend:
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
+                body = json.dumps(SIGNED_IN if self.path == SIGN_IN_PATH else {}).encode()
                 backend.requests.append(
                     {
                         "method": self.command,
@@ -52,9 +67,9 @@ class Backend:
                 self.send_response(status)
                 if location is not None:
                     self.send_header("Location", location)
-                self.send_header("Content-Length", "2")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(b"{}")
+                self.wfile.write(body)
 
             do_GET = do_POST = answer
 
@@ -185,3 +200,34 @@ def test_development_without_a_built_in_url_sends_nothing(control_plane: list, f
     ra.initialize(environment=Environment.DEVELOPMENT)
 
     assert control_plane == []
+
+
+# --------------------------------------------------------------------------- a whole run
+def header(request: dict, name: str) -> Optional[str]:
+    return {key.lower(): value for key, value in request["headers"].items()}.get(name.lower())
+
+
+@requires_native
+@pytest.mark.parametrize("api_key", [API_KEY, None])
+def test_a_run_sends_its_telemetry(backend: Backend, monkeypatch, tmp_path, api_key) -> None:
+    monkeypatch.setenv("RUNANYWHERE_HOME", str(tmp_path))
+
+    ra.initialize(api_key=api_key, base_url=backend.url, environment=Environment.DEVELOPMENT)
+    ra.reset()
+
+    paths = [request["path"] for request in backend.requests]
+    telemetry = [r for r in backend.requests if r["path"].startswith(TELEMETRY_PATH)]
+    assert paths.count(SIGN_IN_PATH) == (1 if api_key else 0)
+    assert telemetry
+    expected = "Bearer contract-jwt" if api_key else None
+    assert {header(request, "Authorization") for request in telemetry} == {expected}
+
+
+@requires_native
+def test_production_refuses_an_http_backend(backend: Backend, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("RUNANYWHERE_HOME", str(tmp_path))
+
+    ra.initialize(api_key=API_KEY, base_url=backend.url)
+    ra.reset()
+
+    assert backend.requests == []
