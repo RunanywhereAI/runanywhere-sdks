@@ -14,7 +14,7 @@ import type {
   BackendWorkerResponse,
 } from './BackendWorkerProtocol.js';
 import {
-  clearModelOwnedByBackendWorker,
+  markBackendWorkerDisposed,
   markLlamaBackendWorkerDead,
   markOnnxBackendWorkerDead,
 } from './BackendWorkerModelOwnership.js';
@@ -349,7 +349,7 @@ export class BackendWorkerHost {
     // believed it and skipped the load, so the next VAD verb reached a fresh,
     // empty heap and came back NOT_INITIALIZED (rc=-100) with the model
     // sitting on disk.
-    clearModelOwnedByBackendWorker(undefined, this.backendId);
+    markBackendWorkerDisposed(this.backendId);
     if (getBackendWorkerHost(this.backendId) === this) {
       setBackendWorkerHost(this.backendId, null);
     }

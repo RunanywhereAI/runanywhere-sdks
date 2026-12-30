@@ -18,11 +18,15 @@ import { SDKError } from '@runanywhere/proto-ts/errors';
 import { EmbeddingsResult } from '@runanywhere/proto-ts/embeddings_options';
 import { ModelRegistry } from '../../../../src/Public/Extensions/RunAnywhere+ModelRegistry';
 import { RunAnywhere } from '../../../../src/Public/API/RunAnywhere';
-import { WebModelLifecycle } from '../../../../src/Public/Extensions/RunAnywhere+ModelLifecycle';
+import {
+  WebModelLifecycle,
+  resolveLoadedModelPlacement,
+} from '../../../../src/Public/Extensions/RunAnywhere+ModelLifecycle';
 import { OPFSBridge } from '../../../../src/Infrastructure/OPFSBridge';
 import { Embeddings } from '../../../../src/Public/Extensions/RunAnywhere+Embeddings';
 import {
   clearRunanywhereModule,
+  getModuleForModel,
   getWasmModuleRecord,
   registerWasmModule,
   unregisterWasmModule,
@@ -37,6 +41,7 @@ import {
   clearModelOwnedByBackendWorker,
   getBackendWorkerModelFramework,
   getBackendWorkerOwner,
+  markLlamaBackendWorkerDead,
   markModelOwnedByBackendWorker,
 } from '../../../../src/runtime/BackendWorkerModelOwnership';
 import { ModelRegistryAdapter } from '../../../../src/Adapters/ModelRegistryAdapter';
@@ -1287,6 +1292,70 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     expect(demoted.resetCalls()).toBe(1);
     expect(owner.resetCalls()).toBe(1);
     expect(demoted.loadedModelIds()).toEqual([]);
+  });
+
+  it('rejects a worker load when the post-load probe crashes the worker', async () => {
+    const llama = fakeLifecycleRuntime([]);
+    const onnx = fakeLifecycleRuntime([]);
+    registerBackends(llama.module, onnx.module);
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    installRegistrySnapshots([
+      modelSnapshot('probe-model', category, InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    const resultBytes = ModelLoadResult.encode(ModelLoadResult.create({
+      modelId: 'probe-model', category, framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    })).finish();
+    const host = {
+      loadModel: vi.fn(async () => ({ resultBytes })),
+      health: vi.fn(async () => {
+        markLlamaBackendWorkerDead('simulated crash during health probe');
+        throw new Error('BackendWorker crashed');
+      }),
+    } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockImplementation((id) => (
+      id === 'llamacpp' ? host : null
+    ));
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'probe-model', category, framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    }))).rejects.toThrow(/crashed or was unregistered while loading model/);
+    expect(getBackendWorkerOwner('probe-model')).toBeNull();
+    expect(getModuleForModel('probe-model')).toBeNull();
+    await expect(resolveLoadedModelPlacement(
+      'probe-model',
+      InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    )).resolves.toEqual({ backendId: 'llamacpp', device: null, executionContext: 'worker' });
+  });
+
+  it('keeps a loaded model with unknown device when the probe times out on a live worker', async () => {
+    const llama = fakeLifecycleRuntime([]);
+    const onnx = fakeLifecycleRuntime([]);
+    registerBackends(llama.module, onnx.module);
+    const category = ModelCategory.MODEL_CATEGORY_LANGUAGE;
+    installRegistrySnapshots([
+      modelSnapshot('slow-probe', category, InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP),
+    ]);
+    vi.spyOn(ModelRegistry, 'registerModel').mockReturnValue(true);
+    const resultBytes = ModelLoadResult.encode(ModelLoadResult.create({
+      modelId: 'slow-probe', category, framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    })).finish();
+    const host = {
+      loadModel: vi.fn(async () => ({ resultBytes })),
+      health: vi.fn(async () => { throw new Error('health request timed out'); }),
+    } as unknown as BackendWorkerHost;
+    vi.mocked(getActiveBackendWorkerHost).mockImplementation((id) => (
+      id === 'llamacpp' ? host : null
+    ));
+
+    await expect(WebModelLifecycle.loadModelAsync(ModelLoadRequest.create({
+      modelId: 'slow-probe', category, framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    }))).resolves.toMatchObject({ modelId: 'slow-probe' });
+    expect(getBackendWorkerOwner('slow-probe')).toBe('llamacpp');
+    await expect(resolveLoadedModelPlacement(
+      'slow-probe',
+      InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+    )).resolves.toEqual({ backendId: 'llamacpp', device: null, executionContext: 'worker' });
   });
 
   it('prefers the capability owner when a demoted module also reports a current model', () => {

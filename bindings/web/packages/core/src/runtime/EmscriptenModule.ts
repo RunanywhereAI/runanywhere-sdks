@@ -12,6 +12,17 @@
  */
 
 import { setBackendWorkersLogLevel } from './BackendWorkerHostRegistry.js';
+import {
+  clearLostWorkerModel,
+  isModelLostWithBackendWorker,
+} from './BackendWorkerModelOwnership.js';
+import {
+  clearAllRecordedModules,
+  clearRecordedModulesForOwner,
+  deleteRecordedModuleForModel,
+  getRecordedModuleForModel,
+  setRecordedModuleForModel,
+} from './ModelLifecycleRecords.js';
 import { DownloadAdapter } from '../Adapters/DownloadAdapter.js';
 import { ModelLifecycleAdapter } from '../Adapters/ModelLifecycleAdapter.js';
 import { ModelRegistryAdapter } from '../Adapters/ModelRegistryAdapter.js';
@@ -943,7 +954,6 @@ export interface WasmModuleRegistration {
 /** Capability → owning backend record. Backends register; facade looks up. */
 const _recordByCapability = new Map<WasmCapability, WasmModuleRecord>();
 const _recordByModule = new Map<EmscriptenRunanywhereModule, WasmModuleRecord>();
-const _moduleByModelId = new Map<string, EmscriptenRunanywhereModule>();
 let _registrationGeneration = 0;
 
 /**
@@ -1105,7 +1115,13 @@ export function getWasmModuleRecordForCapability(
 
 /** Module that owns the loaded lifecycle instance for a model, if known. */
 export function getModuleForModel(modelId: string): EmscriptenRunanywhereModule | null {
-  return _moduleByModelId.get(modelId) ?? null;
+  if (
+    isModelLostWithBackendWorker(modelId, 'llamacpp')
+    || isModelLostWithBackendWorker(modelId, 'onnx')
+  ) {
+    return null;
+  }
+  return getRecordedModuleForModel(modelId);
 }
 
 /**
@@ -1119,8 +1135,9 @@ export function recordModelLifecycle(
   loaded: boolean,
 ): void {
   if (!modelId) return;
-  if (loaded) _moduleByModelId.set(modelId, module);
-  else if (_moduleByModelId.get(modelId) === module) _moduleByModelId.delete(modelId);
+  clearLostWorkerModel(modelId);
+  if (loaded) setRecordedModuleForModel(modelId, module);
+  else if (getRecordedModuleForModel(modelId) === module) deleteRecordedModuleForModel(modelId);
 
   const previous = _recordByModule.get(module);
   if (!previous) return;
@@ -1179,9 +1196,7 @@ export function unregisterWasmModule(mod: EmscriptenRunanywhereModule): void {
       restoredByModule.set(survivor.module, restored);
     }
   }
-  for (const [modelId, owner] of Array.from(_moduleByModelId.entries())) {
-    if (owner === mod) _moduleByModelId.delete(modelId);
-  }
+  clearRecordedModulesForOwner(mod);
   // Drop THIS module from the ModelRegistryAdapter broadcast set
   // regardless of which capability it owned — the broadcast list mirrors
   // every WASM that has registered. If commons was
@@ -1292,7 +1307,7 @@ setCommonsLogLevelSink(setCommonsMinLogLevel);
 export function clearRunanywhereModule(): void {
   _recordByCapability.clear();
   _recordByModule.clear();
-  _moduleByModelId.clear();
+  clearAllRecordedModules();
   // Framework→module map mirrors the capability registry and is populated
   // alongside it via `registerWasmModule(_, _, frameworks)`. Without this
   // clear, a fresh tab boot followed by re-registration would see stale
