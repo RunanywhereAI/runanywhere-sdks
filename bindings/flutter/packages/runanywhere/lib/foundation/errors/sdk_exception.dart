@@ -525,7 +525,10 @@ class SDKException implements Exception {
     final message = result.errorMessage.isNotEmpty
         ? result.errorMessage
         : 'Tool-calling session failed';
-    final base = fromResult(result.errorCode);
+    final code = result.errorCode != 0
+        ? result.errorCode
+        : -pb_enum.ErrorCode.ERROR_CODE_BACKEND_ERROR;
+    final base = fromResult(code);
     return SDKException(
       pb.SDKError(
         code: base?.error.code ?? pb_enum.ErrorCode.ERROR_CODE_UNSPECIFIED,
@@ -533,7 +536,7 @@ class SDKException implements Exception {
             base?.error.category ??
             pb_enum.ErrorCategory.ERROR_CATEGORY_INTERNAL,
         message: message,
-        cAbiCode: result.errorCode,
+        cAbiCode: code,
       ),
       partialResult: result,
     );

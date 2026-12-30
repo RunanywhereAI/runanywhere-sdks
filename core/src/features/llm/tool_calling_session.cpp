@@ -862,7 +862,7 @@ void run_generate_loop(ToolCallingSession& session) {
     // Cross-turn constraint: every call parsed from this generation is one
     // batch, so the check keys off the count recorded before the batch.
     if (!session.all_tool_calls.empty() && !session.keep_tools_available) {
-        emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
+        emit_final_event(session, false, RAC_ERROR_VALIDATION_FAILED,
                          "model requested another tool after tools were removed");
         session.pending_tool_calls.clear();
         session.state = SessionState::kFailed;
