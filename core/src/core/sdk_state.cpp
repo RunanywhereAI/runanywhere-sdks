@@ -70,7 +70,7 @@ class SDKState {
             base_url_ = url;
             device_id_ = device_id ? device_id : "";
             is_initialized_ = true;
-            is_active_ = true;
+            is_active_ = true;  // a shutdown can have ended since expectStart()
             account_need_ = rac_env_auth_expected(environment, key.c_str())
                                 ? rac::state::AccountNeed::kYes
                                 : rac::state::AccountNeed::kNo;
@@ -128,7 +128,7 @@ class SDKState {
         base_url_.clear();
         device_id_.clear();
         is_active_ = false;
-        ++change_count_;
+        ++shutdown_count_;
     }
 
     // ==========================================================================
@@ -168,15 +168,15 @@ class SDKState {
     }
 
     // See sdk_state_internal.h.
-    uint32_t changeCount() const {
+    uint32_t shutdownCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return change_count_;
+        return shutdown_count_;
     }
 
     rac::state::AccountNeed accountNeed(uint32_t since) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return is_active_ || change_count_ != since ? account_need_
-                                                    : rac::state::AccountNeed::kNoRun;
+        return is_active_ || shutdown_count_ != since ? account_need_
+                                                      : rac::state::AccountNeed::kNoRun;
     }
 
     // ==========================================================================
@@ -207,15 +207,15 @@ class SDKState {
     void expectStart() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!is_active_) {
+            is_active_ = true;
             account_need_ = rac::state::AccountNeed::kStarting;
-            ++change_count_;
         }
     }
 
     // State
     mutable std::mutex mutex_;
     bool is_initialized_ = false;
-    bool is_active_ = false;  // also in a shutdown, until its last batch is sent
+    bool is_active_ = false;  // from when a start begins until a shutdown has sent the last batch
 
     // Environment
     rac_environment_t environment_ = RAC_ENV_DEVELOPMENT;
@@ -225,14 +225,14 @@ class SDKState {
     // Of the last start, see rac::auth::account_id(). Both outlive a shutdown.
     std::string account_;
     rac::state::AccountNeed account_need_ = rac::state::AccountNeed::kNoRun;
-    uint32_t change_count_ = 0;
+    uint32_t shutdown_count_ = 0;
 
     // Device
     bool is_device_registered_ = false;
 };
 
-uint32_t rac::state::change_count() {
-    return SDKState::instance().changeCount();
+uint32_t rac::state::shutdown_count() {
+    return SDKState::instance().shutdownCount();
 }
 
 rac::state::AccountNeed rac::state::account_need(uint32_t since) {

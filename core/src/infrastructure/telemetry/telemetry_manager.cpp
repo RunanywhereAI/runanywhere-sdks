@@ -57,7 +57,7 @@ struct rac_telemetry_manager {
     // list's lock.
     uint32_t run = rac::telemetry::current_run();
     // The manager goes by the runs of the SDK since it was made; see rac::state::account_need().
-    const uint32_t made_at = rac::state::change_count();
+    const uint32_t made_at = rac::state::shutdown_count();
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;

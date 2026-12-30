@@ -18,12 +18,11 @@ enum class AccountNeed {
     kYes,
 };
 
-/** Counts the starts and the shutdowns. */
-uint32_t change_count();
+uint32_t shutdown_count();
 
 /**
  * That of this run, and after a shutdown that of the last one, for what could not be sent
- * before. kNoRun when the SDK does not run and has not since change_count() was `since`.
+ * before. kNoRun when the SDK does not run and has not since shutdown_count() was `since`.
  */
 AccountNeed account_need(uint32_t since);
 
