@@ -4,6 +4,7 @@ import {
   isUsableCredential,
   isUsableHTTPURL,
   resolveBaseURL,
+  resolveEnvironment,
 } from '../../src/services/Network/NetworkConfiguration';
 
 describe('NetworkConfiguration validation', () => {
@@ -27,8 +28,13 @@ describe('NetworkConfiguration validation', () => {
   });
 
   test('leaves the development URL to commons unless the app gives one', () => {
-    const { SDK_ENVIRONMENT_DEVELOPMENT, SDK_ENVIRONMENT_PRODUCTION } =
-      SDKEnvironment;
+    const {
+      SDK_ENVIRONMENT_DEVELOPMENT,
+      SDK_ENVIRONMENT_PRODUCTION,
+      SDK_ENVIRONMENT_UNSPECIFIED,
+    } = SDKEnvironment;
+    // Commons treats an unspecified environment as development.
+    expect(resolveBaseURL(undefined, SDK_ENVIRONMENT_UNSPECIFIED)).toBe('');
     expect(resolveBaseURL(undefined, SDK_ENVIRONMENT_DEVELOPMENT)).toBe('');
     expect(resolveBaseURL('  ', SDK_ENVIRONMENT_DEVELOPMENT)).toBe('');
     expect(
@@ -37,6 +43,27 @@ describe('NetworkConfiguration validation', () => {
     expect(resolveBaseURL(undefined, SDK_ENVIRONMENT_PRODUCTION)).toBe(
       environmentDefaults.productionBaseUrl
     );
+  });
+
+  test('a key or a URL means production unless the app says otherwise', () => {
+    const { SDK_ENVIRONMENT_DEVELOPMENT, SDK_ENVIRONMENT_PRODUCTION } =
+      SDKEnvironment;
+    expect(resolveEnvironment({})).toBe(SDK_ENVIRONMENT_DEVELOPMENT);
+    expect(resolveEnvironment({ apiKey: ' ' })).toBe(
+      SDK_ENVIRONMENT_DEVELOPMENT
+    );
+    expect(resolveEnvironment({ apiKey: 'key' })).toBe(
+      SDK_ENVIRONMENT_PRODUCTION
+    );
+    expect(resolveEnvironment({ baseUrl: 'https://backend.test' })).toBe(
+      SDK_ENVIRONMENT_PRODUCTION
+    );
+    expect(
+      resolveEnvironment({
+        apiKey: 'key',
+        environment: SDK_ENVIRONMENT_DEVELOPMENT,
+      })
+    ).toBe(SDK_ENVIRONMENT_DEVELOPMENT);
   });
 
   test('requires HTTPS only for production validation', () => {

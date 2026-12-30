@@ -22,6 +22,7 @@ import {
   isUsableHTTPURL,
   isUsableCredential,
   resolveBaseURL,
+  resolveEnvironment,
 } from '../services/Network/NetworkConfiguration';
 import {
   SdkInitPhase1Request,
@@ -230,8 +231,7 @@ async function initializeCore(options: InitializeOptions): Promise<void> {
 
   initializingPromise = (async () => {
     try {
-      const environment =
-        options.environment ?? SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
+      const environment = resolveEnvironment(options);
       const effectiveBaseURL = resolveBaseURL(options.baseUrl, environment);
       const effectiveApiKey = isUsableCredential(options.apiKey)
         ? options.apiKey!.trim()

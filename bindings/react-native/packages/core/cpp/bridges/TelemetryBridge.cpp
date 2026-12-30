@@ -327,8 +327,9 @@ static void telemetryHttpCallback(void *userData, const char *endpoint,
     // the backend attributes it to the PUBLIC org. Only a usable URL is
     // mandatory.
     if (!config::isUsableHttpUrl(baseURL)) {
-      LOGI("Skipping telemetry/device registration: no usable config");
-      rac_telemetry_manager_http_complete(manager, RAC_TRUE, "{}", nullptr);
+      LOGI("Telemetry not sent: no usable backend URL");
+      rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
+                                          "No usable backend URL");
       return;
     }
 

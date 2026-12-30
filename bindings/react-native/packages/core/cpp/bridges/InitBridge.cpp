@@ -1056,6 +1056,13 @@ static void appendBoolField(std::vector<uint8_t>& out,
     appendVarint(out, 1U);
 }
 
+// SDKEnvironment wire values from idl/model_types.proto. They are not the
+// rac_environment_t values: production is 2 there and 3 here, and commons reads
+// anything but 3 as development.
+static uint64_t toProtoEnvironment(rac_environment_t environment) {
+    return environment == RAC_ENV_DEVELOPMENT ? 1U : 3U;
+}
+
 static std::vector<uint8_t> makePhase1RequestBytes(rac_environment_t environment,
                                                    const std::string& apiKey,
                                                    const std::string& baseURL,
@@ -1064,7 +1071,7 @@ static std::vector<uint8_t> makePhase1RequestBytes(rac_environment_t environment
                                                    const std::string& sdkVersion) {
     std::vector<uint8_t> bytes;
     appendVarint(bytes, 0x08);  // field 1: environment
-    appendVarint(bytes, static_cast<uint64_t>(environment));
+    appendVarint(bytes, toProtoEnvironment(environment));
     appendStringField(bytes, 2, apiKey);
     appendStringField(bytes, 3, baseURL);
     appendStringField(bytes, 4, deviceId);

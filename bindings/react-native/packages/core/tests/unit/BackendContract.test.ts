@@ -9,6 +9,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
+
 const cppRoot = resolve(__dirname, '../../cpp');
 
 function readSource(file: string): string {
@@ -33,7 +35,8 @@ describe('RN backend contract', () => {
   );
   const telemetryCallback = section(
     telemetry,
-    'static void telemetryHttpCallback(',
+    // The definition; the forward declaration is formatted differently.
+    'static void telemetryHttpCallback(void *userData,',
     '\n} // namespace bridges'
   );
 
@@ -47,6 +50,20 @@ describe('RN backend contract', () => {
     expect(post).toContain('{"X-Platform", sdkConfig->platform}');
     expect(post).toContain('req.method = "POST";');
     expect(post).toContain('req.follow_redirects = RAC_FALSE;');
+  });
+
+  test('commons is told the environment in proto values, not C values', () => {
+    const [, development, production] =
+      init.match(
+        /return environment == RAC_ENV_DEVELOPMENT \? (\d+)U : (\d+)U;/
+      ) ?? [];
+    expect(Number(development)).toBe(
+      SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT
+    );
+    expect(Number(production)).toBe(SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION);
+    expect(init).toContain(
+      'appendVarint(bytes, toProtoEnvironment(environment));'
+    );
   });
 
   test('registration and telemetry use the backend URL commons resolved', () => {
