@@ -17,6 +17,7 @@ from unittest import mock
 from check_staging_url import CORE_TEXT, PLACEHOLDERS, URL_LABEL, architectures, main
 
 URL = "https://backend.example.test"
+LONG_PART = "a" * 63
 CORE_SOURCES = Path(__file__).resolve().parents[3] / "core/src"
 
 
@@ -73,7 +74,7 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("RACommons-ios.zip", zipped(libRACommons__a=GOOD)), 0)
 
     def test_accepts_the_url_it_is_given(self) -> None:
-        for other in ("https://other.example.test/base", "https://a.b-2.example.test:8443"):
+        for other in ("https://other.example.test/base", "https://a.b-2.example.test:8443", f"https://{LONG_PART}.test"):
             with self.subTest(url=other):
                 self.assertEqual(self.check("librac_commons.so", core(other), url=other), 0)
 
@@ -99,6 +100,8 @@ class CheckStagingUrlTest(unittest.TestCase):
             "https://-backend.example.test",
             "https://backend-.example.test",
             "https://backend.example.test-",
+            f"https://a{LONG_PART}.example.test",
+            f"https://{'.'.join([LONG_PART] * 4)}",
             "https://backend.example.test:0",
             "https://backend.example.test:65536",
             "https://backend.example.test/base?key=1",
