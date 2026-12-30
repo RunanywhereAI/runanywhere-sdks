@@ -452,6 +452,7 @@ async function runControlPlane(
   environment: Environment,
   version: string,
   restoring: boolean,
+  hostRun: number | undefined,
   reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
   let deviceId = '';
@@ -510,6 +511,7 @@ async function runControlPlane(
       phase1Bytes: phase1,
       phase2Bytes: phase2,
       restoring,
+      hostRun,
     });
     return outcomeOf(resultBytes, deviceId, apiKey !== '');
   } catch (error) {
@@ -568,9 +570,16 @@ async function findDownloadedModels(abi: ModelAbi): Promise<void> {
 /** The public surface, plus what the preload needs when it replaces a host. */
 export interface Facade {
   api: RunAnywhereApi;
-  controlPlane(): ControlPlaneOutcome;
-  /** Keep how the last sign-in went, and tell the app when it failed. */
-  reportControlPlane(outcome: ControlPlaneOutcome): void;
+  /** The run of the host that this facade started, and how the sign-in went. */
+  started(): HostStart;
+  /** Go on with a host that another facade started: keep how the sign-in went, and tell
+   * the app when it failed. */
+  continueFrom(start: HostStart): void;
+}
+
+interface HostStart {
+  hostRun: number | undefined;
+  controlPlane: ControlPlaneOutcome;
 }
 
 /** Build the public surface over `backend`. */
@@ -594,6 +603,8 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   let initializing: Promise<void> | null = null;
   /** How the last sign-in went; null until there was one. */
   let controlPlane: ControlPlaneOutcome | null = null;
+  /** The run of the host that the last start belongs to, when the host counts them. */
+  let hostRun: number | undefined;
   let baseDir: string | undefined;
   let hasAccount = false;
 
@@ -655,7 +666,11 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     hasAccount = Boolean(options.apiKey?.trim());
     controlPlane = null;
     initializing = (async () => {
-      await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });
+      const run = await backend.initialize({
+        baseDir: options.baseDir,
+        secureDir: options.secureDir,
+      });
+      hostRun = typeof run === 'number' ? run : undefined;
       version = await backend.version();
       // A token a previous run stored is re-applied before anything can reach
       // HuggingFace, so a gated model still downloads on a cold start instead of
@@ -672,6 +687,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       // list or load. Commons' registry is in-memory per process, so this runs on
       // every start — the same reseed Swift does in ModelCatalogBootstrap.
       await seedCatalog(backend);
+      await requireSameRun();
       // READY IS SET HERE, AFTER SEEDING — not before it.
       //
       // `ready` was set immediately after `backend.version()`, which made
@@ -706,19 +722,44 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
         environment,
         version,
         restoring,
+        hostRun,
         () => controlPlane
       );
       // Phase 2 does it too, but it does not run when the app signed out or the start failed.
       if (restoring) await findDownloadedModels(modelAbi);
       if (outcome.deviceId) deviceId = outcome.deviceId;
-      if (outcome !== controlPlane) reportControlPlane(outcome);
+      await requireSameRun();
+      // A host that replaced the first one has signed in itself.
+      if (!controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
     })();
     try {
       await initializing;
+    } catch (error) {
+      forgetStart();
+      throw error;
     } finally {
       initializing = null;
     }
+  }
+
+  /** Another window can shut the host down at any moment of a start, which undoes the start. */
+  async function requireSameRun(): Promise<void> {
+    if (hostRun === undefined) return;
+    // When the host dies in this call, the second one waits for the next host.
+    const runNow = await backend.hostRun?.().catch(() => backend.hostRun?.());
+    if (runNow !== hostRun) {
+      throw SDKException.invalidState(
+        'another window shut the SDK down while it started: call initialize() again'
+      );
+    }
+  }
+
+  function forgetStart(): void {
+    ready = false;
+    version = '';
+    deviceId = '';
+    controlPlane = null;
   }
 
   async function reset(): Promise<void> {
@@ -727,10 +768,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
     if (!ready) return;
     await backend.unload();
     await backend.shutdown();
-    ready = false;
-    version = '';
-    deviceId = '';
-    controlPlane = null;
+    forgetStart();
     hub.clear();
   }
 
@@ -850,7 +888,10 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   };
   return {
     api,
-    controlPlane: () => controlPlane ?? CONTROL_PLANE_DISABLED,
-    reportControlPlane,
+    started: () => ({ hostRun, controlPlane: controlPlane ?? CONTROL_PLANE_DISABLED }),
+    continueFrom(start) {
+      hostRun = start.hostRun;
+      reportControlPlane(start.controlPlane);
+    },
   };
 }

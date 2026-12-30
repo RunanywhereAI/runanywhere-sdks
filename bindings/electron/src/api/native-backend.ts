@@ -152,6 +152,8 @@ export class NativeBackend implements RaBackend {
   private readonly storageAbi = new StorageAbi(this);
   private downloadWatchDone: (() => void) | null = null;
   private loggingWatchDone: (() => void) | null = null;
+  /** Counts the shutdowns that were asked for: a start that is older than one is undone. */
+  private run = 0;
 
   constructor(
     private readonly addon: NativeAddon,
@@ -164,13 +166,20 @@ export class NativeBackend implements RaBackend {
     return this.addon.version;
   }
 
-  async initialize(opts: { secureDir?: string; baseDir?: string } = {}): Promise<void> {
+  async initialize(opts: { secureDir?: string; baseDir?: string } = {}): Promise<number> {
+    const run = this.run; // now, because a shutdown can be asked for before this has its turn
     const base = opts.baseDir ?? path.join(os.homedir(), '.runanywhere');
     const secure = opts.secureDir ?? path.join(base, 'secure');
     await this.account.inTurn(() => this.addon.initialize(secure, base));
+    return run;
+  }
+
+  async hostRun(): Promise<number> {
+    return this.run;
   }
 
   async shutdown(): Promise<void> {
+    this.run += 1;
     await this.account.end(() => this.closeAll());
   }
 
@@ -223,6 +232,9 @@ export class NativeBackend implements RaBackend {
   }
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
+    if (req.hostRun !== undefined && req.hostRun !== this.run) {
+      throw SDKException.invalidState('the SDK was shut down after this start began');
+    }
     // Without a key there is no account, and phase 2 sends the telemetry.
     const hasAccount = Boolean(req.apiKey);
     if (!req.restoring) {

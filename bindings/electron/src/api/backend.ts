@@ -206,6 +206,8 @@ export interface ControlPlaneRequest {
   phase2Bytes: Uint8Array;
   /** The start of an earlier host is run again, on the one that replaced it. */
   restoring?: boolean;
+  /** What {@link RaBackend.initialize} answered. */
+  hostRun?: number;
 }
 
 /** What the auth manager and rac_state currently hold. All fields are reads,
@@ -224,7 +226,11 @@ export interface AuthState {
 export interface RaBackend {
   // ---- lifecycle ----
   version(): Promise<string>;
-  initialize(opts: { secureDir?: string; baseDir?: string }): Promise<void>;
+  /** A host that several windows can share answers which run of it this start belongs to.
+   * Every shutdown ends one, also a shutdown that another window asks for. */
+  initialize(opts: { secureDir?: string; baseDir?: string }): Promise<number | void>;
+  /** The run of such a host now. */
+  hostRun?(): Promise<number>;
   shutdown(): Promise<void>;
   /** Physical RAM, straight from the platform adapter commons itself reads. */
   memoryInfo(): Promise<MemoryInfo>;
@@ -253,7 +259,8 @@ export interface RaBackend {
   devicePersistentId(): Promise<string>;
   /** Baked staging backend URL for keyless development (empty when none). */
   devStagingBaseUrl(): Promise<string>;
-  /** Register the transport, seed state, and run two-phase init. Returns SdkInitResult bytes. */
+  /** Register the transport, seed state, and run two-phase init. Returns SdkInitResult bytes.
+   * Fails when the run of the host that `req` names has ended. */
   configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array>;
   /** Re-run the HTTP setup an offline start skipped. Returns SdkInitResult bytes. */
   retryControlPlane(): Promise<Uint8Array>;
@@ -601,6 +608,7 @@ export const BACKEND_STREAMING_METHODS: ReadonlySet<string> = new Set([
 export const BACKEND_METHODS: readonly string[] = [
   'version',
   'initialize',
+  'hostRun',
   'shutdown',
   'listPlugins',
   'listUnavailablePlugins',

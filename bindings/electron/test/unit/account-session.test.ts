@@ -9,10 +9,12 @@ import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import { AccountSession } from '../../dist/api/account-session';
 import type { ControlPlaneRequest } from '../../dist/api/backend';
+import { createRunAnywhere } from '../../dist/api/facade';
 import { NativeBackend } from '../../dist/api/native-backend';
 import type { NativeAddon } from '../../dist/bridge';
+import { clearCatalog, registerCatalog } from '../../dist/catalog';
 
-const START = { apiKey: 'key' } as ControlPlaneRequest;
+const START = { apiKey: 'key', hostRun: 0 } as ControlPlaneRequest;
 const RESTORE = { ...START, restoring: true };
 const SIGNED_IN = SdkInitResult.encode(
   SdkInitResult.fromPartial({ httpApplicable: true, hasCompletedHttpSetup: true })
@@ -22,7 +24,12 @@ const REFUSED = SdkInitResult.encode(
 ).finish();
 
 /** A backend over a stand-in addon, and what that was asked to do, in order. */
-function host({ signedOut = false, started = SIGNED_IN, reported = Promise.resolve() } = {}) {
+function host({
+  signedOut = false,
+  started = SIGNED_IN,
+  reported = Promise.resolve(),
+  others = {} as Partial<NativeAddon>,
+} = {}) {
   const calls: string[] = [];
   const reports: boolean[] = [];
   /** Native work takes a moment, on another thread. */
@@ -41,6 +48,7 @@ function host({ signedOut = false, started = SIGNED_IN, reported = Promise.resol
     voiceCreateProto: async () => 1,
     voiceDestroyProto: () => run('voice close', undefined),
     shutdown: () => run('shutdown', undefined),
+    ...others,
   } as unknown as NativeAddon;
   const account = new AccountSession(signedOut, (now) => {
     reports.push(now);
@@ -115,8 +123,8 @@ test('a window that starts during a shutdown waits for all of it', async () => {
   const { backend, calls } = host();
   await backend.voiceOpen(new Uint8Array());
   const shutdown = backend.shutdown();
-  await backend.initialize();
-  await backend.configureControlPlane(START);
+  const hostRun = await backend.initialize();
+  await backend.configureControlPlane({ ...START, hostRun });
   await shutdown;
   assert.deepEqual(
     calls,
@@ -131,12 +139,101 @@ test('a host that was shut down is started again', async () => {
   const { backend, calls } = host();
   await backend.configureControlPlane(RESTORE);
   await backend.shutdown();
-  await backend.configureControlPlane(RESTORE);
+  await backend.configureControlPlane({ ...RESTORE, hostRun: await backend.hostRun() });
   assert.deepEqual(
     calls.filter((call) => call.endsWith('begins')),
     ['sign-in begins', 'shutdown begins', 'sign-in begins']
   );
 });
+
+const ACCOUNT = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
+const NO_BACKEND = { environment: 'production' } as const;
+/** What the facade reads from the addon during a start. */
+const FACADE_READS = {
+  version: '0.0.0',
+  hasControlPlane: true,
+  devicePersistentId: () => 'device-1',
+  modelRegistryDiscover: async () => new Uint8Array(),
+} as Partial<NativeAddon>;
+
+for (const [moment, call, answer, options] of [
+  ['adds its catalog', 'modelRegistryRegister', new Uint8Array(), ACCOUNT],
+  ['adds its catalog, without a backend', 'modelRegistryRegister', new Uint8Array(), NO_BACKEND],
+  ['is about to sign in', 'devicePersistentId', 'device-1', ACCOUNT],
+  ['is about to be done, without a backend', 'devicePersistentId', 'device-1', NO_BACKEND],
+] as const) {
+  for (const restarts of [false, true]) {
+    const what = restarts ? 'shuts the host down and starts it' : 'shuts the host down';
+    test(`a start fails when another window ${what} while it ${moment}`, async () => {
+      registerCatalog({
+        'fixture-llm': {
+          type: 'llm',
+          files: [{ url: 'https://example.com/model.gguf', as: 'model.gguf' }],
+          primary: 'model.gguf',
+        },
+      });
+      try {
+        let meanwhile: (() => Promise<void>) | undefined;
+        let wasReady = false;
+        const { backend, calls } = host({
+          others: {
+            ...FACADE_READS,
+            devicePersistentId: () => {
+              wasReady ||= window.isReady;
+              return 'device-1';
+            },
+            [call]: async () => {
+              const others = meanwhile;
+              meanwhile = undefined;
+              await others?.();
+              return answer;
+            },
+          },
+        });
+        const [window, other] = [createRunAnywhere(backend), createRunAnywhere(backend)];
+        await other.initialize(options);
+        meanwhile = async () => {
+          await other.reset();
+          if (restarts) await other.initialize(options);
+        };
+        calls.length = 0;
+        await assert.rejects(window.initialize(options), /shut the SDK down while it started/);
+        assert.deepEqual([window.isReady, window.version, window.deviceId], [false, '', '']);
+        // The other calls come after the window is ready for local use.
+        if (call === 'modelRegistryRegister') assert.equal(wasReady, false, 'nor was it before');
+        assert.equal(other.isReady, restarts, 'the other window is not disturbed');
+        const signIns = () => calls.filter((name) => name === 'sign-in begins').length;
+        const perStart = options === ACCOUNT ? 1 : 0;
+        assert.equal(signIns(), restarts ? perStart : 0, 'the start that failed did not sign in');
+
+        await window.initialize(options);
+        assert.equal(window.isReady, true, 'and it can be repeated');
+        assert.equal(signIns(), restarts ? 2 * perStart : perStart);
+      } finally {
+        clearCatalog();
+      }
+    });
+  }
+}
+
+for (const [signIn, started] of [
+  ['works', SIGNED_IN],
+  ['is refused', REFUSED],
+] as const) {
+  test(`a start fails when another window shuts the host down during a sign-in that ${signIn}`, async () => {
+    const { backend, calls } = host({ started, others: FACADE_READS });
+    const [window, other] = [createRunAnywhere(backend), createRunAnywhere(backend)];
+    await other.initialize(ACCOUNT);
+    calls.length = 0;
+    const start = window.initialize(ACCOUNT);
+    const failed = assert.rejects(start, /shut the SDK down while it started/);
+    while (!calls.includes('sign-in begins')) await setImmediate();
+    await other.reset();
+    await failed;
+    assert.deepEqual([window.isReady, window.version, window.deviceId], [false, '', '']);
+    assert.equal((await window.auth.state()).status, 'disabled');
+  });
+}
 
 test('a shutdown waits for a sign-in, and a window that comes back after it starts the host', async () => {
   const { backend, calls } = host();
@@ -144,7 +241,7 @@ test('a shutdown waits for a sign-in, and a window that comes back after it star
   await Promise.all([
     backend.retryControlPlane(),
     backend.shutdown(),
-    backend.configureControlPlane(RESTORE),
+    backend.configureControlPlane({ ...RESTORE, hostRun: 1 }),
   ]);
   assert.deepEqual(calls.slice(2), [
     'retry begins',

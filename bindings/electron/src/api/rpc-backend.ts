@@ -59,8 +59,11 @@ export class RpcBackend implements RaBackend {
   version(): Promise<string> {
     return this.call('version', []);
   }
-  initialize(opts: { secureDir?: string; baseDir?: string }): Promise<void> {
+  initialize(opts: { secureDir?: string; baseDir?: string }): Promise<number> {
     return this.call('initialize', [opts]);
+  }
+  hostRun(): Promise<number> {
+    return this.call('hostRun', []);
   }
   shutdown(): Promise<void> {
     return this.call('shutdown', []);

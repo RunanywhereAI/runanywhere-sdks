@@ -174,7 +174,7 @@ function restoreHost(options: InitializeOptions): void {
       // A host that died meanwhile left the gate to its own replacement.
       if (deadHosts !== deadBefore) return;
       restore = null;
-      reportControlPlane(replacement.controlPlane());
+      continueFrom(replacement.started());
       markReady();
     },
     (error: Error) => {
@@ -199,7 +199,7 @@ function preloadEnvironment(name: string | undefined): Environment | undefined {
 // namespaces the main process has without a second implementation. Everything
 // it returns is contextBridge-safe (see iter.ts's bridgeStream).
 const backend = new RpcBackend(send);
-const { api: v3, reportControlPlane } = createFacade(backend);
+const { api: v3, continueFrom } = createFacade(backend);
 
 contextBridge.exposeInMainWorld('runanywhere', {
   ready: (): Promise<void> => ready,
@@ -318,9 +318,7 @@ contextBridge.exposeInMainWorld('runanywhere', {
       }
       throw error;
     });
-    // `v3` also counts as started when its host died late in the start. Then the start
-    // has succeeded only if the next host did.
-    return start.then(() => (restore === 'failed' ? ready : undefined));
+    return start;
   },
 
   // ---- audio helpers (commons DSP via utility-host RPC) ----

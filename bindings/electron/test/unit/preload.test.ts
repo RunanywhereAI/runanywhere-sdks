@@ -175,7 +175,7 @@ async function pump(
   unanswered?: string
 ): Promise<void> {
   let answered = 0;
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 24; i++) {
     await tick();
     while (answered < port.posts.length) {
       const msg = port.posts[answered++];
@@ -405,6 +405,8 @@ test('an unknown reply id is ignored (no throw, no cross-talk)', { skip: SKIP },
 
 // What a host with a control plane answers while the SDK starts.
 const HOST_REPLIES = {
+  'v3.initialize': 0,
+  'v3.hostRun': 0,
   'v3.version': '9.9.9',
   'v3.hasControlPlane': true,
   'v3.devStagingBaseUrl': 'https://baked.example.test',
@@ -620,16 +622,23 @@ test('a host that dies late in its first start is replaced by one that is starte
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;
   const first = connect(state);
-  const start = api.initialize('/sec', '/base', { apiKey: 'key', baseUrl: 'https://backend.example.test' });
+  let isDone = false;
+  const start = api
+    .initialize('/sec', '/base', { apiKey: 'key', baseUrl: 'https://backend.example.test' })
+    .then(() => (isDone = true));
   await pump(first, HOST_REPLIES, 'v3.hasControlPlane');
   assert.equal(first.last().method, 'v3.hasControlPlane');
 
   state.ipcOn['runanywhere-host-exited']!({ ports: [] });
-  await start;
+  await tick();
+  assert.equal(isDone, false, 'there is no host that is started');
   const queued = api.version();
   const second = connect(state);
   const offline = SdkInitResult.encode(SdkInitResult.fromPartial({ httpApplicable: true })).finish();
-  await pump(second, { ...HOST_REPLIES, 'v3.configureControlPlane': offline });
+  await Promise.all([
+    start,
+    pump(second, { ...HOST_REPLIES, 'v3.configureControlPlane': offline }),
+  ]);
 
   assert.deepEqual(second.posts[0].args, first.posts[0].args);
   assert.equal(second.posts[0].method, 'v3.initialize');
@@ -682,9 +691,8 @@ test('without an account, a sign-in that is asked for again still means none', {
   const start = api.initialize('/sec', '/base');
   await pump(first, HOST_REPLIES, 'v3.configureControlPlane');
   state.ipcOn['runanywhere-host-exited']!({ ports: [] });
-  await start;
   const second = connect(state);
-  await pump(second, HOST_REPLIES);
+  await Promise.all([start, pump(second, HOST_REPLIES)]);
 
   const signIn = (api.auth as AuthNamespace).retry();
   await pump(second, {
@@ -747,7 +755,13 @@ for (const starts of [true, false]) {
   });
 }
 
-for (const call of ['v3.secureGet', 'v3.modelRegistryDiscover', 'v3.devicePersistentId']) {
+for (const call of [
+  'v3.secureGet',
+  'v3.modelRegistryDiscover',
+  'v3.devicePersistentId',
+  'v3.configureControlPlane',
+  'v3.hostRun',
+]) {
   test(`a start whose host died in ${call} signs in once on the next one`, { skip: SKIP }, async () => {
     registerCatalog({
       'fixture-llm': {
@@ -762,7 +776,8 @@ for (const call of ['v3.secureGet', 'v3.modelRegistryDiscover', 'v3.devicePersis
       const first = connect(state);
       const account = { apiKey: 'key', baseUrl: 'https://backend.example.test' };
       const start = api.initialize('/sec', '/base', account);
-      await pump(first, HOST_REPLIES, call);
+      // Another window had shut this host down once. The next host counts from the beginning.
+      await pump(first, { ...HOST_REPLIES, 'v3.initialize': 1, 'v3.hostRun': 1 }, call);
       assert.equal(first.last().method, call);
 
       state.ipcOn['runanywhere-host-exited']!({ ports: [] });
@@ -771,6 +786,9 @@ for (const call of ['v3.secureGet', 'v3.modelRegistryDiscover', 'v3.devicePersis
       const signIns = second.posts.filter((m) => m.method === 'v3.configureControlPlane');
       assert.equal(signIns.length, 1);
       assert.equal((api.deviceId as () => string)(), 'device-1');
+      const now = (api.auth as AuthNamespace).state();
+      await pump(second, { 'v3.authState': { authenticated: false } });
+      assert.doesNotMatch((await now).message, /exited/, 'the sign-in of the next host counts');
     } finally {
       clearCatalog();
     }
