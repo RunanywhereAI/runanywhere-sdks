@@ -17,8 +17,9 @@ two-phase handshake — authenticate, then flush telemetry — via `configure_co
 transport** the module registers with commons (`rac_http_transport_register`), so there is no
 libcurl / third-party client in the wheel — the same pattern Swift (URLSession) and Kotlin
 (OkHttp) use to supply their own transport. Keyless, `initialize` does no network work in
-`PRODUCTION`, the default; in `DEVELOPMENT` it sends telemetry without an account to the staging
-URL built into the wheel. The transport/telemetry callbacks re-acquire the GIL to call the
+`PRODUCTION`, the default; in `DEVELOPMENT` it sends telemetry without an account to `base_url`
+or, without one, to the staging URL built into the wheel. A wheel built without
+`STAGING_BASE_URL` has none and sends nothing. The transport/telemetry callbacks re-acquire the GIL to call the
 `urllib` poster, which follows a redirect only when commons allows it for that request.
 
 ## The process-wide runtime

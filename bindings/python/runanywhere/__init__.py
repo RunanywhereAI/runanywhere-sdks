@@ -175,9 +175,11 @@ def initialize(
             that account.
         base_url: the backend URL.
         environment: ``PRODUCTION``, the default, does no network work without a key.
-            ``DEVELOPMENT`` sends usage telemetry without an account when there is no key.
+            ``DEVELOPMENT`` sends usage telemetry without an account when there is no key,
+            to ``base_url`` or the URL built into the wheel, if it has one.
 
-    Sign-in and telemetry need the ``rag`` extra (protobuf).
+    Sign-in and telemetry need the ``rag`` extra (protobuf). A build without the control
+    plane does neither.
 
     Raises:
         SDKException: the native library cannot be loaded or initialized.
