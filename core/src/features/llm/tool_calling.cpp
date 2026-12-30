@@ -1668,6 +1668,12 @@ static ToolParseStatus parse_pythonic_single_call(const std::string& call_str,
     if (paren_pos == std::string::npos) {
         // No arguments — the whole token is the function name.
         func_name = call_str;
+        const bool blank = std::all_of(func_name.begin(), func_name.end(), [](char c) {
+            return std::isspace(static_cast<unsigned char>(c)) != 0;
+        });
+        if (blank) {
+            return ToolParseStatus::kNoMatch;
+        }
         json_args = "{}";
     } else {
         func_name = call_str.substr(0, paren_pos);
@@ -1683,6 +1689,11 @@ static ToolParseStatus parse_pythonic_single_call(const std::string& call_str,
         size_t args_end = find_matching_paren(call_str, paren_pos);
         if (args_end == std::string::npos) {
             return ToolParseStatus::kNoMatch;
+        }
+        for (size_t j = args_end + 1; j < call_str.size(); ++j) {
+            if (std::isspace(static_cast<unsigned char>(call_str[j])) == 0) {
+                return ToolParseStatus::kNoMatch;
+            }
         }
         const std::string args_str = call_str.substr(args_start, args_end - args_start);
         if (!lfm2_arguments_to_json(args_str, &json_args)) {
@@ -1736,6 +1747,14 @@ static ToolParseStatus parse_pythonic_call(const std::string& content, char** ou
     const std::vector<std::string> calls = split_lfm2_arguments(call_str);
     if (calls.empty()) {
         return ToolParseStatus::kNoMatch;
+    }
+    for (const std::string& call : calls) {
+        const bool blank = std::all_of(call.begin(), call.end(), [](char c) {
+            return std::isspace(static_cast<unsigned char>(c)) != 0;
+        });
+        if (blank) {
+            return ToolParseStatus::kNoMatch;
+        }
     }
     const ToolParseStatus first_status =
         parse_pythonic_single_call(calls[0], out_tool_name, out_args_json);
