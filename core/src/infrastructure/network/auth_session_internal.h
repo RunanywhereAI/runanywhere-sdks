@@ -23,7 +23,7 @@ namespace rac::auth {
  */
 struct Session {
     uint64_t id = 0;
-    std::string account;  // the backend and API key, as a hash
+    std::string backend;  // its URL and the API key, if any, as a hash
 
     bool operator==(const Session&) const = default;
 };

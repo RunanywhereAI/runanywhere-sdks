@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_types.h"
@@ -250,12 +251,18 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
     (void)env;
 
     // Step 8: Make HTTP request via callback
+    const rac::auth::Session session = rac::auth::current_session();
     rac_device_http_response_t response = {};
     result = state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
                                        state.callbacks.user_data);
 
     // Free JSON after use
     rac_free(json_ptr);
+
+    if (session != rac::auth::current_session()) {
+        RAC_LOG_INFO(LOG_CAT, "Device registration stopped by a sign-out or another account");
+        return RAC_ERROR_CANCELLED;  // the next account registers itself
+    }
 
     // Step 9: Handle response
     if (result != RAC_SUCCESS || response.result != RAC_SUCCESS) {

@@ -39,16 +39,16 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "desktop/desktop_internal.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
-#include "desktop/desktop_internal.h"
 #include "rac/desktop/rac_desktop.h"
 #include "rac/infrastructure/device/rac_device_facts.h"
 #include "rac/infrastructure/device/rac_device_identity.h"
 #include "rac/infrastructure/device/rac_device_manager.h"
 #include "rac/infrastructure/http/rac_http_client.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
-#include "rac/infrastructure/network/rac_auth_manager.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
 
@@ -257,6 +257,8 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     state.response_error.clear();
     *out_response = {};
 
+    // The URL, the key and the token belong to one session.
+    const rac::auth::Session session = rac::auth::start_session();
     const char* base_url = rac_state_get_base_url();
     if (base_url == nullptr || base_url[0] == '\0' ||
         rac_http_transport_is_registered() != RAC_TRUE) {
@@ -290,7 +292,7 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     }
     std::string bearer;
     if (requires_auth == RAC_TRUE) {
-        const char* token = rac_auth_get_access_token();
+        const char* token = rac::auth::access_token(session);
         if (token != nullptr && token[0] != '\0') {
             bearer = std::string("Bearer ") + token;
             headers.push_back({"Authorization", bearer.c_str()});
@@ -317,7 +319,9 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     request.follow_redirects = RAC_FALSE;
 
     rac_http_response_t response = {};
-    rc = rac_http_request_send(client, &request, &response);
+    rc = session == rac::auth::current_session()
+             ? rac_http_request_send(client, &request, &response)
+             : RAC_ERROR_CANCELLED;
     rac_http_client_destroy(client);
 
     // rac_http_response_free zeroes the struct, so snapshot the status first.

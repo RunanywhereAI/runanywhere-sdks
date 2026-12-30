@@ -796,7 +796,7 @@ const char* rac_sdk_get_fresh_access_token(void) {
     // expect that. The Web SDK renews the token itself.
 #if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
     const rac::auth::Session session = rac::auth::start_session();
-    if (session.account.empty()) {
+    if (!has_nonempty_string(rac_state_get_api_key())) {
         return nullptr;  // a run without a key is anonymous
     }
     if (!t_authenticating && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {

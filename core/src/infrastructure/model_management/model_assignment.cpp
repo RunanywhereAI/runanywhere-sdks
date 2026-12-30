@@ -50,6 +50,7 @@ static std::vector<rac_model_info_t*> g_cached_models;
 static std::chrono::steady_clock::time_point g_last_fetch_time;
 static uint32_t g_cache_timeout_seconds = 3600;  // 1 hour default
 static bool g_cache_valid = false;
+static std::string g_cache_backend;  // whose models these are, see rac::auth::Session
 #ifdef RAC_HAVE_PROTOBUF
 static std::vector<std::string> g_cached_model_proto_bytes;
 #endif
@@ -67,6 +68,15 @@ static void clear_cache_internal() {
     g_cached_model_proto_bytes.clear();
 #endif
     g_cache_valid = false;
+}
+
+// Caller must hold g_mutex. The next account never gets the models of the last one.
+static void drop_cache_of_another_account_locked() {
+    std::string backend = rac::auth::current_session().backend;
+    if (backend != g_cache_backend) {
+        clear_cache_internal();
+        g_cache_backend = std::move(backend);
+    }
 }
 
 static bool is_cache_valid() {
@@ -427,10 +437,13 @@ static bool assignment_transport_available_locked() {
 
 static rac_result_t assignment_http_get_locked(const char* endpoint, rac_bool_t requires_auth,
                                                rac_assignment_http_response_t* out_response) {
-    if (g_callbacks.http_get != nullptr) {
-        return g_callbacks.http_get(endpoint, requires_auth, out_response, g_callbacks.user_data);
-    }
-    return assignment_default_http_get(endpoint, requires_auth, out_response);
+    const std::string backend = g_cache_backend;
+    const rac_result_t result =
+        g_callbacks.http_get != nullptr
+            ? g_callbacks.http_get(endpoint, requires_auth, out_response, g_callbacks.user_data)
+            : assignment_default_http_get(endpoint, requires_auth, out_response);
+    drop_cache_of_another_account_locked();
+    return backend == g_cache_backend ? result : RAC_ERROR_CANCELLED;
 }
 
 // Pure C-enum predicate: a model format "needs inference" when it is the
@@ -1334,6 +1347,7 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
         return RAC_ERROR_NULL_POINTER;
     }
 
+    drop_cache_of_another_account_locked();
     snprintf(msg, sizeof(msg), "force_refresh=%d, cache_valid=%d, cached_count=%zu", force_refresh,
              is_cache_valid() ? 1 : 0, g_cached_models.size());
     RAC_LOG_INFO(LOG_CAT, msg);
@@ -1380,8 +1394,8 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
                  response.error_message ? response.error_message : "unknown error");
         RAC_LOG_ERROR(LOG_CAT, msg);
 
-        // Return cached data as fallback
-        if (!g_cached_models.empty()) {
+        // Return cached data as fallback, but not when the account signed out meanwhile.
+        if (!g_cached_models.empty() && result != RAC_ERROR_CANCELLED) {
             RAC_LOG_INFO(LOG_CAT, "Using cached models as fallback");
             return copy_models_to_output(g_cached_models, out_models, out_count);
         }
@@ -1501,6 +1515,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
+    drop_cache_of_another_account_locked();
 
     std::vector<std::string> warnings;
     std::vector<ModelInfo> models;
@@ -1636,6 +1651,7 @@ rac_result_t rac_model_assignment_get_by_framework(rac_inference_framework_t fra
     if (!out_models || !out_count)
         return RAC_ERROR_NULL_POINTER;
 
+    drop_cache_of_another_account_locked();
     std::vector<rac_model_info_t*> filtered;
     for (auto* model : g_cached_models) {
         if (model->framework == framework) {
@@ -1654,6 +1670,7 @@ rac_result_t rac_model_assignment_get_by_category(rac_model_category_t category,
     if (!out_models || !out_count)
         return RAC_ERROR_NULL_POINTER;
 
+    drop_cache_of_another_account_locked();
     std::vector<rac_model_info_t*> filtered;
     for (auto* model : g_cached_models) {
         if (model->category == category) {

@@ -97,6 +97,7 @@ bool g_telemetry_fails = false;  // the binding cannot send a batch
 enum class Answer { kTokens, kRefused, kBusy, kMissing, kMalformed, kUnreachable };
 Answer g_authenticate_answer = Answer::kTokens;
 Answer g_refresh_answer = Answer::kTokens;
+Answer g_assignments_answer = Answer::kTokens;
 // The bindings that send inside the telemetry or device callback read the token there.
 bool g_callback_reads_token = false;
 const char* g_sign_out_during = nullptr;  // the app signs out before this path is answered
@@ -105,6 +106,8 @@ bool g_delete_fails = false;  // the secure storage cannot delete
 // Each runs once, inside the callback.
 std::function<void()> g_on_contract_event;
 std::function<void()> g_on_device_info;
+std::function<void()> g_on_device_post;
+int g_registered = 0;  // how often the platform stored that the device is registered
 std::function<void()> g_on_refresh;
 std::function<void()> g_on_authenticate;
 std::function<void()> g_on_assignments;
@@ -162,6 +165,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
     if (sent.url.find("/model-assignments/") != std::string::npos) {
         if (const auto hook = std::exchange(g_on_assignments, nullptr))
             hook();
+        answer = g_assignments_answer;
+        body = R"({"models":[{"id":"assigned-model","name":"Assigned"}]})";
     }
     if (sent.url.find("/auth/sdk/authenticate") != std::string::npos) {
         if (const auto hook = std::exchange(g_on_authenticate, nullptr))
@@ -209,7 +214,9 @@ rac_bool_t fake_is_registered(void*) {
     return RAC_FALSE;
 }
 
-void fake_set_registered(rac_bool_t, void*) {}
+void fake_set_registered(rac_bool_t, void*) {
+    ++g_registered;
+}
 
 rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t requires_auth,
                               rac_device_http_response_t* response, void*) {
@@ -222,6 +229,8 @@ rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t
         sent.token = token ? token : "";
     }
     g_device.push_back(sent);
+    if (const auto hook = std::exchange(g_on_device_post, nullptr))
+        hook();
     response->result = RAC_SUCCESS;
     response->status_code = 200;
     response->response_body = "{\"device_id\":\"backend-device\"}";
@@ -291,6 +300,7 @@ class SdkSession {
         g_telemetry.clear();
         g_authenticate_answer = Answer::kTokens;
         g_refresh_answer = Answer::kTokens;
+        g_assignments_answer = Answer::kTokens;
         g_callback_reads_token = false;
         g_backend_knows_device = true;
         rac_state_shutdown();
@@ -651,6 +661,25 @@ void run_registration_while_the_device_is_read() {
     CHECK(g_device.size() == 1, "the registration waits for the reader");
 }
 
+/** The app starts with another key while the device of the first account is registered. */
+void run_switch_during_a_registration() {
+    std::fprintf(stdout, "-- another key during a device registration --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    g_registered = 0;
+    g_on_device_post = [] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+    };
+    CHECK(rac_device_manager_register_if_needed(RAC_ENV_DEVELOPMENT, nullptr) ==
+              RAC_ERROR_CANCELLED,
+          "the registration says it was stopped");
+    CHECK(g_registered == 0, "the device does not count as registered for the other account");
+
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    CHECK(g_registered == 1, "until that one has registered it");
+}
+
 /** The backend refuses the key, and the stored tokens cannot be deleted. */
 void run_refused_key_with_a_locked_storage() {
     std::fprintf(stdout, "-- the key is refused and the storage cannot delete --\n");
@@ -963,6 +992,15 @@ bool refresh_catalog() {
     return !result.has_error();
 }
 
+/** The assigned models the core holds now, without a request. */
+size_t count_assigned_models() {
+    rac_model_info_t** models = nullptr;
+    size_t count = 0;
+    rac_model_assignment_get_by_category(RAC_MODEL_CATEGORY_LANGUAGE, &models, &count);
+    rac_model_info_array_free(models, count);
+    return count;
+}
+
 void run_catalog_refresh_with_an_expired_token(const char* label, Answer refresh,
                                                const char* expected_header) {
     std::fprintf(stdout, "-- catalog refresh after the token ran out: %s --\n", label);
@@ -981,14 +1019,14 @@ void run_catalog_refresh_with_an_expired_token(const char* label, Answer refresh
 }
 
 /** The app starts with another account, or signs out, while a catalog refresh is on its way. */
-void run_switch_during_a_catalog_refresh(const char* label, std::function<void()>& during,
+void run_switch_during_a_catalog_refresh(const char* label, const char* api_key,
+                                         std::function<void()>& during,
                                          const std::function<void()>& change,
                                          size_t expected_fetches) {
     std::fprintf(stdout, "-- catalog refresh: %s --\n", label);
     g_secure_storage.clear();
     g_token_lifetime_seconds = &during == &g_on_refresh ? 1 : 3600;
-    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
-    rac_model_assignment_clear_cache();
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, api_key);
     g_http.clear();
     during = change;
 
@@ -999,7 +1037,7 @@ void run_switch_during_a_catalog_refresh(const char* label, std::function<void()
         if (request.url.find("/model-assignments/") == std::string::npos)
             continue;
         ++fetches;
-        CHECK(request.url.rfind(kBaseUrl, 0) == 0 && request.header("apikey") == kApiKey,
+        CHECK(request.url.rfind(kBaseUrl, 0) == 0 && request.header("apikey") == api_key,
               "the old account's token only goes to its own backend");
     }
     CHECK(fetches == expected_fetches, "and no other fetch is sent");
@@ -1069,6 +1107,29 @@ void run_start_with_another_account(const char* label, const char* api_key, cons
     CHECK(g_secure_storage.empty(), "and removes them");
 }
 
+/** The next account of the same process does not get the assigned models of the last one. */
+void run_assignments_of_another_account(const char* label, const char* api_key,
+                                        const char* base_url) {
+    std::fprintf(stdout, "-- assigned models after a start with %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(count_assigned_models() == 1, "the first account has one");
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(count_http("/api/v1/model-assignments/for-sdk") == 1, "a new start with it keeps it");
+
+    g_assignments_answer = Answer::kBusy;
+    session.set_base_url(base_url);
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, api_key);
+    CHECK(count_assigned_models() == 0, "the other one gets none when the backend has no answer");
+    CHECK(!refresh_catalog(), "and a refresh says so");
+
+    g_assignments_answer = Answer::kTokens;
+    CHECK(refresh_catalog() && count_assigned_models() == 1, "its own come with the next answer");
+    CHECK(g_http.back().url.rfind(base_url, 0) == 0 && g_http.back().header("apikey") == api_key,
+          "from its backend, with its key");
+}
+
 /** The answer to a sign-in comes when the app already starts with another key or backend. */
 void run_switch_during_the_sign_in(const char* label, const char* api_key, const char* base_url) {
     std::fprintf(stdout, "-- a switch to %s during the sign-in --\n", label);
@@ -1088,6 +1149,26 @@ void run_switch_during_the_sign_in(const char* label, const char* api_key, const
     CHECK(g_http.size() == 2, "with a request of its own");
     CHECK(g_http.back().url.rfind(base_url, 0) == 0 && g_http.back().header("apikey") == api_key,
           "to its backend, with its key");
+}
+
+/** The answer comes when the app already starts with the first account again. */
+void run_switch_and_back_during_the_sign_in(const char* other_key, const char* other_url) {
+    std::fprintf(stdout, "-- a switch to key \"%s\" at %s and back during the sign-in --\n",
+                 other_key, other_url);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+    g_on_authenticate = [&] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, other_key, other_url, "contract-device");
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+    };
+    retry_http();
+    CHECK(g_on_authenticate == nullptr, "the first start signs in");
+    CHECK(!rac_auth_is_authenticated() && g_secure_storage.empty(), "its late answer is dropped");
+
+    retry_http();
+    CHECK(rac_auth_is_authenticated() && g_http.size() == 2, "the last start signs in itself");
 }
 
 /** The app sets another key, or none, and a request asks for a token before phase 1 has run. */
@@ -1192,6 +1273,7 @@ int main() {
     run_renewal_on_another_thread_for_a_registration();
     run_two_renewals_at_once();
     run_registration_while_the_device_is_read();
+    run_switch_during_a_registration();
     run_refused_key_with_a_locked_storage();
     run_start_of_development_with_a_key();
     run_failed_batches_of_a_short_run();
@@ -1226,21 +1308,33 @@ int main() {
     const auto use_another_key = [] {
         rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
     };
-    run_switch_during_a_catalog_refresh("another backend during the renewal", g_on_refresh,
+    run_switch_during_a_catalog_refresh("another backend during the renewal", kApiKey, g_on_refresh,
                                         use_another_backend, 0);
-    run_switch_during_a_catalog_refresh("another key during the renewal", g_on_refresh,
+    run_switch_during_a_catalog_refresh("another key during the renewal", kApiKey, g_on_refresh,
                                         use_another_key, 0);
     run_switch_during_a_catalog_refresh(
-        "a sign-out during the renewal", g_on_refresh, [] { rac_auth_clear(); }, 0);
-    run_switch_during_a_catalog_refresh("another key during the fetch", g_on_assignments,
+        "a sign-out during the renewal", kApiKey, g_on_refresh, [] { rac_auth_clear(); }, 0);
+    run_switch_during_a_catalog_refresh("another key during the fetch", kApiKey, g_on_assignments,
                                         use_another_key, 1);
+    run_switch_during_a_catalog_refresh(
+        "another backend during the fetch without a key", "", g_on_assignments,
+        [] {
+            rac_state_initialize(RAC_ENV_DEVELOPMENT, "", "https://other.contract.test",
+                                 "contract-device");
+        },
+        1);
     run_keyless_session();
     run_keyless_session_after_an_account();
     run_start_with_another_account("another key", "another-api-key", kBaseUrl);
     run_start_with_another_account("another backend", kApiKey, "https://other.contract.test");
     run_start_with_another_account("tokens of an older version", kApiKey, kBaseUrl, true);
+    run_assignments_of_another_account("another key", "another-api-key", kBaseUrl);
+    run_assignments_of_another_account("another backend", kApiKey, "https://other.contract.test");
     run_switch_during_the_sign_in("another key", "another-api-key", kBaseUrl);
     run_switch_during_the_sign_in("another backend", kApiKey, "https://other.contract.test");
+    run_switch_and_back_during_the_sign_in("another-key", kBaseUrl);
+    run_switch_and_back_during_the_sign_in(kApiKey, "https://other.contract.test");
+    run_switch_and_back_during_the_sign_in("", kBaseUrl);
     for (const char* next_key : {"another-key", ""}) {
         run_switch_before_phase_1(next_key, 3600);
         run_switch_before_phase_1(next_key, 1);

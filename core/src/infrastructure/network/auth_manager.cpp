@@ -36,8 +36,9 @@ static std::mutex g_auth_mutex;
 static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
-static uint64_t g_session = 0;  // the id of rac::auth::Session
-static std::string g_account;  // whose tokens g_auth_state holds, see current_account()
+static uint64_t g_session = 0;         // the id of rac::auth::Session
+static std::string g_session_backend;  // what that session talks to, see current_backend()
+static std::string g_account;          // whose tokens g_auth_state holds, see current_account()
 
 // =============================================================================
 // Helpers
@@ -70,16 +71,20 @@ std::string rac::auth::account_id(const std::string& base_url, const std::string
     return runanywhere::sha256_hex(base_url + '\n' + api_key);
 }
 
+// What this run talks to, with a key or without one.
+static std::string current_backend() {
+    return rac::auth::account_id(rac_state_get_base_url(), rac_state_get_api_key());
+}
+
 // The account this run signs in to. Tokens of one account must never reach another backend.
 // Empty when the SDK runs without a key.
 static std::string current_account() {
-    const std::string api_key = rac_state_get_api_key();
-    return api_key.empty() ? "" : rac::auth::account_id(rac_state_get_base_url(), api_key);
+    return rac_state_get_api_key()[0] == '\0' ? "" : current_backend();
 }
 
 // Caller must hold g_auth_mutex.
 static rac::auth::Session current_session_locked() {
-    return {g_session, current_account()};
+    return {g_session, current_backend()};
 }
 
 static int64_t current_time_seconds() {
@@ -414,7 +419,9 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
             return RAC_ERROR_CANCELLED;
         }
         renewed = is_authenticated_locked();
-        result = update_auth_state_from_response_locked(&response, session.account);
+        // The session's backend, not the current one: another thread can switch right now.
+        result = update_auth_state_from_response_locked(
+            &response, current_account().empty() ? "" : session.backend);
 
         // Save to secure storage atomically while still holding the lock so
         // we cannot race a concurrent rac_auth_clear() between the in-memory
@@ -528,6 +535,11 @@ rac::auth::Session rac::auth::current_session() {
 
 rac::auth::Session rac::auth::start_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
+    const std::string backend = current_backend();
+    if (g_session_backend != backend) {
+        g_session_backend = backend;
+        ++g_session;  // also before the first sign-in: its answer may still be on the way
+    }
     const std::string account = current_account();
     // Before the state is set there is no account yet, and loaded tokens wait for it.
     const bool other_account = account.empty() ? rac_state_is_initialized() : g_account != account;
@@ -538,7 +550,7 @@ rac::auth::Session rac::auth::start_session() {
             (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
         }
     }
-    return {g_session, account};
+    return {g_session, backend};
 }
 
 const char* rac::auth::access_token(const Session& session) {
