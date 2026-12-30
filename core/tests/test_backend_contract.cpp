@@ -1555,7 +1555,11 @@ void run_start_during_the_whole_shutdown(const char* label, bool is_on_another_t
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     static std::function<void()> start_again;
     SdkInitResult result;
+    rac_result_t core_result = RAC_SUCCESS;
     const auto start = [&] {
+        // On another thread it waits for the shutdown.
+        if (!is_on_another_thread)
+            core_result = rac_init(nullptr);
         rac_proto_buffer_t out =
             session.run_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
         result.ParseFromArray(out.data, static_cast<int>(out.size));
@@ -1580,6 +1584,7 @@ void run_start_during_the_whole_shutdown(const char* label, bool is_on_another_t
     rac_sdk_event_unsubscribe(subscription);
     CHECK(start_again == nullptr, "the app starts again when it hears of the shutdown");
     CHECK(result.error().c_abi_code() == RAC_ERROR_INVALID_STATE, "that start is refused");
+    CHECK(is_on_another_thread || core_result == RAC_ERROR_INVALID_STATE, "so is rac_init()");
     CHECK(!rac_state_is_initialized() && !rac_sdk_is_initialized(), "nothing runs afterwards");
     CHECK(rac_state_get_api_key()[0] == '\0', "and no key is left");
 
@@ -1676,7 +1681,7 @@ void run_shutdown_with_a_slow_backend() {
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
     g_telemetry_fails = true;
     for (int i = 0; i < 3; ++i)
-        session.track_event();
+        session.track_event("system", "contract.event.old");
 
     constexpr int kQueueSize = 64;
     int sent = 0;
@@ -1696,6 +1701,7 @@ void run_shutdown_with_a_slow_backend() {
     g_telemetry.clear();
     rac::events::flush_telemetry_with_failed_batches();
     CHECK(g_telemetry.size() == kQueueSize, "and keeps no more of them than fit");
+    CHECK(count_telemetry("contract.event.old") == 1, "those that waited longest had to go");
 }
 
 /** A platform's timer flushes while events come from another thread. */

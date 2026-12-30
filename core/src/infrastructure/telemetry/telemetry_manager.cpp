@@ -1700,19 +1700,6 @@ rac_result_t rac::telemetry::track(rac_telemetry_manager_t* manager, uint32_t /*
 
 namespace {
 
-/** Keeps a batch for a later flush. The caller holds the retry lock. True when the oldest one had
- *  to go for it. */
-bool queue_retry_locked(rac_telemetry_manager_t* manager,
-                        rac_telemetry_manager::PendingBatch batch) {
-    bool is_full = false;
-    while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
-        manager->retry_queue.pop_front();
-        is_full = true;
-    }
-    manager->retry_queue.push_back(std::move(batch));
-    return is_full;
-}
-
 // Deliver one serialized batch of this run and record it in the in-flight window
 // so its completion can retry it on failure.
 void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::string& endpoint,
@@ -1841,40 +1828,30 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     }
 
     // Re-send batches whose earlier delivery failed once their backoff has
-    // elapsed — runs even when no new events are queued.
-    {
-        std::vector<rac_telemetry_manager::PendingBatch> due;
+    // elapsed — runs even when no new events are queued. One that fails again is
+    // due after `started_at`, so each is sent once.
+    const int64_t started_at = get_current_timestamp_ms();
+    while (get_current_timestamp_ms() < started_at + rac_telemetry_manager::RESEND_BUDGET_MS) {
+        rac_telemetry_manager::PendingBatch batch;
         {
             std::lock_guard<std::mutex> lock(manager->retry_mutex);
             if (run != g_run) {
                 return RAC_SUCCESS;  // the SDK started with another account: these are for that one
             }
-            const int64_t now = get_current_timestamp_ms();
-            auto it = manager->retry_queue.begin();
-            while (it != manager->retry_queue.end()) {
-                if (it->next_attempt_ms <= now) {
-                    due.push_back(std::move(*it));
-                    it = manager->retry_queue.erase(it);
-                } else {
-                    ++it;
-                }
+            auto& waiting = manager->retry_queue;
+            const auto due = std::find_if(waiting.begin(), waiting.end(), [&](const auto& failed) {
+                return failed.next_attempt_ms <= started_at;
+            });
+            if (due == waiting.end()) {
+                break;
             }
+            batch = std::move(*due);
+            waiting.erase(due);
         }
-        const int64_t resend_until =
-            get_current_timestamp_ms() + rac_telemetry_manager::RESEND_BUDGET_MS;
-        for (auto& batch : due) {
-            if (get_current_timestamp_ms() >= resend_until) {
-                std::lock_guard<std::mutex> lock(manager->retry_mutex);
-                if (run == g_run) {
-                    (void)queue_retry_locked(manager, std::move(batch));
-                }
-                continue;
-            }
-            RAC_LOG_DEBUG("Telemetry", "Retrying telemetry batch (attempt %d): %s",
-                          batch.attempts + 1, batch.endpoint.c_str());
-            send_batch_json(manager, run, batch.endpoint, batch.json.c_str(), batch.json.size(),
-                            batch.attempts, requires_auth);
-        }
+        RAC_LOG_DEBUG("Telemetry", "Retrying telemetry batch (attempt %d): %s", batch.attempts + 1,
+                      batch.endpoint.c_str());
+        send_batch_json(manager, run, batch.endpoint, batch.json.c_str(), batch.json.size(),
+                        batch.attempts, requires_auth);
     }
 
     // Get events from queue
@@ -2007,7 +1984,12 @@ void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, ra
     // Exponential backoff: 5s, 10s, ... — re-sent by a later flush.
     batch.next_attempt_ms = get_current_timestamp_ms() +
                             (rac_telemetry_manager::RETRY_BASE_DELAY_MS << (batch.attempts - 1));
-    const bool is_full = queue_retry_locked(manager, std::move(batch));
+    bool is_full = false;
+    while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
+        manager->retry_queue.pop_front();
+        is_full = true;
+    }
+    manager->retry_queue.push_back(std::move(batch));
     lock.unlock();
     if (is_full) {
         RAC_LOG_WARNING("Telemetry", "Retry queue full — dropped oldest pending batch");
