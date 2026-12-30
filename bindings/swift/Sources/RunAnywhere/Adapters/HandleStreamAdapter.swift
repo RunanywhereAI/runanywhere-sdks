@@ -259,8 +259,18 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
         func deliverBytes(_ bytesPtr: UnsafePointer<UInt8>?, _ bytesLen: Int) {
             guard let bytesPtr = bytesPtr else { return }
             let data = Data(bytes: bytesPtr, count: bytesLen)
-            guard let event = try? Event(serializedBytes: data) else {
-                finishAll()
+            let event: Event
+            do {
+                event = try Event(serializedBytes: data)
+            } catch {
+                finishAll(
+                    throwing: SDKException(
+                        code: .internal,
+                        message: "Native \(streamKey) stream delivered an undecodable event",
+                        category: .component,
+                        underlying: error
+                    )
+                )
                 return
             }
             broadcast(event)
@@ -289,7 +299,7 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
             }
         }
 
-        private func finishAll() {
+        private func finishAll(throwing error: Error? = nil) {
             let snapshot: [AsyncThrowingStream<Event, Error>.Continuation] = state.withLock { lockedState in
                 let values = Array(lockedState.continuations.values)
                 lockedState.continuations.removeAll()
@@ -297,7 +307,11 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
             }
 
             for continuation in snapshot {
-                continuation.finish()
+                if let error {
+                    continuation.finish(throwing: error)
+                } else {
+                    continuation.finish()
+                }
             }
             tearDown()
         }

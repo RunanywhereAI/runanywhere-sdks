@@ -222,7 +222,9 @@ final class HandleStreamAdapterTests: XCTestCase {
             refusal = error
         }
 
-        XCTAssertNotNil(refusal, "failed install must fail the pending stream")
+        let sdkRefusal = refusal as? SDKException
+        XCTAssertNotNil(sdkRefusal, "failed install must fail the pending stream with SDKException")
+        XCTAssertEqual(sdkRefusal?.code, .invalidState, "refused registration must report invalidState")
         XCTAssertEqual(
             deliveredEventCount,
             0,
