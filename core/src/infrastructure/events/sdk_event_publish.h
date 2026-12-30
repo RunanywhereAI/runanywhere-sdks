@@ -67,6 +67,9 @@ rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKCompo
 // ---------------------------------------------------------------------------
 rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event);
 
+/** The same for an event of the telemetry run `run`. Telemetry drops it when that is over. */
+rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event, uint32_t run);
+
 // ---------------------------------------------------------------------------
 // Typed overloads — one per SDKEvent oneof arm. Each moves the strongly-typed
 // per-component payload into the matching oneof arm, then stamps + publishes
@@ -188,6 +191,15 @@ rac_result_t publish_with_session(
     runanywhere::v1::VoiceLifecycleEvent payload, const char* session_id,
     runanywhere::v1::EventDestination destination = runanywhere::v1::EVENT_DESTINATION_UNSPECIFIED,
     const std::map<std::string, std::string>* extra_properties = nullptr);
+
+// ---------------------------------------------------------------------------
+// What a start reports, for the telemetry run it began. Another start can end
+// that run at any moment.
+// ---------------------------------------------------------------------------
+rac_result_t publish_initialization_started(uint32_t run);
+rac_result_t publish_initialization_completed(uint32_t run, int64_t duration_ms);
+rac_result_t publish_initialization_failed(uint32_t run, rac_result_t error_code,
+                                           const char* message);
 
 // ---------------------------------------------------------------------------
 // STARTED and FAILED of a start whose configuration was refused, for the app

@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "infrastructure/device/device_registration_internal.h"
 #include "infrastructure/events/sdk_event_publish.h"
 #include "infrastructure/model_management/model_assignment_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
@@ -537,6 +538,26 @@ rac_result_t phase1_failure(rac_result_t code, const char* message,
     return serialize_result(result, out_result);
 }
 
+struct StoredStart {
+    rac_result_t state_result;
+    rac_validation_result_t config_result;
+    uint32_t run;  // see rac::telemetry::current_run()
+};
+
+/** Stores the state and the configuration of a start. Those of two starts at once never mix. */
+StoredStart store_start(const rac_sdk_config_t& config) {
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+    StoredStart start = {};
+    start.state_result =
+        rac_state_initialize(config.environment, config.api_key, config.base_url, config.device_id);
+    if (start.state_result == RAC_SUCCESS) {
+        start.config_result = rac_sdk_init(&config);
+        start.run = rac::telemetry::current_run();
+    }
+    return start;
+}
+
 }  // namespace
 #endif  // RAC_HAVE_PROTOBUF
 
@@ -607,27 +628,23 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     // (Swift's KeychainManager.storeSDKParams) because OS storage policies
     // (kSecAttrAccessible* on Apple, Android Keystore-backed storage on Android)
     // are platform-specific.
-    const rac_result_t state_rc = rac_state_initialize(env, api_key.empty() ? "" : api_key.c_str(),
-                                                       base_url.empty() ? "" : base_url.c_str(),
-                                                       device_id.empty() ? "" : device_id.c_str());
-    if (state_rc != RAC_SUCCESS) {
-        return refuse(state_rc, "rac_state_initialize failed");
-    }
-
     rac_sdk_config_t sdk_config = {};
     sdk_config.environment = env;
-    sdk_config.api_key = api_key.empty() ? "" : api_key.c_str();
-    sdk_config.base_url = base_url.empty() ? "" : base_url.c_str();
-    sdk_config.device_id = device_id.empty() ? "" : device_id.c_str();
+    sdk_config.api_key = api_key.c_str();
+    sdk_config.base_url = base_url.c_str();
+    sdk_config.device_id = device_id.c_str();
     sdk_config.platform = platform.empty() ? "unknown" : platform.c_str();
     sdk_config.sdk_version = sdk_version.c_str();
 
-    const rac_validation_result_t sdk_config_rc = rac_sdk_init(&sdk_config);
-    const uint32_t run = rac::telemetry::current_run();
-    rac::events::publish_initialization_started();
-    if (sdk_config_rc != RAC_VALIDATION_OK) {
-        const char* message = rac_validation_error_message(sdk_config_rc);
-        rac::events::publish_initialization_failed(RAC_ERROR_INVALID_CONFIGURATION, message);
+    const StoredStart start = store_start(sdk_config);
+    if (start.state_result != RAC_SUCCESS) {
+        return refuse(start.state_result, "rac_state_initialize failed");
+    }
+    rac::events::publish_initialization_started(start.run);
+    if (start.config_result != RAC_VALIDATION_OK) {
+        const char* message = rac_validation_error_message(start.config_result);
+        rac::events::publish_initialization_failed(start.run, RAC_ERROR_INVALID_CONFIGURATION,
+                                                   message);
         return phase1_failure(RAC_ERROR_INVALID_CONFIGURATION, message, out_RASdkInitResult);
     }
 
@@ -635,8 +652,8 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     // own duration_ms property (rac::events::publish_initialization_completed
     // takes it as a properties-map entry, independent of SdkInitResult).
     // A start with another account meanwhile has reported its own.
-    if (run == rac::telemetry::current_run()) {
-        rac::events::publish_initialization_completed(rac_monotonic_now_ms() - start_ms);
+    if (start.run == rac::telemetry::current_run()) {
+        rac::events::publish_initialization_completed(start.run, rac_monotonic_now_ms() - start_ms);
     }
     SdkInitResult result;
     return serialize_result(result, out_RASdkInitResult);
@@ -699,14 +716,19 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
         const rac_environment_t env = rac_state_get_environment();
         const char* api_key = rac_state_get_api_key();
         if (rac_env_auth_expected(env, api_key)) {
-            const char* build_token =
-                request.build_token().empty() ? nullptr : request.build_token().c_str();
-            const rac_result_t dev_rc = rac_device_manager_register_if_needed(env, build_token);
-            if (dev_rc != RAC_SUCCESS && dev_rc != RAC_ERROR_FEATURE_NOT_AVAILABLE &&
-                dev_rc != RAC_ERROR_NOT_INITIALIZED) {
-                // Surface as a warning rather than aborting — matches Swift's
-                // "Device registration failed (non-critical)" branch.
-                append_warning(&result, warning_from_code("device registration deferred", dev_rc));
+            // The backend refuses a registration without a token, so it waits for one.
+            if (rac::auth::access_token(session) != nullptr) {
+                const char* build_token =
+                    request.build_token().empty() ? nullptr : request.build_token().c_str();
+                const rac_result_t dev_rc =
+                    rac::device::register_if_needed(session, env, build_token);
+                if (dev_rc != RAC_SUCCESS && dev_rc != RAC_ERROR_FEATURE_NOT_AVAILABLE &&
+                    dev_rc != RAC_ERROR_NOT_INITIALIZED) {
+                    // Surface as a warning rather than aborting — matches Swift's
+                    // "Device registration failed (non-critical)" branch.
+                    append_warning(&result,
+                                   warning_from_code("device registration deferred", dev_rc));
+                }
             }
 
             // Step 3: Fetch model assignments (cached). force_refresh_assignments

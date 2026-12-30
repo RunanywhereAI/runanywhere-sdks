@@ -373,30 +373,6 @@ void rac_sdk_event_clear_queue(void) {
 
 namespace rac::events {
 
-rac_result_t publish_initialization_started() {
-#if defined(RAC_HAVE_PROTOBUF)
-    return rac::events::publish_prebuilt(initialization_started_event());
-#else
-    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
-#endif
-}
-
-rac_result_t publish_initialization_completed(int64_t duration_ms) {
-#if defined(RAC_HAVE_PROTOBUF)
-    runanywhere::v1::SDKEvent event;
-    populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
-                      runanywhere::v1::ERROR_SEVERITY_INFO);
-    event.mutable_initialization()->set_stage(runanywhere::v1::INITIALIZATION_STAGE_COMPLETED);
-    if (duration_ms >= 0) {
-        (*event.mutable_properties())["duration_ms"] = std::to_string(duration_ms);
-    }
-    return rac::events::publish_prebuilt(event);
-#else
-    (void)duration_ms;
-    return RAC_ERROR_FEATURE_NOT_AVAILABLE;
-#endif
-}
-
 rac_result_t publish_initialization_failed(rac_result_t error_code, const char* message) {
 #if defined(RAC_HAVE_PROTOBUF)
     return rac::events::publish_prebuilt(initialization_failed_event(error_code, message));
@@ -408,6 +384,24 @@ rac_result_t publish_initialization_failed(rac_result_t error_code, const char* 
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
+rac_result_t publish_initialization_started(uint32_t run) {
+    return rac::events::publish_prebuilt(initialization_started_event(), run);
+}
+
+rac_result_t publish_initialization_completed(uint32_t run, int64_t duration_ms) {
+    runanywhere::v1::SDKEvent event;
+    populate_envelope(&event, runanywhere::v1::EVENT_CATEGORY_INITIALIZATION,
+                      runanywhere::v1::ERROR_SEVERITY_INFO);
+    event.mutable_initialization()->set_stage(runanywhere::v1::INITIALIZATION_STAGE_COMPLETED);
+    (*event.mutable_properties())["duration_ms"] = std::to_string(duration_ms);
+    return rac::events::publish_prebuilt(event, run);
+}
+
+rac_result_t publish_initialization_failed(uint32_t run, rac_result_t error_code,
+                                           const char* message) {
+    return rac::events::publish_prebuilt(initialization_failed_event(error_code, message), run);
+}
+
 rac_result_t publish_initialization_refused(rac_result_t error_code, const char* message) {
     runanywhere::v1::SDKEvent started = initialization_started_event();
     started.set_destination(runanywhere::v1::EVENT_DESTINATION_PUBLIC);

@@ -163,7 +163,10 @@ rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKCompo
 
 rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event) {
     // Before the app is told: its handler can start the SDK with another account.
-    const uint32_t run = rac::telemetry::current_run();
+    return publish_prebuilt(event, rac::telemetry::current_run());
+}
+
+rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event, uint32_t run) {
     const size_t size = event.ByteSizeLong();
     std::vector<uint8_t> bytes(size);
     if (size > 0 && !event.SerializeToArray(bytes.data(), static_cast<int>(bytes.size()))) {

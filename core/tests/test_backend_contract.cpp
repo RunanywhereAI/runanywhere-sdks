@@ -1546,6 +1546,35 @@ void run_switch_inside_a_start() {
           "only the new start is reported as completed");
 }
 
+/** Threads start with different keys. Whichever is last, the SDK runs with one of them only. */
+void run_starts_at_once() {
+    std::fprintf(stdout, "-- starts at once --\n");
+    constexpr int kRounds = 50;
+    constexpr int kThreads = 16;
+    g_secure_storage.clear();
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    int mixed = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        std::atomic<int> waiting{kThreads};
+        std::vector<std::thread> starts;
+        for (int i = 0; i < kThreads; ++i) {
+            starts.emplace_back([&session, &waiting, key = "key-" + std::to_string(i)] {
+                --waiting;
+                while (waiting > 0) {}
+                rac_proto_buffer_t out = session.run_phase_1(
+                    ::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, key.c_str());
+                rac_proto_buffer_free(&out);
+            });
+        }
+        for (std::thread& start : starts)
+            start.join();
+        const std::string config_key = rac_sdk_get_config()->api_key;
+        if (config_key != rac_state_get_api_key())
+            ++mixed;
+    }
+    CHECK(mixed == 0, "the state and the configuration always have the same key");
+}
+
 /** The same with a manager made after the state is set, as in React Native, Electron and Python. */
 void run_restart_before_phase_2_with_a_late_manager() {
     std::fprintf(stdout, "-- a start without a key before phase 2, late manager --\n");
@@ -1787,14 +1816,13 @@ void run_two_fetches_with_an_expired_token() {
 }
 
 /** The app starts with another account, or signs out, while a catalog refresh is on its way. */
-void run_switch_during_a_catalog_refresh(const char* label, const char* api_key,
-                                         std::function<void()>& during,
+void run_switch_during_a_catalog_refresh(const char* label, std::function<void()>& during,
                                          const std::function<void()>& change,
                                          size_t expected_fetches) {
     std::fprintf(stdout, "-- catalog refresh: %s --\n", label);
     g_secure_storage.clear();
     g_token_lifetime_seconds = &during == &g_on_refresh ? 1 : 3600;
-    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, api_key);
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     g_http.clear();
     during = change;
 
@@ -1805,7 +1833,7 @@ void run_switch_during_a_catalog_refresh(const char* label, const char* api_key,
         if (request.url.find("/model-assignments/") == std::string::npos)
             continue;
         ++fetches;
-        CHECK(request.url.rfind(kBaseUrl, 0) == 0 && request.header("apikey") == api_key,
+        CHECK(request.url.rfind(kBaseUrl, 0) == 0 && request.header("apikey") == kApiKey,
               "the old account's token only goes to its own backend");
     }
     CHECK(fetches == expected_fetches, "and no other fetch is sent");
@@ -1845,6 +1873,7 @@ void run_keyless_session() {
     CHECK(!rac_auth_is_authenticated(), "there is no token to attach");
     CHECK(rac_sdk_get_fresh_access_token() == nullptr && g_http.empty(),
           "and asking for one sends nothing");
+    CHECK(!refresh_catalog() && g_http.empty(), "a catalog refresh fails without a request");
 }
 
 void run_keyless_session_after_an_account() {
@@ -1939,6 +1968,41 @@ void run_switch_during_the_sign_in(const char* label, const char* api_key, const
     CHECK(g_http.size() == 2, "with a request of its own");
     CHECK(g_http.back().url.rfind(base_url, 0) == 0 && g_http.back().header("apikey") == api_key,
           "to its backend, with its key");
+}
+
+/** The same during phase 2, which registers the device when it has signed in. */
+void run_switch_during_phase_2() {
+    std::fprintf(stdout, "-- another key during the sign-in of phase 2 --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    g_on_authenticate = [&] {
+        session.start_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    };
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(g_on_authenticate == nullptr, "the first start signs in");
+    CHECK(g_device.empty(), "and does not register the device for the second one");
+
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    CHECK(g_device.size() == 1, "which registers it itself");
+}
+
+/** Without a token the backend refuses a registration and the model assignments. */
+void run_start_without_a_token(const char* label, Answer authenticate) {
+    std::fprintf(stdout, "-- a start that gets no token, %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    g_authenticate_answer = authenticate;
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(count_http("/api/v1/auth/sdk/authenticate") == 1, "it tries to sign in");
+    CHECK(g_device.empty(), "does not register the device");
+    CHECK(count_http("/api/v1/model-assignments/for-sdk") == 0, "and asks for no assignments");
+
+    g_authenticate_answer = Answer::kTokens;
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(g_device.size() == 1 && count_http("/api/v1/model-assignments/for-sdk") == 1,
+          "the next start does both");
 }
 
 /** The answer comes when the app already starts with the first account again. */
@@ -2102,6 +2166,7 @@ int main() {
     run_new_manager_during_a_start_and_a_shutdown();
     run_refused_start();
     run_switch_inside_a_start();
+    run_starts_at_once();
     run_count_of_accounts();
     run_restart_without_a_key("the same backend", kBaseUrl, 1);
     run_restart_without_a_key("another backend", "https://other.contract.test", 0);
@@ -2134,21 +2199,16 @@ int main() {
     const auto use_another_key = [] {
         rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
     };
-    run_switch_during_a_catalog_refresh("another backend during the renewal", kApiKey, g_on_refresh,
+    run_switch_during_a_catalog_refresh("another backend during the renewal", g_on_refresh,
                                         use_another_backend, 0);
-    run_switch_during_a_catalog_refresh("another key during the renewal", kApiKey, g_on_refresh,
+    run_switch_during_a_catalog_refresh("another key during the renewal", g_on_refresh,
                                         use_another_key, 0);
     run_switch_during_a_catalog_refresh(
-        "a sign-out during the renewal", kApiKey, g_on_refresh, [] { rac_auth_clear(); }, 0);
-    run_switch_during_a_catalog_refresh("another key during the fetch", kApiKey, g_on_assignments,
+        "a sign-out during the renewal", g_on_refresh, [] { rac_auth_clear(); }, 0);
+    run_switch_during_a_catalog_refresh("another key during the fetch", g_on_assignments,
                                         use_another_key, 1);
-    run_switch_during_a_catalog_refresh(
-        "another backend during the fetch without a key", "", g_on_assignments,
-        [] {
-            rac_state_initialize(RAC_ENV_DEVELOPMENT, "", "https://other.contract.test",
-                                 "contract-device");
-        },
-        1);
+    run_switch_during_a_catalog_refresh("another backend during the fetch", g_on_assignments,
+                                        use_another_backend, 1);
     run_keyless_session();
     run_keyless_session_after_an_account();
     run_start_with_another_account("another key", "another-api-key", kBaseUrl);
@@ -2158,6 +2218,9 @@ int main() {
     run_assignments_of_another_account("another backend", kApiKey, "https://other.contract.test");
     run_switch_during_the_sign_in("another key", "another-api-key", kBaseUrl);
     run_switch_during_the_sign_in("another backend", kApiKey, "https://other.contract.test");
+    run_switch_during_phase_2();
+    run_start_without_a_token("offline", Answer::kUnreachable);
+    run_start_without_a_token("a refused key", Answer::kRefused);
     run_switch_and_back_during_the_sign_in("another-key", kBaseUrl);
     run_switch_and_back_during_the_sign_in(kApiKey, "https://other.contract.test");
     run_switch_and_back_during_the_sign_in("", kBaseUrl);

@@ -296,10 +296,14 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     std::string bearer;
     if (requires_auth == RAC_TRUE) {
         const char* token = rac::auth::access_token(session);
-        if (token != nullptr && token[0] != '\0') {
-            bearer = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", bearer.c_str()});
+        if (token == nullptr) {
+            state.response_error = "no access token for the device registration";
+            out_response->result = RAC_ERROR_UNAUTHORIZED;
+            out_response->error_message = state.response_error.c_str();
+            return out_response->result;
         }
+        bearer = std::string("Bearer ") + token;
+        headers.push_back({"Authorization", bearer.c_str()});
     }
 
     rac_http_client_t* client = nullptr;

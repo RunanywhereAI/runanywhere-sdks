@@ -412,10 +412,12 @@ static rac_result_t assignment_default_http_get(const rac::auth::Session& sessio
     std::string bearer;
     if (requires_auth == RAC_TRUE) {
         const char* token = rac::auth::access_token(session);
-        if (token != nullptr && token[0] != '\0') {
-            bearer = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", bearer.c_str()});
+        if (token == nullptr) {
+            return assignment_default_http_failure(out_response, RAC_ERROR_UNAUTHORIZED,
+                                                   "no access token for the model assignments");
         }
+        bearer = std::string("Bearer ") + token;
+        headers.push_back({"Authorization", bearer.c_str()});
     }
 
     rac_http_client_t* client = nullptr;

@@ -13,6 +13,7 @@
 
 #include "../device/rac_device_live_state_internal.h"
 #include "core/internal/sdk_state_internal.h"
+#include "infrastructure/device/device_registration_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_sdk_state.h"
@@ -463,7 +464,7 @@ rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
         // this session instead of on the next launch.
         // A registration that is running already sends with this token.
         if (server_unregistered) {
-            (void)rac_device_manager_register_unless_busy(rac_state_get_environment());
+            (void)rac::device::register_unless_busy(session, rac_state_get_environment());
         }
     } else {
         if (result == RAC_ERROR_SECURE_STORAGE_FAILED) {

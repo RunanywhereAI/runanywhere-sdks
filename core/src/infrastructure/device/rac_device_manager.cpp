@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "core/internal/sdk_state_internal.h"
+#include "infrastructure/device/device_registration_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -194,9 +195,10 @@ struct RegistrationScope {
     std::atomic<bool>& running_;
 };
 
-// Caller must hold state.mutex.
-static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_environment_t env,
-                                              const char* build_token) {
+// What is read, sent and answered in here belongs to `session`. Caller must hold state.mutex.
+static rac_result_t register_if_needed_locked(DeviceManagerState& state,
+                                              const rac::auth::Session& session,
+                                              rac_environment_t env, const char* build_token) {
     const RegistrationScope scope(state.registering);
     if (!state.callbacks_set) {
         // Benign during early init: the platform adapter may bind callbacks
@@ -205,9 +207,10 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
         RAC_LOG_DEBUG(LOG_CAT, "Device manager callbacks not set yet — deferring registration");
         return RAC_ERROR_NOT_INITIALIZED;
     }
-    // What is read, sent and answered below belongs to one account.
-    const rac::auth::Session session = rac::auth::current_session();
     const auto stopped = [&session] { return session != rac::auth::current_session(); };
+    if (stopped()) {
+        return RAC_ERROR_CANCELLED;
+    }
     // An install that has no account stored yet gets this one, so its flag counts for no other.
     const bool is_for_this_account = registration_is_for(state, session.backend) &&
                                      remember_registered_account(state, session.backend);
@@ -368,24 +371,7 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
 }
 
 rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const char* build_token) {
-    auto& state = get_state();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return register_if_needed_locked(state, env, build_token);
-}
-
-rac_result_t rac_device_manager_register_unless_busy(rac_environment_t env) {
-    // Other holders of the mutex only read device values, so they are worth a short
-    // wait. A registration is not: it may be waiting for the caller's token.
-    constexpr int kMaxWaitMs = 1000;
-    auto& state = get_state();
-    std::unique_lock<std::mutex> lock(state.mutex, std::defer_lock);
-    for (int waited_ms = 0; !state.registering && waited_ms < kMaxWaitMs; ++waited_ms) {
-        if (lock.try_lock()) {
-            return register_if_needed_locked(state, env, nullptr);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return RAC_ERROR_SERVICE_BUSY;
+    return rac::device::register_if_needed(rac::auth::current_session(), env, build_token);
 }
 
 rac_bool_t rac_device_manager_is_registered(void) {
@@ -443,3 +429,26 @@ const char* rac_device_manager_get_device_id(void) {
 }
 
 }  // extern "C"
+
+rac_result_t rac::device::register_if_needed(const rac::auth::Session& session,
+                                             rac_environment_t env, const char* build_token) {
+    auto& state = get_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return register_if_needed_locked(state, session, env, build_token);
+}
+
+rac_result_t rac::device::register_unless_busy(const rac::auth::Session& session,
+                                               rac_environment_t env) {
+    // Other holders of the mutex only read device values, so they are worth a short
+    // wait. A registration is not: it may be waiting for the caller's token.
+    constexpr int kMaxWaitMs = 1000;
+    auto& state = get_state();
+    std::unique_lock<std::mutex> lock(state.mutex, std::defer_lock);
+    for (int waited_ms = 0; !state.registering && waited_ms < kMaxWaitMs; ++waited_ms) {
+        if (lock.try_lock()) {
+            return register_if_needed_locked(state, session, env, nullptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return RAC_ERROR_SERVICE_BUSY;
+}
