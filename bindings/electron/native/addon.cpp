@@ -143,6 +143,7 @@ using rac_electron::RunNativeCall;
 // The adapter struct is caller-owned and must outlive rac_shutdown().
 rac_platform_adapter_t g_adapter;
 std::atomic<bool> g_initialized{false};
+std::mutex g_lifecycle_mutex;  // held while the runtime starts or shuts down
 
 // Handles are exposed to JS as small integer ids. LLM and VLM components use
 // distinct rac_*_component_destroy calls, so they live in separate maps.
@@ -450,8 +451,7 @@ Napi::Value Initialize(const Napi::CallbackInfo& info) {
 
     return RunNativeCall(env, "rac_init", [secure, base]() -> rac_result_t {
         // After a crash all windows start the next host at once. One does it, the others wait.
-        static std::mutex mutex;
-        const std::lock_guard<std::mutex> lock(mutex);
+        const std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
         if (g_initialized.load())
             return RAC_SUCCESS;
 
@@ -2568,6 +2568,7 @@ Napi::Value UnloadTtsVoice(const Napi::CallbackInfo& info) {
 // =============================================================================
 Napi::Value Shutdown(const Napi::CallbackInfo& info) {
     return RunNativeCall(info.Env(), "rac_shutdown", []() -> rac_result_t {
+        const std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
         if (g_initialized.exchange(false)) {
             // Drop the download progress callback and the storage analyzer before
             // anything else: commons must not hold a pointer into this addon once

@@ -109,6 +109,7 @@ export class RunAnywhereMain {
         : backendPluginPathsEnvValue();
     if (pluginPaths) env[RUNANYWHERE_PLUGIN_PATHS_ENV] = pluginPaths;
     if (this.signedOut) env[SIGNED_OUT_ENV] = '1';
+    else delete env[SIGNED_OUT_ENV]; // the app's own environment can have it
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
     child.on('message', (message: unknown) => {
       // A host that was replaced can report late, and the next one knows better.

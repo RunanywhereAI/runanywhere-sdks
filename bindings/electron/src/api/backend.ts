@@ -188,9 +188,9 @@ export interface MemoryInfo {
 
 /** Inputs for {@link RaBackend.configureControlPlane}. Phase bytes are serialized
  * SdkInit{Phase1,Phase2}Request; `environment` is a rac_environment_t (0=dev, 2=prod).
- * With `restoring`, only the first window starts the host, and the others get its answer. A host
- * that the app signed out of asks for no token: phase 2 waits for
- * {@link RaBackend.retryControlPlane}. */
+ * With `restoring`, only the first window starts the host, and the others get its answer; when
+ * that start failed, the next window tries again. A host that the app signed out of asks for no
+ * token: phase 2 waits for {@link RaBackend.retryControlPlane}. */
 export interface ControlPlaneRequest {
   environment: number;
   apiKey: string;

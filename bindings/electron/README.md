@@ -180,8 +180,9 @@ constraints shape how it does that:
 Tool executors passed from a renderer run in the renderer. They cannot reach the
 native addon directly.
 
-All windows share one utility process, and so one account: start them with the same
-options. After a crash of that process the first window that reconnects signs in for all.
+All windows of one `RunAnywhereMain` share one utility process, and so one account: start
+them with the same options. After a crash of that process the first window that reconnects
+starts the next one for all, and signs in again when there is an account.
 
 Renderers that bundle the SDK can import audio helpers:
 

@@ -82,17 +82,24 @@ test('a window that comes back late does not replace the account of a new start'
   assert.deepEqual(calls, ['sign-in begins', 'sign-in ends']);
 });
 
-for (const [name, failure, message] of [
-  ['could not be restored', () => Promise.reject(new Error('no transport')), 'no transport'],
-  ['was refused by the core', async () => REFUSED, 'not https'],
+for (const [name, failure, check] of [
+  [
+    'could not be restored',
+    () => Promise.reject(new Error('no transport')),
+    (first: Promise<string>) => assert.rejects(first, /no transport/),
+  ],
+  [
+    'was refused by the core',
+    async () => REFUSED,
+    async (first: Promise<string>) => assert.equal(await first, 'not https'),
+  ],
 ] as const) {
   test(`the next window tries again when the host ${name}`, async () => {
     const answers = [failure, async () => SIGNED_IN];
     const backend = new NativeBackend({
       configureControlPlane: () => answers.shift()?.(),
     } as unknown as NativeAddon);
-    const first = messageOf(backend.configureControlPlane(RESTORE));
-    assert.equal(await first.catch((error: Error) => error.message), message);
+    await check(messageOf(backend.configureControlPlane(RESTORE)));
     assert.equal(await messageOf(backend.configureControlPlane(RESTORE)), '');
     assert.equal(answers.length, 0);
   });

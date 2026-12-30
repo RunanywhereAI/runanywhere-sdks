@@ -171,6 +171,10 @@ export class NativeBackend implements RaBackend {
   }
 
   async shutdown(): Promise<void> {
+    await this.account.end(() => this.closeAll());
+  }
+
+  private async closeAll(): Promise<void> {
     this.slots.clear();
     this.vadHandle = null;
     this.ragSessions.clear();
@@ -180,7 +184,7 @@ export class NativeBackend implements RaBackend {
     for (const session of [...this.voiceSessions.keys()]) {
       await this.voiceClose(session).catch(() => undefined);
     }
-    await this.account.end(() => this.addon.shutdown());
+    await this.addon.shutdown();
   }
 
   async memoryInfo(): Promise<MemoryInfo> {
