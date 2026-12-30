@@ -103,6 +103,7 @@ const char* g_sign_out_during = nullptr;  // the app signs out before this path 
 bool g_backend_knows_device = true;
 bool g_delete_fails = false;  // the secure storage cannot delete
 // Each runs once, inside the callback.
+std::function<void()> g_on_contract_event;
 std::function<void()> g_on_device_info;
 std::function<void()> g_on_refresh;
 
@@ -228,6 +229,10 @@ void fake_telemetry_post(void* manager, const char* endpoint, const char* json, 
     if (g_callback_shuts_down) {
         rac_state_shutdown();
     }
+    if (sent.body_has("contract.event")) {
+        if (const auto hook = std::exchange(g_on_contract_event, nullptr))
+            hook();
+    }
     sent.base_url = rac_state_get_base_url();
     if (g_callback_reads_token) {
         const char* token = rac_sdk_get_fresh_access_token();
@@ -346,11 +351,11 @@ class SdkSession {
         flush_telemetry();
     }
 
-    void track_event() {
+    void track_event(const char* modality = "system", const char* type = "contract.event") {
         rac_telemetry_payload_t event = rac_telemetry_payload_default();
         event.id = "contract-event";
-        event.event_type = "contract.event";
-        event.modality = "system";
+        event.event_type = type;
+        event.modality = modality;
         rac_telemetry_manager_track(telemetry_, &event);
     }
 
@@ -756,6 +761,50 @@ void run_restart_with_the_same_manager() {
     CHECK(count_telemetry("contract.event") == 1, "also what comes just before phase 1");
 }
 
+/** The same while the shutdown still has batches to send. */
+void run_restart_during_the_shutdown(const char* label, const char* key, const char* next_key) {
+    std::fprintf(stdout, "-- %s while the last run ends --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, key);
+    g_telemetry.clear();
+    g_telemetry_fails = true;
+    session.track_event("llm");
+    session.track_event("system");
+    g_on_contract_event = [&] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, next_key, kBaseUrl, "contract-device");
+        session.track_event("system", "next.event");
+    };
+    rac_state_shutdown();
+    CHECK(g_on_contract_event == nullptr, "the first batch starts the SDK again");
+
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, next_key);
+    CHECK(count_telemetry("contract.event") == 0, "neither that batch nor the next one stays");
+    CHECK(count_telemetry("next.event") == 1 && count_telemetry("sdk.init.completed") == 1,
+          "the new run sends its own events");
+}
+
+/** A binding that sends inside the callback, and a backend that does not answer. */
+void run_shutdown_with_a_slow_backend() {
+    std::fprintf(stdout, "-- shutdown while the backend does not answer --\n");
+    g_secure_storage.clear();
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    g_telemetry_fails = true;
+    for (int i = 0; i < 3; ++i)
+        session.track_event();
+
+    int sent = 0;
+    const std::function<void()> time_out = [&] {
+        ++sent;
+        g_on_contract_event = time_out;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    };
+    g_on_contract_event = time_out;
+    rac_state_shutdown();
+    g_on_contract_event = nullptr;
+    CHECK(sent == 1, "it does not wait for every batch that failed before");
+}
+
 /** The app signs out while a renewal waits for its answer. */
 void run_sign_out_during_renewal(const char* label, Answer refresh, const char* during,
                                  size_t expected_sign_ins) {
@@ -878,6 +927,9 @@ int main() {
     run_renewal_sends_no_batch("the answers are malformed", Answer::kMalformed, "auth.failed");
     run_unsent_events_after_shutdown();
     run_restart_with_the_same_manager();
+    run_restart_during_the_shutdown("a start without a key", kApiKey, "");
+    run_restart_during_the_shutdown("a start with a key", "", kApiKey);
+    run_shutdown_with_a_slow_backend();
     run_sign_out_during_renewal("the refresh succeeds", Answer::kTokens, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("the refresh is refused", Answer::kRefused, "/auth/sdk/refresh", 0);
     run_sign_out_during_renewal("while signing in with the key", Answer::kRefused,
