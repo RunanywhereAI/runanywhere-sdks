@@ -32,6 +32,7 @@
 #include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
@@ -179,7 +180,8 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         if (const auto hook = std::exchange(g_on_assignments, nullptr))
             hook();
         answer = g_assignments_answer;
-        body = R"({"models":[{"id":"assigned-model","name":"Assigned"}]})";
+        body = R"({"models":[{"id":"assigned-model","name":"Assigned"},
+                             {"id":"second-model","name":"Assigned too"}]})";
     }
     if (sent.url.find("/auth/sdk/authenticate") != std::string::npos) {
         if (const auto hook = std::exchange(g_on_authenticate, nullptr))
@@ -324,8 +326,11 @@ bool g_platform_storage_is_locked = false;
 bool g_platform_storage_is_read_only = false;
 std::function<void()> g_on_platform_store;
 std::function<void()> g_on_platform_load;
-std::function<void()> g_on_full_queue;  // while the platform logs that it is full
-std::function<void()> g_on_assignments_requested;  // the same, before the request waits
+/** Runs once, while the platform logs a message with this text. */
+struct {
+    const char* text = "";
+    std::function<void()> hook;
+} g_on_log;
 
 /** The core gets the same storage from the platform, which only keeps that the device is
  *  registered, and the backend says nothing about that. */
@@ -353,12 +358,9 @@ void use_platform_storage() {
         return RAC_SUCCESS;
     };
     adapter.log = [](rac_log_level_t, const char*, const char* message, void*) {
-        std::function<void()> hook;
-        if (std::strstr(message, "Queue full"))
-            hook = std::exchange(g_on_full_queue, nullptr);
-        else if (std::strstr(message, "Model assignments requested"))
-            hook = std::exchange(g_on_assignments_requested, nullptr);
-        if (hook)
+        if (!std::strstr(message, g_on_log.text))
+            return;
+        if (const auto hook = std::exchange(g_on_log.hook, nullptr))
             hook();
     };
     rac_set_platform_adapter(&adapter);
@@ -899,15 +901,16 @@ void run_switch_while_the_full_queue_is_logged() {
     rac_auth_clear();  // events wait for the next sign-in
     std::future<void> next_start;
     bool has_started = false;
-    g_on_full_queue = [&] {
+    g_on_log.text = "Queue full";
+    g_on_log.hook = [&] {
         next_start = std::async(std::launch::async, [] {
             rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", kBaseUrl, "contract-device");
         });
         has_started = next_start.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     };
-    for (int i = 0; i < 300 && g_on_full_queue; ++i)
+    for (int i = 0; i < 300 && g_on_log.hook; ++i)
         session.track_event();
-    CHECK(g_on_full_queue == nullptr, "the queue is full");
+    CHECK(g_on_log.hook == nullptr, "the queue is full");
     CHECK(has_started, "the start does not wait for the log");
 }
 
@@ -1990,7 +1993,8 @@ void run_switch_while_a_refresh_waits(const char* label, const std::function<boo
     std::promise<void> requested;
     std::future<bool> waiting;
     g_on_assignments = [&] {
-        g_on_assignments_requested = [&] { requested.set_value(); };
+        g_on_log.text = "Model assignments requested";
+        g_on_log.hook = [&] { requested.set_value(); };
         waiting = std::async(std::launch::async, send);
         CHECK(requested.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
               "the other one is asked for");
@@ -1998,8 +2002,56 @@ void run_switch_while_a_refresh_waits(const char* label, const std::function<boo
     };
     CHECK(!refresh_catalog(), "the first one says it was stopped");
     CHECK(waiting.valid() && !waiting.get(), "and so does the one that waited");
-    g_on_assignments_requested = nullptr;
+    g_on_log.hook = nullptr;
     CHECK(count_http("/api/v1/model-assignments/for-sdk") == 1, "which sends nothing");
+}
+
+bool is_registered(const char* model_id) {
+    rac_model_info_t* model = nullptr;
+    const rac_result_t rc = rac_model_registry_get(rac_get_model_registry(), model_id, &model);
+    rac_model_info_free(model);
+    return rc == RAC_SUCCESS;
+}
+
+/** The same when the models are there, but not all kept or returned yet. */
+void run_switch_before_the_models_are_returned(const char* label, const char* log_text,
+                                               bool first_is_kept,
+                                               const std::function<bool()>& send) {
+    std::fprintf(stdout, "-- %s: another key while it logs '%s' --\n", label, log_text);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    for (const char* id : {"assigned-model", "second-model"})
+        rac_model_registry_remove(rac_get_model_registry(), id);
+    const rac_log_level_t level = rac_logger_get_min_level();
+    rac_logger_set_min_level(RAC_LOG_DEBUG);
+    g_on_log.text = log_text;
+    g_on_log.hook = [] {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
+    };
+    CHECK(!send(), "it says it was stopped");
+    CHECK(g_on_log.hook == nullptr, "after the change");
+    rac_logger_set_min_level(level);
+    CHECK(count_assigned_models() == 0, "the other account does not get them");
+    CHECK(is_registered("assigned-model") == first_is_kept && !is_registered("second-model"),
+          "the registry only has what was kept before the change");
+}
+
+void run_sign_out_while_the_last_model_is_kept(const char* label,
+                                               const std::function<bool()>& send) {
+    std::fprintf(stdout, "-- %s: a sign-out while the last model is kept --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_model_assignment_clear_cache();  // the start has asked for them too
+    const rac_log_level_t level = rac_logger_get_min_level();
+    rac_logger_set_min_level(RAC_LOG_DEBUG);
+    g_on_log.text = "Model saved";
+    g_on_log.hook = [] { g_on_log.hook = [] { rac_auth_clear(); }; };  // at the second of two
+    CHECK(!send(), "it says it was stopped");
+    CHECK(g_on_log.hook == nullptr, "after the sign-out");
+    rac_logger_set_min_level(level);
+    CHECK(count_assigned_models() == 0, "nothing is stored");
 }
 
 void run_keyless_session() {
@@ -2092,7 +2144,7 @@ void run_assignments_of_another_account(const char* label, const char* api_key,
     g_secure_storage.clear();
     g_token_lifetime_seconds = 3600;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
-    CHECK(count_assigned_models() == 1, "the first account has one");
+    CHECK(count_assigned_models() == 2, "the first account has two");
     session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     CHECK(count_http("/api/v1/model-assignments/for-sdk") == 1, "a new start with it keeps it");
 
@@ -2103,7 +2155,7 @@ void run_assignments_of_another_account(const char* label, const char* api_key,
     CHECK(!refresh_catalog(), "and a refresh says so");
 
     g_assignments_answer = Answer::kTokens;
-    CHECK(refresh_catalog() && count_assigned_models() == 1, "its own come with the next answer");
+    CHECK(refresh_catalog() && count_assigned_models() == 2, "its own come with the next answer");
     CHECK(g_http.back().url.rfind(base_url, 0) == 0 && g_http.back().header("apikey") == api_key,
           "from its backend, with its key");
 }
@@ -2468,6 +2520,13 @@ int main() {
     run_switch_while_the_flag_is_read();
     run_switch_while_an_older_registration_is_stored();
     run_switch_while_the_full_queue_is_logged();
+    const auto force_fetch = [] { return fetch_assignments(RAC_TRUE); };
+    run_switch_before_the_models_are_returned("a fetch", "Parsed", false, force_fetch);
+    run_switch_before_the_models_are_returned("a fetch", "Model saved", true, force_fetch);
+    run_switch_before_the_models_are_returned("a refresh", "Model saved", true,
+                                              refresh_assignments);
+    run_sign_out_while_the_last_model_is_kept("a fetch", force_fetch);
+    run_sign_out_while_the_last_model_is_kept("a refresh", refresh_assignments);
     for (const auto& [label, send] : refreshes)
         run_switch_while_a_refresh_waits(label, send);
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);

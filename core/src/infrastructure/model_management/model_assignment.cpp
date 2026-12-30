@@ -869,7 +869,9 @@ static std::vector<ModelInfo> cached_proto_models_locked() {
     return models;
 }
 
-static rac_result_t update_assignment_cache_from_proto_locked(const std::vector<ModelInfo>& models,
+// RAC_ERROR_CANCELLED when `session` ended: the next account gets none of the models left.
+static rac_result_t update_assignment_cache_from_proto_locked(const rac::auth::Session& session,
+                                                              const std::vector<ModelInfo>& models,
                                                               int32_t* updated_count) {
     std::vector<std::string> next_proto_cache;
     std::vector<rac_model_info_t*> next_struct_cache;
@@ -894,6 +896,9 @@ static rac_result_t update_assignment_cache_from_proto_locked(const std::vector<
         }
         next_proto_cache.push_back(bytes);
 
+        if (session != rac::auth::current_session()) {
+            break;
+        }
         if (registry) {
             rac_result_t rc = rac_model_registry_register_proto(
                 registry, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
@@ -911,6 +916,10 @@ static rac_result_t update_assignment_cache_from_proto_locked(const std::vector<
         }
     }
 
+    if (session != rac::auth::current_session()) {
+        free_model_vector(&next_struct_cache);
+        return RAC_ERROR_CANCELLED;
+    }
     clear_cache_internal();
     g_cached_model_proto_bytes = std::move(next_proto_cache);
     g_cached_models = std::move(next_struct_cache);
@@ -1485,13 +1494,20 @@ static rac_result_t fetch_locked(const rac::auth::Session& session, bool use_cac
                     existing->artifact_info.file_descriptor_count = 0;
                     existing->artifact_info.strategy_id = nullptr;
                 }
-                rac_model_registry_save(registry, model);
                 rac_model_info_free(existing);
-            } else {
-                rac_model_registry_save(registry, model);
             }
+            if (session != rac::auth::current_session()) {
+                break;  // the next account gets none of the models left
+            }
+            rac_model_registry_save(registry, model);
         }
         RAC_LOG_DEBUG(LOG_CAT, "Saved models to registry");
+    }
+    if (session != rac::auth::current_session()) {
+        for (auto* model : models) {
+            rac_model_info_free(model);
+        }
+        return RAC_ERROR_CANCELLED;
     }
 
     // Update cache
@@ -1519,6 +1535,20 @@ static rac_result_t fetch_locked(const rac::auth::Session& session, bool use_cac
     return result;
 }
 
+// Caller must hold g_mutex, see lock_for_session(). The models are only for the account that
+// asked: RAC_ERROR_CANCELLED when `session` ended before they are all there.
+static rac_result_t fetch_for_session_locked(const rac::auth::Session& session, bool use_cache,
+                                             rac_model_info_t*** out_models, size_t* out_count) {
+    const rac_result_t result = fetch_locked(session, use_cache, out_models, out_count);
+    if (result != RAC_SUCCESS || session == rac::auth::current_session()) {
+        return result;
+    }
+    rac_model_info_array_free(*out_models, *out_count);
+    *out_models = nullptr;
+    *out_count = 0;
+    return RAC_ERROR_CANCELLED;
+}
+
 rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info_t*** out_models,
                                         size_t* out_count) {
     if (!out_models || !out_count) {
@@ -1530,7 +1560,7 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
     std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
     bool use_cache = force_refresh == RAC_FALSE;
     return lock_with_fresh_token(lock, session, use_cache)
-               ? fetch_locked(session, use_cache, out_models, out_count)
+               ? fetch_for_session_locked(session, use_cache, out_models, out_count)
                : RAC_ERROR_CANCELLED;
 }
 
@@ -1539,7 +1569,7 @@ rac_result_t rac::infra::model_assignment::fetch(const rac::auth::Session& sessi
                                                  size_t* out_count) {
     std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
     return lock_for_session(lock, session)
-               ? fetch_locked(session, is_cache_valid(), out_models, out_count)
+               ? fetch_for_session_locked(session, is_cache_valid(), out_models, out_count)
                : RAC_ERROR_CANCELLED;
 }
 
@@ -1572,6 +1602,12 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_CANCELLED);
         return serialize_assignment_proto(result, out_result);
     };
+    // The models are only for the account that asked.
+    const auto answer = [&](const ModelRegistryRefreshResult& result) {
+        return session == rac::auth::current_session()
+                   ? serialize_assignment_proto(result, out_result)
+                   : cancelled();
+    };
     std::unique_lock<std::mutex> lock(g_mutex, std::defer_lock);
     if (!(include_remote ? lock_with_fresh_token(lock, session, use_cache)
                          : lock_for_session(lock, session))) {
@@ -1593,7 +1629,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         populate_assignment_refresh_result(&result, std::move(models),
                                            /*success=*/true,
                                            /*updated_count=*/0, warnings, "");
-        return serialize_assignment_proto(result, out_result);
+        return answer(result);
     }
 
     if (use_cache) {
@@ -1602,7 +1638,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         populate_assignment_refresh_result(&result, std::move(models),
                                            /*success=*/true,
                                            /*updated_count=*/0, warnings, "");
-        return serialize_assignment_proto(result, out_result);
+        return answer(result);
     }
 
     if (!assignment_transport_available_locked()) {
@@ -1613,7 +1649,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         populate_assignment_refresh_result(&result, std::move(models),
                                            /*success=*/true,
                                            /*updated_count=*/0, warnings, "");
-        return serialize_assignment_proto(result, out_result);
+        return answer(result);
     }
 
     const std::string catalog_uri = request.catalog_uri();
@@ -1644,7 +1680,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         ModelRegistryRefreshResult result;
         populate_assignment_refresh_result(&result, std::move(models), success,
                                            /*updated_count=*/0, warnings, error_message);
-        return serialize_assignment_proto(result, out_result);
+        return answer(result);
     }
 
     if (response.status_code < 200 || response.status_code >= 300) {
@@ -1667,7 +1703,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         ModelRegistryRefreshResult result;
         populate_assignment_refresh_result(&result, std::move(models), success,
                                            /*updated_count=*/0, warnings, error_message);
-        return serialize_assignment_proto(result, out_result);
+        return answer(result);
     }
 
     rac_result_t parse_models_rc = parse_assignment_response_models(
@@ -1686,10 +1722,14 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         ModelRegistryRefreshResult result;
         populate_assignment_refresh_result(&result, std::move(models), success,
                                            /*updated_count=*/0, warnings, error_message);
-        return serialize_assignment_proto(result, out_result);
+        return answer(result);
     }
 
-    rac_result_t cache_rc = update_assignment_cache_from_proto_locked(models, &updated_count);
+    rac_result_t cache_rc =
+        update_assignment_cache_from_proto_locked(session, models, &updated_count);
+    if (cache_rc == RAC_ERROR_CANCELLED) {
+        return cancelled();
+    }
     if (cache_rc != RAC_SUCCESS) {
         return assignment_proto_error(out_result, cache_rc,
                                       "failed to update model assignment cache");
@@ -1699,7 +1739,7 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
     ModelRegistryRefreshResult result;
     populate_assignment_refresh_result(&result, std::move(models),
                                        /*success=*/true, updated_count, warnings, "");
-    return serialize_assignment_proto(result, out_result);
+    return answer(result);
 #endif
 }
 
