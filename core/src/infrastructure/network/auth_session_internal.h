@@ -37,10 +37,12 @@ std::string account_id(const std::string& base_url, const std::string& api_key);
 Session current_session();
 
 /**
- * Called before the SDK takes this URL and key: ends the session of any other account and
- * forgets its tokens, so that they are never read together with the new URL and key.
+ * Ends the session of any other account and forgets its tokens, then runs `set_state`, which
+ * gives the SDK this URL and key. No token is read or loaded in between, so an old one is
+ * never seen together with the new URL and key. `set_state` must not use the auth state.
  */
-void prepare_start(const std::string& base_url, const std::string& api_key);
+void change_account(const std::string& base_url, const std::string& api_key,
+                    const std::function<void()>& set_state);
 
 /**
  * The session for a request or a start that begins now. Forgets tokens of another account

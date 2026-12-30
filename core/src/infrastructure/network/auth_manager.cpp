@@ -553,11 +553,13 @@ static void forget_other_accounts_locked(const std::string& account) {
     }
 }
 
-void rac::auth::prepare_start(const std::string& base_url, const std::string& api_key) {
+void rac::auth::change_account(const std::string& base_url, const std::string& api_key,
+                               const std::function<void()>& set_state) {
     const std::string backend = account_id(base_url, api_key);
     std::lock_guard<std::mutex> lock(g_auth_mutex);
     use_backend_locked(backend);
     forget_other_accounts_locked(api_key.empty() ? "" : backend);
+    set_state();
 }
 
 rac::auth::Session rac::auth::start_session() {
@@ -596,14 +598,14 @@ rac_result_t rac::auth::drop_tokens(const Session& session) {
 // =============================================================================
 
 int rac_auth_load_stored_tokens(void) {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+
     // Platforms that restore after the state is set: a keyless development run
     // is anonymous, so an account from an earlier run must not come back.
     if (rac_state_is_initialized() &&
         !rac_env_auth_expected(rac_state_get_environment(), rac_state_get_api_key())) {
         return RAC_ERROR_FILE_NOT_FOUND;
     }
-
-    std::lock_guard<std::mutex> lock(g_auth_mutex);
 
     if (!g_storage_available) {
         return RAC_ERROR_NOT_SUPPORTED;

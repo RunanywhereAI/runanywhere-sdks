@@ -61,21 +61,19 @@ class SDKState {
             last_account = std::exchange(account_, account);
         }
 
-        // Before the new key and URL are set: nothing of the last account may be sent with them.
+        // Nothing of the last account may be sent with the new key and URL.
         rac::events::hold_telemetry_until_started();  // an app can start without phase 1
         if (!last_account.empty() && last_account != account) {
             rac::events::drop_unsent_telemetry();
         }
-        rac::auth::prepare_start(url, key);
-
-        {
+        rac::auth::change_account(url, key, [&] {
             std::lock_guard<std::mutex> lock(mutex_);
             environment_ = environment;
             api_key_ = key;
             base_url_ = url;
             device_id_ = device_id ? device_id : "";
             is_initialized_ = true;
-        }
+        });
         return RAC_SUCCESS;
     }
 

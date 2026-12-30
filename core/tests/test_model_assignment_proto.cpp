@@ -219,7 +219,7 @@ int test_an_answer_for_an_ended_session_is_dropped() {
 
         fake.during = change;
         ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
-        ASSERT_TRUE(result.has_error());
+        ASSERT_EQ(result.error().c_abi_code(), RAC_ERROR_CANCELLED);
         ASSERT_EQ(result.models().models_size(), 0);
         rac_model_info_t** models = nullptr;
         size_t count = 0;

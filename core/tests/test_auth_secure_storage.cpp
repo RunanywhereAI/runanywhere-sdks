@@ -127,6 +127,34 @@ void run_reads_during_a_switch() {
     rac_auth_reset();
 }
 
+/** A thread loads the stored tokens while the app starts with a key and without one in turn. */
+void run_loads_during_a_switch(const FakeSecureStorage& stored) {
+    constexpr int kStarts = 3000;
+    const auto start = [](const char* api_key) {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, api_key, "https://api.example.test", "device");
+    };
+    start("key");
+    CHECK(rac_auth_handle_authenticate_response(kAuthResponse) == RAC_SUCCESS, "signed in");
+    std::atomic<bool> done{false};
+    std::thread loader([&] {
+        while (!done) {
+            (void)rac_auth_load_stored_tokens();
+        }
+    });
+    int tokens_without_a_key = 0;
+    for (int i = 0; i < kStarts; ++i) {
+        start("");
+        tokens_without_a_key += rac_auth_get_access_token() != nullptr ? 1 : 0;
+        start("key");
+    }
+    done = true;
+    loader.join();
+    CHECK(tokens_without_a_key == 0, "a start without a key has no token");
+    CHECK(stored.values.count(RAC_KEY_ACCESS_TOKEN) == 1, "the stored account is kept for the key");
+    rac_state_shutdown();
+    rac_auth_reset();
+}
+
 }  // namespace
 
 int main() {
@@ -279,6 +307,7 @@ int main() {
 
     rac_auth_clear();
     run_reads_during_a_switch();
+    run_loads_during_a_switch(fake);
 
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
