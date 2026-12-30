@@ -3634,6 +3634,24 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerFlus
         rac_telemetry_manager_flush(reinterpret_cast<rac_telemetry_manager_t*>(handle)));
 }
 
+JNIEXPORT void JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerHttpComplete(
+    JNIEnv* env, jclass clazz, jlong handle, jstring error) {
+    std::string errorStorage;
+    const char* errorMessage = getNullableCString(env, error, errorStorage);
+
+    // A POST can outlive its manager: the lock keeps teardown from freeing it
+    // mid-call, and a completion for a retired manager is dropped.
+    std::lock_guard<std::mutex> lock(g_telemetry_jni_state.mtx);
+    if (handle == 0 ||
+        reinterpret_cast<rac_telemetry_manager_t*>(handle) != g_telemetry_jni_state.manager) {
+        return;
+    }
+    rac_telemetry_manager_http_complete(g_telemetry_jni_state.manager,
+                                        error == nullptr ? RAC_TRUE : RAC_FALSE, nullptr,
+                                        errorMessage);
+}
+
 // =============================================================================
 // JNI FUNCTIONS - Telemetry sink + SDK event emission (canonical proto stream)
 // =============================================================================

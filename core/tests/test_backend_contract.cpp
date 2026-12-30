@@ -1,0 +1,344 @@
+/**
+ * @file test_backend_contract.cpp
+ * @brief The requests every SDK sends to the backend, checked on the wire.
+ *
+ * The core owns the endpoint paths, the methods, the header rules and the
+ * bodies; a binding only carries the bytes. A fake HTTP transport stands in for
+ * the network and records what the real two-phase init sends:
+ *
+ *   POST /api/v1/auth/sdk/authenticate       apikey, no bearer
+ *   POST /api/v1/auth/sdk/refresh            apikey, no bearer
+ *   POST /api/v1/devices/register            bearer required
+ *   GET  /api/v1/model-assignments/for-sdk   apikey + bearer
+ *   POST /api/v2/sdk/telemetry/{modality}    bearer with a key, open without
+ */
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "rac/core/rac_error.h"
+#include "rac/core/rac_sdk_state.h"
+#include "rac/foundation/rac_proto_buffer.h"
+#include "rac/infrastructure/device/rac_device_manager.h"
+#include "rac/infrastructure/events/rac_sdk_event_stream.h"
+#include "rac/infrastructure/http/rac_http_transport.h"
+#include "rac/infrastructure/model_management/rac_model_assignment.h"
+#include "rac/infrastructure/network/rac_auth_manager.h"
+#include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
+#include "rac/lifecycle/rac_sdk_init.h"
+
+#if defined(RAC_HAVE_PROTOBUF)
+#include "sdk_init.pb.h"
+#endif
+
+namespace {
+
+int test_count = 0;
+int fail_count = 0;
+
+#define CHECK(cond, label)                                                                       \
+    do {                                                                                         \
+        ++test_count;                                                                            \
+        if (!(cond)) {                                                                           \
+            ++fail_count;                                                                        \
+            std::fprintf(stderr, "  FAIL: %s (%s:%d) - %s\n", label, __FILE__, __LINE__, #cond); \
+        } else {                                                                                 \
+            std::fprintf(stdout, "  ok:   %s\n", label);                                         \
+        }                                                                                        \
+    } while (0)
+
+#if defined(RAC_HAVE_PROTOBUF)
+
+using ::runanywhere::v1::SDKEnvironment;
+using ::runanywhere::v1::SdkInitPhase1Request;
+using ::runanywhere::v1::SdkInitResult;
+
+constexpr const char* kBaseUrl = "https://backend.contract.test";
+constexpr const char* kApiKey = "contract-test-api-key";
+
+struct SentRequest {
+    std::string method;
+    std::string url;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    bool requires_auth = false;
+
+    bool has_header(const char* name) const { return headers.count(name) > 0; }
+    std::string header(const char* name) const {
+        const auto it = headers.find(name);
+        return it == headers.end() ? "" : it->second;
+    }
+    bool body_has(const char* text) const { return body.find(text) != std::string::npos; }
+};
+
+std::vector<SentRequest> g_http;       // sent by the core through the transport
+std::vector<SentRequest> g_device;     // handed to the binding's device callback
+std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry callback
+int g_token_lifetime_seconds = 3600;
+
+const SentRequest* find_http(const std::string& path) {
+    for (const auto& request : g_http) {
+        if (request.url.rfind(kBaseUrl + path, 0) == 0)
+            return &request;
+    }
+    return nullptr;
+}
+
+std::string token_response(const char* access_token) {
+    return std::string("{\"access_token\":\"") + access_token +
+           "\",\"refresh_token\":\"refresh-token\",\"device_id\":\"backend-device\","
+           "\"organization_id\":\"org\",\"token_type\":\"bearer\",\"expires_in\":" +
+           std::to_string(g_token_lifetime_seconds) + "}";
+}
+
+rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_response_t* response) {
+    SentRequest sent;
+    sent.method = request->method;
+    sent.url = request->url;
+    for (size_t i = 0; i < request->header_count; ++i) {
+        sent.headers[request->headers[i].name] = request->headers[i].value;
+    }
+    if (request->body_bytes && request->body_len > 0) {
+        sent.body.assign(reinterpret_cast<const char*>(request->body_bytes), request->body_len);
+    }
+    g_http.push_back(sent);
+
+    std::string body = "{\"models\":[]}";
+    if (sent.url.find("/auth/sdk/authenticate") != std::string::npos) {
+        body = token_response("access-token");
+    } else if (sent.url.find("/auth/sdk/refresh") != std::string::npos) {
+        g_token_lifetime_seconds = 3600;
+        body = token_response("refreshed-token");
+    }
+    response->status = 200;
+    response->body_len = body.size();
+    response->body_bytes = static_cast<uint8_t*>(std::malloc(body.size()));
+    if (!response->body_bytes)
+        return RAC_ERROR_OUT_OF_MEMORY;
+    std::memcpy(response->body_bytes, body.data(), body.size());
+    return RAC_SUCCESS;
+}
+
+void fake_device_info(rac_device_registration_info_t* info, void*) {
+    info->device_id = "contract-device";
+    info->device_model = "Contract Model";
+    info->device_name = "Contract Device";
+    info->platform = "ios";
+    info->os_version = "1.0";
+}
+
+const char* fake_device_id(void*) {
+    return "contract-device";
+}
+
+rac_bool_t fake_is_registered(void*) {
+    return RAC_FALSE;
+}
+
+void fake_set_registered(rac_bool_t, void*) {}
+
+rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t requires_auth,
+                              rac_device_http_response_t* response, void*) {
+    SentRequest sent;
+    sent.url = endpoint;
+    sent.body = json;
+    sent.requires_auth = requires_auth == RAC_TRUE;
+    g_device.push_back(sent);
+    response->result = RAC_SUCCESS;
+    response->status_code = 200;
+    response->response_body = "{\"device_id\":\"backend-device\"}";
+    return RAC_SUCCESS;
+}
+
+void fake_telemetry_post(void* manager, const char* endpoint, const char* json, size_t length,
+                         rac_bool_t requires_auth) {
+    SentRequest sent;
+    sent.url = endpoint;
+    sent.body.assign(json, length);
+    sent.requires_auth = requires_auth == RAC_TRUE;
+    g_telemetry.push_back(sent);
+    rac_telemetry_manager_http_complete(static_cast<rac_telemetry_manager_t*>(manager), RAC_TRUE,
+                                        nullptr, nullptr);
+}
+
+/** One SDK lifetime: the real two-phase init against the fakes above. */
+class SdkSession {
+   public:
+    SdkSession(SDKEnvironment environment, const char* api_key) {
+        g_http.clear();
+        g_device.clear();
+        g_telemetry.clear();
+        rac_state_shutdown();
+        rac_auth_reset();
+        rac_model_assignment_clear_cache();
+
+        transport_.request_send = fake_send;
+        rac_http_transport_register(&transport_, nullptr);
+
+        rac_device_callbacks_t device = {};
+        device.get_device_info = fake_device_info;
+        device.get_device_id = fake_device_id;
+        device.is_registered = fake_is_registered;
+        device.set_registered = fake_set_registered;
+        device.http_post = fake_device_post;
+        rac_device_manager_set_callbacks(&device);
+
+        const bool production = environment == ::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION;
+        telemetry_ = rac_telemetry_manager_create(
+            production ? RAC_ENV_PRODUCTION : RAC_ENV_DEVELOPMENT, "contract-device", "ios",
+            "0.0.0");
+        rac_telemetry_manager_set_http_callback(telemetry_, fake_telemetry_post, telemetry_);
+        rac_events_set_telemetry_sink(telemetry_);
+
+        SdkInitPhase1Request request;
+        request.set_environment(environment);
+        request.set_api_key(api_key);
+        request.set_base_url(kBaseUrl);
+        request.set_device_id("contract-device");
+        request.set_platform("ios");
+        request.set_sdk_version("0.0.0");
+        const std::string bytes = request.SerializeAsString();
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        rac_sdk_init_phase1_proto(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+                                  &out);
+        check_success(out, "phase 1 succeeds");
+
+        rac_proto_buffer_init(&out);
+        rac_sdk_init_phase2_proto(nullptr, 0, &out);
+        check_success(out, "phase 2 succeeds");
+        rac_telemetry_manager_flush(telemetry_);
+    }
+
+    ~SdkSession() {
+        rac_events_set_telemetry_sink(nullptr);
+        rac_telemetry_manager_destroy(telemetry_);
+        rac_device_manager_clear_callbacks();
+        rac_http_transport_register(nullptr, nullptr);
+        rac_state_shutdown();
+        rac_auth_reset();
+    }
+
+    SdkSession(const SdkSession&) = delete;
+    SdkSession& operator=(const SdkSession&) = delete;
+
+   private:
+    static void check_success(rac_proto_buffer_t& out, const char* label) {
+        SdkInitResult result;
+        CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)) &&
+                  !result.has_error(),
+              label);
+        rac_proto_buffer_free(&out);
+    }
+
+    // The core keeps the pointer until the transport is unregistered.
+    rac_http_transport_ops_t transport_ = {};
+    rac_telemetry_manager_t* telemetry_ = nullptr;
+};
+
+void check_sdk_headers(const SentRequest& request) {
+    CHECK(request.header("X-Platform") == "ios", "names the platform");
+    CHECK(request.has_header("X-SDK-Client"), "names the SDK");
+    CHECK(request.has_header("X-SDK-Version"), "names the SDK version");
+    CHECK(request.header("Content-Type") == "application/json", "sends JSON");
+}
+
+void run_authenticated_session() {
+    std::fprintf(stdout, "-- with an API key --\n");
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+
+    const SentRequest* auth = find_http("/api/v1/auth/sdk/authenticate");
+    CHECK(auth != nullptr, "authenticates");
+    if (auth) {
+        CHECK(auth->method == "POST", "authenticate is a POST");
+        CHECK(auth->header("apikey") == kApiKey, "authenticate sends the key as apikey");
+        CHECK(!auth->has_header("Authorization"), "authenticate sends no bearer");
+        CHECK(auth->body_has("\"api_key\"") && auth->body_has("\"platform\"") &&
+                  auth->body_has("\"sdk_version\""),
+              "authenticate body has the required fields");
+        check_sdk_headers(*auth);
+    }
+
+    CHECK(g_device.size() == 1, "registers the device once");
+    if (!g_device.empty()) {
+        CHECK(g_device[0].url.find("/api/v1/devices/register") != std::string::npos,
+              "register path");
+        CHECK(g_device[0].requires_auth, "register asks for the bearer token");
+        CHECK(g_device[0].body_has("\"device_info\""), "register body has device_info");
+    }
+
+    const SentRequest* assignments = find_http("/api/v1/model-assignments/for-sdk");
+    CHECK(assignments != nullptr, "fetches model assignments");
+    if (assignments) {
+        CHECK(assignments->method == "GET", "model assignments is a GET");
+        CHECK(assignments->header("Authorization") == "Bearer access-token",
+              "model assignments sends the access token");
+        CHECK(assignments->header("apikey") == kApiKey, "model assignments sends the key");
+        check_sdk_headers(*assignments);
+    }
+
+    CHECK(!g_telemetry.empty(), "sends telemetry");
+    for (const auto& batch : g_telemetry) {
+        CHECK(batch.url.rfind("/api/v2/sdk/telemetry/", 0) == 0, "telemetry path");
+        CHECK(batch.requires_auth, "telemetry asks for the bearer token");
+        CHECK(batch.body_has("\"device_id\"") && batch.body_has("\"timestamp\"") &&
+                  batch.body_has("\"events\""),
+              "telemetry body has the required fields");
+    }
+}
+
+void run_token_refresh() {
+    std::fprintf(stdout, "-- an expiring token is refreshed --\n");
+    g_token_lifetime_seconds = 1;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_PRODUCTION, kApiKey);
+
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_sdk_retry_http_proto(&out);
+    rac_proto_buffer_free(&out);
+
+    const SentRequest* refresh = find_http("/api/v1/auth/sdk/refresh");
+    CHECK(refresh != nullptr, "refreshes");
+    if (refresh) {
+        CHECK(refresh->method == "POST", "refresh is a POST");
+        CHECK(refresh->header("apikey") == kApiKey, "refresh sends the key as apikey");
+        CHECK(!refresh->has_header("Authorization"), "refresh sends no bearer");
+        CHECK(refresh->body_has("\"refresh_token\":\"refresh-token\""),
+              "refresh body has the refresh token");
+    }
+    const char* token = rac_auth_get_access_token();
+    CHECK(token && std::string(token) == "refreshed-token", "the new token replaces the old one");
+}
+
+void run_keyless_session() {
+    std::fprintf(stdout, "-- keyless development --\n");
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+
+    CHECK(g_http.empty(), "no authenticate or assignments call");
+    CHECK(g_device.empty(), "no device registration");
+    CHECK(!g_telemetry.empty(), "telemetry is still sent");
+    CHECK(!rac_auth_is_authenticated(), "there is no token to attach");
+}
+
+#endif  // RAC_HAVE_PROTOBUF
+
+}  // namespace
+
+int main() {
+    std::fprintf(stdout, "test_backend_contract\n");
+#if !defined(RAC_HAVE_PROTOBUF)
+    std::fprintf(stdout, "  skip: two-phase init requires the protobuf runtime\n");
+    return 0;
+#else
+    run_authenticated_session();
+    run_token_refresh();
+    run_keyless_session();
+    std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
+    return fail_count == 0 ? 0 : 1;
+#endif
+}

@@ -19,8 +19,9 @@
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
-#include "rac/infrastructure/network/rac_dev_config.h"
 #include "rac/infrastructure/network/rac_environment.h"
+
+#include "infrastructure/network/base_url.h"
 
 // =============================================================================
 // Internal C++ State Class
@@ -50,14 +51,7 @@ class SDKState {
         std::lock_guard<std::mutex> lock(mutex_);
         environment_ = rac_env_normalize(env);
         api_key_ = api_key ? api_key : "";
-        base_url_ = base_url ? base_url : "";
-        // Development (keyless OSS): fill baked staging backend URL when empty.
-        if (environment_ == RAC_ENV_DEVELOPMENT && base_url_.empty()) {
-            const char* baked = rac_dev_config_get_staging_base_url();
-            if (rac_dev_config_is_usable_http_url(baked)) {
-                base_url_ = baked;
-            }
-        }
+        base_url_ = rac::network::resolve_base_url(environment_, base_url);
         device_id_ = device_id ? device_id : "";
         is_initialized_ = true;
         return RAC_SUCCESS;

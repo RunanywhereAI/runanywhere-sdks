@@ -14,11 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string>
 #include <thread>
 
 #include "rac/core/rac_sdk_state.h"
+#include "rac/core/rac_uuid.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_types.h"
@@ -61,18 +61,6 @@ void http_send(void*, const char* endpoint, const char* json_body, size_t json_l
     (rc == CURLE_OK && status == 200) ? g_ok++ : g_failed++;
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-}
-
-std::string random_uuid() {
-#if defined(__linux__)
-    std::ifstream f("/proc/sys/kernel/random/uuid");
-    std::string uuid;
-    std::getline(f, uuid);
-    if (!uuid.empty()) {
-        return uuid;
-    }
-#endif
-    return "live-" + std::to_string(now_ms());
 }
 
 }  // namespace
@@ -122,9 +110,10 @@ int main() {
     };
 
     for (const Case& c : cases) {
-        const std::string id = random_uuid();
+        char id[37] = {};
+        rac_uuid_v4(id, sizeof(id));
         rac_telemetry_payload_t p = rac_telemetry_payload_default();
-        p.id = id.c_str();
+        p.id = id;
         p.event_type = c.event_type;
         p.modality = c.modality;
         p.timestamp_ms = now_ms();

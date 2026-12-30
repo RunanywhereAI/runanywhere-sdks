@@ -11,6 +11,9 @@
 #include "rac/core/rac_types.h"
 #include "rac/infrastructure/network/rac_dev_config.h"
 #include "rac/infrastructure/network/rac_environment.h"
+#include "rac/rac_defaults_generated.h"
+
+#include "infrastructure/network/base_url.h"
 
 // =============================================================================
 // Global State
@@ -134,6 +137,19 @@ const char* rac_env_description(rac_environment_t env) {
 int32_t rac_env_default_http_timeout_ms(rac_environment_t env) {
     (void)env;
     return 30000;
+}
+
+const char* rac::network::resolve_base_url(rac_environment_t env, const char* base_url) {
+    const char* supplied = base_url ? base_url : "";
+    if (rac_env_normalize(env) != RAC_ENV_DEVELOPMENT) {
+        return supplied;
+    }
+    if (supplied[0] != '\0' &&
+        std::strcmp(supplied, RAC_DEFAULT_ENVIRONMENT_DEVELOPMENT_PLACEHOLDER_URL) != 0) {
+        return supplied;
+    }
+    const char* baked = rac_dev_config_get_staging_base_url();
+    return rac_dev_config_is_usable_http_url(baked) ? baked : "";
 }
 
 // =============================================================================
@@ -418,13 +434,7 @@ rac_validation_result_t rac_sdk_init(const rac_sdk_config_t* config) {
     // fill the baked staging backend URL when the caller omitted base_url.
     rac_sdk_config_t effective = *config;
     effective.environment = rac_env_normalize(effective.environment);
-    if (effective.environment == RAC_ENV_DEVELOPMENT &&
-        (!effective.base_url || effective.base_url[0] == '\0')) {
-        const char* baked = rac_dev_config_get_staging_base_url();
-        if (rac_dev_config_is_usable_http_url(baked)) {
-            effective.base_url = baked;
-        }
-    }
+    effective.base_url = rac::network::resolve_base_url(effective.environment, effective.base_url);
     config = &effective;
 
     // Validate configuration

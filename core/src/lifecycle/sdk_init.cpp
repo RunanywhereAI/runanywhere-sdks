@@ -46,6 +46,8 @@
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/lifecycle/rac_sdk_init.h"
 
+#include "infrastructure/network/base_url.h"
+
 #if defined(RAC_HAVE_PROTOBUF)
 #include "errors.pb.h"
 #include "model_types.pb.h"
@@ -531,18 +533,9 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
     }
 
     const rac_environment_t env = to_rac_environment(request.environment());
-    std::string api_key = request.api_key();
-    std::string base_url = request.base_url();
+    const std::string api_key = request.api_key();
+    const std::string base_url = rac::network::resolve_base_url(env, request.base_url().c_str());
     const std::string device_id = request.device_id();
-
-    // Development (keyless OSS): fill baked staging backend URL when empty.
-    // Staging no longer wipes keys — it is a deprecated production alias.
-    if (env == RAC_ENV_DEVELOPMENT && base_url.empty()) {
-        const char* baked = rac_dev_config_get_staging_base_url();
-        if (rac_dev_config_is_usable_http_url(baked)) {
-            base_url = baked;
-        }
-    }
     const std::string platform = request.platform();
     const std::string sdk_version =
         request.sdk_version().empty() ? std::string(rac_sdk_get_version()) : request.sdk_version();
