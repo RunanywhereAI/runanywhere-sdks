@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "infrastructure/download/partial_download_internal.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -658,11 +659,15 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     if (request.include_remote_catalog()) {
         // Renews an access token that has expired since sign-in. Not left to the
         // fetch: renewing publishes events, and the fetch holds its lock.
+        const rac::auth::Session session = rac::auth::start_session();
         (void)rac_sdk_get_fresh_access_token();
         rac_model_info_t** remote_models = nullptr;
         size_t remote_count = 0;
+        // The renewal can take a while, and this refresh was not asked for another account.
         rac_result_t remote_rc =
-            rac_model_assignment_fetch(RAC_TRUE, &remote_models, &remote_count);
+            session == rac::auth::current_session()
+                ? rac_model_assignment_fetch(RAC_TRUE, &remote_models, &remote_count)
+                : RAC_ERROR_CANCELLED;
         if (remote_rc == RAC_SUCCESS) {
             RAC_LOG_INFO("ModelRegistry", "Remote catalog refreshed (%zu models)", remote_count);
             if (remote_models) {

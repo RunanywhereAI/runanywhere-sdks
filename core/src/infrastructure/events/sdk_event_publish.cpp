@@ -256,6 +256,13 @@ void hold_telemetry_until_started() {
     }
 }
 
+void drop_unsent_telemetry() {
+    auto sink = acquire_telemetry_sink();
+    if (sink) {
+        rac::telemetry::drop_unsent(sink.get());
+    }
+}
+
 rac_result_t flush_telemetry_with_failed_batches() {
     auto sink = acquire_telemetry_sink();
     if (!sink) {
@@ -297,6 +304,8 @@ extern "C" rac_result_t rac_events_flush_telemetry_sink(void) {
 #else  // !RAC_HAVE_PROTOBUF
 
 void rac::events::hold_telemetry_until_started() {}
+
+void rac::events::drop_unsent_telemetry() {}
 
 rac_result_t rac::events::flush_telemetry_with_failed_batches() {
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;

@@ -205,10 +205,16 @@ void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_byt
 // ---------------------------------------------------------------------------
 // Called when a start begins, before its first event and before its key is
 // stored: the telemetry sink keeps what it gets until then, because the key
-// decides whether the events belong to an account. What an earlier run left is
-// dropped. A sink of an app that never starts the SDK sends at once.
+// decides whether the events belong to an account. A sink of an app that never
+// starts the SDK sends at once.
 // ---------------------------------------------------------------------------
 void hold_telemetry_until_started();
+
+// ---------------------------------------------------------------------------
+// Called when a start has another key or backend than the last one, before
+// these are stored: what is not sent yet belongs to the last account.
+// ---------------------------------------------------------------------------
+void drop_unsent_telemetry();
 
 // ---------------------------------------------------------------------------
 // Like rac_events_flush_telemetry_sink(), for the end of a start and for a

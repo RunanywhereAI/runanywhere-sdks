@@ -556,25 +556,25 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
 #else
     const int64_t start_ms = rac_monotonic_now_ms();
 
-    // Single source of SDK lifecycle events: STARTED at entry (before
-    // validation, matching Swift's old hand-emit timing), FAILED on every
-    // failure path, COMPLETED + duration_ms on success.
+    // Single source of SDK lifecycle events: STARTED, then FAILED on every
+    // failure path or COMPLETED + duration_ms on success. STARTED waits until the
+    // account of this run is set, because telemetry sends it for that account.
     rac::events::hold_telemetry_until_started();
-    rac::events::publish_initialization_started();
+    const auto refuse = [out_RASdkInitResult](rac_result_t code, const char* message) {
+        rac::events::publish_initialization_started();
+        return phase1_failure(code, message, out_RASdkInitResult);
+    };
 
     const rac_result_t validate = rac_proto_bytes_validate(in_request_bytes, in_size);
     if (validate != RAC_SUCCESS) {
-        return phase1_failure(validate, "Invalid SdkInitPhase1Request bytes",
-                              out_RASdkInitResult);
+        return refuse(validate, "Invalid SdkInitPhase1Request bytes");
     }
 
     SdkInitPhase1Request request;
     if (in_size > 0) {
         const void* data = rac_proto_bytes_data_or_empty(in_request_bytes, in_size);
         if (!request.ParseFromArray(data, static_cast<int>(in_size))) {
-            return phase1_failure(RAC_ERROR_INVALID_ARGUMENT,
-                                  "Failed to parse SdkInitPhase1Request",
-                                  out_RASdkInitResult);
+            return refuse(RAC_ERROR_INVALID_ARGUMENT, "Failed to parse SdkInitPhase1Request");
         }
     }
 
@@ -592,16 +592,12 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
         const rac_validation_result_t key_check =
             rac_validate_api_key(api_key.empty() ? nullptr : api_key.c_str(), env);
         if (key_check != RAC_VALIDATION_OK) {
-            return phase1_failure(RAC_ERROR_INVALID_ARGUMENT,
-                                  rac_validation_error_message(key_check),
-                                  out_RASdkInitResult);
+            return refuse(RAC_ERROR_INVALID_ARGUMENT, rac_validation_error_message(key_check));
         }
         const rac_validation_result_t url_check =
             rac_validate_base_url(base_url.empty() ? nullptr : base_url.c_str(), env);
         if (url_check != RAC_VALIDATION_OK) {
-            return phase1_failure(RAC_ERROR_INVALID_ARGUMENT,
-                                  rac_validation_error_message(url_check),
-                                  out_RASdkInitResult);
+            return refuse(RAC_ERROR_INVALID_ARGUMENT, rac_validation_error_message(url_check));
         }
     }
 
@@ -617,11 +613,11 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
                                                        base_url.empty() ? "" : base_url.c_str(),
                                                        device_id.empty() ? "" : device_id.c_str());
     if (state_rc != RAC_SUCCESS) {
-        return phase1_failure(state_rc, "rac_state_initialize failed",
-                              out_RASdkInitResult);
+        return refuse(state_rc, "rac_state_initialize failed");
     }
     // Before anything reads the token of an earlier account.
     (void)rac::auth::start_session();
+    rac::events::publish_initialization_started();
 
     rac_sdk_config_t sdk_config = {};
     sdk_config.environment = env;

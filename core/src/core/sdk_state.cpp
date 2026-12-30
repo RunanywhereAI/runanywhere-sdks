@@ -14,6 +14,7 @@
 
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
@@ -22,6 +23,7 @@
 #include "rac/infrastructure/network/rac_environment.h"
 
 #include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "infrastructure/network/base_url.h"
 
 // =============================================================================
@@ -49,12 +51,26 @@ class SDKState {
     // including validation — and the duration_ms payload.
     rac_result_t initialize(rac_environment_t env, const char* api_key, const char* base_url,
                             const char* device_id) {
+        const rac_environment_t environment = rac_env_normalize(env);
+        const std::string key = api_key ? api_key : "";
+        const std::string url = rac::network::resolve_base_url(environment, base_url);
+        const std::string account = rac::auth::account_id(url, key);
+        std::string last_account;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_account = std::exchange(account_, account);
+        }
+
+        // Before the new key and URL are set: nothing of the last account may be sent with them.
         rac::events::hold_telemetry_until_started();  // an app can start without phase 1
+        if (!last_account.empty() && last_account != account) {
+            rac::events::drop_unsent_telemetry();
+        }
 
         std::lock_guard<std::mutex> lock(mutex_);
-        environment_ = rac_env_normalize(env);
-        api_key_ = api_key ? api_key : "";
-        base_url_ = rac::network::resolve_base_url(environment_, base_url);
+        environment_ = environment;
+        api_key_ = key;
+        base_url_ = url;
         device_id_ = device_id ? device_id : "";
         is_initialized_ = true;
         return RAC_SUCCESS;
@@ -180,6 +196,7 @@ class SDKState {
     std::string api_key_;
     std::string base_url_;
     std::string device_id_;
+    std::string account_;  // of the last start, see rac::auth::account_id(); outlives a shutdown
 
     // Device
     bool is_device_registered_ = false;

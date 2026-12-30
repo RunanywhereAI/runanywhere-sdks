@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -26,7 +27,6 @@
 #include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/model_management/rac_model_assignment.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
-#include "rac/infrastructure/network/rac_auth_manager.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
 
@@ -329,7 +329,8 @@ static rac_result_t assignment_default_http_failure(rac_assignment_http_response
 // Routes the assignment fetch through the registered HTTP transport, mirroring
 // the phase2 control-plane pattern in sdk_init.cpp (default headers +
 // X-Platform + apikey) plus the bearer token the per-SDK callbacks attach on
-// the requires_auth path.
+// the requires_auth path. The URL, the key, the token and the answer belong to one
+// session: when it ends, the fetch is cancelled.
 static rac_result_t assignment_default_http_get(const char* endpoint, rac_bool_t requires_auth,
                                                 rac_assignment_http_response_t* out_response) {
     if (!endpoint || !out_response) {
@@ -337,6 +338,7 @@ static rac_result_t assignment_default_http_get(const char* endpoint, rac_bool_t
     }
     std::memset(out_response, 0, sizeof(*out_response));
 
+    const rac::auth::Session session = rac::auth::start_session();
     const char* base_url = rac_state_get_base_url();
     if (!base_url || base_url[0] == '\0') {
         return assignment_default_http_failure(out_response, RAC_ERROR_INVALID_CONFIGURATION,
@@ -367,7 +369,7 @@ static rac_result_t assignment_default_http_get(const char* endpoint, rac_bool_t
     }
     std::string bearer;
     if (requires_auth == RAC_TRUE) {
-        const char* token = rac_auth_get_access_token();
+        const char* token = rac::auth::access_token(session);
         if (token != nullptr && token[0] != '\0') {
             bearer = std::string("Bearer ") + token;
             headers.push_back({"Authorization", bearer.c_str()});
@@ -391,8 +393,13 @@ static rac_result_t assignment_default_http_get(const char* endpoint, rac_bool_t
     request.follow_redirects = RAC_FALSE;
 
     rac_http_response_t response = {};
-    rc = rac_http_request_send(client, &request, &response);
+    rc = session == rac::auth::current_session()
+             ? rac_http_request_send(client, &request, &response)
+             : RAC_ERROR_CANCELLED;
     rac_http_client_destroy(client);
+    if (session != rac::auth::current_session()) {
+        rc = RAC_ERROR_CANCELLED;
+    }
     if (rc != RAC_SUCCESS) {
         rac_http_response_free(&response);
         return assignment_default_http_failure(out_response, rc, nullptr);

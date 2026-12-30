@@ -10,11 +10,11 @@
 
 namespace rac::telemetry {
 
-/**
- * The SDK is starting: send nothing until it is known whether the run has an account. What an
- * earlier run left unsent is dropped, because it belongs to the account of that run.
- */
+/** The SDK is starting: send nothing until it is known whether the run has an account. */
 void wait_for_start(rac_telemetry_manager_t* manager);
+
+/** Forget every event and batch that is not delivered yet, also those being sent. */
+void drop_unsent(rac_telemetry_manager_t* manager);
 
 /** rac_telemetry_manager_flush() that also sends failed batches whose next try is not due yet. */
 rac_result_t flush_with_failed_batches(rac_telemetry_manager_t* manager);

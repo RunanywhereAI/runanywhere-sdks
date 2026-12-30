@@ -54,9 +54,7 @@ struct rac_telemetry_manager {
     enum class AccountNeed { kUnknown, kNo, kYes };
     std::atomic<AccountNeed> account_need{AccountNeed::kUnknown};
     std::atomic<bool> waits_for_start{false};
-    // Whether a run got through its start or its shutdown since the last wait_for_start().
-    std::atomic<bool> has_run{false};
-    // Raised before the lists below are cleared for the next run. A list takes back what a
+    // Raised before the lists below are cleared for another account. A list takes back what a
     // flush took out of it only while this is still the same; checked under the list's lock.
     std::atomic<uint32_t> run{0};
 
@@ -1730,8 +1728,15 @@ AccountNeed find_account_need(rac_telemetry_manager_t* manager) {
     return manager->account_need;
 }
 
-/** Forget every event and batch that is not delivered yet, also those being sent. */
-void drop_unsent(rac_telemetry_manager_t* manager) {
+}  // namespace
+
+void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
+    manager->waits_for_start = true;
+    manager->account_need = AccountNeed::kUnknown;
+}
+
+void rac::telemetry::drop_unsent(rac_telemetry_manager_t* manager) {
+    ++manager->run;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
         for (auto& event : manager->queue) {
@@ -1748,21 +1753,7 @@ void drop_unsent(rac_telemetry_manager_t* manager) {
     manager->inflight.clear();
 }
 
-}  // namespace
-
-void rac::telemetry::wait_for_start(rac_telemetry_manager_t* manager) {
-    manager->waits_for_start = true;
-    if (manager->has_run.exchange(false)) {
-        // The rest of an earlier run belongs to its account. This start can have
-        // another one, or none, and the shutdown was the last try for it.
-        ++manager->run;
-        manager->account_need = AccountNeed::kUnknown;
-        drop_unsent(manager);
-    }
-}
-
 rac_result_t rac::telemetry::flush_with_failed_batches(rac_telemetry_manager_t* manager) {
-    manager->has_run = true;
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
         for (auto& batch : manager->retry_queue) {
@@ -1844,7 +1835,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
         if (run != manager->run) {
-            return RAC_SUCCESS;  // the SDK started again: these belong to the new run
+            return RAC_SUCCESS;  // the SDK started with another account: these are for that one
         }
         events = std::move(manager->queue);
         manager->queue.clear();

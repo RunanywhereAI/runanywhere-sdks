@@ -66,14 +66,15 @@ static void reset_auth_state_locked() {
     ++g_session;
 }
 
-// The account this run signs in to: its backend and its API key, as a hash. Tokens of one
-// account must never reach another backend. Empty when the SDK runs without a key.
+std::string rac::auth::account_id(const std::string& base_url, const std::string& api_key) {
+    return runanywhere::sha256_hex(base_url + '\n' + api_key);
+}
+
+// The account this run signs in to. Tokens of one account must never reach another backend.
+// Empty when the SDK runs without a key.
 static std::string current_account() {
     const std::string api_key = rac_state_get_api_key();
-    if (api_key.empty()) {
-        return "";
-    }
-    return runanywhere::sha256_hex(rac_state_get_base_url() + ('\n' + api_key));
+    return api_key.empty() ? "" : rac::auth::account_id(rac_state_get_base_url(), api_key);
 }
 
 // Caller must hold g_auth_mutex.

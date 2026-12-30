@@ -28,6 +28,12 @@ struct Session {
     bool operator==(const Session&) const = default;
 };
 
+/**
+ * The backend and API key a run talks to, as a hash, so that it can be stored and kept after
+ * the key is gone.
+ */
+std::string account_id(const std::string& base_url, const std::string& api_key);
+
 Session current_session();
 
 /**
