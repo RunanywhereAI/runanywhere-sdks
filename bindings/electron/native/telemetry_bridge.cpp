@@ -174,9 +174,6 @@ class TelemetrySender {
         const milliseconds timeout = time_left();  // after a renewal, which can take a while
         if (timeout <= milliseconds::zero())
             return "the SDK shut down first";
-        // After the URL and the token were read: now they are from the account of the batch.
-        if (rac_telemetry_current_run() != batch.run)
-            return "the account changed";
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (held_run_ == batch.run) {
@@ -186,6 +183,9 @@ class TelemetrySender {
                     token = held_token_;
             }
         }
+        // After the URL and the token were read: they are from the account of the batch.
+        if (rac_telemetry_current_run() != batch.run)
+            return "the account changed";
         if (batch.requires_auth && token.empty())
             return "not signed in";
         char url[2048] = {};
