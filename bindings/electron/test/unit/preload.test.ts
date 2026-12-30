@@ -790,6 +790,28 @@ test('a replacement host that does not start fails the calls until initialize() 
   assert.equal(await next, '9.9.9');
 });
 
+test('isReady() is true only while a started host is there', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const isReady = api.isReady as () => boolean;
+  const first = connect(state);
+  assert.equal(isReady(), false);
+  await Promise.all([api.initialize('/sec', '/base'), pump(first, HOST_REPLIES)]);
+  assert.equal(isReady(), true);
+
+  state.ipcOn['runanywhere-host-exited']!({ ports: [] });
+  assert.equal(isReady(), false, 'the host is gone');
+  const second = connect(state);
+  await tick();
+  second.onmessage!({ data: { id: second.last().id, ok: false, error: 'boom' } });
+  await assert.rejects(() => api.ready(), /boom/);
+  assert.equal(isReady(), false, 'the next one did not start');
+
+  second.posts.length = 0;
+  await Promise.all([api.initialize('/sec', '/base'), pump(second, HOST_REPLIES)]);
+  assert.equal(isReady(), true, 'now it did');
+});
+
 test('a new host after one that did not start gets a start of its own', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;

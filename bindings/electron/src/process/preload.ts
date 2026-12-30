@@ -261,7 +261,8 @@ contextBridge.exposeInMainWorld('runanywhere', {
   // here, and why every member below is one: each call re-reads the facade.
   // Functions themselves cross the bridge as proxies, so this works.
   version: () => send('version', []),
-  isReady: () => v3.isReady,
+  // `v3` counts as started also while its host is gone.
+  isReady: () => v3.isReady && restore === null,
   deviceId: () => v3.deviceId,
   environment: () => v3.environment,
   /**
