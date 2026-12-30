@@ -13,13 +13,14 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from check_staging_url import URL_LABEL, architectures, main
+from check_staging_url import CORE_TEXT, URL_LABEL, architectures, main
 
 URL = "https://backend.example.test"
+CORE_SOURCES = Path(__file__).resolve().parents[3] / "core/src"
 
 
 def core(baked: str) -> bytes:
-    return b"\x7fELF\0" + URL_LABEL + baked.encode() + b"\0"
+    return b"\x7fELF\0" + CORE_TEXT + b"\0" + URL_LABEL + baked.encode() + b"\0"
 
 
 def universal(*builds: bytes) -> bytes:
@@ -34,6 +35,7 @@ def universal(*builds: bytes) -> bytes:
 
 GOOD = core(URL)
 BAD = core("YOUR_STAGING_BASE_URL")
+BEFORE_THE_LABEL = b"\x7fELF\0" + CORE_TEXT + b"\0" + URL.encode() + b"\0"
 
 
 def zipped(**files: bytes) -> bytes:
@@ -108,8 +110,23 @@ class CheckStagingUrlTest(unittest.TestCase):
     def test_one_bad_slice_is_enough(self) -> None:
         self.assertEqual(self.check("RACommons-ios.zip", zipped(device__a=GOOD, simulator__a=BAD)), 1)
 
+    def test_refuses_a_core_from_before_the_label(self) -> None:
+        self.assertEqual(self.check("librac_commons.so", BEFORE_THE_LABEL), 1)
+        mixed = zipped(new__a=GOOD, old__a=BEFORE_THE_LABEL)
+        self.assertEqual(self.check("RACommons-ios.zip", mixed), 1)
+        self.assertIn("old.a: does not contain", self.output.getvalue())
+
+    def test_knows_the_core_by_texts_that_are_in_its_source(self) -> None:
+        self.assertIn(CORE_TEXT, (CORE_SOURCES / "core/rac_core.cpp").read_bytes())
+        templates = [path.read_bytes() for path in CORE_SOURCES.rglob("development_config.cpp.template")]
+        self.assertTrue(any(URL_LABEL in template for template in templates))
+
     def test_ignores_source_code_with_the_label(self) -> None:
-        files = zipped(config__cpp=URL_LABEL + b"YOUR_STAGING_BASE_URL", libRACommons__a=GOOD)
+        files = zipped(
+            config__cpp=URL_LABEL + b"YOUR_STAGING_BASE_URL",
+            rac_core__cpp=CORE_TEXT,
+            libRACommons__a=GOOD,
+        )
         self.assertEqual(self.check("RACommons-ios.zip", files), 0)
 
     def test_ignores_a_library_that_only_links_to_the_core(self) -> None:

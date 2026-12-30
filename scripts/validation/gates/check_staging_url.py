@@ -15,8 +15,8 @@ Every build of the core must contain that URL. It is never printed.
 
 Reads .zip, .aar, .jar, .whl, .tar.gz and .tgz, archives inside archives too.
 Anything else is scanned as it is. A file without the core is only named, because the
-engine archives have none; a core from before the label looks the same. Fails when no
-file contains the core at all, because then nothing was checked.
+engine archives have none. Fails when no file contains the core at all, because then
+nothing was checked.
 """
 from __future__ import annotations
 
@@ -33,6 +33,9 @@ from pathlib import Path
 # development_config.cpp.template puts this in front of the URL. It is in every build of
 # the core, WASM included, and not in a library that only links to it, like the JNI bridge.
 URL_LABEL = b"rac-staging-base-url="
+# A log text in rac_core.cpp. It also finds a core that is older than the label, which
+# cannot show its URL and so must not be released.
+CORE_TEXT = b"RunAnywhere Commons shutting down"
 USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?(/[^\s?#]*)?")
 UNIVERSAL_MAGIC = b"\xca\xfe\xba\xbe"
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
@@ -87,9 +90,10 @@ def main(paths: list[str]) -> int:
         found = cores + len(bad)
         for name, data in leaves(path.name, path.read_bytes()):
             labels = data.count(URL_LABEL)
-            if labels == 0 or not is_native(name, data):
+            is_core = labels > 0 or CORE_TEXT in data
+            if not is_core or not is_native(name, data):
                 continue
-            if len(expected.findall(data)) == labels:
+            if labels > 0 and len(expected.findall(data)) == labels:
                 cores += 1
                 print(f"  ok    {name}")
             else:
