@@ -8,12 +8,12 @@
 // of the ctest suite. Requires a build configured with STAGING_BASE_URL (or a
 // filled local development_config.cpp), or set RAC_LIVE_BASE_URL.
 
-#include <curl/curl.h>
-
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <curl/curl.h>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
 
@@ -40,10 +40,9 @@ size_t append_body(char* data, size_t size, size_t nmemb, void* body) {
 }
 
 /** A count in the backend's answer, or -1 when it is not there. */
-int read_count(const std::string& answer, const char* field) {
-    const std::string key = std::string("\"") + field + "\":";
-    const size_t at = answer.find(key);
-    return at == std::string::npos ? -1 : std::atoi(answer.c_str() + at + key.size());
+int read_count(const nlohmann::json& answer, const char* field) {
+    const auto count = answer.is_object() ? answer.find(field) : answer.end();
+    return count != answer.end() && count->is_number_integer() ? count->get<int>() : -1;
 }
 
 void http_send(void*, const char* endpoint, const char* json_body, size_t json_length,
@@ -66,8 +65,9 @@ void http_send(void*, const char* endpoint, const char* json_body, size_t json_l
     const CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    const int stored = read_count(answer, "events_stored");
-    const int skipped = read_count(answer, "events_skipped");
+    const auto json = nlohmann::json::parse(answer, nullptr, /*allow_exceptions=*/false);
+    const int stored = read_count(json, "events_stored");
+    const int skipped = read_count(json, "events_skipped");
     std::printf("POST %s requires_auth=%d -> curl=%d http=%ld stored=%d skipped=%d\n", endpoint,
                 static_cast<int>(requires_auth), static_cast<int>(rc), status, stored, skipped);
     // Every modality has a batch of its own, with one event.

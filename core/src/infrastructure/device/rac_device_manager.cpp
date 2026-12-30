@@ -164,6 +164,8 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
         RAC_LOG_DEBUG(LOG_CAT, "Device manager callbacks not set yet — deferring registration");
         return RAC_ERROR_NOT_INITIALIZED;
     }
+    // What is read, sent and answered below belongs to one account.
+    const rac::auth::Session session = rac::auth::current_session();
 
     // Step 1: Check if already registered
     // Production behavior: Skip if already registered (performance, network efficiency)
@@ -251,10 +253,11 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state, rac_env
     (void)env;
 
     // Step 8: Make HTTP request via callback
-    const rac::auth::Session session = rac::auth::current_session();
     rac_device_http_response_t response = {};
-    result = state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
-                                       state.callbacks.user_data);
+    if (session == rac::auth::current_session()) {
+        result = state.callbacks.http_post(endpoint, json_ptr, requires_auth, &response,
+                                           state.callbacks.user_data);
+    }
 
     // Free JSON after use
     rac_free(json_ptr);

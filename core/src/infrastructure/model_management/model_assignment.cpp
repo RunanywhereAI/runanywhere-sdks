@@ -339,16 +339,16 @@ static rac_result_t assignment_default_http_failure(rac_assignment_http_response
 // Routes the assignment fetch through the registered HTTP transport, mirroring
 // the phase2 control-plane pattern in sdk_init.cpp (default headers +
 // X-Platform + apikey) plus the bearer token the per-SDK callbacks attach on
-// the requires_auth path. The URL, the key, the token and the answer belong to one
-// session: when it ends, the fetch is cancelled.
-static rac_result_t assignment_default_http_get(const char* endpoint, rac_bool_t requires_auth,
+// the requires_auth path. The URL, the key and the token belong to `session`:
+// when it ended, nothing is sent.
+static rac_result_t assignment_default_http_get(const rac::auth::Session& session,
+                                                const char* endpoint, rac_bool_t requires_auth,
                                                 rac_assignment_http_response_t* out_response) {
     if (!endpoint || !out_response) {
         return RAC_ERROR_NULL_POINTER;
     }
     std::memset(out_response, 0, sizeof(*out_response));
 
-    const rac::auth::Session session = rac::auth::start_session();
     const char* base_url = rac_state_get_base_url();
     if (!base_url || base_url[0] == '\0') {
         return assignment_default_http_failure(out_response, RAC_ERROR_INVALID_CONFIGURATION,
@@ -407,9 +407,6 @@ static rac_result_t assignment_default_http_get(const char* endpoint, rac_bool_t
              ? rac_http_request_send(client, &request, &response)
              : RAC_ERROR_CANCELLED;
     rac_http_client_destroy(client);
-    if (session != rac::auth::current_session()) {
-        rc = RAC_ERROR_CANCELLED;
-    }
     if (rc != RAC_SUCCESS) {
         rac_http_response_free(&response);
         return assignment_default_http_failure(out_response, rc, nullptr);
@@ -435,15 +432,16 @@ static bool assignment_transport_available_locked() {
     return g_callbacks.http_get != nullptr || rac_http_transport_is_registered() == RAC_TRUE;
 }
 
+// RAC_ERROR_CANCELLED when the app signed out or started with another account before the
+// answer came.
 static rac_result_t assignment_http_get_locked(const char* endpoint, rac_bool_t requires_auth,
                                                rac_assignment_http_response_t* out_response) {
-    const std::string backend = g_cache_backend;
+    const rac::auth::Session session = rac::auth::start_session();
     const rac_result_t result =
         g_callbacks.http_get != nullptr
             ? g_callbacks.http_get(endpoint, requires_auth, out_response, g_callbacks.user_data)
-            : assignment_default_http_get(endpoint, requires_auth, out_response);
-    drop_cache_of_another_account_locked();
-    return backend == g_cache_backend ? result : RAC_ERROR_CANCELLED;
+            : assignment_default_http_get(session, endpoint, requires_auth, out_response);
+    return session == rac::auth::current_session() ? result : RAC_ERROR_CANCELLED;
 }
 
 // Pure C-enum predicate: a model format "needs inference" when it is the
@@ -1394,7 +1392,7 @@ rac_result_t rac_model_assignment_fetch(rac_bool_t force_refresh, rac_model_info
                  response.error_message ? response.error_message : "unknown error");
         RAC_LOG_ERROR(LOG_CAT, msg);
 
-        // Return cached data as fallback, but not when the account signed out meanwhile.
+        // Return cached data as fallback, but not for an account that is gone.
         if (!g_cached_models.empty() && result != RAC_ERROR_CANCELLED) {
             RAC_LOG_INFO(LOG_CAT, "Using cached models as fallback");
             return copy_models_to_output(g_cached_models, out_models, out_count);
@@ -1571,7 +1569,8 @@ rac_result_t rac_model_assignment_refresh_proto(const uint8_t* request_proto_byt
         error_message = response.error_message && response.error_message[0] != '\0'
                             ? response.error_message
                             : rac_error_message(error_code);
-        if (!g_cached_models.empty() || !g_cached_model_proto_bytes.empty()) {
+        if (error_code != RAC_ERROR_CANCELLED &&
+            (!g_cached_models.empty() || !g_cached_model_proto_bytes.empty())) {
             warnings.emplace_back("remote assignment refresh failed; returning cached assignments");
             warnings.push_back(error_message);
             models = cached_proto_models_locked();

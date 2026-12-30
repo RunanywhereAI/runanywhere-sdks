@@ -662,18 +662,21 @@ void run_registration_while_the_device_is_read() {
 }
 
 /** The app starts with another key while the device of the first account is registered. */
-void run_switch_during_a_registration() {
-    std::fprintf(stdout, "-- another key during a device registration --\n");
+void run_switch_during_a_registration(const char* label, std::function<void()>& during,
+                                      size_t expected_requests) {
+    std::fprintf(stdout, "-- another key while %s --\n", label);
     g_secure_storage.clear();
     g_token_lifetime_seconds = 3600;
     SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
     g_registered = 0;
-    g_on_device_post = [] {
+    g_device.clear();
+    during = [] {
         rac_state_initialize(RAC_ENV_DEVELOPMENT, "another-key", kBaseUrl, "contract-device");
     };
     CHECK(rac_device_manager_register_if_needed(RAC_ENV_DEVELOPMENT, nullptr) ==
               RAC_ERROR_CANCELLED,
           "the registration says it was stopped");
+    CHECK(g_device.size() == expected_requests, "nothing is sent after the switch");
     CHECK(g_registered == 0, "the device does not count as registered for the other account");
 
     session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
@@ -1273,7 +1276,8 @@ int main() {
     run_renewal_on_another_thread_for_a_registration();
     run_two_renewals_at_once();
     run_registration_while_the_device_is_read();
-    run_switch_during_a_registration();
+    run_switch_during_a_registration("the device is read", g_on_device_info, 0);
+    run_switch_during_a_registration("the device is registered", g_on_device_post, 1);
     run_refused_key_with_a_locked_storage();
     run_start_of_development_with_a_key();
     run_failed_batches_of_a_short_run();
