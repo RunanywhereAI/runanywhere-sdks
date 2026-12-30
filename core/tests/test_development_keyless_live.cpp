@@ -70,8 +70,9 @@ void http_send(void*, const char* endpoint, const char* json_body, size_t json_l
     const int skipped = read_count(json, "events_skipped");
     std::printf("POST %s requires_auth=%d -> curl=%d http=%ld stored=%d skipped=%d\n", endpoint,
                 static_cast<int>(requires_auth), static_cast<int>(rc), status, stored, skipped);
-    // Every modality has a batch of its own, with one event.
-    (rc == CURLE_OK && status == 200 && stored == 1 && skipped == 0) ? g_ok++ : g_failed++;
+    // Every modality has a batch of its own, with one event. Without a key none may ask for auth.
+    const bool accepted = rc == CURLE_OK && status == 200 && stored == 1 && skipped == 0;
+    (accepted && !requires_auth) ? g_ok++ : g_failed++;
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 }

@@ -35,7 +35,8 @@ URL_LABEL = b"rac-staging-base-url="
 # A log text in rac_core.cpp. It also finds a core that is older than the label, which
 # cannot show its URL and so must not be released.
 CORE_TEXT = b"RunAnywhere Commons shutting down"
-USABLE_URL = re.compile(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:(?P<port>\d+))?(/[^\s?#]*)?")
+# A host name: the letter after the last dot keeps out addresses like 127.0.0.1.
+USABLE_URL = re.compile(r"https://([A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*(:(?P<port>\d+))?(/[^\s?#]*)?")
 # The runtime treats a URL with one of these as not set (rac_dev_config_usability.cpp).
 PLACEHOLDERS = ("your_", "<your", "replace_me", "placeholder")
 # The default in idl/sdk_defaults.proto: a host that does not exist.
