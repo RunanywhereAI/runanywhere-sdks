@@ -520,8 +520,23 @@ rac_result_t rac_auth_clear(void) {
     return delete_stored_auth_locked();
 }
 
+// Caller must hold g_auth_mutex.
+static void drop_tokens_of_another_account_locked() {
+    const std::string account = current_account();
+    if (!account.empty() && is_authenticated_locked() && g_account != account) {
+        reset_auth_state_locked();
+        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+    }
+}
+
 rac::auth::Session rac::auth::current_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
+    return current_session_locked();
+}
+
+rac::auth::Session rac::auth::start_session() {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    drop_tokens_of_another_account_locked();
     return current_session_locked();
 }
 
@@ -546,10 +561,7 @@ rac_result_t rac::auth::drop_tokens(const Session& session) {
 
 void rac::auth::drop_tokens_of_another_account() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
-    if (is_authenticated_locked() && g_account != current_account()) {
-        reset_auth_state_locked();
-        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
-    }
+    drop_tokens_of_another_account_locked();
 }
 
 // =============================================================================

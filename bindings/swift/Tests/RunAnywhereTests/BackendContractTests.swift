@@ -215,8 +215,8 @@ final class BackendContractTests: XCTestCase {
     }
 
     private func signInWithAnExpiringToken() async {
-        XCTAssertEqual(rac_auth_handle_authenticate_response(Self.tokenAnswer("old-token", lifetime: 1)), 0)
         XCTAssertEqual(rac_state_initialize(RAC_ENV_PRODUCTION, Self.apiKey, Self.baseURL, "device"), RAC_SUCCESS)
+        XCTAssertEqual(rac_auth_handle_authenticate_response(Self.tokenAnswer("old-token", lifetime: 1)), 0)
         await HTTPClientAdapter.shared.configure(baseURL: Self.baseURL, apiKey: Self.apiKey)
     }
 

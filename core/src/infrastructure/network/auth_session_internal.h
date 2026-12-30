@@ -31,6 +31,12 @@ struct Session {
 Session current_session();
 
 /**
+ * The session for a request that begins now. Forgets tokens of another account first: the
+ * app may have set a new key or URL and not reached phase 1 yet.
+ */
+Session start_session();
+
+/**
  * The access token of the account that is signed in, or NULL when `session` ended.
  * Valid until the next call on this thread.
  */

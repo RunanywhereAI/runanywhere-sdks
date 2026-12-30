@@ -699,7 +699,7 @@ rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, size_t i
     // api_key/base_url from Phase 1. Failures stay non-fatal so cached/local
     // models remain available while offline.
     if (http_applicable) {
-        const rac_result_t auth_rc = perform_authentication(&result, rac::auth::current_session());
+        const rac_result_t auth_rc = perform_authentication(&result, rac::auth::start_session());
         if (auth_rc != RAC_SUCCESS) {
             append_warning(&result, warning_from_code("auth setup deferred", auth_rc));
         }
@@ -792,7 +792,7 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
     // perform_authentication() handles the refreshed/stale/unauthenticated
     // cases itself, including the rejected-refresh → clear + full re-auth
     // fallback — so the retry path must not short-circuit into a bare refresh.
-    const rac_result_t auth_rc = perform_authentication(&result, rac::auth::current_session());
+    const rac_result_t auth_rc = perform_authentication(&result, rac::auth::start_session());
     if (auth_rc != RAC_SUCCESS) {
         append_warning(&result, warning_from_code("auth retry deferred", auth_rc));
     } else if (!result.has_completed_http_setup() && result.warning().empty()) {
@@ -806,7 +806,7 @@ const char* rac_sdk_get_fresh_access_token(void) {
     // Not in the browser: HTTP suspends the module there, and the callers do not
     // expect that. The Web SDK renews the token itself.
 #if defined(RAC_HAVE_PROTOBUF) && !defined(__EMSCRIPTEN__)
-    const rac::auth::Session session = rac::auth::current_session();
+    const rac::auth::Session session = rac::auth::start_session();
     if (!t_authenticating && rac_auth_is_authenticated() && rac_auth_needs_refresh()) {
         SdkInitResult result;
         const rac_result_t rc = perform_authentication(&result, session);
