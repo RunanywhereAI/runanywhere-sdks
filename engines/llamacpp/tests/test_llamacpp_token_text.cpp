@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -52,9 +53,13 @@ static bool write_vocab_with_tool_tags(const std::string& path) {
 }
 
 int main() {
-    const std::string path =
-        (std::filesystem::temp_directory_path() / "rac_vocab_with_tool_tags.gguf").string();
-    expect("write the vocab file", write_vocab_with_tool_tags(path));
+    // Two runs at the same time must not share the file.
+    const std::string name = "rac_vocab_" + std::to_string(std::random_device{}()) + ".gguf";
+    const std::string path = (std::filesystem::temp_directory_path() / name).string();
+    if (!write_vocab_with_tool_tags(path)) {
+        std::fprintf(stderr, "FAIL write the vocab file\n");
+        return 1;
+    }
 
     llama_backend_init();
     llama_model_params params = llama_model_default_params();
