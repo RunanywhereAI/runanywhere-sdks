@@ -104,6 +104,7 @@ class Voice:
         """Create a voice agent that loads ``stt`` / ``llm`` / ``tts`` models.
 
         One model of each kind is loaded at a time, so the ones loaded before are unloaded.
+        Their events come when the session closes, because only then they can be loaded again.
         Close the session before you call ``ra.stt``, ``ra.llm`` or ``ra.tts`` again, or open
         another one: a model that is loaded meanwhile takes the place of the session's.
 

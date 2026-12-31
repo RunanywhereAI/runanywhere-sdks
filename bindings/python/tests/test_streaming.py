@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 import threading
-import time
 from typing import Callable, Iterable, List
 
 import pytest
@@ -164,8 +163,10 @@ def test_a_stream_is_not_cancelled_after_the_end_of_its_native_call() -> None:
     )
     next(stream)
     assert ended.wait(5)
-    while any(thread.name == "ra-stream" for thread in threading.enumerate()):
-        time.sleep(0.01)
+    for thread in threading.enumerate():
+        if thread.name == "ra-stream":
+            thread.join(5)
+            assert not thread.is_alive()
     stream.close()
     assert cancelled == []
 

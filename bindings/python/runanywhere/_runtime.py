@@ -858,13 +858,20 @@ class Runtime:
     ) -> VoiceAgent:
         """Create and initialize a voice agent from STT/LLM/TTS model refs."""
         released: List[SdkEvent] = []
-        try:
-            with self._lock.changing_a_detector(), self._lock:
-                return self._start_voice_agent(stt_id, llm_id, tts_id, released)
-        finally:
-            # Not before: a listener could load a model again, which the agent would replace.
+
+        def tell() -> None:
             for event in released:
                 bus.emit(event)
+
+        try:
+            with self._lock.changing_a_detector(), self._lock:
+                agent = self._start_voice_agent(stt_id, llm_id, tts_id, released)
+        except BaseException:
+            tell()
+            raise
+        # Not before: a listener can load a model again, which would take the place of the agent's.
+        agent.on_unload = tell
+        return agent
 
     def _start_voice_agent(
         self, stt_id: str, llm_id: str, tts_id: str, released: List[SdkEvent]

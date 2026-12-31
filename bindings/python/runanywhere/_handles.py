@@ -767,6 +767,7 @@ class VoiceAgent:
         self._core = core
         self._handle = handle
         self.model_ids = tuple(model_ids)  # what it keeps loaded
+        self.on_unload: Callable[[], None] = lambda: None
         self._unloaded = False
 
     def process_turn(self, pcm16: bytes) -> dict:
@@ -789,5 +790,6 @@ class VoiceAgent:
         self._core.destroy_voice_agent(self._handle)  # refused in a vad stream callback
         self._unloaded = True
         self.model_ids = ()
+        self.on_unload()
 
     close = unload

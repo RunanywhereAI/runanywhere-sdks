@@ -806,8 +806,8 @@ def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf
 
 
 @pytest.mark.parametrize("starts", [True, False])
-def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
-    starts: bool, sdk, sherpa_dir, gguf, monkeypatch
+def test_the_unloads_of_a_voice_session_are_told_when_it_is_gone(
+    starts: bool, sdk, sherpa_dir, gguf, tmp_path, monkeypatch
 ) -> None:
     from runanywhere._runtime import runtime
 
@@ -816,27 +816,32 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
 
     def listen(event) -> None:
         if event.kind == SdkEventKind.MODEL_UNLOADED:
-            heard.append((event.model_id, sdk.count(last_step), runtime.is_loaded("mine")))
-            loaded.append(others.submit(ra.models.load, "mine").result(timeout=5).id)
+            heard.append((event.model_id, sdk.count("destroy_voice_agent")))
+            others.submit(ra.models.load, "mine").result(timeout=5)
 
-    last_step = "initialize_voice_agent" if starts else "destroy_voice_agent"
     if not starts:
         monkeypatch.setattr(sdk, "initialize_voice_agent", refuse)
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
     heard: list = []
-    loaded: list = []
     others = ThreadPoolExecutor(1)  # a listener can wait for another thread
     ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=gguf))
     ra.models.load("mine")
     off = ra.events.on(listen)
     try:
-        ra.voice.create_session(ModelRef(sherpa_dir), ModelRef("mine"), ModelRef(sherpa_dir))
+        session = ra.voice.create_session(
+            ModelRef(sherpa_dir), ModelRef(str(other)), ModelRef(sherpa_dir)
+        )
+        assert starts and heard == [] and runtime.resident_id(ModelCategory.LANGUAGE) is None
+        session.close()
+        session.close()
     except SDKException:
         assert not starts
     finally:
         off()
     others.shutdown()
-    assert heard == [("mine", 1, starts)] and loaded == ["mine"]
-    assert sdk.calls[-1][0] == "load_model"  # nothing took its place
+    assert heard == [("mine", 1)]
+    assert runtime.resident_id(ModelCategory.LANGUAGE) == "mine"
 
 
 @pytest.mark.parametrize("end", ["close", "reset"])
