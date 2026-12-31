@@ -195,10 +195,16 @@ class RunAnywhereLoRACapability {
 
   /// The file of [artifact] when it is on disk and has its checksum. The path in
   /// the record is the folder of the file after a restart.
-  Future<String?> _fileOf(model_pb.ModelInfo artifact) async =>
-      artifact.localPath.isEmpty
-      ? null
-      : DartBridge.modelPaths.resolveModelFilePath(artifact);
+  Future<String?> _fileOf(model_pb.ModelInfo artifact) async {
+    if (artifact.localPath.isEmpty) return null;
+    final expected = artifact.deepCopy();
+    // A download checks the file entry, so its checksum goes first here too.
+    final files = artifact.singleFile.expectedFiles.files;
+    if (files.isNotEmpty && files.first.checksumSha256.isNotEmpty) {
+      expected.checksumSha256 = files.first.checksumSha256;
+    }
+    return DartBridge.modelPaths.resolveModelFilePath(expected);
+  }
 
   /// Register both the LoRA catalog entry and its caller-supplied
   /// downloadable artifact record. The entry gets the tag

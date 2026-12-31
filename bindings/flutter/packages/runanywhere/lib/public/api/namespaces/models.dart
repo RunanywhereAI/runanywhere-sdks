@@ -387,7 +387,7 @@ class LoraApi {
   /// ```
   ///
   /// Throws [SDKException] when the adapter is unknown, not downloaded or
-  /// incompatible.
+  /// incompatible, or when other weights of it are still applied.
   Future<void> apply(String adapterId, {double? scale}) async {
     if (!DartBridge.isInitialized) {
       throw SDKException.notInitialized();
@@ -404,6 +404,15 @@ class LoraApi {
     if (path == null) {
       throw SDKException.modelNotDownloaded(
         'LoRA adapter is not on disk or has another checksum: $adapterId',
+      );
+    }
+    // Commons tracks an adapter by its file and would apply both weights.
+    final active = await RunAnywhereLoRACapability.shared.list();
+    if (active.loadedAdapters.any(
+      (a) => a.adapterId == adapterId && a.adapterPath != path,
+    )) {
+      throw SDKException.invalidState(
+        'Other weights of $adapterId are applied; remove them first',
       );
     }
     final result = await RunAnywhereLoRACapability.shared.apply(
