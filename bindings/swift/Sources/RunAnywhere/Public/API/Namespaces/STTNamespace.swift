@@ -68,6 +68,8 @@ public extension RunAnywhere {
 
             let requestId = UUID().uuidString
             let (events, eventContinuation) = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+            // Here and not in the task: a refused first frame can fail the stream before the task runs.
+            eventContinuation.yield(.started(requestId: requestId))
             let task = Task {
                 await RunAnywhere.pumpTranscriptionEvents(
                     partials: partials,
@@ -200,7 +202,6 @@ extension RunAnywhere {
         requestId: String,
         into continuation: AsyncThrowingStream<TranscriptionEvent, Error>.Continuation
     ) async {
-        continuation.yield(.started(requestId: requestId))
         var sawTerminal = false
         var sequence: Int64 = 0
         func nextSequence() -> Int64 {

@@ -168,6 +168,9 @@ class SttApi {
           eventController.add(event);
         }
       } finally {
+        // The session is over, so no later frame may wait for a reader.
+        finished = true;
+        unawaited(frameController.close());
         unawaited(eventController.close());
       }
     }
