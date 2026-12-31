@@ -305,6 +305,18 @@ std::unique_ptr<rac::graph::GraphScheduler> PipelineExecutor::build(rac_result_t
             return emit_null(RAC_ERROR_INVALID_CONFIGURATION,
                              "duplicate operator name: " + op.name());
         }
+        // Pipelines use already loaded models and cannot change their engine or device.
+        if (!op.pinned_engine().empty()) {
+            return emit_null(RAC_ERROR_NOT_SUPPORTED,
+                             "operator '" + op.name() +
+                                 "': pipelines do not support pinned_engine");
+        }
+        if (op.device() != runanywhere::v1::DEVICE_AFFINITY_UNSPECIFIED &&
+            op.device() != runanywhere::v1::DEVICE_AFFINITY_ANY) {
+            return emit_null(RAC_ERROR_NOT_SUPPORTED,
+                             "operator '" + op.name() +
+                                 "': pipelines do not support a specific device");
+        }
         if (!registry.has_factory(op.type())) {
             if (is_known_engine_backed_solution_type(op.type())) {
                 return emit_null(RAC_ERROR_FEATURE_NOT_AVAILABLE,

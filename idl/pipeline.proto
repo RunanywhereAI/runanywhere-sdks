@@ -30,10 +30,13 @@ message OperatorSpec {
     string type = 2;
     map<string, string> params = 3;
 
-    // Bypasses priority-based engine selection.
+    // Pipeline start returns RAC_ERROR_NOT_SUPPORTED for a non-empty engine pin.
     string pinned_engine = 4;
 
     string model_id = 5;
+
+    // UNSPECIFIED and ANY allow any device. Requesting a specific device
+    // causes pipeline start to return RAC_ERROR_NOT_SUPPORTED.
     DeviceAffinity device = 6;
 }
 

@@ -420,6 +420,52 @@ TEST(start_feed_close_lifecycle) {
     CHECK(!runner.running());
 }
 
+TEST(yaml_pipeline_rejects_device_at_start) {
+    const char* yaml =
+        "operators:\n"
+        "  - name: src\n"
+        "    type: source\n"
+        "    device: gpu\n"
+        "  - name: snk\n"
+        "    type: sink\n"
+        "edges:\n"
+        "  - from: src.out\n"
+        "    to: snk.in\n";
+    rac_solution_handle_t handle = nullptr;
+    CHECK(rac_solution_create_from_yaml(yaml, &handle) == RAC_SUCCESS);
+    rac_error_clear_details();
+    const auto status = rac_solution_start(handle);
+    const bool has_detail =
+        last_error_detail_contains("operator 'src'") && last_error_detail_contains("device");
+    rac_solution_destroy(handle);
+    CHECK(status == RAC_ERROR_NOT_SUPPORTED);
+    CHECK(has_detail);
+}
+
+TEST(proto_pipeline_rejects_pinned_engine_at_start) {
+    auto spec = make_linear_spec();
+    spec.mutable_operators(1)->set_pinned_engine("llamacpp");
+    const auto bytes = spec.SerializeAsString();
+    PipelineSpec parsed;
+    CHECK(rac::solutions::load_pipeline_from_proto_bytes(bytes.data(), bytes.size(), &parsed) ==
+          RAC_SUCCESS);
+    SolutionRunner runner(std::move(parsed));
+    rac_error_clear_details();
+    CHECK(runner.start() == RAC_ERROR_NOT_SUPPORTED);
+    CHECK(last_error_detail_contains("operator 'mid'"));
+    CHECK(last_error_detail_contains("pinned_engine"));
+    CHECK(!runner.running());
+}
+
+TEST(pipeline_accepts_any_device) {
+    auto spec = make_linear_spec();
+    spec.mutable_operators(1)->set_device(runanywhere::v1::DEVICE_AFFINITY_ANY);
+    SolutionRunner runner(std::move(spec));
+    CHECK(runner.start() == RAC_SUCCESS);
+    runner.close_input();
+    runner.wait();
+}
+
 // ---------------------------------------------------------------------------
 // 2. Double-start returns ALREADY_INITIALIZED.
 // ---------------------------------------------------------------------------
@@ -2275,6 +2321,9 @@ TEST(null_handle_paths) {
 
 int main() {
     run_test_start_feed_close_lifecycle();
+    run_test_yaml_pipeline_rejects_device_at_start();
+    run_test_proto_pipeline_rejects_pinned_engine_at_start();
+    run_test_pipeline_accepts_any_device();
     run_test_double_start_is_rejected();
     run_test_cancel_mid_stream_joins();
     run_test_feed_before_start_fails();
