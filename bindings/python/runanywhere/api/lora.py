@@ -1,7 +1,7 @@
 """The ``lora`` namespace: apply adapters to the resident model.
 
-Binds ``native/module.cpp``'s ``lora_apply_proto`` / ``lora_remove_proto`` /
-``lora_list_proto`` — thin wrappers over ``rac_lora_*_proto``. Commons owns
+Binds ``native/module.cpp``'s ``lora_register_proto`` / ``lora_apply_proto`` /
+``lora_remove_proto`` / ``lora_list_proto`` — thin wrappers over ``rac_lora_*_proto``. Commons owns
 optional scale resolution (explicit → catalog including 0.0 → 1.0); this
 namespace never coerces an unset scale to 1.0.
 

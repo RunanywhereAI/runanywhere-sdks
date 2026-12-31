@@ -132,11 +132,32 @@ class FakeCore:
     # -- LoRA (rac_lora_*_proto — optional scale presence preserved) ---------
     lora_clear_error = ""
     lora_list_error = ""
-    lora_broken_paths: frozenset = frozenset()  # what the engine cannot load
 
     def __init_lora_state(self) -> None:
         if not hasattr(self, "_lora_state"):
-            self._lora_state: list = []
+            self._lora_catalog: dict = {}  # adapter id -> the base models it is for
+            self._lora_state: list = []  # (id, path, scale)
+
+    def __base_model_id(self) -> str:
+        return [args[1] for name, args in self.calls if name == "load_model"][-1]
+
+    def __fill_lora_state(self, state) -> bytes:
+        state.base_model_id = self.__base_model_id()
+        for adapter_id, adapter_path, scale in self._lora_state:
+            state.loaded_adapters.add(
+                adapter_id=adapter_id, adapter_path=adapter_path, scale=scale, applied=True
+            )
+        return state.SerializeToString()
+
+    def lora_register_proto(self, entry_bytes: bytes) -> bytes:
+        from runanywhere._proto import lora_options_pb2 as lora_pb
+
+        self.__init_lora_state()
+        entry = lora_pb.LoraAdapterCatalogEntry()
+        entry.ParseFromString(bytes(entry_bytes))
+        self._record("lora_register_proto", entry.id, list(entry.compatible_models))
+        self._lora_catalog[entry.id] = list(entry.compatible_models)
+        return bytes(entry_bytes)
 
     def lora_apply_proto(self, request_bytes: bytes) -> bytes:
         from runanywhere._proto import lora_options_pb2 as lora_pb
@@ -158,23 +179,17 @@ class FakeCore:
         result = lora_pb.LoraApplyResult()
         result.request_id = req.request_id
         for adapter in req.adapters:
-            if adapter.adapter_id:  # commons: an id is one of its catalog, and that is empty here
+            if self.__base_model_id() not in self._lora_catalog.get(adapter.adapter_id, []):
                 result.error.message = f"LoRA adapter '{adapter.adapter_id}' is not registered"
                 return result.SerializeToString()
         if not req.keep_existing:
             self._lora_state = []
         for adapter in req.adapters:
-            if adapter.adapter_path in self.lora_broken_paths:
-                result.error.message = f"cannot load {adapter.adapter_path}"
-                break
             # Simulate commons resolve_effective_lora_scale for list/read-back only.
             resolved = float(adapter.scale) if adapter.HasField("scale") else 1.0
-            info = result.adapters.add()
-            info.adapter_path = adapter.adapter_path
-            info.scale = resolved
-            info.applied = True
-            self._lora_state = [s for s in self._lora_state if s[0] != adapter.adapter_path]
-            self._lora_state.append((adapter.adapter_path, resolved))
+            result.adapters.add(adapter_path=adapter.adapter_path, scale=resolved, applied=True)
+            self._lora_state = [s for s in self._lora_state if s[1] != adapter.adapter_path]
+            self._lora_state.append((adapter.adapter_id, adapter.adapter_path, resolved))
         return result.SerializeToString()
 
     def lora_remove_proto(self, request_bytes: bytes) -> bytes:
@@ -185,17 +200,17 @@ class FakeCore:
         req.ParseFromString(bytes(request_bytes))
         self._record("lora_remove_proto", len(bytes(request_bytes)), list(req.adapter_ids), req.clear_all)
         state = lora_pb.LoraState()
+        applied = [adapter_id for adapter_id, _path, _scale in self._lora_state]
         if self.lora_clear_error:
             state.error.message = self.lora_clear_error
             state.error.code = 236  # NOT_SUPPORTED
         elif req.clear_all:
             self._lora_state = []
-        for adapter_path, scale in self._lora_state:
-            info = state.loaded_adapters.add()
-            info.adapter_path = adapter_path
-            info.scale = float(scale)
-            info.applied = True
-        return state.SerializeToString()
+        elif any(applied.count(adapter_id) != 1 for adapter_id in req.adapter_ids):
+            state.error.message = "adapter_ids has an id that is not active, or is ambiguous"
+        else:
+            self._lora_state = [s for s in self._lora_state if s[0] not in req.adapter_ids]
+        return self.__fill_lora_state(state)
 
     def lora_list_proto(self, state_bytes: bytes) -> bytes:
         from runanywhere._proto import lora_options_pb2 as lora_pb
@@ -205,12 +220,7 @@ class FakeCore:
         state = lora_pb.LoraState()
         if self.lora_list_error:
             state.error.message = self.lora_list_error
-        for adapter_path, scale in self._lora_state:
-            info = state.loaded_adapters.add()
-            info.adapter_path = adapter_path
-            info.scale = float(scale)
-            info.applied = True
-        return state.SerializeToString()
+        return self.__fill_lora_state(state)
 
     def lora_state_proto(self, state_bytes: bytes) -> bytes:
         return self.lora_list_proto(state_bytes)
@@ -312,6 +322,9 @@ class FakeCore:
 
     def vad_set_threshold(self, handle: int, threshold: float) -> None:
         self._record("vad_set_threshold", handle, threshold)
+
+    def vad_get_threshold(self, handle: int) -> float:
+        return 0.5  # that of a model
 
     def vad_reset(self, handle: int) -> None:
         self._record("vad_reset", handle)

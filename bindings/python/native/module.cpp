@@ -1601,6 +1601,16 @@ void vad_set_threshold(int32_t handle, float threshold) {
     with_vad(handle, [&](rac_handle_t h) { rac_vad_component_set_energy_threshold(h, threshold); });
 }
 
+float vad_get_threshold(int32_t handle) {
+    float threshold = 0.0f;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            threshold = rac_vad_component_get_energy_threshold(h);
+        })) {
+        throw std::runtime_error("invalid vad handle");
+    }
+    return threshold;
+}
+
 void vad_reset(int32_t handle) {
     with_vad(handle, [](rac_handle_t h) { rac_vad_component_reset(h); });
 }
@@ -1845,6 +1855,16 @@ void llm_cancel_proto() {
 // Commons owns scale resolution (explicit → catalog incl. 0.0 → 1.0) — never
 // coerce an unset optional scale to 1.0f before the call.
 // =============================================================================
+py::bytes lora_register_proto(const std::string& entry_bytes) {
+    if (!g_initialized.load()) throw std::runtime_error("not initialized");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = rac_lora_register_proto(
+        rac_get_lora_registry(), reinterpret_cast<const uint8_t*>(entry_bytes.data()),
+        entry_bytes.size(), &out);
+    return finish_proto_out(rc, &out, "lora_register_proto");
+}
+
 py::bytes lora_apply_proto(const std::string& request_bytes) {
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_proto_buffer_t out;
@@ -2605,6 +2625,8 @@ PYBIND11_MODULE(_core, m) {
     m.def("unload_model", &unload_model, py::arg("handle"), "Unload an LLM handle.");
 
     // LoRA — lifecycle proto ABI; commons owns optional scale resolution.
+    m.def("lora_register_proto", &lora_register_proto, py::arg("entry_bytes"),
+          "Put a LoRA adapter into the catalog of commons via rac_lora_register_proto.");
     m.def("lora_apply_proto", &lora_apply_proto, py::arg("request_bytes"),
           "Apply LoRA adapters via rac_lora_apply_proto (optional scale preserved).");
     m.def("lora_remove_proto", &lora_remove_proto, py::arg("request_bytes"),
@@ -2698,6 +2720,8 @@ PYBIND11_MODULE(_core, m) {
           "Return True if speech is currently active.");
     m.def("vad_set_threshold", &vad_set_threshold, py::arg("handle"), py::arg("threshold"),
           "Set the VAD energy threshold.");
+    m.def("vad_get_threshold", &vad_get_threshold, py::arg("handle"),
+          "Return the threshold of the detector: that of its model once one is loaded.");
     m.def("vad_reset", &vad_reset, py::arg("handle"), "Reset the VAD state.");
     m.def("load_vad_model", &load_vad_model, py::arg("handle"), py::arg("model_path"),
           py::arg("id") = py::none(), py::arg("name") = py::none(),

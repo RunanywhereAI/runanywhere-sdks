@@ -210,11 +210,13 @@ class Rag:
         bridge.require_native(core)
 
         embedding = runtime.resolve(embedding_model.id)
-        runtime.register_native(embedding, ModelCategory.EMBEDDING)
+        framework = runtime.model_info(embedding.id).framework
+        runtime.register_native(embedding, ModelCategory.EMBEDDING, framework)
         answer_id = ""
         if llm_model is not None:
             answer = runtime.resolve(llm_model.id)
-            runtime.register_native(answer, ModelCategory.LANGUAGE)
+            framework = runtime.model_info(answer.id).framework
+            runtime.register_native(answer, ModelCategory.LANGUAGE, framework)
             answer_id = answer.id
         payload = bridge.build_config(embedding.id, answer_id or None, config)
         handle = core.rag_session_create(payload)

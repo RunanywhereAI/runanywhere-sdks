@@ -37,6 +37,7 @@ from .download import (
     model_status,
     models_root,
     resolve_model,
+    with_projector,
 )
 from .errors import SDKException
 from .events import SdkEvent, SdkEventKind, bus
@@ -120,7 +121,7 @@ _FRAMEWORK_FOR_CATEGORY = {
     ModelCategory.EMBEDDING: InferenceFramework.ONNX,
     ModelCategory.SPEECH_RECOGNITION: InferenceFramework.SHERPA,
     ModelCategory.SPEECH_SYNTHESIS: InferenceFramework.SHERPA,
-    ModelCategory.VOICE_ACTIVITY_DETECTION: InferenceFramework.BUILTIN,
+    ModelCategory.VOICE_ACTIVITY_DETECTION: InferenceFramework.SHERPA,
     ModelCategory.SPEAKER_DIARIZATION: InferenceFramework.ONNX,
     ModelCategory.SEMANTIC_SEGMENTATION: InferenceFramework.ONNX,
     ModelCategory.IMAGE_GENERATION: InferenceFramework.COREML,
@@ -186,6 +187,8 @@ class Runtime:
         self._device_id: Optional[str] = None
         # category -> (model id, handle wrapper)
         self._resident: Dict[ModelCategory, Tuple[str, object]] = {}
+        # Their models are loaded too, but the session has them.
+        self._voice_agents: List[VoiceAgent] = []
 
     # -- lifecycle -----------------------------------------------------------
     def initialize(
@@ -319,6 +322,7 @@ class Runtime:
                     return
                 resident = list(self._resident.values())
                 self._resident.clear()
+                self._voice_agents.clear()
                 self._core = None
                 self._is_resetting = True
             try:
@@ -425,9 +429,15 @@ class Runtime:
             )
         return resolved
 
-    def register_native(self, resolved: ResolvedModel, category: ModelCategory) -> None:
+    def register_native(
+        self,
+        resolved: ResolvedModel,
+        category: ModelCategory,
+        framework: Optional[InferenceFramework] = None,
+    ) -> None:
         """Register ``id -> path`` in the native model registry so commons can resolve it."""
-        framework = _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
+        if framework is None:
+            framework = _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
         self.core().register_model(resolved.id, resolved.primary, int(framework), int(category))
 
     def model_info(self, model_id: str) -> ModelInfo:
@@ -435,6 +445,9 @@ class Runtime:
         entry = CATALOG.get(model_id)
         status = model_status().get(model_id)
         category = _CATEGORY_FOR_TYPE[entry.type] if entry is not None else ModelCategory.UNKNOWN
+        framework = entry.framework if entry is not None else None
+        if framework is None:
+            framework = _FRAMEWORK_FOR_CATEGORY.get(category)
         return ModelInfo(
             id=model_id,
             category=category,
@@ -444,7 +457,7 @@ class Runtime:
             local_path=(
                 (entry.path or os.path.join(models_root(), model_id)) if entry is not None else None
             ),
-            framework=_FRAMEWORK_FOR_CATEGORY.get(category),
+            framework=framework,
         )
 
     # -- resident models -----------------------------------------------------
@@ -454,6 +467,12 @@ class Runtime:
             if resident_id == model_id:
                 return category
         return None
+
+    def is_loaded(self, model_id: str) -> bool:
+        """Whether ``model_id`` is loaded, by itself or in an open voice session."""
+        return self.category_of_resident(model_id) is not None or any(
+            model_id in agent.model_ids for agent in self._voice_agents
+        )
 
     def resident_id(self, category: ModelCategory) -> Optional[str]:
         """The id of the model currently resident in ``category``, if any."""
@@ -575,7 +594,7 @@ class Runtime:
             if model_id is None:
                 self._missing(ModelCategory.VISION, verb)
             self.unload(ModelCategory.VISION)
-            resolved = self.resolve_for_load(model_id)
+            resolved = with_projector(self.resolve_for_load(model_id))
             if not resolved.mmproj:
                 raise SDKException.validation_failed(
                     field_path="mmproj",
@@ -651,8 +670,6 @@ class Runtime:
                 if model_id is not None:
                     resolved = self.resolve_for_load(model_id)
                     detector.load_model(resolved.primary, id=model_id)
-                    if threshold is not None:  # the model starts with its own
-                        detector.set_threshold(threshold)
                 self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
                 return detector
 
@@ -773,7 +790,9 @@ class Runtime:
             except Exception:
                 core.destroy_voice_agent(handle_id)
                 raise
-            return VoiceAgent(core, handle_id)
+            agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
+            self._voice_agents = [a for a in self._voice_agents if a.model_ids] + [agent]
+            return agent
 
     def llm_if_resident(self) -> Optional[LLMModel]:
         """The resident LLM, or ``None`` — never loads one (used by ``lora.list``)."""

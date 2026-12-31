@@ -10,6 +10,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from typing import Callable
 
 from .catalog import CATALOG, is_catalog_id
@@ -441,26 +442,25 @@ def _gguf_shard_set(picked: str, files: list[str]) -> list[str]:
 
 
 def resolve_local(id: str, type: str, path: str) -> ResolvedModel:
-    """A model that is already on this machine. ``path`` is its file or its folder.
+    """A model that is already on this machine. ``path`` is its file or its folder."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    return ResolvedModel(id=id, type=type, dir=folder, primary=path)
 
-    A vision model needs its projector too, which is the ``mmproj`` GGUF in the same folder.
+
+def with_projector(model: ResolvedModel) -> ResolvedModel:
+    """``model`` for a vision engine, which needs the ``mmproj`` GGUF from the same folder.
+
+    The engine takes a folder for the other kinds only, so the model in it is chosen here.
     """
-    is_folder = os.path.isdir(path)
-    folder = path if is_folder else os.path.dirname(path)
-    primary, mmproj = path, None
-    if type in ("vlm", "path") and os.path.exists(path):
-        files = sorted(os.listdir(folder or "."))
-        mmproj = _pick_mmproj(files)
-        model = _pick_gguf(files)
-        if is_folder and mmproj and model:  # the engine takes a folder for the other kinds only
-            primary = os.path.join(folder, model)
-    return ResolvedModel(
-        id=id,
-        type=type,
-        dir=folder,
-        primary=primary,
-        mmproj=os.path.join(folder, mmproj) if mmproj else None,
-    )
+    if model.mmproj:
+        return model
+    files = sorted(os.listdir(model.dir or "."))
+    mmproj, primary = _pick_mmproj(files), _pick_gguf(files)
+    if not mmproj:
+        return model
+    if primary and os.path.isdir(model.primary):
+        model = replace(model, primary=os.path.join(model.dir, primary))
+    return replace(model, mmproj=os.path.join(model.dir, mmproj))
 
 
 def resolve_model(

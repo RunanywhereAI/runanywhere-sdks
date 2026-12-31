@@ -103,7 +103,11 @@ class _CommonsVadStream(VadStream):
     def __init__(self, format: AudioFormatSpec, options: Optional[VadOptions]) -> None:
         self._format = format
         opts = options or VadOptions()
-        self._detector = runtime.vad(opts.model, opts.activation_threshold)
+        self._detector = (
+            runtime.vad(threshold=opts.activation_threshold)
+            if opts.model is None
+            else _model_detector(opts)
+        )
         self._core = self._detector._core
         self._handle = self._detector._handle
         self._queue: List[VadEvent] = []
@@ -169,6 +173,14 @@ class _CommonsVadStream(VadStream):
             pass
 
 
+def _model_detector(options: VadOptions):
+    """The detector of a model, without what the recording before left in it."""
+    detector = runtime.vad(options.model)
+    # Here and not for each frame, as the core does: a change makes the engine start again.
+    detector.start_recording(options.activation_threshold)
+    return detector
+
+
 @contextmanager
 def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
     """The detector for one whole recording.
@@ -177,7 +189,7 @@ def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
     its own, which hears the start of the recording before the session does.
     """
     if options.model is not None:
-        yield runtime.vad(options.model, options.activation_threshold)
+        yield _model_detector(options)
         return
     detector = runtime.energy_detector(options.activation_threshold)
     try:
@@ -228,8 +240,12 @@ def _feed_session(
     core.vad_set_stream_callback(handle, _on_event)
     try:
         session_id = int(core.vad_stream_start(handle, _vad_options_bytes(options)))
-        for start in range(0, len(pcm16), _FRAME_BYTES):
-            core.vad_stream_feed(session_id, pcm16[start : start + _FRAME_BYTES])
+        try:
+            for start in range(0, len(pcm16), _FRAME_BYTES):
+                core.vad_stream_feed(session_id, pcm16[start : start + _FRAME_BYTES])
+        except Exception:
+            core.vad_stream_cancel(session_id)
+            raise
         core.vad_stream_stop(session_id)
     finally:
         core.vad_unset_stream_callback(handle)

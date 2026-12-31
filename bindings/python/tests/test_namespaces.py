@@ -15,7 +15,9 @@ import pytest  # noqa: E402
 
 import runanywhere as ra  # noqa: E402
 from runanywhere import (  # noqa: E402
+    AudioEncoding,
     AudioFormat,
+    AudioFormatSpec,
     AudioInput,
     DiarizationOptions,
     EmbedOptions,
@@ -23,7 +25,9 @@ from runanywhere import (  # noqa: E402
     ImageInput,
     ImageOptions,
     LlmOptions,
+    ModelCategory,
     ModelRef,
+    ModelRegistration,
     PoolingMode,
     SDKException,
     SegmentationOptions,
@@ -210,19 +214,30 @@ def test_activation_threshold_reaches_the_detector(sdk) -> None:
     assert sdk.args_of("create_vad") == (0.7,)
 
 
-def test_activation_threshold_is_set_on_a_model_before_the_stream(sdk, sherpa_dir) -> None:
+def test_a_model_detector_starts_each_recording_afresh(sdk, sherpa_dir) -> None:
     # The core swaps the threshold for each frame when the detector has another one, and that
-    # makes the engine forget what it heard.
+    # makes the engine forget what it heard. So it is set before the stream.
     ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir, activation_threshold=0.7))
-    calls = [name for name, _args in sdk.calls]
-    assert sdk.args_of("vad_set_threshold")[1] == 0.7
-    assert (
-        calls.index("load_vad_model")
-        < calls.index("vad_set_threshold")
-        < calls.index("vad_stream_start")
-    )
+    ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir))
+    ra.vad.open_stream(
+        AudioFormatSpec(AudioEncoding.PCM16, 16000), VadOptions(model=sherpa_dir)
+    ).close()
+    steps = ("load_vad_model", "vad_set_threshold", "vad_reset", "vad_stream_start")
+    calls = [(name, args) for name, args in sdk.calls if name in steps]
+    assert [name for name, _args in calls] == [steps[0], *steps[1:], *steps[1:], *steps[1:]]
+    assert [args[1] for name, args in calls if name == "vad_set_threshold"] == [0.7, 0.5, 0.5]
     ra.models.unload(sherpa_dir)
     assert ra.models.state().loaded == {}
+
+
+def test_a_recording_that_fails_leaves_no_session(sdk, monkeypatch) -> None:
+    def refuse(session_id: int, audio_bytes: bytes) -> None:
+        raise SDKException.generation_failed("the engine refused")
+
+    monkeypatch.setattr(sdk, "vad_stream_feed", refuse)
+    with pytest.raises(SDKException, match="the engine refused"):
+        ra.vad.detect(_wav(0.1))
+    assert sdk.count("vad_stream_cancel") == 1 and sdk.count("unload_vad") == 1
 
 
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
@@ -587,7 +602,7 @@ def test_diarize_passes_options_through(sdk, sortformer_dir) -> None:
 # --------------------------------------------------------------------------- lora
 # native/module.cpp binds lora_*_proto (rac_lora_*_proto). Commons owns optional
 # scale resolution — unset scale is forwarded without coercing to 1.0.
-def test_lora_apply_remove_and_list_round_trip(sdk, gguf, tmp_path) -> None:
+def test_lora_apply_remove_and_list_round_trip(sdk, gguf) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))  # a resident LLM is required
     assert ra.lora.list().applied == []
 
@@ -597,54 +612,37 @@ def test_lora_apply_remove_and_list_round_trip(sdk, gguf, tmp_path) -> None:
     assert state.applied[0].id == "adapter.gguf" and state.applied[0].scale == 0.5
     _nbytes, recorded, keep_existing = sdk.args_of("lora_apply_proto")
     assert keep_existing is True
-    assert recorded == (("", "adapter.gguf", True, 0.5),)
+    assert recorded == (("adapter", "adapter.gguf", True, 0.5),)
 
     ra.lora.remove("adapter.gguf")
     assert ra.lora.list().applied == []
+    with pytest.raises(SDKException, match="not applied"):
+        ra.lora.remove("adapter.gguf")
 
-    first, second = str(tmp_path / "a.gguf"), str(tmp_path / "b.gguf")
-    for path in (first, second):
-        with open(path, "wb") as file:
-            file.write(b"GGUF")
-        ra.lora.apply(path)
+    ra.lora.apply("adapter.gguf")
     # Unset scale must reach commons without a host-side 1.0 default.
     _nbytes, recorded, _keep = [
         args for name, args in sdk.calls if name == "lora_apply_proto"
     ][-1]
-    assert recorded == (("", second, False, None),)
-    ra.lora.remove(first)
-    assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(second, 1.0)]
-    with pytest.raises(SDKException):
-        ra.lora.remove(first)
+    assert recorded == (("adapter", "adapter.gguf", False, None),)
     ra.lora.remove_all()
     assert ra.lora.list().applied == []
-    assert any(
-        name == "lora_remove_proto" and args[2] is True for name, args in sdk.calls
-    )
 
 
-@pytest.mark.parametrize("damage", ["gone", "overwritten", "refused by the engine"])
-def test_lora_remove_keeps_the_set_when_another_file_does_not_load(
-    damage: str, sdk, gguf, tmp_path
-) -> None:
+def test_lora_remove_does_not_touch_the_other_adapters(sdk, gguf, tmp_path) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))
-    paths = [tmp_path / name for name in ("first.gguf", "other.gguf", "third.gguf")]
+    # The files are not there: an adapter that is applied needs its file no longer.
+    paths = [str(tmp_path / folder / "style.gguf") for folder in ("a", "b", "c")]
     for path in paths:
-        path.write_bytes(b"GGUF")
-        ra.lora.apply(str(path), scale=0.5)
-    left = {str(path) for path in paths}
-    if damage == "gone":
-        paths[1].unlink()
-    elif damage == "overwritten":
-        paths[1].write_bytes(b"other data")
-    else:
-        sdk.lora_broken_paths = {str(paths[1])}
-        left.discard(str(paths[1]))  # nothing can bring this one back
-    with pytest.raises(SDKException, match="other.gguf"):
-        ra.lora.remove(str(paths[0]))
-    applied = ra.lora.list().applied
-    assert {adapter.id for adapter in applied} == left
-    assert {adapter.scale for adapter in applied} == {0.5}
+        ra.lora.apply(path, scale=0.5)
+    ids = [args[0] for name, args in sdk.calls if name == "lora_register_proto"]
+    assert len(set(ids)) == 3, "adapters with one file name need ids of their own"
+    assert not any(str(tmp_path) in adapter_id for adapter_id in ids), "ids go into telemetry"
+    ra.lora.remove(paths[0])
+    ra.lora.apply(paths[1], scale=0.25)
+    ra.lora.remove(paths[2])
+    assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(paths[1], 0.25)]
+    assert sdk.count("lora_apply_proto") == 4, "a removal applied something"
 
 
 def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
@@ -702,6 +700,31 @@ def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf
     assert ra.models.state().loaded == {}
     ra.stt.transcribe(_wav(0.2), SttOptions(model=sherpa_dir))
     assert sdk.count("load_stt_model") == 2
+
+
+@pytest.mark.parametrize("end", ["close", "reset"])
+def test_a_model_of_a_voice_session_cannot_be_replaced(
+    end: str, sdk, sherpa_dir, gguf, tmp_path
+) -> None:
+    def register(path: str) -> None:
+        ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=path))
+
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+    register(gguf)
+    session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef("mine"), ModelRef(sherpa_dir))
+    register(gguf)
+    with pytest.raises(SDKException, match="close the voice session"):
+        register(str(other))
+    with pytest.raises(SDKException, match="close the voice session"):
+        ra.models.unregister("mine")
+    if end == "close":
+        session.close()
+    else:
+        ra.reset()
+        ra.initialize()
+    register(str(other))
+    ra.models.unregister("mine")
 
 
 def test_voice_session_reports_unavailable_when_symbols_missing(sdk, monkeypatch) -> None:

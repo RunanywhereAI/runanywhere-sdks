@@ -30,6 +30,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from .inputs import InferenceFramework
+
 ModelType = Literal[
     "llm", "vlm", "embedder", "stt", "tts", "vad", "diarization", "segmentation", "diffusion"
 ]
@@ -60,6 +62,7 @@ class CatalogEntry:
     size_mb: int | None = None
     heavy: bool = False
     path: str | None = None  # the caller's own file or folder: nothing to download or delete
+    framework: InferenceFramework | None = None  # the caller's choice; unset is the one for `type`
 
 
 def _llm(

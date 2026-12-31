@@ -43,6 +43,7 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
             primary=registration.path,
             label=registration.label,
             path=registration.path,
+            framework=registration.framework,
         )
     urls = ([registration.url] if registration.url else []) + list(registration.files)
     if not urls:
@@ -60,6 +61,7 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
         mmproj=_pick_mmproj(names),
         archive=registration.archive,
         label=registration.label,
+        framework=registration.framework,
     )
 
 
@@ -113,24 +115,29 @@ class Models:
 
         Raises:
             SDKException: the registration is incomplete, the category is unsupported, or
-                another model is loaded with this id; call :meth:`unload` first.
+                another model is loaded with this id; call :meth:`unload` or close the
+                voice session first.
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")
         entry = _entry(model)
         before = CATALOG.get(model.id)
         is_same = before is not None and replace(before, label=entry.label) == entry
-        if not is_same and runtime.category_of_resident(model.id) is not None:
-            raise SDKException.invalid_state(
-                f"Model '{model.id}' is currently loaded. Call models.unload('{model.id}') before "
-                "you register another model with this id."
-            )
+        if not is_same:
+            self._require_unloaded(model.id, "you register another model with this id")
         if entry.path is not None:
-            runtime.register_native(
-                resolve_local(model.id, entry.type, entry.path), model.category
-            )
+            resolved = resolve_local(model.id, entry.type, entry.path)
+            runtime.register_native(resolved, model.category, entry.framework)
         CATALOG[model.id] = entry
         return runtime.model_info(model.id)
+
+    @staticmethod
+    def _require_unloaded(id: str, action: str) -> None:
+        if runtime.is_loaded(id):
+            raise SDKException.invalid_state(
+                f"Model '{id}' is currently loaded. Call models.unload('{id}'), or close the voice "
+                f"session that uses it, before {action}."
+            )
 
     def download(self, id: str) -> Iterator[DownloadEvent]:
         """Download a model, streaming progress then a terminal ``completed`` event.
@@ -193,8 +200,14 @@ class Models:
         """Remove a downloaded model's files.
 
         Raises:
-            SDKException: the id escapes the models directory, or nothing is downloaded.
+            SDKException: the id escapes the models directory, nothing is downloaded, or
+                the model was registered with a ``path``, whose files are never deleted.
         """
+        entry = CATALOG.get(id)
+        if entry is not None and entry.path is not None:
+            raise SDKException.invalid_state(
+                f"Model '{id}' uses your own files at {entry.path}. Call models.unregister('{id}')."
+            )
         root = os.path.realpath(models_root())
         directory = os.path.realpath(os.path.join(root, id))
         try:
@@ -282,10 +295,7 @@ class Models:
         info = self.get(id)
         if info is None:
             raise SDKException.model_not_found(id)
-        if runtime.resident_id(info.category) == id:
-            raise SDKException.invalid_state(
-                f"Model '{id}' is currently loaded. Call models.unload('{id}') before unregister."
-            )
+        self._require_unloaded(id, "unregister")
         if info.downloaded and CATALOG[id].path is None:
             raise SDKException.invalid_state(
                 f"Model '{id}' still has local artifacts. Call models.delete('{id}') before unregister."

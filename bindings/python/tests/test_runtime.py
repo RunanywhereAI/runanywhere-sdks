@@ -17,9 +17,16 @@ if _PKG_PARENT not in sys.path:
 import pytest  # noqa: E402
 
 import runanywhere as ra  # noqa: E402
-from runanywhere import ErrorCode, LoadOptions, ModelCategory, SDKException  # noqa: E402
+from runanywhere import (  # noqa: E402
+    ErrorCode,
+    InferenceFramework,
+    LoadOptions,
+    ModelCategory,
+    SDKException,
+)
 from runanywhere._runtime import runtime  # noqa: E402
 from runanywhere.catalog import CATALOG  # noqa: E402
+from runanywhere.download import models_root  # noqa: E402
 
 
 # --------------------------------------------------------------------------- lifecycle
@@ -131,7 +138,7 @@ def test_capabilities_reports_bound_modalities_when_the_core_exports_them(sdk) -
 def test_capabilities_is_honest_about_an_unrebuilt_core(sdk, monkeypatch) -> None:
     # An old native _core built before these bindings existed simply lacks the attribute
     # (methods live on the class, not the instance, so patch the class).
-    monkeypatch.delattr(type(sdk), "lora_apply_proto")
+    monkeypatch.delattr(type(sdk), "lora_register_proto")
     monkeypatch.delattr(type(sdk), "load_diarization_model")
     monkeypatch.delattr(type(sdk), "load_segmentation_model")
     monkeypatch.delattr(type(sdk), "create_voice_agent")
@@ -351,6 +358,23 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
     ra.models.unregister("my-llm")
 
 
+@pytest.mark.parametrize(
+    ("category", "chosen", "expected"),
+    [
+        (ModelCategory.LANGUAGE, None, InferenceFramework.LLAMACPP),
+        (ModelCategory.LANGUAGE, InferenceFramework.ONNX, InferenceFramework.ONNX),
+        (ModelCategory.VOICE_ACTIVITY_DETECTION, None, InferenceFramework.SHERPA),
+    ],
+)
+def test_a_registered_model_keeps_its_engine(category, chosen, expected, sdk, gguf) -> None:
+    from runanywhere import ModelRegistration
+
+    info = ra.models.register(ModelRegistration("mine", category, path=gguf, framework=chosen))
+    assert info.framework == expected
+    assert sdk.args_of("register_model")[2] == int(expected)
+    assert ra.models.load("mine").actual_backend == expected
+
+
 def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:
     from runanywhere import ModelRegistration
 
@@ -361,7 +385,8 @@ def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:
     assert sdk.args_of("load_model")[:2] == (gguf, "my-llm")
     assert ra.models.state().storage_used_bytes == 0  # it is not one of our downloads
     ra.models.unload("my-llm")
-    with pytest.raises(SDKException):
+    os.makedirs(os.path.join(models_root(), "my-llm"))  # from a download with this id before
+    with pytest.raises(SDKException, match="unregister"):
         ra.models.delete("my-llm")
     ra.models.unregister("my-llm")
     assert ra.models.get("my-llm") is None and os.path.exists(gguf)
@@ -394,6 +419,15 @@ def test_a_registered_voice_activity_model_loads_the_path_itself(sdk, tmp_path) 
         assert loaded[-1][1:3] == (path, "ears")
         ra.models.unload("ears")
         ra.models.unregister("ears")
+
+
+def test_a_model_loads_from_a_folder_that_cannot_be_listed(sdk, gguf, monkeypatch) -> None:
+    def refuse(path: str) -> None:
+        raise PermissionError(path)
+
+    monkeypatch.setattr("runanywhere.download.os.listdir", refuse)
+    ra.models.load(gguf)
+    assert sdk.args_of("load_model")[0] == gguf
 
 
 def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> None:

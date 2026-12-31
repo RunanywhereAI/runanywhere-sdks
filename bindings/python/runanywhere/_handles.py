@@ -8,15 +8,16 @@ and hold these handles through :mod:`runanywhere._runtime`. Each class is a thin
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
 import threading
-from contextlib import suppress
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, TypeVar
+from typing import Any, AsyncIterator, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
 import numpy as np
 
 from ._generation import StreamDelta
 from ._streaming import aiter_tokens, iter_tokens
+from .download import _short_hash
 from .errors import SDKException
 from .results import AppliedAdapter, FinishReason, Synthesis
 
@@ -45,13 +46,13 @@ def _rebuild_gap(name: str, symbols: str) -> SDKException:
     )
 
 
-def _is_gguf(path: str) -> bool:
-    """True when ``path`` can be read and begins like a GGUF file."""
-    try:
-        with open(path, "rb") as file:
-            return file.read(4) == b"GGUF"
-    except OSError:
-        return False
+def _lora_id(path: str, applied: Iterable[Any]) -> str:
+    """The id of an adapter: its file name, never its folder, because ids go into telemetry."""
+    name = os.path.basename(path)
+    name = name[: -len(".gguf")] if name.lower().endswith(".gguf") else name
+    if any(other.adapter_id == name and other.adapter_path != path for other in applied):
+        return f"{name}-{_short_hash(path)}"
+    return name
 
 
 def _parse_lora_state(raw: Any) -> Any:
@@ -334,81 +335,64 @@ class LLMModel:
     # -- LoRA (lifecycle proto ABI — commons owns optional scale resolution) -
     def lora_apply(self, adapter_path: str, scale: Optional[float]) -> None:
         """Load and apply a LoRA adapter; unset ``scale`` is left unset for commons."""
-        self._apply_adapters({adapter_path: scale}, keep_existing=True)
-
-    def _apply_adapters(
-        self, scale_of: Dict[str, Optional[float]], *, keep_existing: bool
-    ) -> None:
         self._ensure_loaded()
-        if not hasattr(self._core, "lora_apply_proto"):
-            raise _rebuild_gap("lora.apply", "lora_apply_proto")
+        if not hasattr(self._core, "lora_register_proto"):
+            raise _rebuild_gap("lora.apply", "lora_register_proto")
         from ._proto import lora_options_pb2 as lora_pb
 
-        req = lora_pb.LoraApplyRequest()
-        req.keep_existing = keep_existing
-        for path, scale in scale_of.items():
-            # No adapter_id: commons takes one only for an adapter of its catalog.
-            adapter = req.adapters.add()
-            adapter.adapter_path = path
-            if scale is not None:
-                adapter.scale = float(scale)
-        raw = self._core.lora_apply_proto(req.SerializeToString())
+        state = self._lora_state()
+        # Commons removes one adapter only by the id that it has in the catalog of commons.
+        entry = lora_pb.LoraAdapterCatalogEntry(
+            id=_lora_id(adapter_path, state.loaded_adapters),
+            compatible_models=[state.base_model_id],
+        )
+        self._core.lora_register_proto(entry.SerializeToString())
+        req = lora_pb.LoraApplyRequest(keep_existing=True)
+        adapter = req.adapters.add(adapter_id=entry.id, adapter_path=adapter_path)
+        if scale is not None:
+            adapter.scale = float(scale)
         result = lora_pb.LoraApplyResult()
-        result.ParseFromString(bytes(raw))
+        result.ParseFromString(bytes(self._core.lora_apply_proto(req.SerializeToString())))
         if result.HasField("error"):
             raise SDKException.from_proto(result.error)
 
     def lora_remove(self, adapter_path: str) -> None:
-        """Remove one adapter by the path used in :meth:`lora_apply`.
-
-        Commons removes by catalog id, which a path does not have, so the other adapters
-        replace the whole set.
-        """
-        applied: Dict[str, Optional[float]] = {a.id: a.scale for a in self.lora_list()}
-        if adapter_path not in applied:
+        """Remove one adapter by the path used in :meth:`lora_apply`."""
+        ids = [
+            adapter.adapter_id
+            for adapter in self._lora_state().loaded_adapters
+            if adapter.adapter_path == adapter_path
+        ]
+        if not ids:
             raise SDKException.invalid_input(f"LoRA adapter {adapter_path!r} is not applied")
-        others = {path: scale for path, scale in applied.items() if path != adapter_path}
-        if not others:
-            self.lora_remove_all()
-            return
-        # Commons drops the whole set before it loads the new one.
-        unusable = [path for path in others if not _is_gguf(path)]
-        if unusable:
-            raise SDKException.invalid_state(
-                f"cannot remove {adapter_path!r}: the others have to be loaded again, and "
-                f"these files cannot: {', '.join(unusable)}. lora.remove_all() still works"
-            )
-        try:
-            self._apply_adapters(others, keep_existing=False)
-        except SDKException:
-            left = {adapter.id for adapter in self.lora_list()}
-            for path, scale in applied.items():
-                if path not in left:
-                    with suppress(SDKException):  # the one that failed may fail again
-                        self.lora_apply(path, scale)
-            raise
+        self._remove_adapters(adapter_ids=ids)
 
     def lora_remove_all(self) -> None:
         """Remove every adapter currently applied."""
-        self._ensure_loaded()
-        if not hasattr(self._core, "lora_remove_proto"):
-            raise _rebuild_gap("lora.remove_all", "lora_remove_proto")
-        from ._proto import lora_options_pb2 as lora_pb
-
-        req = lora_pb.LoraRemoveRequest()
-        req.clear_all = True
-        _parse_lora_state(self._core.lora_remove_proto(req.SerializeToString()))
+        self._remove_adapters(clear_all=True)
 
     def lora_list(self) -> List[AppliedAdapter]:
         """Adapters currently applied, as commons reports them."""
-        if not hasattr(self._core, "lora_list_proto"):
-            raise _rebuild_gap("lora.list", "lora_list_proto")
-        state = _parse_lora_state(self._core.lora_list_proto(b""))
         return [
-            AppliedAdapter(id=info.adapter_id or info.adapter_path, scale=float(info.scale))
-            for info in state.loaded_adapters
+            AppliedAdapter(id=info.adapter_path, scale=float(info.scale))
+            for info in self._lora_state().loaded_adapters
             if info.applied
         ]
+
+    def _lora_state(self) -> Any:
+        self._ensure_loaded()
+        if not hasattr(self._core, "lora_list_proto"):
+            raise _rebuild_gap("lora.list", "lora_list_proto")
+        return _parse_lora_state(self._core.lora_list_proto(b""))
+
+    def _remove_adapters(self, **which: Any) -> None:
+        self._ensure_loaded()
+        if not hasattr(self._core, "lora_remove_proto"):
+            raise _rebuild_gap("lora.remove", "lora_remove_proto")
+        from ._proto import lora_options_pb2 as lora_pb
+
+        request = lora_pb.LoraRemoveRequest(**which)
+        _parse_lora_state(self._core.lora_remove_proto(request.SerializeToString()))
 
 
 class VLMModel:
@@ -553,11 +537,18 @@ class Vad:
     def __init__(self, core: Any, handle: int) -> None:
         self._core = core
         self._handle = handle
+        self._model_threshold = 0.0  # known once a model is loaded
         self._unloaded = False
 
     def load_model(self, model_path: str, *, id: str | None = None, name: str | None = None) -> None:
         """Upgrade this detector to a model VAD (a directory of Silero/sherpa files)."""
         self._core.load_vad_model(self._handle, model_path, id, name)
+        self._model_threshold = self._core.vad_get_threshold(self._handle)
+
+    def start_recording(self, threshold: Optional[float]) -> None:
+        """Forget the recording before. An unset ``threshold`` is the one of the model."""
+        self.set_threshold(self._model_threshold if threshold is None else threshold)
+        self.reset()
 
     def process(self, samples: np.ndarray) -> bool:
         """True if this frame of float samples contains speech."""
@@ -736,9 +727,10 @@ class DiffusionModel:
 class VoiceAgent:
     """A standalone voice-agent handle (file-PCM turns; STT → LLM → TTS)."""
 
-    def __init__(self, core: Any, handle: int) -> None:
+    def __init__(self, core: Any, handle: int, model_ids: Sequence[str] = ()) -> None:
         self._core = core
         self._handle = handle
+        self.model_ids = tuple(model_ids)  # what it keeps loaded
         self._unloaded = False
 
     def process_turn(self, pcm16: bytes) -> dict:
@@ -760,5 +752,6 @@ class VoiceAgent:
             return
         self._core.destroy_voice_agent(self._handle)  # refused in a vad stream callback
         self._unloaded = True
+        self.model_ids = ()
 
     close = unload
