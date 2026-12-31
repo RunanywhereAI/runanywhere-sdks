@@ -225,11 +225,51 @@ int test_prepare_prompt_proto_defaults_schema_into_prompt() {
     return 0;
 }
 
+int test_prepare_prompt_proto_nullable_scalar() {
+    const std::string schema = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
+    runanywhere::v1::StructuredOutputParseRequest request;
+    request.set_text("Return a name");
+    request.mutable_options()->set_schema(schema);
+    std::string bytes;
+    ASSERT_TRUE(request.SerializeToString(&bytes));
+
+    rac_proto_buffer_t buffer{};
+    ASSERT_EQ_INT(rac_structured_output_prepare_prompt_proto(
+                      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &buffer),
+                  RAC_SUCCESS);
+    runanywhere::v1::StructuredOutputPromptResult result;
+    const bool parsed = result.ParseFromArray(buffer.data, static_cast<int>(buffer.size));
+    rac_proto_buffer_free(&buffer);
+    ASSERT_TRUE(parsed && !result.has_error() && !result.grammar().empty());
+    ASSERT_SUBSTR(result.prepared_prompt().c_str(), "Return a name");
+    for (const auto* prompt : {&result.system_prompt(), &result.prepared_prompt()}) {
+        ASSERT_TRUE(prompt->find(schema) != std::string::npos);
+        ASSERT_SUBSTR(prompt->c_str(), "JSON value");
+        ASSERT_TRUE(prompt->find("Start with {") == std::string::npos);
+    }
+    for (const auto* answer : {R"("abc")", "null", R"("text {}")"}) {
+        request.set_text(std::string("  ") + answer + "\n");
+        ASSERT_TRUE(request.SerializeToString(&bytes));
+        rac_proto_buffer_t output{};
+        ASSERT_EQ_INT(rac_structured_output_validate_proto(
+                          reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &output),
+                      RAC_SUCCESS);
+        runanywhere::v1::StructuredOutputValidation validation;
+        const bool ok = validation.ParseFromArray(output.data, static_cast<int>(output.size));
+        rac_proto_buffer_free(&output);
+        ASSERT_TRUE(ok && validation.is_valid() && validation.contains_json());
+        ASSERT_EQ_STR(validation.extracted_json().c_str(), answer);
+    }
+    return 0;
+}
+
 int test_prepare_prompt_proto_rejects_schema_compile_errors() {
     const struct {
         const char* schema;
         const char* message;
     } cases[] = {
+        {R"({"oneOf":[{"type":"object"}]})", "unsupported schema keyword: oneOf"},
+        {R"({"allOf":[{"type":"object"}]})", "unsupported schema keyword: allOf"},
         {"{not-json", "schema is not valid JSON"},
         {R"({"type":["string","null"]})",
          "unsupported schema value type: [json.exception.type_error.302] type must be string, but "
@@ -391,6 +431,8 @@ int main() {
          .fn = test_prepare_prompt_proto_uses_generated_contract},
         {.name = "prepare_prompt_proto_defaults_schema_into_prompt",
          .fn = test_prepare_prompt_proto_defaults_schema_into_prompt},
+        {.name = "prepare_prompt_proto_nullable_scalar",
+         .fn = test_prepare_prompt_proto_nullable_scalar},
         {.name = "prepare_prompt_proto_rejects_schema_compile_errors",
          .fn = test_prepare_prompt_proto_rejects_schema_compile_errors},
         {.name = "prepare_prompt_proto_rejects_invalid_transport",

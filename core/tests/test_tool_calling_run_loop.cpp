@@ -375,9 +375,6 @@ runanywhere::v1::ToolDefinition make_search_web_tool() {
 
 runanywhere::v1::ToolCallingSessionCreateRequest make_request(const std::string& prompt,
                                                               uint32_t max_tool_calls = 0) {
-    // ToolCallingSessionCreateRequest collapsed to 3 fields — prompt(1),
-    // history(2), ToolCallingOptions options(3)
-    // (tools-collapse-options-and-session-request, idl/tool_calling.proto).
     // max_tokens/temperature were deleted outright with no replacement home
     // (they duplicated the enclosing LLMGenerationOptions this standalone
     // request has none of); callers now get GenerationState's own defaults
@@ -1372,6 +1369,37 @@ int test_search_web_synthesis_is_current_compact_and_attributed() {
     }
 
     rac_proto_buffer_free(&out);
+    // Attribution belongs in the tool result, never after a JSON answer.
+    for (bool include : {true, false}) {
+        set_responses({
+            R"(<tool_call>{"tool":"search_web","arguments":{"query":"target API"}}</tool_call>)",
+            R"("API 35")",
+        });
+        request.mutable_structured_output()->set_schema(R"({"type":"string"})");
+        request.mutable_structured_output()->set_include_schema_in_prompt(include);
+        serialize(request, &bytes);
+        ExecutorState search;
+        search.result_jsons.emplace_back(
+            R"({"source_url":"https://example.com/api","summary":"API 35"})");
+        rac_proto_buffer_init(&out);
+        CHECK(run_loop(bytes.data(), bytes.size(), executor_callback, &search, &out) == RAC_SUCCESS,
+              "structured search succeeds");
+        runanywhere::v1::ToolCallingResult answer;
+        CHECK(answer.ParseFromArray(out.data, static_cast<int>(out.size)) &&
+                  answer.text() == R"("API 35")" && answer.tool_results_size() == 1 &&
+                  answer.tool_results(0).result_json().find("https://example.com/api") !=
+                      std::string::npos,
+              "structured search preserves the JSON string and source metadata");
+        const auto turns = generation_captures();
+        if (include) {
+            CHECK(turns.size() == 2 &&
+                      turns.back().system_prompt.find(R"({"type":"string"})") !=
+                          std::string::npos &&
+                      turns.back().system_prompt.find("Start with {") == std::string::npos,
+                  "string schemas receive guidance without object delimiters");
+        }
+        rac_proto_buffer_free(&out);
+    }
     cleanup_environment();
     return 0;
 }
@@ -2351,6 +2379,8 @@ int test_tool_decision_hint_gated_on_auto_path() {
         auto request = make_request("What is the capital of France?");
         *request.mutable_options()->add_tools() = make_calculate_tool();
         request.mutable_options()->set_system_prompt("You are Halo, a concise assistant.");
+        request.mutable_structured_output()->set_schema(R"({"type":"object"})");
+        request.mutable_structured_output()->set_include_schema_in_prompt(false);
         std::vector<uint8_t> bytes;
         serialize(request, &bytes);
         ExecutorState exec;
@@ -2365,6 +2395,8 @@ int test_tool_decision_hint_gated_on_auto_path() {
             const auto hint_pos = captures[0].system_prompt.find(kHint);
             CHECK(caller_pos != std::string::npos, "caller system prompt is preserved");
             CHECK(hint_pos != std::string::npos, "tool-decision hint is appended");
+            CHECK(captures[0].system_prompt.find("JSON generator") == std::string::npos,
+                  "explicit opt-out skips schema instructions and extra synthesis");
             CHECK(caller_pos < hint_pos, "caller content precedes the appended hint");
         }
         rac_proto_buffer_free(&out);
@@ -2376,6 +2408,7 @@ int test_tool_decision_hint_gated_on_auto_path() {
     set_responses({"Here is a direct answer."});
     {
         auto request = make_request("Answer directly.");
+        request.mutable_structured_output()->set_schema(R"({"type":"object"})");
         request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_NONE);
         std::vector<uint8_t> bytes;
         serialize(request, &bytes);
@@ -2387,6 +2420,8 @@ int test_tool_decision_hint_gated_on_auto_path() {
         const auto captures = generation_captures();
         CHECK(captures.size() == 1, "NONE generates once");
         if (captures.size() == 1) {
+            CHECK(captures[0].system_prompt.find("JSON generator") != std::string::npos,
+                  "NONE is a final answer on the first generation");
             CHECK(captures[0].system_prompt.find(kHint) == std::string::npos,
                   "NONE withholds the tool-decision hint (tools suppressed)");
         }
@@ -2421,10 +2456,12 @@ int test_tool_decision_hint_gated_on_auto_path() {
         return 1;
     set_responses({
         R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)",
-        "The weather in Tokyo is sunny.",
+        R"({"temp":25})",
     });
     {
         auto request = make_request("Weather in Tokyo?");
+        request.mutable_options()->set_system_prompt("Caller context");
+        request.mutable_structured_output()->set_schema(R"({"type":"object"})");
         std::vector<uint8_t> bytes;
         serialize(request, &bytes);
         ExecutorState exec;
@@ -2438,11 +2475,80 @@ int test_tool_decision_hint_gated_on_auto_path() {
         const auto captures = generation_captures();
         CHECK(captures.size() == 2, "decision + synthesis = two generations");
         if (captures.size() == 2) {
+            CHECK(captures[0].prompt.find("Caller context") == std::string::npos &&
+                      captures[1].prompt.find("Caller context") == std::string::npos,
+                  "caller prompt is only sent through the engine system channel");
+            CHECK(captures[0].system_prompt.find("Caller context") == 0 &&
+                      captures[0].system_prompt.find("JSON generator") == std::string::npos,
+                  "tool decision keeps caller context without JSON-only instructions");
+            const auto schema = captures[1].system_prompt.find(R"({"type":"object"})");
+            CHECK(captures[1].system_prompt.find("Caller context") == 0 &&
+                      schema != std::string::npos &&
+                      schema == captures[1].system_prompt.rfind(R"({"type":"object"})"),
+                  "synthesis includes schema once after caller context");
             CHECK(captures[0].system_prompt.find(kHint) != std::string::npos,
                   "decision turn carries the hint");
             CHECK(captures[1].system_prompt.find(kHint) == std::string::npos,
                   "synthesis turn drops the hint (no tool decision to make)");
         }
+        rac_proto_buffer_free(&out);
+    }
+
+    // A nullable scalar answer cannot satisfy an object-only prompt.
+    if (!load_mock_llm())
+        return 1;
+    {
+        const std::string schema = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
+        auto request = make_request("Return a name if known.");
+        request.mutable_structured_output()->set_schema(schema);
+        set_responses({"No tools needed.", "null"});
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        ExecutorState exec;
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out) == RAC_SUCCESS,
+              "nullable scalar generation succeeds");
+        const auto turns = generation_captures();
+        CHECK(turns.size() == 2 && turns.front().system_prompt.find(schema) == std::string::npos &&
+                  turns.back().system_prompt.find(schema) != std::string::npos &&
+                  turns.back().system_prompt.find("JSON value") != std::string::npos &&
+                  turns.back().system_prompt.find("Start with {") == std::string::npos,
+              "only the final turn receives nullable scalar guidance");
+        rac_proto_buffer_free(&out);
+    }
+
+    // F) AUTO declines a call. The final JSON can itself look like a tool invocation.
+    if (!load_mock_llm())
+        return 1;
+    const std::string answer = R"({"tool":"get_weather","arguments":{"location":"Tokyo"}})";
+    set_responses({"No tools needed.", answer});
+    {
+        auto request = make_request("Describe a tool.");
+        request.mutable_options()->set_system_prompt("Custom tool instructions");
+        request.mutable_options()->set_replace_system_prompt(true);
+        request.mutable_structured_output()->set_schema(R"({"type":"object"})");
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        ExecutorState exec;
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(run_loop(bytes.data(), bytes.size(), executor_callback, &exec, &out) == RAC_SUCCESS,
+              "AUTO abstention succeeds");
+        const auto captures = generation_captures();
+        CHECK(captures.size() == 2, "abstention triggers one schema answer");
+        if (captures.size() == 2) {
+            CHECK(captures[0].prompt == "User: Describe a tool." &&
+                      captures[0].system_prompt.find("Custom tool instructions") == 0,
+                  "replacement mode omits the tool body and preserves the system prompt");
+            CHECK(captures[1].prompt == request.prompt() &&
+                      captures[1].system_prompt.find("JSON generator") != std::string::npos,
+                  "tools are removed on the final turn");
+        }
+        runanywhere::v1::ToolCallingResult result;
+        CHECK(result.ParseFromArray(out.data, static_cast<int>(out.size)) &&
+                  result.text() == answer && result.is_complete() && exec.invocation_count == 0,
+              "final JSON is data even when it resembles a tool call");
         rac_proto_buffer_free(&out);
     }
 
@@ -2758,7 +2864,7 @@ int main() {
         test_required_with_no_tools_rejected();
         test_required_on_grammar_backend();
         test_grammar_backend_rejects_unknown_bare_call();
-        test_tool_decision_hint_gated_on_auto_path();
+        fail_count += test_tool_decision_hint_gated_on_auto_path();
         test_disable_thinking_directive_is_engine_gated();
         test_thinking_content_stripped_from_answer();
         test_max_tool_calls_capped();

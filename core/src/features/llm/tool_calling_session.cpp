@@ -108,6 +108,8 @@ struct ToolCallingSession {
     bool grammar_backend = false;
 
     rac::llm::tool_calling::GenerationState generation;
+    std::string final_system_prompt;
+    bool has_schema = false;
     rac::llm::tool_calling::GenerationTelemetryAgg telemetry;
     bool telemetry_published = false;  // guarded by mu
 
@@ -391,7 +393,9 @@ void emit_final_event(ToolCallingSession& session, bool is_complete) {
     // STOP from the call-list size.
     final_result->set_finish_reason(session.last_finish_reason);
     rac::llm::tool_calling::set_tool_result_usage(final_result, session.telemetry);
-    rac::llm::tool_calling::ensure_web_search_attribution(final_result);
+    if (!session.has_schema) {
+        rac::llm::tool_calling::ensure_web_search_attribution(final_result);
+    }
     emit_event(session, std::move(event));
 }
 
@@ -433,9 +437,6 @@ runanywhere::v1::ToolCallingOptions build_options_snapshot(const ToolCallingSess
     // (idl/tool_calling.proto, llm-tool-options-no-shadow) — they duplicated
     // the enclosing LLMGenerationOptions wherever one exists; there is no
     // field here to forward session.generation.{max_tokens,temperature} onto.
-    if (!session.generation.system_prompt.empty()) {
-        options.set_system_prompt(session.generation.system_prompt);
-    }
     // Honor request-level tool_choice / forced_tool_name on the
     // snapshot consumed by the format/validate proto helpers.
     if (session.has_tool_choice) {
@@ -455,6 +456,8 @@ std::string build_initial_prompt(const ToolCallingSession& session) {
     runanywhere::v1::ToolPromptFormatRequest request;
     request.set_user_prompt(session.user_prompt);
     *request.mutable_options() = build_options_snapshot(session);
+    rac::llm::tool_calling::prepare_initial_tool_options(request.mutable_options(),
+                                                         session.generation);
 
     const size_t req_size = request.ByteSizeLong();
     std::vector<uint8_t> req_bytes(req_size);
@@ -730,7 +733,7 @@ void dispatch_queued_tool_call(ToolCallingSession& session) {
     session.state = SessionState::kWaitingForTool;
 }
 
-void run_generate_loop(ToolCallingSession& session) {
+void run_generate_loop(ToolCallingSession& session, bool synthesize = false) {
     // A session may suspend for host tool execution between generations. Keep
     // one aggregate across every step and publish only when the logical
     // request becomes terminal (or is explicitly destroyed while suspended).
@@ -750,12 +753,19 @@ void run_generate_loop(ToolCallingSession& session) {
     // grammar gate and the tool-decision system hint below; the shared predicate keeps
     // this in lockstep with the run-loop path.
     const bool more_tools_allowed = can_call_more_tools(session);
-    const bool tools_live_this_turn = rac::llm::tool_calling::tool_grammar_constrained_this_turn(
-        session.has_tool_choice && session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-        !session.all_tool_calls.empty(), more_tools_allowed);
+    const bool tools_live_this_turn =
+        !synthesize &&
+        (session.final_system_prompt.empty() || session.tool_options.tools_size() > 0) &&
+        rac::llm::tool_calling::tool_grammar_constrained_this_turn(
+            session.has_tool_choice &&
+                session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
+            !session.all_tool_calls.empty(), more_tools_allowed);
     if (!tools_live_this_turn) {
         step_generation.grammar_gbnf.clear();
         step_generation.grammar_qhexrt.clear();
+        if (!session.final_system_prompt.empty()) {
+            step_generation.system_prompt = session.final_system_prompt;
+        }
     } else if (session.has_tool_choice &&
                session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
                !session.forced_tool_name.empty()) {
@@ -805,9 +815,10 @@ void run_generate_loop(ToolCallingSession& session) {
         return;
     }
 
-    std::string clean_text;
+    std::string clean_text = response;
     std::vector<runanywhere::v1::ToolCall> parsed_calls;
     const bool has_call =
+        (tools_live_this_turn || session.final_system_prompt.empty()) &&
         parse_tool_call_from_output(session, response, &clean_text, &parsed_calls);
 
     rac::llm::tool_calling::split_display_text_and_thinking(
@@ -818,6 +829,17 @@ void run_generate_loop(ToolCallingSession& session) {
             emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
                              missing_required_tool_call_error(session));
             session.state = SessionState::kFailed;
+            return;
+        }
+        // An AUTO abstention still needs one tools-disabled schema turn.
+        if (tools_live_this_turn && !session.final_system_prompt.empty()) {
+            session.current_prompt = session.all_tool_results.empty()
+                                         ? session.user_prompt
+                                         : build_followup_prompt(session, false);
+            if (session.current_prompt.empty()) {
+                session.current_prompt = session.user_prompt;
+            }
+            run_generate_loop(session, /*synthesize=*/true);
             return;
         }
         emit_llm_chunk(session, session.final_text, true, "stop");
@@ -937,11 +959,6 @@ extern "C" rac_result_t rac_tool_calling_session_create_proto(
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
-    // ToolCallingSessionCreateRequest is now 3 fields — prompt(1), history(2),
-    // ToolCallingOptions options(3) — after tools-collapse-options-and-session-request
-    // (idl/tool_calling.proto). Every knob that used to be re-published here
-    // lives on `options` alone now (temperature/max_tokens have no home at
-    // all — see the comment on build_options_snapshot above).
     const runanywhere::v1::ToolCallingOptions& req_options = request.options();
 
     auto session = std::make_shared<ToolCallingSession>();
@@ -951,6 +968,13 @@ extern "C" rac_result_t rac_tool_calling_session_create_proto(
     session->user_prompt = request.prompt();
     session->generation.top_p = req_options.top_p();
     session->generation.system_prompt = req_options.system_prompt();
+    session->has_schema = !request.structured_output().schema().empty();
+    const auto prompt_rc = rac::llm::tool_calling::prepare_final_prompt(
+        request.structured_output(), session->generation.system_prompt,
+        &session->final_system_prompt);
+    if (prompt_rc != RAC_SUCCESS) {
+        return prompt_rc;
+    }
     session->generation.disable_thinking = req_options.disable_thinking();
     // Prior conversation turns. ToolCallingSessionCreateRequest.history is now
     // `repeated ToolCallingHistoryTurn` (role + content) instead of

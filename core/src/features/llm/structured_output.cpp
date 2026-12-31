@@ -265,11 +265,15 @@ static const char* expected_json_root_name(const char* json_schema) {
         if (type == "array") {
             return "array";
         }
-        if (type != "object") {
-            return "value";
-        }
+        return type == "object" ? "object" : "value";
     }
 
+    // Without an explicit container type, alternatives can permit scalar answers.
+    if (schema.contains("type") || schema.contains("oneOf") || schema.contains("anyOf") ||
+        schema.contains("allOf") || schema.contains("enum") || schema.contains("const") ||
+        schema.contains("$ref")) {
+        return "value";
+    }
     if (schema.contains("items") && !schema.contains("properties")) {
         return "array";
     }
@@ -536,8 +540,8 @@ extern "C" rac_bool_t rac_structured_output_find_complete_json(const char* text,
 // EXTRACT JSON - Ported from Swift lines 102-132
 // =============================================================================
 
-extern "C" rac_result_t rac_structured_output_extract_json(const char* text, char** out_json,
-                                                           size_t* out_length) {
+static rac_result_t extract_json(const char* text, char** out_json, size_t* out_length,
+                                 bool allow_scalar) {
     if (!text || !out_json) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -553,6 +557,20 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
 
     size_t trimmed_len = trim_end - trim_start;
     const char* trimmed = text + trim_start;
+
+    // Scalars must fill the entire response. Check before scanning for containers
+    // so a string such as "text {}" is preserved instead of extracting its braces.
+    if (allow_scalar && *trimmed != '{' && *trimmed != '[' &&
+        json::accept(trimmed, trimmed + trimmed_len)) {
+        *out_json = dup_owned_string(std::string(trimmed, trimmed_len));
+        if (!*out_json) {
+            return RAC_ERROR_OUT_OF_MEMORY;
+        }
+        if (out_length) {
+            *out_length = trimmed_len;
+        }
+        return RAC_SUCCESS;
+    }
 
     bool saw_candidate = false;
     for (size_t i = 0; i < trimmed_len; ++i) {
@@ -594,6 +612,11 @@ extern "C" rac_result_t rac_structured_output_extract_json(const char* text, cha
     return RAC_ERROR_INVALID_FORMAT;
 }
 
+extern "C" rac_result_t rac_structured_output_extract_json(const char* text, char** out_json,
+                                                           size_t* out_length) {
+    return extract_json(text, out_json, out_length, true);
+}
+
 // =============================================================================
 // GET SYSTEM PROMPT - Ported from Swift lines 10-30
 // =============================================================================
@@ -616,6 +639,11 @@ extern "C" rac_result_t rac_structured_output_get_system_prompt(const char* json
 
     const char* schema = json_schema ? json_schema : "{}";
     const char* root_name = expected_json_root_name(schema);
+    if (strcmp(root_name, "value") == 0) {
+        *out_prompt = dup_owned_string(
+            std::string("Output only a valid JSON value matching this schema:\n") + schema);
+        return *out_prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+    }
     const char* start_token = expected_start_token(root_name);
     const char* end_token = expected_end_token(root_name);
 
@@ -684,6 +712,12 @@ extern "C" rac_result_t rac_structured_output_prepare_prompt(
 
     const char* schema = config->json_schema ? config->json_schema : "{}";
     const char* root_name = expected_json_root_name(schema);
+    if (strcmp(root_name, "value") == 0) {
+        *out_prompt =
+            dup_owned_string(std::string(original_prompt) + "\n\n" +
+                             "Output only a valid JSON value matching this schema:\n" + schema);
+        return *out_prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
+    }
     const char* start_token = expected_start_token(root_name);
     const char* end_token = expected_end_token(root_name);
 

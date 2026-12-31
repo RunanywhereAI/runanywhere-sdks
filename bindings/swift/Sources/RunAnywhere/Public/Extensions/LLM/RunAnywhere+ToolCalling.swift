@@ -281,14 +281,7 @@ public extension RunAnywhere {
         let registeredTools = await ToolRegistry.shared.getAll()
         tcOpts.tools = tcOpts.tools.isEmpty ? registeredTools : tcOpts.tools
 
-        // idl/tool_calling.proto (tools-collapse-options-and-session-request)
-        // collapsed ToolCallingSessionCreateRequest to prompt/history/options:
-        // topP, systemPrompt, and disableThinking now live ONLY on
-        // ToolCallingOptions, so the outer LLMGenerationOptions values fall
-        // back onto tcOpts here rather than being re-published on the
-        // request envelope. temperature/maxOutputTokens have no home on the
-        // new request shape at all (commons keeps GenerationState's own
-        // greedy defaults for the tool loop) and are intentionally dropped.
+        // Merge generation defaults into the tool options before serialization.
         if !tcOpts.hasTopP {
             tcOpts.topP = options.topP
         }
@@ -303,6 +296,7 @@ public extension RunAnywhere {
         let request = makeRunLoopRequest(
             prompt: prompt,
             toolOptions: tcOpts,
+            structuredOutput: options.hasStructuredOutput ? options.structuredOutput : nil,
             history: history
         )
         let requestBytes = try request.serializedData()
@@ -416,21 +410,10 @@ public extension RunAnywhere {
 
     /// Build the `ToolCallingSessionCreateRequest` proto consumed by
     /// `rac_tool_calling_run_loop_proto`.
-    ///
-    /// idl/tool_calling.proto (tools-collapse-options-and-session-request)
-    /// collapsed this message to 3 fields — `prompt`, `history`
-    /// (`[RAToolCallingHistoryTurn]`), and `options`
-    /// (`RAToolCallingOptions`) — deleting the dozen knobs that used to be
-    /// re-published here (maxTokens, temperature, topP, tools, format,
-    /// maxToolCalls, autoExecute, replaceSystemPrompt,
-    /// requireJsonArguments, keepToolsAvailable, parallelToolCalls,
-    /// validateCalls, toolChoice, forcedToolName, disableThinking,
-    /// systemPrompt). Every one of them now lives exclusively on
-    /// `toolOptions`, which the caller has already merged with the
-    /// outer `LLMGenerationOptions` fallbacks.
     private static func makeRunLoopRequest(
         prompt: String,
         toolOptions: RAToolCallingOptions,
+        structuredOutput: RAStructuredOutputOptions?,
         // Prior conversation turns, EXCLUDING the current turn (which is
         // `prompt`). commons threads these into every generate in the loop
         // so multi-turn tool use keeps context. The wire shape moved from
@@ -442,6 +425,9 @@ public extension RunAnywhere {
         var request = RAToolCallingSessionCreateRequest()
         request.prompt = prompt
         request.options = toolOptions
+        if let structuredOutput {
+            request.structuredOutput = structuredOutput
+        }
         request.history = history.enumerated().map { index, content in
             var turn = RAToolCallingHistoryTurn()
             turn.role = index.isMultiple(of: 2) ? .user : .assistant

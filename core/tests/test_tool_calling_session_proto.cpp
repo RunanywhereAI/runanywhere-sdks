@@ -513,9 +513,6 @@ runanywhere::v1::ToolDefinition make_calculate_tool() {
 
 runanywhere::v1::ToolCallingSessionCreateRequest make_request(const std::string& prompt,
                                                               uint32_t max_tool_calls = 0) {
-    // ToolCallingSessionCreateRequest collapsed to 3 fields — prompt(1),
-    // history(2), ToolCallingOptions options(3)
-    // (tools-collapse-options-and-session-request, idl/tool_calling.proto).
     // max_tokens/temperature were deleted outright with no replacement home.
     runanywhere::v1::ToolCallingSessionCreateRequest request;
     request.set_prompt(prompt);
@@ -1512,16 +1509,36 @@ int test_session_decision_hint_on_auto_path() {
         rac_tool_calling_session_destroy_proto(handle);
     }
 
+    for (bool grammar : {true, false}) {
+        EventSink sink;
+        auto request = make_request("Unsupported constraint");
+        if (grammar)
+            request.mutable_structured_output()->set_grammar(R"(root ::= "ok")");
+        else
+            request.mutable_structured_output()->set_regex("ok");
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_ERROR_NOT_SUPPORTED,
+              "tool sessions reject grammar and regex instead of ignoring them");
+        if (handle)
+            rac_tool_calling_session_destroy_proto(handle);
+    }
+
     // D) Tool call then synthesis: decision turn has the hint, synthesis turn does not.
     if (!load_mock_llm())
         return 1;
     set_responses({
         R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)",
-        "The weather in Tokyo is sunny.",
+        R"({"temp":25})",
     });
     {
         EventSink sink;
         auto request = make_request("Weather in Tokyo?");
+        request.mutable_options()->set_system_prompt("Caller context");
+        request.mutable_structured_output()->set_schema(R"({"type":"object"})");
         std::vector<uint8_t> bytes;
         serialize(request, &bytes);
         uint64_t handle = 0;
@@ -1543,9 +1560,111 @@ int test_session_decision_hint_on_auto_path() {
         const auto systems = generated_system_prompts();
         CHECK(systems.size() == 2, "decision + synthesis generations");
         if (systems.size() == 2) {
+            const auto prompts = generated_prompts();
+            CHECK(prompts.size() == 2 && prompts[0].find("Caller context") == std::string::npos &&
+                      prompts[1].find("Caller context") == std::string::npos,
+                  "caller prompt is only sent through the engine system channel");
+            CHECK(systems[0].find("Caller context") == 0 &&
+                      systems[0].find("JSON generator") == std::string::npos,
+                  "tool decision keeps caller context without JSON-only instructions");
+            const auto schema = systems[1].find(R"({"type":"object"})");
+            CHECK(systems[1].find("Caller context") == 0 && schema != std::string::npos &&
+                      schema == systems[1].rfind(R"({"type":"object"})"),
+                  "synthesis includes schema once after caller context");
             CHECK(systems[0].find(kHint) != std::string::npos, "decision turn carries the hint");
             CHECK(systems[1].find(kHint) == std::string::npos, "synthesis turn drops the hint");
         }
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+
+    // E) With tools kept available the follow-up can still be a decision.
+    if (!load_mock_llm())
+        return 1;
+    set_responses({
+        R"(<tool_call>{"tool":"get_weather","arguments":{"location":"Tokyo"}}</tool_call>)",
+        "No further tool needed.",
+        R"({"temp":25})",
+    });
+    {
+        EventSink sink;
+        auto request = make_request("Weather in Tokyo?", 2);
+        request.mutable_options()->set_keep_tools_available(true);
+        request.mutable_structured_output()->set_schema(R"({"type":"object"})");
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_SUCCESS,
+              "create kept-tools session");
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        const auto* tool = sink.find_first(EvCase::kToolCall);
+        CHECK(tool != nullptr, "session paused for weather");
+        runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+        step.set_session_handle(handle);
+        if (tool)
+            step.set_tool_call_id(tool->tool_call().id());
+        step.set_result_json(R"({"temp":25})");
+        serialize(step, &bytes);
+        CHECK(rac_tool_calling_session_step_with_result_proto(bytes.data(), bytes.size()) ==
+                  RAC_SUCCESS,
+              "resume kept-tools session");
+        const auto systems = generated_system_prompts();
+        const auto prompts = generated_prompts();
+        CHECK(systems.size() == 3 && prompts.size() == 3 &&
+                  systems[1].find("JSON generator") == std::string::npos &&
+                  systems[2].find("JSON generator") != std::string::npos &&
+                  prompts[2].find("25") != std::string::npos,
+              "schema waits for final synthesis and earlier results are retained");
+        const auto* final = sink.find_first(EvCase::kFinalResult);
+        CHECK(final && final->final_result().text() == R"({"temp":25})" &&
+                  sink.count_kind(EvCase::kFinalResult) == 1,
+              "only the guided answer is returned");
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+
+    for (const auto* schema :
+         {R"({"type":"string"})", R"({"$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s"})"}) {
+        if (!load_mock_llm())
+            return 1;
+        set_responses({"No tools needed.", R"("abc")"});
+        EventSink sink;
+        auto request = make_request("Return a name.", 2);
+        request.mutable_structured_output()->set_schema(schema);
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_SUCCESS,
+              "create scalar session");
+        const auto systems = generated_system_prompts();
+        CHECK(systems.size() == 2 && systems.front().find(schema) == std::string::npos &&
+                  systems.back().find(schema) != std::string::npos &&
+                  systems.back().find("JSON value") != std::string::npos &&
+                  systems.back().find("Start with {") == std::string::npos,
+              "inline and referenced strings receive final-only scalar guidance");
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+
+    if (!load_mock_llm())
+        return 1;
+    set_responses({R"("abc")"});
+    {
+        EventSink sink;
+        auto request = make_request("Return a name.", 2);
+        request.mutable_structured_output()->set_schema(R"({"type":"string"})");
+        request.mutable_structured_output()->set_include_schema_in_prompt(false);
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        CHECK(rac_tool_calling_session_create_proto(bytes.data(), bytes.size(), sink_callback,
+                                                    &sink, capture_session_handle,
+                                                    &handle) == RAC_SUCCESS,
+              "create session with schema guidance disabled");
+        const auto systems = generated_system_prompts();
+        CHECK(systems.size() == 1 && systems.front().find("JSON value") == std::string::npos,
+              "opt-out skips both the schema instructions and extra synthesis turn");
         rac_tool_calling_session_destroy_proto(handle);
     }
 
@@ -2059,7 +2178,7 @@ int main() {
         test_none_vetoes_forced_name_in_session();
         test_none_blocks_session_call_when_validation_disabled();
         test_session_grammar_gated_on_framework();
-        test_session_decision_hint_on_auto_path();
+        fail_count += test_session_decision_hint_on_auto_path();
         test_session_grammar_keep_tools_bare_pythonic();
         fail_count += test_session_parallel_tool_calls_runs_batch_in_order();
         fail_count += test_session_parallel_tool_calls_validates_each_queued_call();

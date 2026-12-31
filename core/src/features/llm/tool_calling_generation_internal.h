@@ -2,6 +2,8 @@
 #define RAC_FEATURES_LLM_TOOL_CALLING_GENERATION_INTERNAL_H
 
 #include <atomic>
+#include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -9,6 +11,7 @@
 #include "features/llm/llm_thinking_directive_internal.h"
 #include "features/llm/llm_thinking_tags_internal.h"
 #include "features/llm/rac_llm_lifecycle_bridge.h"
+#include "features/llm/structured_output_internal.h"
 #include "features/llm/tool_calling_key_repair_internal.h"
 #include "features/llm/utf8_internal.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -91,6 +94,37 @@ inline void split_display_text_and_thinking(const std::string& raw_text, std::st
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
+// Keep the final system message separate from the decision state. An absent
+// include_schema_in_prompt has the IDL default of true.
+inline rac_result_t prepare_final_prompt(const runanywhere::v1::StructuredOutputOptions& options,
+                                         const std::string& caller, std::string* final_prompt) {
+    if (options.has_grammar() || options.has_regex()) {
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
+    if (options.schema().empty() ||
+        (options.has_include_schema_in_prompt() && !options.include_schema_in_prompt())) {
+        return RAC_SUCCESS;
+    }
+    char* raw = nullptr;
+    const auto rc = rac_structured_output_get_system_prompt(options.schema().c_str(), &raw);
+    std::unique_ptr<char, decltype(&std::free)> guidance(raw, std::free);
+    if (rc != RAC_SUCCESS) {
+        return rc;
+    }
+    *final_prompt = caller.empty() ? std::string(raw) : caller + "\n\n" + raw;
+    return RAC_SUCCESS;
+}
+
+// The engine already gets the caller prompt via GenerationState. In replacement
+// mode also omit the automatic tool body, preserving compact SPECIFIC prompts.
+inline void prepare_initial_tool_options(runanywhere::v1::ToolCallingOptions* options,
+                                         const GenerationState& generation) {
+    if (options->replace_system_prompt() && !generation.system_prompt.empty() &&
+        options->tool_choice() != runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+        options->clear_tools();
+    }
+}
+
 inline GenerationState generation_for_tool_step(const GenerationState& base, uint32_t iteration,
                                                 bool has_tool_choice,
                                                 runanywhere::v1::ToolChoiceMode tool_choice,
