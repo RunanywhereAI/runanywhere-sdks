@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Minified Android apps keep the HTTP transport classes.
 - Log level settings reach the native logger.
 - The caller's system prompt is kept during structured generation.
-- An explicit zero for `topP` is respected.
+- An explicit zero for `topP` is passed to the engine in text generation without tools. llama.cpp applies it; MLX treats zero as no top-p filter.
 - An incomplete directory listing is an error instead of an empty list.
 
 ## [0.20.40] - 2026-10-17
