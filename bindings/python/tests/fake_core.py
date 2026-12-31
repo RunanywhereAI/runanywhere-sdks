@@ -7,6 +7,7 @@ each call as ``(method, args)`` and hands back fake integer handles.
 
 from __future__ import annotations
 
+import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -37,6 +38,7 @@ class FakeCore:
         self.dimension = dimension
         self.last_kwargs: Optional[dict] = None
         self.emitted = 0
+        self.generates_until_stopped = False
         self.stopped = False
         self._next_handle = 1
         self._vad_index = 0
@@ -107,6 +109,7 @@ class FakeCore:
             if keep is False:
                 self.stopped = True
                 return
+        self._wait_for_a_stop()
 
     def generate_typed(self, handle: int, prompt: str, on_delta: Callable, **kwargs) -> None:
         self._record("generate_typed", handle, prompt)
@@ -121,6 +124,12 @@ class FakeCore:
             if keep is False:
                 self.stopped = True
                 return
+        self._wait_for_a_stop()
+
+    def _wait_for_a_stop(self) -> None:
+        deadline = time.monotonic() + 5
+        while self.generates_until_stopped and not self.stopped and time.monotonic() < deadline:
+            time.sleep(0.001)
 
     def cancel_generate(self, handle: int) -> None:
         self._record("cancel_generate", handle)

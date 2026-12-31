@@ -129,13 +129,20 @@ class LLMModel:
         self._guard = _GenerationGuard()
         self._unloaded = False
         self._lora_lock = threading.Lock()
+        self._is_generating = False
 
     def _ensure_loaded(self) -> None:
         if self._unloaded:
             raise SDKException.invalid_state("model has been unloaded")
 
     def cancel(self) -> None:
-        """Request cancellation of an in-flight generate (safe from another thread)."""
+        """Request cancellation of an in-flight generate (safe from another thread).
+
+        Without one it does nothing: the core cancels whatever it generates, and that can be
+        the answer of a model that was loaded after this one.
+        """
+        if not self._is_generating:
+            return
         if hasattr(self._core, "llm_cancel_proto"):
             try:
                 self._core.llm_cancel_proto()
@@ -199,6 +206,12 @@ class LLMModel:
 
         return _agen()
 
+    def _call_core(self, generate: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+        try:
+            generate(*args, **kwargs)
+        finally:
+            self._is_generating = False
+
     def _iter_proto(self, prompt: str, kwargs: dict) -> Iterator[StreamDelta]:
         from ._llm_stream import build_llm_generate_request, decode_llm_stream_event
 
@@ -243,13 +256,14 @@ class LLMModel:
 
         def worker() -> None:
             try:
-                self._core.llm_generate_stream_proto(request, on_event)
+                self._call_core(self._core.llm_generate_stream_proto, request, on_event)
                 q.put(_DONE)
             except BaseException as exc:  # noqa: BLE001
                 error.append(exc)
                 q.put(_ERR)
 
         thread = threading.Thread(target=worker, name="ra-llm-proto", daemon=True)
+        self._is_generating = True
         thread.start()
         try:
             while True:
@@ -293,9 +307,13 @@ class LLMModel:
         def worker() -> None:
             try:
                 if hasattr(self._core, "generate_typed"):
-                    self._core.generate_typed(self._handle, prompt, on_delta, **bridge_kwargs)
+                    self._call_core(
+                        self._core.generate_typed, self._handle, prompt, on_delta, **bridge_kwargs
+                    )
                 else:
-                    self._core.generate(self._handle, prompt, on_token, **bridge_kwargs)
+                    self._call_core(
+                        self._core.generate, self._handle, prompt, on_token, **bridge_kwargs
+                    )
                 q.put(
                     StreamDelta(
                         is_terminal=True,
@@ -313,6 +331,7 @@ class LLMModel:
                 q.put(_ERR)
 
         thread = threading.Thread(target=worker, name="ra-llm-legacy", daemon=True)
+        self._is_generating = True
         thread.start()
         try:
             while True:
