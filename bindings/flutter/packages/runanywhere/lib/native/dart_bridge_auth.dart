@@ -253,6 +253,16 @@ class DartBridgeAuth {
   /// Adapter-facing refresh hook, for a token that the backend refused.
   Future<String?> _refreshForAdapter() => _renewal.freshToken();
 
+  /// The access token for the last telemetry batch of a shutdown. See
+  /// [TokenRenewal.tokenAsItIs].
+  String? tokenForShutdown() {
+    try {
+      return _renewal.tokenAsItIs();
+    } catch (_) {
+      return null; // without the native library nobody is signed in
+    }
+  }
+
   /// Waits until no token renewal is on its way.
   Future<void> renewalsDone() => _renewal.idle();
 

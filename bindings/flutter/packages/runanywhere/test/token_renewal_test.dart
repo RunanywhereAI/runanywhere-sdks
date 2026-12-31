@@ -458,6 +458,21 @@ void main() {
     });
   }
 
+  test('a shutdown keeps the token only of the account of the isolate', () {
+    expect(renewal.tokenAsItIs(), 'old', reason: 'also when it runs out soon');
+    for (final change in <void Function(_FakeAccount)>[
+      (other) => other.baseURL = 'https://other.test',
+      (other) => other.apiKey = 'other-key',
+      (other) => other.beforeSecondRead = other.signOut,
+    ]) {
+      final other = _FakeAccount();
+      change(other);
+      if (other.beforeSecondRead != null) other.accessToken;
+      expect(TokenRenewal(other).tokenAsItIs(), isNull);
+    }
+    expect(requests, isEmpty);
+  });
+
   test('commons does nothing for the account of another isolate', () async {
     account.apiKey = 'other-key';
     var ran = false;
@@ -496,6 +511,7 @@ void main() {
     ]) {
       expect(wait, lessThan(bridge.indexOf(later)));
     }
+    expect(bridge, contains('DartBridgeAuth.instance.tokenForShutdown()'));
   });
 
   test('commons uses the token itself only for the account of the isolate', () {

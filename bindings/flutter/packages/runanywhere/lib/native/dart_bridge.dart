@@ -406,7 +406,7 @@ class DartBridge {
     // published its terminal lifecycle event and released every borrowed
     // callback pointer. It clears the account as well, before the last telemetry
     // batch is sent, so keep the token for that.
-    DartBridgeTelemetry.holdToken(DartBridgeAuth.instance.getAccessToken());
+    DartBridgeTelemetry.holdToken(DartBridgeAuth.instance.tokenForShutdown());
     runCleanup(() {
       final invokedNativeShutdown = DartBridgeState.instance.shutdown(
         requireNative: nativeTeardownRequired,

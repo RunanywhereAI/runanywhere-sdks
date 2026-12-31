@@ -65,9 +65,18 @@ class TokenRenewal {
     if (_account.accessToken != null && _account.needsRefresh) {
       await _renewOnce(session);
     }
-    final token = _account.accessToken;
     // The caller's request belongs to the account it asked for, not to the next
     // one.
+    return _tokenOf(session);
+  }
+
+  /// The access token as it is, for what is sent after commons dropped it. Null
+  /// when nobody is signed in, and when commons has another account than the HTTP
+  /// client.
+  String? tokenAsItIs() => _tokenOf(_account.sessionId);
+
+  String? _tokenOf(int session) {
+    final token = _account.accessToken;
     return _isOurAccount(session) ? token : null;
   }
 
