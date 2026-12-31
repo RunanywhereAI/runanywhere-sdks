@@ -763,11 +763,17 @@ class DiffusionModel:
 class VoiceAgent:
     """A standalone voice-agent handle (file-PCM turns; STT → LLM → TTS)."""
 
-    def __init__(self, core: Any, handle: int, model_ids: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        core: Any,
+        handle: int,
+        model_ids: Sequence[str] = (),
+        on_unload: Callable[["VoiceAgent"], None] = lambda _agent: None,
+    ) -> None:
         self._core = core
         self._handle = handle
         self.model_ids = tuple(model_ids)  # what it keeps loaded
-        self.on_unload: Callable[[], None] = lambda: None
+        self._on_unload = on_unload
         self._unloaded = False
 
     def process_turn(self, pcm16: bytes) -> dict:
@@ -790,6 +796,6 @@ class VoiceAgent:
         self._core.destroy_voice_agent(self._handle)  # refused in a vad stream callback
         self._unloaded = True
         self.model_ids = ()
-        self.on_unload()
+        self._on_unload(self)
 
     close = unload

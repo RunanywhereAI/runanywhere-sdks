@@ -844,6 +844,18 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_is_gone(
     assert runtime.resident_id(ModelCategory.LANGUAGE) == "mine"
 
 
+def test_a_session_from_before_a_reset_tells_no_unload(sdk, sherpa_dir, gguf) -> None:
+    ra.models.load(gguf)
+    session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef(gguf), ModelRef(sherpa_dir))
+    ra.reset()
+    ra.initialize()
+    heard: list = []
+    off = ra.events.on(heard.append)
+    session.close()
+    off()
+    assert heard == []
+
+
 @pytest.mark.parametrize("end", ["close", "reset"])
 def test_a_model_of_a_voice_session_cannot_be_replaced(
     end: str, sdk, sherpa_dir, gguf, tmp_path

@@ -215,6 +215,8 @@ class Runtime:
         # category -> (model id, handle wrapper)
         self._resident: Dict[ModelCategory, Tuple[str, object]] = {}
         self._sessions: List[_Session] = []
+        # voice agent -> the events of the models that it unloaded, until it is gone
+        self._untold: Dict[VoiceAgent, List[SdkEvent]] = {}
         # What this package put into the registry of the core, which outlives a shutdown.
         self.registered_ids: Set[str] = set()
 
@@ -352,6 +354,7 @@ class Runtime:
                 registered = list(self.registered_ids)
                 self._resident.clear()
                 self._sessions.clear()
+                self._untold.clear()
                 self.registered_ids.clear()
                 self._core = None
                 self._is_resetting = True
@@ -858,20 +861,24 @@ class Runtime:
     ) -> VoiceAgent:
         """Create and initialize a voice agent from STT/LLM/TTS model refs."""
         released: List[SdkEvent] = []
-
-        def tell() -> None:
-            for event in released:
-                bus.emit(event)
-
         try:
             with self._lock.changing_a_detector(), self._lock:
                 agent = self._start_voice_agent(stt_id, llm_id, tts_id, released)
+                self._untold[agent] = released
+                return agent
         except BaseException:
-            tell()
+            for event in released:
+                bus.emit(event)
             raise
-        # Not before: a listener can load a model again, which would take the place of the agent's.
-        agent.on_unload = tell
-        return agent
+
+    def _tell_unloads(self, agent: VoiceAgent) -> None:
+        """Send the events of the models that ``agent`` unloaded, once.
+
+        Not while it is open: a listener can load a model again, which would take the place of
+        the agent's. Not after a reset, which tells no unload.
+        """
+        for event in self._untold.pop(agent, ()):
+            bus.emit(event)
 
     def _start_voice_agent(
         self, stt_id: str, llm_id: str, tts_id: str, released: List[SdkEvent]
@@ -888,7 +895,7 @@ class Runtime:
         llm = self.resolve_for_load(llm_id)
         tts = self.resolve_for_load(tts_id)
         handle_id = core.create_voice_agent()
-        agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
+        agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id), self._tell_unloads)
         self.track_session(agent)
         # Commons has one model of each kind loaded at a time, and the agent takes over.
         released += self._release(
