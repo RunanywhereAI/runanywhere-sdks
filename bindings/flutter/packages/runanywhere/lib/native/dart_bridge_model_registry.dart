@@ -10,6 +10,7 @@ import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/model_types.pb.dart' as model_pb;
 import 'package:runanywhere/generated/ra_result_codes.dart';
+import 'package:runanywhere/native/dart_bridge_auth.dart';
 import 'package:runanywhere/native/dart_bridge_proto_utils.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 
@@ -547,25 +548,40 @@ class DartBridgeModelRegistry {
     required bool includeRemoteCatalog,
     required bool pruneOrphans,
   }) async {
+    // Full request mirrors Swift RunAnywhere+ModelRegistry.swift
+    // refreshModelRegistry: rescanLocal is forwarded and
+    // includeDownloadedState is always true so the refreshed registry
+    // carries downloaded-state reconciliation.
+    bool refresh() => _refresh(
+      model_pb.ModelRegistryRefreshRequest(
+        rescanLocal: rescanLocal,
+        includeRemoteCatalog: includeRemoteCatalog,
+        pruneOrphans: pruneOrphans,
+        includeDownloadedState: true,
+      ),
+    );
+    if (!includeRemoteCatalog) return refresh();
+    try {
+      // Commons can renew the token for the catalog, and would send the refresh
+      // token of a running renewal again.
+      return await DartBridgeAuth.instance.whenNotRenewing(refresh);
+    } catch (e) {
+      _logger.debug('Remote catalog not refreshed: $e');
+      return false;
+    }
+  }
+
+  bool _refresh(model_pb.ModelRegistryRefreshRequest request) {
     final handle = _registryHandle;
     if (handle == null) return false;
     final fn = RacNative.bindings.rac_model_registry_refresh_proto;
     try {
-      // Full request mirrors Swift RunAnywhere+ModelRegistry.swift
-      // refreshModelRegistry: rescanLocal is forwarded and
-      // includeDownloadedState is always true so the refreshed registry
-      // carries downloaded-state reconciliation.
       final result =
           DartBridgeProtoUtils.callRequestWithHandle<
             model_pb.ModelRegistryRefreshResult
           >(
             handle: handle,
-            request: model_pb.ModelRegistryRefreshRequest(
-              rescanLocal: rescanLocal,
-              includeRemoteCatalog: includeRemoteCatalog,
-              pruneOrphans: pruneOrphans,
-              includeDownloadedState: true,
-            ),
+            request: request,
             invoke: fn,
             decode: model_pb.ModelRegistryRefreshResult.fromBuffer,
             symbol: 'rac_model_registry_refresh_proto',

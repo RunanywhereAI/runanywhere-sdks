@@ -6,7 +6,6 @@
 #include "HybridRunAnywhereCore+Common.hpp"
 #include "bridges/ExternalConfigGuard.hpp"
 #include "rac/core/rac_error_proto.h"
-#include "rac/rac_defaults_generated.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/http/rac_http_client.h"
 #include "rac/core/rac_logger.h"
@@ -79,8 +78,8 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereCore::initialize(
 
         // Parse config
         std::string apiKey = config::trim(extractStringValue(configJson, "apiKey"));
-        std::string baseURL = config::trim(extractStringValue(
-            configJson, "baseURL", RAC_DEFAULT_ENVIRONMENT_PRODUCTION_BASE_URL));
+        // Empty means "no URL given": commons fills in the baked development URL.
+        std::string baseURL = config::trim(extractStringValue(configJson, "baseURL"));
         std::string envStr = extractStringValue(configJson, "environment", "production");
         std::string sdkVersionFromConfig = extractStringValue(configJson, "sdkVersion", "0.2.0");
         std::string platformFromConfig = extractStringValue(configJson, "platform", defaultNativePlatform());
@@ -183,17 +182,7 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereCore::initialize(
             // Continue - not fatal
         }
 
-        // 5. Configure HTTP only for deployable backend configs. Development
-        // mode uses the C++ dev config directly in telemetry/device callbacks.
-        if (env != RAC_ENV_DEVELOPMENT &&
-            config::isUsableHttpUrl(baseURL) &&
-            config::isUsableSecret(apiKey)) {
-            HTTPBridge::shared().configure(baseURL, apiKey);
-        } else {
-            LOGI("HTTPBridge not configured: no usable external config");
-        }
-
-        // 7. Initialize telemetry (matches Swift's CppBridge.Telemetry.initialize)
+        // 5. Initialize telemetry (matches Swift's CppBridge.Telemetry.initialize)
         // This creates the C++ telemetry manager and registers HTTP callback
         {
           std::string persistentDeviceId;
@@ -217,76 +206,8 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereCore::initialize(
           }
         }
 
-        // 9. Register model-assignment HTTP callback. Commons Phase 2 owns
-        // when assignment fetch runs; RN only supplies transport glue.
-        {
-            rac_assignment_callbacks_t callbacks = {};
-
-            // HTTP GET callback — routes through the registered native HTTP transport.
-            // Must be a captureless lambda so it decays to a C function pointer; URL
-            // and credentials are read from HTTPBridge::shared() (configured above).
-            callbacks.http_get = [](const char* endpoint, rac_bool_t requires_auth,
-                                    rac_assignment_http_response_t* out_response, void* /*user_data*/) -> rac_result_t {
-                if (!out_response) return RAC_ERROR_NULL_POINTER;
-
-                try {
-                    std::string endpointStr = endpoint ? endpoint : "";
-                    LOGD("Model assignment HTTP GET starting");
-
-                    std::string url = endpointStr;
-                    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
-                        if (HTTPBridge::shared().isConfigured()) {
-                            url = HTTPBridge::shared().buildURL(endpointStr);
-                        } else {
-                            LOGE("Model assignment HTTP GET: HTTPBridge not configured");
-                            out_response->result = RAC_ERROR_HTTP_REQUEST_FAILED;
-                            out_response->error_message = strdup("HTTPBridge not configured");
-                            return RAC_ERROR_HTTP_REQUEST_FAILED;
-                        }
-                    }
-
-                    std::vector<std::pair<std::string, std::string>> headers;
-                    if (requires_auth == RAC_TRUE) {
-                        if (auto token = HTTPBridge::shared().getAuthorizationToken()) {
-                            headers.emplace_back("Authorization", "Bearer " + *token);
-                        }
-                    }
-
-                    const auto nativeResult = performNativeHttpRequest("GET", url, headers, "", 30000);
-                    if (nativeResult.status >= 200 && nativeResult.status < 300 && !nativeResult.body.empty()) {
-                        out_response->result = RAC_SUCCESS;
-                        out_response->status_code = nativeResult.status;
-                        out_response->response_body = strdup(nativeResult.body.c_str());
-                        out_response->response_length = nativeResult.body.length();
-                        return RAC_SUCCESS;
-                    }
-
-                    out_response->result = RAC_ERROR_HTTP_REQUEST_FAILED;
-                    out_response->status_code = nativeResult.status;
-                    const std::string errorMsg = nativeResult.body.empty()
-                        ? "HTTP request failed"
-                        : ("HTTP " + std::to_string(nativeResult.status));
-                    out_response->error_message = strdup(errorMsg.c_str());
-                    return RAC_ERROR_HTTP_REQUEST_FAILED;
-                } catch (const std::exception &) {
-                  LOGE("Model assignment HTTP GET failed");
-                  out_response->result = RAC_ERROR_HTTP_REQUEST_FAILED;
-                  out_response->error_message = strdup("HTTP request failed");
-                  return RAC_ERROR_HTTP_REQUEST_FAILED;
-                }
-            };
-
-            callbacks.user_data = nullptr;
-            callbacks.auto_fetch = RAC_FALSE;
-
-            result = rac_model_assignment_set_callbacks(&callbacks);
-            if (result == RAC_SUCCESS) {
-                LOGI("Model assignment callbacks registered");
-            } else {
-                LOGE("Failed to register model assignment callbacks: %d", result);
-                // Continue - not fatal, models can be fetched later
-            }
-        }
+        // Commons fetches model assignments itself through the registered HTTP
+        // transport, with its own URL, key and access token.
 
         LOGI("Core SDK initialized successfully");
         return true;

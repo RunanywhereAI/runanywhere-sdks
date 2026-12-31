@@ -53,6 +53,10 @@ namespace rac::events {
 rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
                      runanywhere::v1::EventCategory category);
 
+/** The same for an event of the telemetry run `run`. Telemetry drops it when that is over. */
+rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
+                     runanywhere::v1::EventCategory category, uint32_t run);
+
 // ---------------------------------------------------------------------------
 // Publish an already-fully-populated SDKEvent. Unlike publish() above this does
 // NOT stamp envelope metadata — the caller owns id/timestamp/component/category/
@@ -66,6 +70,9 @@ rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKCompo
 // feeds the PUBLIC sink only and silently drops telemetry.
 // ---------------------------------------------------------------------------
 rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event);
+
+/** The same for an event of the telemetry run `run`. Telemetry drops it when that is over. */
+rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event, uint32_t run);
 
 // ---------------------------------------------------------------------------
 // Typed overloads — one per SDKEvent oneof arm. Each moves the strongly-typed
@@ -190,17 +197,55 @@ rac_result_t publish_with_session(
     const std::map<std::string, std::string>* extra_properties = nullptr);
 
 // ---------------------------------------------------------------------------
-// Destination router. Called by publish() after the PUBLIC proto stream has
-// been fed: routes the event to TELEMETRY (telemetry_manager_track_proto) and
-// LOG (structured log) sinks based on the envelope `destination` bitmask. The
-// PUBLIC bit is already satisfied by rac_sdk_event_publish_proto inside
-// publish(); this only handles the non-public sinks. `serialized_bytes` is the
-// already-serialized SDKEvent (so the router does not re-serialize).
+// What a start reports, for the telemetry run it began. Another start can end
+// that run at any moment.
 // ---------------------------------------------------------------------------
-void route(const runanywhere::v1::SDKEvent& event, const uint8_t* serialized_bytes,
-           size_t serialized_size);
+rac_result_t publish_initialization_started(uint32_t run);
+rac_result_t publish_initialization_completed(uint32_t run, int64_t duration_ms);
+rac_result_t publish_initialization_failed(uint32_t run, rac_result_t error_code,
+                                           const char* message);
+
+// ---------------------------------------------------------------------------
+// STARTED and FAILED of a start whose configuration was refused, for the app
+// only. Such a start has no account, so telemetry could send them only for the
+// last one or the next one.
+// ---------------------------------------------------------------------------
+rac_result_t publish_initialization_refused(rac_result_t error_code, const char* message);
 
 #endif  // RAC_HAVE_PROTOBUF
+
+// ---------------------------------------------------------------------------
+// What a token request or a device registration reports, for the telemetry run it began in.
+// Another start can end that run before the answer comes. The versions without a run, in
+// rac_sdk_event_stream.h, are for the current one.
+// ---------------------------------------------------------------------------
+rac_result_t publish_device_registered(uint32_t run, const char* device_id);
+rac_result_t publish_device_registration_failed(uint32_t run, rac_result_t error_code,
+                                                const char* message);
+rac_result_t publish_device_registration_state_changed(uint32_t run, bool registered);
+rac_result_t publish_auth_succeeded(uint32_t run, const char* subject_id, const char* provider,
+                                    const char* scope, const char* operation,
+                                    const char* device_id);
+rac_result_t publish_auth_token_refreshed(uint32_t run, const char* subject_id,
+                                          const char* provider, const char* scope,
+                                          const char* operation, const char* device_id);
+rac_result_t publish_auth_failed(uint32_t run, rac_result_t error_code, const char* message,
+                                 const char* provider, const char* scope, const char* operation);
+
+// ---------------------------------------------------------------------------
+// Called when a start has another key or backend than the last one, right before
+// these are stored: what is not sent yet belongs to the last account. Runs under the locks of
+// the auth and the SDK state, so nothing in here may use either.
+// ---------------------------------------------------------------------------
+void drop_unsent_telemetry();
+
+// ---------------------------------------------------------------------------
+// Like rac_events_flush_telemetry_sink(), for the end of a start and for a
+// shutdown: failed batches are sent again at once. The first ones of a start can fail only
+// because the platform had no HTTP yet, and after a shutdown there is no later
+// try.
+// ---------------------------------------------------------------------------
+rac_result_t flush_telemetry_with_failed_batches();
 
 }  // namespace rac::events
 

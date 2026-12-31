@@ -12,6 +12,7 @@ import {
   runBackendWorker,
   type BackendWorkerScope,
   type EmscriptenRunanywhereModule,
+  type TelemetryModule,
 } from '@runanywhere/web/backend';
 import { WorkerLlamaRuntime, type WorkerLlamaModule } from './workerLlamaRuntime.js';
 
@@ -624,6 +625,7 @@ installCrashDiagnostics(workerScope);
 
 runBackendWorker(workerScope, {
   setLogLevel: (level) => runtime.setLogLevel(level),
+  telemetryModule: () => runtime.requireModule() as unknown as TelemetryModule,
   async init(payload: unknown): Promise<void> {
     const options = (payload ?? {}) as LlamaBackendWorkerInitPayload;
     await runtime.ensureLoaded(options.acceleration ?? 'auto');

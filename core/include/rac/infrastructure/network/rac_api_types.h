@@ -264,7 +264,7 @@ void rac_api_error_free(rac_api_error_t* error);
 
 /**
  * @brief Serialize auth request to JSON
- * @param request The request to serialize
+ * @param request The request to serialize; it needs an API key
  * @return JSON string (caller must free), or NULL on error
  */
 char* rac_auth_request_to_json(const rac_auth_request_t* request);

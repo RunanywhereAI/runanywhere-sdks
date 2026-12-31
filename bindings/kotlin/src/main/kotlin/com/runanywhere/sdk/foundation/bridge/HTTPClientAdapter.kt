@@ -24,7 +24,6 @@
 
 package com.runanywhere.sdk.foundation.bridge
 
-import com.runanywhere.sdk.foundation.bridge.extensions.CppBridgeSdkInit
 import com.runanywhere.sdk.foundation.constants.SDKConstants
 import com.runanywhere.sdk.foundation.errors.SDKException
 import com.runanywhere.sdk.infrastructure.logging.SDKLogger
@@ -148,16 +147,31 @@ public object HTTPClientAdapter {
         requiresAuth: Boolean,
     ): ByteArray = execute(method = "GET", path = path, body = null, requiresAuth = requiresAuth)
 
-    /**
-     * Post a JSON string. Mirrors Swift `post(_:json:requiresAuth:)` —
-     * used by telemetry and auth flows that already have a JSON-serialized
-     * body in hand.
-     */
+    /** Post a JSON string. Mirrors Swift `post(_:json:requiresAuth:)`. */
     public suspend fun post(
         path: String,
         json: String,
         requiresAuth: Boolean = false,
-    ): ByteArray = postRaw(path, json.encodeToByteArray(), requiresAuth = requiresAuth)
+    ): ByteArray = post(path, json, requiresAuth = requiresAuth, heldToken = null)
+
+    /**
+     * Post for telemetry. [heldToken] is the access token a shutdown kept for
+     * its last batches; it is used only when there is no current one. Mirrors
+     * Swift `post(_:json:requiresAuth:heldToken:)`.
+     */
+    internal suspend fun post(
+        path: String,
+        json: String,
+        requiresAuth: Boolean,
+        heldToken: String?,
+    ): ByteArray =
+        execute(
+            method = "POST",
+            path = path,
+            body = json.encodeToByteArray(),
+            requiresAuth = requiresAuth,
+            heldToken = heldToken,
+        )
 
     /**
      * Fetch an absolute URL without requiring adapter configuration or
@@ -191,10 +205,14 @@ public object HTTPClientAdapter {
         path: String,
         body: ByteArray?,
         requiresAuth: Boolean,
+        heldToken: String? = null,
     ): ByteArray {
         val snapshot = configuration ?: throw SDKException.networkError("HTTP adapter not configured")
         val url = buildURL(base = snapshot.baseURL, path = path)
-        val token = resolveToken(requiresAuth = requiresAuth)
+        val token =
+            resolveToken(requiresAuth = requiresAuth)
+                .ifEmpty { heldToken.takeIf { requiresAuth }.orEmpty() }
+        if (requiresAuth && token.isEmpty()) throw SDKException.unauthorized()
         requireCurrentConfiguration(snapshot)
 
         val headers =
@@ -233,7 +251,8 @@ public object HTTPClientAdapter {
      * bearer substitute — it already travels in the `apikey` header, and
      * putting it in `Authorization: Bearer` turns a missing-token failure
      * into the backend's misleading "Invalid JWT token: Not enough segments".
-     * An empty return means no Authorization header is sent.
+     * An empty return means there is no token; a request that requires one is
+     * not sent then.
      */
     private suspend fun resolveToken(requiresAuth: Boolean): String {
         if (!requiresAuth) return ""
@@ -473,18 +492,7 @@ internal fun platformParseAPIError(
 }
 
 internal suspend fun platformResolveAuthToken(): String? =
-    withContext(Dispatchers.IO) {
-        val first = RunAnywhereBridge.racAuthGetValidToken() ?: return@withContext null
-        val token = first.getOrNull(0)
-        val needsRefresh = first.getOrNull(1)?.toBooleanStrictOrNull() == true
-        if (!needsRefresh && !token.isNullOrEmpty()) {
-            return@withContext token
-        }
-
-        runCatching { CppBridgeSdkInit.retryHTTP() }
-        val refreshed = RunAnywhereBridge.racAuthGetValidToken() ?: return@withContext token
-        refreshed.getOrNull(0) ?: token
-    }
+    withContext(Dispatchers.IO) { RunAnywhereBridge.racSdkGetFreshAccessToken() }
 
 // Private helpers
 

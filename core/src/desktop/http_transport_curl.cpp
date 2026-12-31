@@ -47,6 +47,7 @@ struct RequestContext {
     void* chunk_user_data = nullptr;
     CURL* curl = nullptr;
     uint64_t total_written = 0;
+    uint64_t written_at_last_check = 0;
     uint64_t content_length = 0;
     bool content_length_known = false;
     bool cancelled = false;
@@ -120,6 +121,19 @@ size_t stream_write_callback(char* data, size_t size, size_t nmemb, void* user_d
         return 0;  // short write aborts the transfer (CURLE_WRITE_ERROR)
     }
     return total;
+}
+
+// curl calls this about once a second, also when no bytes arrive. Without it a transfer that stands
+// still could not be cancelled.
+int stream_progress_callback(void* user_data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto* ctx = static_cast<RequestContext*>(user_data);
+    if (ctx->total_written != ctx->written_at_last_check) {
+        ctx->written_at_last_check = ctx->total_written;
+        return 0;
+    }
+    ctx->cancelled = ctx->chunk_cb(nullptr, 0, ctx->total_written, ctx->content_length,
+                                   ctx->chunk_user_data) == RAC_FALSE;
+    return ctx->cancelled ? 1 : 0;  // 1 aborts the transfer (CURLE_ABORTED_BY_CALLBACK)
 }
 
 // -----------------------------------------------------------------------------
@@ -339,6 +353,9 @@ rac_result_t run_streaming(const rac_http_request_t* req, uint64_t resume_from_b
 
     curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, stream_write_callback);
     curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(handle.curl, CURLOPT_XFERINFOFUNCTION, stream_progress_callback);
+    curl_easy_setopt(handle.curl, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(handle.curl, CURLOPT_NOPROGRESS, 0L);
 
     const CURLcode code = curl_easy_perform(handle.curl);
     if (code != CURLE_OK) {

@@ -80,6 +80,8 @@ export interface AssetDeps {
   requireReady(): void;
   /** Where the SDK was initialized, read late because it is set by `initialize`. */
   baseDir?(): string | undefined;
+  /** Aborted when the start that `backend` belongs to is over. */
+  over?: AbortSignal;
 }
 
 const SLOT_OF_CATEGORY: Partial<Record<ModelCategory, LoadSlot>> = {
@@ -352,13 +354,17 @@ class DownloadWatcher {
   >();
   private open: Promise<void> | null = null;
 
-  constructor(private readonly backend: RaBackend) {}
+  constructor(
+    private readonly backend: RaBackend,
+    private readonly over?: AbortSignal
+  ) {}
 
-  follow(
+  async follow(
     modelId: string,
     onProgress: (progress: DownloadProgress) => void | Promise<void>,
     poll: () => Promise<DownloadProgress>
   ): Promise<void> {
+    this.over?.throwIfAborted();
     if (!this.open) {
       this.open = this.backend.downloadWatch((bytes) => {
         const progress = DownloadProgress.decode(bytes);
@@ -366,24 +372,30 @@ class DownloadWatcher {
       });
       this.open.catch(() => undefined);
     }
-    return new Promise<void>((resolve) => {
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const finish = (): void => {
+      const end = (settle: () => void): void => {
         if (settled) return;
         settled = true;
         clearInterval(timer);
+        this.over?.removeEventListener('abort', endWithStart);
         this.followers.delete(modelId);
         if (this.followers.size === 0) {
           this.open = null;
-          void this.backend.downloadUnwatch();
+          this.backend.downloadUnwatch().catch(() => undefined);
         }
-        resolve();
+        settle();
       };
+      const endWithStart = (): void => end(() => reject(this.over?.reason));
+      this.over?.addEventListener('abort', endWithStart);
       const handle = (progress: DownloadProgress): void | Promise<void> => {
         if (settled) return;
-        return Promise.resolve(onProgress(progress)).then(() => {
-          if (isTerminalState(progress.state)) finish();
-        });
+        return Promise.resolve(onProgress(progress)).then(
+          () => {
+            if (isTerminalState(progress.state)) end(resolve);
+          },
+          (error: unknown) => end(() => reject(error))
+        );
       };
       this.followers.set(modelId, handle);
       const timer = setInterval(() => {
@@ -403,7 +415,7 @@ class DownloadWatcher {
 export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
   const abi = new ModelAbi(deps.backend);
   const downloads = new DownloadAbi(deps.backend);
-  const watcher = new DownloadWatcher(deps.backend);
+  const watcher = new DownloadWatcher(deps.backend, deps.over);
   const baseDir = (): string | undefined => deps.baseDir?.();
 
   // What commons currently holds for a lifecycle-backed category. The category
@@ -561,11 +573,13 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
     },
 
     async unregister(id) {
+      deps.requireReady();
       await abi.remove(id);
     },
 
     async refresh(options = {}) {
       try {
+        deps.requireReady();
         const result = await abi.refresh({
           includeRemoteCatalog: options.includeRemoteCatalog ?? false,
           rescanLocal: options.rescanLocal ?? true,
@@ -589,6 +603,7 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
     },
 
     download(id) {
+      deps.requireReady();
       return bridgeStream<DownloadEvent>(async (sink) => {
         // Every arm carries the same operationId and a monotonically increasing
         // sequence, so a consumer that received events out of band (over an RPC
@@ -741,6 +756,7 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
     },
 
     async pause(id) {
+      deps.requireReady();
       const result = await downloads.cancel(
         DownloadCancelRequest.fromPartial({ modelId: id, deletePartialBytes: false })
       );
@@ -764,6 +780,7 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
     },
 
     async cancel(id) {
+      deps.requireReady();
       const result = await downloads.cancel(
         DownloadCancelRequest.fromPartial({ modelId: id, deletePartialBytes: true })
       );
@@ -799,6 +816,7 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
     },
 
     async delete(id) {
+      deps.requireReady();
       const category = await categoryOf(id).catch(() => null);
       // Deleting the files under a resident model would leave the engine reading
       // a path that no longer exists, so release it first.
@@ -954,6 +972,7 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
     },
 
     async unloadAll(category) {
+      deps.requireReady();
       if (!category) {
         const previous = await Promise.all(
           Object.values(SLOT_OF_CATEGORY).map((slot) => deps.backend.loaded(slot as LoadSlot))

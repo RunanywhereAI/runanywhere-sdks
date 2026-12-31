@@ -14,7 +14,8 @@ import shutil
 import sys
 import threading
 import uuid
-from typing import Callable, Dict, Optional, Tuple
+from contextlib import contextmanager, nullcontext
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import _native
 from ._handles import (
@@ -68,6 +69,7 @@ def _http_post(
     headers: list,
     body: bytes,
     timeout_ms: int,
+    follow_redirects: bool,
 ) -> Optional[Tuple[int, list, bytes]]:
     """stdlib-urllib HTTP transport backing the control plane (auth + telemetry).
 
@@ -75,16 +77,24 @@ def _http_post(
     including 4xx/5xx, which are real responses the caller inspects. Returns
     ``None`` on a connect/DNS/TLS/timeout failure so commons maps it to a network
     error. No third-party client: urllib only, matching the SDK's HTTP rule.
+
+    urllib repeats every header, the API key included, to a redirect target. Without
+    ``follow_redirects`` the 3xx itself is the response.
     """
     import urllib.error
     import urllib.request
 
+    class StayOnThisHost(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args):  # type: ignore[override]
+            return None
+
+    opener = urllib.request.build_opener(*(() if follow_redirects else (StayOnThisHost,)))
     request = urllib.request.Request(url, data=bytes(body) if body else None, method=method or "GET")
     for name, value in headers:
         request.add_header(name, value)
     timeout = (timeout_ms / 1000.0) if timeout_ms and timeout_ms > 0 else None
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 — configured backend URL
+        with opener.open(request, timeout=timeout) as resp:  # noqa: S310 — configured backend URL
             return (resp.status, list(resp.headers.items()), resp.read())
     except urllib.error.HTTPError as e:
         return (e.code, list(e.headers.items()) if e.headers else [], e.read() or b"")
@@ -114,12 +124,61 @@ _FRAMEWORK_FOR_CATEGORY = {
 }
 
 
+class _RuntimeLock:
+    """The runtime's re-entrant lock.
+
+    Making or freeing a voice detector, which a voice agent has too, waits until no vad stream
+    callback runs. A callback that waited for this lock meanwhile, or changed a detector itself,
+    could wait for good. It gets an error instead.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._holder: Optional[int] = None  # the thread that has the lock, and how many times
+        self._depth = 0
+        self._changing: List[int] = []  # the threads that change a detector, once for each time
+        # The native module's, once that is loaded. bool() is False.
+        self.in_vad_callback: Callable[[], bool] = bool
+
+    @contextmanager
+    def changing_a_detector(self) -> Iterator[None]:
+        """For all that makes or frees a detector, with this lock held or without."""
+        if self.in_vad_callback():
+            raise SDKException.invalid_state(
+                "a vad stream callback cannot make or free a detector or a voice agent"
+            )
+        self._changing.append(threading.get_ident())
+        try:
+            yield
+        finally:
+            self._changing.remove(threading.get_ident())
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            timeout = 0.05 if self.in_vad_callback() else -1
+            while not self._lock.acquire(timeout=timeout):
+                if self._holder in self._changing:
+                    raise SDKException.invalid_state(
+                        "a vad stream callback cannot use the runtime while another thread makes "
+                        "or frees a detector"
+                    )
+        self._holder = threading.get_ident()
+        self._depth += 1
+
+    def __exit__(self, *_exc: object) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self._holder = None
+        self._lock.release()
+
+
 class Runtime:
     """Owns the native core's lifecycle and the resident model per category."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._lock = _RuntimeLock()
         self._core: object | None = None
+        self._is_resetting = False
         self._environment = Environment.PRODUCTION
         self._device_id: Optional[str] = None
         # category -> (model id, handle wrapper)
@@ -143,10 +202,17 @@ class Runtime:
         with self._lock:
             if self._core is not None:
                 return
+            if self._is_resetting:
+                # Not a wait: the reset may wait for the caller, for example to read a stream.
+                raise SDKException.invalid_state(
+                    "reset() still shuts the runtime down: call initialize() again after it"
+                )
             core = _native.get_core()
             base = _home()
             core.initialize(os.path.join(base, "secure"), base)
             self._core = core
+            # Native extensions from before this check do not have the function.
+            self._lock.in_vad_callback = getattr(core, "in_vad_callback", bool)
             self._environment = environment
             self._device_id = None
             self._configure_control_plane(core, api_key, base_url, environment)
@@ -243,18 +309,24 @@ class Runtime:
 
     def reset(self) -> None:
         """Unload every model, close the native runtime, and forget all state. Idempotent."""
-        with self._lock:
-            core = self._core
-            resident = list(self._resident.values())
-            self._resident.clear()
-            self._core = None
-        for _model_id, handle in resident:
+        with self._lock.changing_a_detector():
+            with self._lock:
+                core = self._core
+                if core is None:
+                    return
+                resident = list(self._resident.values())
+                self._resident.clear()
+                self._core = None
+                self._is_resetting = True
             try:
-                handle.unload()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 — one bad unload must not block teardown
-                _LOG.debug("unload failed during reset", exc_info=True)
-        if core is not None:
-            core.shutdown()  # type: ignore[attr-defined]
+                for _model_id, handle in resident:
+                    try:
+                        handle.unload()  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001 — one bad unload must not block teardown
+                        _LOG.debug("unload failed during reset", exc_info=True)
+                core.shutdown()  # type: ignore[attr-defined]
+            finally:
+                self._is_resetting = False
 
     @property
     def is_ready(self) -> bool:
@@ -390,22 +462,26 @@ class Runtime:
 
     def unload(self, category: Optional[ModelCategory] = None) -> None:
         """Unload one category's resident model, or every one when ``category`` is None."""
-        with self._lock:
-            targets = (
-                list(self._resident.items())
-                if category is None
-                else [(category, self._resident[category])]
-                if category in self._resident
-                else []
-            )
-            for cat, _entry in targets:
-                self._resident.pop(cat, None)
-        for cat, (model_id, handle) in targets:
-            try:
-                handle.unload()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 — teardown is best effort
-                _LOG.debug("unload failed for %s", model_id, exc_info=True)
-            bus.emit(SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=model_id, category=cat))
+        frees_detector = category in (None, ModelCategory.VOICE_ACTIVITY_DETECTION)
+        with self._lock.changing_a_detector() if frees_detector else nullcontext():
+            with self._lock:
+                targets = (
+                    list(self._resident.items())
+                    if category is None
+                    else [(category, self._resident[category])]
+                    if category in self._resident
+                    else []
+                )
+                for cat, _entry in targets:
+                    self._resident.pop(cat, None)
+            for cat, (model_id, handle) in targets:
+                try:
+                    handle.unload()  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001 — teardown is best effort
+                    _LOG.debug("unload failed for %s", model_id, exc_info=True)
+                bus.emit(
+                    SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=model_id, category=cat)
+                )
 
     def _put(self, category: ModelCategory, model_id: str, handle: object) -> None:
         with self._lock:
@@ -548,13 +624,14 @@ class Runtime:
                 if threshold is not None:
                     handle.set_threshold(threshold)  # type: ignore[attr-defined]
                 return handle  # type: ignore[return-value]
-            self.unload(ModelCategory.VOICE_ACTIVITY_DETECTION)
-            detector = Vad(self.core(), self.core().create_vad(threshold))
-            if model_id is not None:
-                resolved = self.resolve_for_load(model_id)
-                detector.load_model(resolved.dir or resolved.primary, id=model_id)
-            self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
-            return detector
+            with self._lock.changing_a_detector():
+                self.unload(ModelCategory.VOICE_ACTIVITY_DETECTION)
+                detector = Vad(self.core(), self.core().create_vad(threshold))
+                if model_id is not None:
+                    resolved = self.resolve_for_load(model_id)
+                    detector.load_model(resolved.dir or resolved.primary, id=model_id)
+                self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
+                return detector
 
     def diarization(
         self, model_id: Optional[str] = None, *, verb: str = "diarizing"
@@ -639,7 +716,7 @@ class Runtime:
         tts_id: str,
     ) -> VoiceAgent:
         """Create and initialize a voice agent from STT/LLM/TTS model refs."""
-        with self._lock:
+        with self._lock.changing_a_detector(), self._lock:
             core = self.core()
             if not hasattr(core, "create_voice_agent"):
                 raise SDKException.unsupported_capability(

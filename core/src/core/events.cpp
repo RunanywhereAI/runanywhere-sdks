@@ -405,7 +405,7 @@ void emit_sdk_models_loaded(int32_t count, double duration_ms) {
 // =============================================================================
 
 void emit_model_download_started(const char* model_id, int64_t total_bytes,
-                                 const char* archive_type) {
+                                 const char* archive_type, uint32_t run) {
     v1::ModelEvent m;
     m.set_kind(v1::MODEL_EVENT_KIND_DOWNLOAD_STARTED);
     if (model_id)
@@ -417,7 +417,7 @@ void emit_model_download_started(const char* model_id, int64_t total_bytes,
     *event.mutable_model() = std::move(m);
     if (archive_type != nullptr && archive_type[0] != '\0')
         (*event.mutable_properties())["archive_type"] = archive_type;
-    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD);
+    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD, run);
 }
 
 void emit_model_download_progress(const char* model_id, double progress, int64_t bytes_downloaded,
@@ -437,7 +437,7 @@ void emit_model_download_progress(const char* model_id, double progress, int64_t
 }
 
 void emit_model_download_completed(const char* model_id, int64_t size_bytes, double duration_ms,
-                                   const char* archive_type) {
+                                   const char* archive_type, uint32_t run) {
     v1::ModelEvent m;
     m.set_kind(v1::MODEL_EVENT_KIND_DOWNLOAD_COMPLETED);
     if (model_id)
@@ -449,11 +449,11 @@ void emit_model_download_completed(const char* model_id, int64_t size_bytes, dou
     *event.mutable_model() = std::move(m);
     if (archive_type != nullptr && archive_type[0] != '\0')
         (*event.mutable_properties())["archive_type"] = archive_type;
-    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD);
+    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD, run);
 }
 
 void emit_model_download_failed(const char* model_id, rac_result_t error_code,
-                                const char* error_message) {
+                                const char* error_message, uint32_t run) {
     v1::SDKEvent event;
     auto* m = event.mutable_model();
     m->set_kind(v1::MODEL_EVENT_KIND_DOWNLOAD_FAILED);
@@ -462,15 +462,16 @@ void emit_model_download_failed(const char* model_id, rac_result_t error_code,
     if (error_message)
         m->set_error(error_message);
     set_event_error(event, error_code, error_message);
-    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD);
+    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD, run);
 }
 
-void emit_model_download_cancelled(const char* model_id) {
-    v1::ModelEvent m;
-    m.set_kind(v1::MODEL_EVENT_KIND_DOWNLOAD_CANCELLED);
+void emit_model_download_cancelled(const char* model_id, uint32_t run) {
+    v1::SDKEvent event;
+    auto* m = event.mutable_model();
+    m->set_kind(v1::MODEL_EVENT_KIND_DOWNLOAD_CANCELLED);
     if (model_id)
-        m.set_model_id(model_id);
-    publish(v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD, std::move(m));
+        m->set_model_id(model_id);
+    publish(event, v1::SDK_COMPONENT_UNSPECIFIED, v1::EVENT_CATEGORY_DOWNLOAD, run);
 }
 
 // =============================================================================
@@ -674,11 +675,11 @@ void emit_sdk_init_started() {}
 void emit_sdk_init_completed(double) {}
 void emit_sdk_init_failed(rac_result_t, const char*) {}
 void emit_sdk_models_loaded(int32_t, double) {}
-void emit_model_download_started(const char*, int64_t, const char*) {}
+void emit_model_download_started(const char*, int64_t, const char*, uint32_t) {}
 void emit_model_download_progress(const char*, double, int64_t, int64_t) {}
-void emit_model_download_completed(const char*, int64_t, double, const char*) {}
-void emit_model_download_failed(const char*, rac_result_t, const char*) {}
-void emit_model_download_cancelled(const char*) {}
+void emit_model_download_completed(const char*, int64_t, double, const char*, uint32_t) {}
+void emit_model_download_failed(const char*, rac_result_t, const char*, uint32_t) {}
+void emit_model_download_cancelled(const char*, uint32_t) {}
 void emit_model_extraction_started(const char*, const char*) {}
 void emit_model_extraction_progress(const char*, double) {}
 void emit_model_extraction_completed(const char*, int64_t, double) {}

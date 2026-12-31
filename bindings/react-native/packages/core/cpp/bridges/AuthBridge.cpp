@@ -9,6 +9,7 @@
 #include "AuthBridge.hpp"
 
 #include "rac/infrastructure/network/rac_auth_manager.h"
+#include "rac/lifecycle/rac_sdk_init.h"
 
 // Platform-specific logging
 #if defined(ANDROID) || defined(__ANDROID__)
@@ -50,7 +51,7 @@ AuthBridge& AuthBridge::shared() {
 // =============================================================================
 
 std::string AuthBridge::getAccessToken() const {
-    return copyNullable(rac_auth_get_access_token());
+    return copyNullable(rac_sdk_get_fresh_access_token());
 }
 
 bool AuthBridge::isAuthenticated() const {

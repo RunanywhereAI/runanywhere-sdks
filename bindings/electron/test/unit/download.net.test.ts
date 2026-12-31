@@ -1,13 +1,16 @@
-import { test, before, after } from 'node:test';
+import { test, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
+import * as crypto from 'node:crypto';
 import * as http from 'node:http';
-import * as fs from 'node:fs';
+import https from 'node:https';
+import fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { AddressInfo } from 'node:net';
 
-import { downloadFile } from '../../dist/download';
+import { downloadFile, resolveModel, stopDownloads } from '../../dist/download';
 import type { DownloadProgress } from '../../dist/download';
 
 // A known, non-trivial body: 'hello world' repeated so we exercise multiple
@@ -73,6 +76,18 @@ before(async () => {
       return;
     }
 
+    if (u === '/never') return;
+
+    // Half of the body and then nothing; the rest for a request that asks for it.
+    if (u.startsWith('/stalls.gguf')) {
+      const half = BODY_LEN / 2;
+      const rest = req.headers.range === `bytes=${half}-`;
+      res.writeHead(rest ? 206 : 200, { 'Content-Length': String(rest ? half : BODY_LEN) });
+      if (rest) res.end(BODY.slice(half));
+      else res.write(BODY.slice(0, half));
+      return;
+    }
+
     // Default happy path: 200 + Content-Length + known body.
     if (u === '/ok' || u === '/ok2') {
       res.writeHead(200, {
@@ -132,6 +147,76 @@ test('happy path: resolves undefined (Promise<void>)', async () => {
   const result = await downloadFile(url('/ok'), dest);
   assert.equal(result, undefined);
   assert.equal(fs.readFileSync(dest, 'utf8'), BODY);
+});
+
+// --- shutdown ----------------------------------------------------------------
+
+test('a shutdown ends a download, and the next one goes on from its bytes', async () => {
+  const source = url('/stalls.gguf');
+  const ended = assert.rejects(resolveModel(source, { dir: tmpDir }), /the SDK was shut down/);
+  const bytesOnDisk = (): number => {
+    const files = fs.readdirSync(tmpDir, { recursive: true }) as string[];
+    const part = files.find((file) => file.endsWith('stalls.gguf.part'));
+    return part ? fs.statSync(path.join(tmpDir, part)).size : 0;
+  };
+  while (bytesOnDisk() < BODY_LEN / 2) await sleep(5);
+  await stopDownloads();
+  await ended;
+
+  const { primary } = await resolveModel(source, { dir: tmpDir });
+  assert.equal(fs.readFileSync(primary, 'utf8'), BODY);
+});
+
+test('a shutdown waits for the last write, so the next download starts after it', async (t) => {
+  let isWritten = false;
+  const { write } = fs;
+  type WriteEnd = (error: Error | null, written: number, data: Buffer) => void;
+  const writing = new Promise<void>((begun) => {
+    t.mock.method(
+      fs,
+      'write',
+      (fd: number, data: Buffer, offset: number, length: number, at: null, end: WriteEnd) => {
+        begun();
+        setTimeout(() => {
+          write(fd, data, offset, length, at, (...result) => {
+            isWritten = true;
+            end(...result);
+          });
+        }, 100);
+      }
+    );
+  });
+  const ended = assert.rejects(resolveModel(url('/stalls.gguf?late'), { dir: tmpDir }), /shut down/);
+  await writing;
+  await stopDownloads();
+  assert.ok(isWritten);
+  await ended;
+});
+
+test('a shutdown ends the check of a file, which then stays a partial one', async (t) => {
+  const dest = path.join(tmpDir, 'checked.gguf');
+  const sha256 = crypto.createHash('sha256').update(BODY).digest('hex');
+  const run = new AbortController();
+  const { createReadStream } = fs;
+  t.mock.method(fs, 'createReadStream', (...args: Parameters<typeof createReadStream>) => {
+    run.abort();
+    return createReadStream(...args);
+  });
+  await assert.rejects(downloadFile(url('/ok'), dest, undefined, { sha256, signal: run.signal }));
+  assert.deepEqual([fs.existsSync(dest), fs.existsSync(`${dest}.part`)], [false, true]);
+});
+
+test('a shutdown ends the search for the files of a repository', { timeout: 10000 }, async (t) => {
+  const asked: string[] = [];
+  const get = t.mock.method(https, 'get', (address: string, options: http.RequestOptions) => {
+    asked.push(address);
+    return http.get(url('/never'), options);
+  });
+  const ended = assert.rejects(resolveModel('owner/repo', { dir: tmpDir }), /the SDK was shut down/);
+  await stopDownloads();
+  await ended;
+  get.mock.restore();
+  assert.equal(asked.length, 1);
 });
 
 // --- redirect ----------------------------------------------------------------

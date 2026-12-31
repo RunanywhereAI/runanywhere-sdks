@@ -76,13 +76,15 @@ void main() {
       final state = File(
         'lib/native/dart_bridge_state.dart',
       ).readAsStringSync();
+      final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
       final publicApi = File('lib/public/runanywhere.dart').readAsStringSync();
 
+      // Another isolate can have signed in by then.
+      expect(auth, isNot(contains("'rac_auth_reset'")));
       expect(bridge, contains('runCleanup(DartBridgeDevice.shutdown);'));
       expect(bridge, contains('runCleanup(DartBridgeFileManager.unregister);'));
       expect(bridge, contains('DartBridgeState.instance.shutdown('));
       expect(bridge, contains('runCleanup(DartBridgeAuth.reset);'));
-      expect(bridge, contains('runCleanup(DartBridgeHTTP.instance.shutdown);'));
       expect(
         bridge,
         contains('runCleanup(HTTPClientAdapter.shared.shutdown);'),
@@ -99,7 +101,7 @@ void main() {
       expect(
         bridge.indexOf('DartBridgeState.instance.shutdown('),
         lessThan(
-          bridge.indexOf('runCleanup(DartBridgeHTTP.instance.shutdown);'),
+          bridge.indexOf('runCleanup(HTTPClientAdapter.shared.shutdown);'),
         ),
       );
       expect(
@@ -149,10 +151,17 @@ void main() {
         bridge,
         contains("throw StateError('SDK shutdown is in progress')"),
       );
-      final http = File('lib/native/dart_bridge_http.dart').readAsStringSync();
-      expect(http, contains('_apiKey = null;'));
-      expect(http, contains('_baseURL = null;'));
-      expect(http, contains('_isConfigured = false;'));
+      final http = File(
+        'lib/adapters/http_client_adapter.dart',
+      ).readAsStringSync();
+      final shutdownStart = http.indexOf('void shutdown() {');
+      final httpShutdown = http.substring(
+        shutdownStart,
+        http.indexOf('\n  }', shutdownStart),
+      );
+      expect(httpShutdown, contains("_apiKey = '';"));
+      expect(httpShutdown, contains("_baseURL = '';"));
+      expect(httpShutdown, contains('_accessToken = null;'));
       final telemetry = File(
         'lib/native/dart_bridge_telemetry.dart',
       ).readAsStringSync();
@@ -260,10 +269,10 @@ void main() {
       final adapter = File(
         'lib/adapters/http_client_adapter.dart',
       ).readAsStringSync();
-      final device = File(
+      final device = <String>[
         'lib/native/dart_bridge_device.dart',
-      ).readAsStringSync();
-      final http = File('lib/native/dart_bridge_http.dart').readAsStringSync();
+        'lib/native/device_registration_sender.dart',
+      ].map((path) => File(path).readAsStringSync()).join();
       final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
       final platform = File(
         'lib/native/dart_bridge_platform.dart',
@@ -276,17 +285,21 @@ void main() {
       expect(adapter, contains("'x-api-key'"));
       expect(adapter, contains("'cookie'"));
       expect(adapter, isNot(contains('_hostname(')));
-      expect(device, contains('request.followRedirects = false;'));
-      expect(http, contains('followRedirects: false,'));
-      expect(http, contains('followRedirects: extraHeaders.isEmpty,'));
+      expect(device, contains('followRedirects: false,'));
 
-      for (final source in <String>[auth, device, http, platform, telemetry]) {
+      for (final source in <String>[
+        auth,
+        device,
+        adapter,
+        platform,
+        telemetry,
+      ]) {
         expect(source, isNot(matches(RegExp(r'\$e(?:\W|$)'))));
         expect(source, isNot(contains('stack.toString()')));
       }
       expect(device, isNot(contains('Device registration POST to:')));
       expect(device, isNot(contains(r'$responseBody')));
-      expect(http, isNot(contains("metadata: {'baseURL':")));
+      expect(adapter, isNot(contains("metadata: {'baseURL':")));
     });
 
     test('platform callbacks never acknowledge queued persistence', () {

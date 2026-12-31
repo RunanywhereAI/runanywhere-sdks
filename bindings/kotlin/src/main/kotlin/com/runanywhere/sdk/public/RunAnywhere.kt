@@ -472,22 +472,22 @@ object RunAnywhere {
     /**
      * Keyless local mode has nothing to authenticate against, so it always
      * resolves to the development envelope even when the caller left
-     * [environment] at its production default.
+     * [environment] at its production default. An explicit [baseUrl] is always
+     * kept; the core validates a development one in Phase 1.
      */
-    private fun resolveInitParams(
+    internal fun resolveInitParams(
         apiKey: String?,
         baseUrl: String?,
         environment: Environment,
     ): SDKInitParams {
-        val keyless = apiKey.isNullOrBlank() && baseUrl.isNullOrBlank()
-        if (keyless || environment == Environment.SDK_ENVIRONMENT_DEVELOPMENT) {
-            return SDKInitParams.forDevelopment(apiKey = apiKey ?: "")
+        val key = apiKey.orEmpty()
+        val url = baseUrl.orEmpty()
+        val isDevelopment = environment == Environment.SDK_ENVIRONMENT_DEVELOPMENT
+        return when {
+            url.isBlank() && (isDevelopment || key.isBlank()) -> SDKInitParams.forDevelopment(apiKey = key)
+            isDevelopment -> SDKInitParams(apiKey = key, baseURL = url, environment = environment)
+            else -> SDKInitParams.create(apiKey = key, baseURL = url, environment = environment)
         }
-        return SDKInitParams.create(
-            apiKey = apiKey ?: "",
-            baseURL = baseUrl ?: "",
-            environment = environment,
-        )
     }
 
     /**
@@ -531,7 +531,6 @@ object RunAnywhere {
                 initializePlatformBridge(
                     environment = params.environment,
                     apiKey = params.apiKey,
-                    baseURL = params.baseURL,
                 )
 
                 CppBridgeSDKEvents.emitSDKInitStarted()
