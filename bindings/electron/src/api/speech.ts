@@ -407,7 +407,8 @@ function createSttStream(deps: SpeechDeps, format: AudioFormatSpec, options: Stt
       announce();
       pushChain = pushChain
         .then(async () => {
-          if (closed || finished) return;
+          // `finish()` can come before this frame is converted. It still counts.
+          if (closed) return;
           chunks.push(await frameToMono(frame));
         })
         .catch((e) => {
