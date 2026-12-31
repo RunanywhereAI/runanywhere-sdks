@@ -245,7 +245,7 @@ def _feed_session(
         try:
             for start in range(0, len(pcm16), _FRAME_BYTES):
                 core.vad_stream_feed(session_id, pcm16[start : start + _FRAME_BYTES])
-        except Exception:
+        except BaseException:
             with suppress(Exception):  # the failure of the feed says more
                 core.vad_stream_cancel(session_id)
             raise
@@ -264,14 +264,15 @@ class Vad:
         Endpointing (min-speech / min-silence / prefix padding) is applied by
         commons ``rac_vad_stream_*``; this method only feeds PCM and maps events.
 
-        The built-in detector takes the quietest tenth of the audio as the noise. So it can miss
-        quiet speech without any pause.
+        Without ``options.model`` it is the built-in detector, also when a model is loaded. That
+        one takes the quietest tenth of the audio as the noise, so it can miss quiet speech
+        without any pause.
 
         Raises:
             SDKException: the SDK is not initialized, or the audio cannot be decoded.
         """
         opts = options or VadOptions()
-        runtime.prepare_detector(opts.model)
+        runtime.check_detector(opts.model, opts.activation_threshold)
         segments, _events = _run_session(audio.samples(_SAMPLE_RATE), opts)
         speech = bool(segments)
         return VadResult(
@@ -310,7 +311,8 @@ class Vad:
     ) -> Iterator[VadEvent]:
         """Emit speech-started / speech-ended events from a stream of audio chunks."""
         opts = options or VadOptions()
-        runtime.prepare_detector(opts.model)  # first, because the audio can be a live source
+        # Before the audio, because that can be a live source.
+        runtime.check_detector(opts.model, opts.activation_threshold)
         chunks = [chunk.samples(_SAMPLE_RATE) for chunk in audio]
         samples = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
         _segments, events = _run_session(samples, opts)

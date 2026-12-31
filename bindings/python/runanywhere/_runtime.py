@@ -755,17 +755,19 @@ class Runtime:
             with self._lock.changing_a_detector():
                 detector.unload()
 
-    def prepare_detector(self, model_id: Optional[str]) -> None:
-        """Load the model of a recording, or fail, before the audio is read.
+    def check_detector(self, model_id: Optional[str], threshold: Optional[float]) -> None:
+        """Fail before the audio of a recording is read, and not after. Loads the model.
 
         Raises:
-            SDKException: the SDK is not initialized, this is a vad stream callback, or the
-                model cannot be loaded.
+            SDKException: the SDK is not initialized, this is a vad stream callback, the model
+                cannot be loaded, or the detector refuses the threshold.
         """
         self.core()
-        self._lock.refuse_a_vad_callback()
         if model_id is not None:
-            self.vad(model_id)
+            self.model_detector(model_id, threshold)
+            return
+        with self.energy_detector(threshold):
+            pass  # making it is the check
 
     def model_detector(self, model_id: str, threshold: Optional[float]) -> Vad:
         """The resident detector of a model, without what the recording before left in it."""
@@ -790,7 +792,7 @@ class Runtime:
                 if resolved is not None:
                     try:
                         detector.load_model(resolved.primary, id=model_id)
-                    except Exception:
+                    except BaseException:
                         detector.unload()
                         raise
                 self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
@@ -915,16 +917,16 @@ class Runtime:
         tts = self.resolve_for_load(tts_id)
         handle_id = core.create_voice_agent()
         agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id), self._tell_unloads)
-        self.track_session(agent)
-        # Commons has one model of each kind loaded at a time, and the agent takes over.
-        released += self._release(
-            (
-                ModelCategory.SPEECH_RECOGNITION,
-                ModelCategory.LANGUAGE,
-                ModelCategory.SPEECH_SYNTHESIS,
-            )
-        )
         try:
+            self.track_session(agent)
+            # Commons has one model of each kind loaded at a time, and the agent takes over.
+            released += self._release(
+                (
+                    ModelCategory.SPEECH_RECOGNITION,
+                    ModelCategory.LANGUAGE,
+                    ModelCategory.SPEECH_SYNTHESIS,
+                )
+            )
             # Same path shape load_stt_model / load_tts_voice / load_model use.
             core.initialize_voice_agent(
                 handle_id,
@@ -935,7 +937,7 @@ class Runtime:
                 llm_id=llm_id,
                 tts_id=tts_id,
             )
-        except Exception:
+        except BaseException:  # Ctrl-C too, or its models would count as loaded for good
             agent.unload()
             raise
         return agent

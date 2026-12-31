@@ -56,7 +56,8 @@ print(ra.llm.generate("Explain quantum computing in one sentence.",
 
 `options.model` takes a catalog id (downloaded on first use), a local `.gguf` path, an
 `https://` URL, or a HuggingFace repo. Once a model is loaded it stays resident, so later
-calls can leave `model` out. `ra.reset()` unloads everything.
+calls can leave `model` out (`ra.vad` takes its built-in detector then). `ra.reset()` unloads
+everything.
 
 `RUNANYWHERE_HOME` changes where models and state are cached (default `~/.runanywhere`).
 

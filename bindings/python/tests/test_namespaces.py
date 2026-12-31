@@ -193,11 +193,12 @@ def test_detect_measures_the_noise_of_each_recording(sdk) -> None:
     for _ in range(2):
         ra.vad.detect(_wav(0.3))
     calls = [name for name, _args in sdk.calls]
-    # 20 frames for the noise, then the recording from its start, then the detector is gone.
-    one = ["create_vad"] + ["vad_process"] * 20
-    first = calls.index("create_vad")
-    assert calls[first : first + 21] == one
-    assert calls.count("create_vad") == calls.count("unload_vad") == 2
+    steps = ("create_vad", "vad_process", "vad_stream_start", "unload_vad")
+    # One detector is the check before the audio is read. The next one hears 20 frames for the
+    # noise and then the recording from its start.
+    check = ["create_vad", "unload_vad"]
+    recording = ["create_vad", *["vad_process"] * 20, "vad_stream_start", "unload_vad"]
+    assert [name for name in calls if name in steps] == (check + recording) * 2
     assert ra.models.state().loaded == {}
 
 
@@ -227,10 +228,14 @@ def test_a_model_detector_starts_each_recording_afresh(sdk, sherpa_dir) -> None:
     ra.vad.open_stream(
         AudioFormatSpec(AudioEncoding.PCM16, 16000), VadOptions(model=sherpa_dir)
     ).close()
-    steps = ("load_vad_model", "vad_set_threshold", "vad_reset", "vad_stream_start")
+    fresh = ["vad_set_threshold", "vad_reset"]
+    steps = ("load_vad_model", *fresh, "vad_stream_start")
     calls = [(name, args) for name, args in sdk.calls if name in steps]
-    assert [name for name, _args in calls] == [steps[0], *steps[1:], *steps[1:], *steps[1:]]
-    assert [args[1] for name, args in calls if name == "vad_set_threshold"] == [0.7, 0.5, 0.5]
+    detect = [*fresh, *fresh, "vad_stream_start"]  # the first time before the audio is read
+    stream = [*fresh, "vad_stream_start"]
+    assert [name for name, _args in calls] == ["load_vad_model", *detect, *detect, *stream]
+    thresholds = [args[1] for name, args in calls if name == "vad_set_threshold"]
+    assert thresholds == [0.7, 0.7, 0.5, 0.5, 0.5]
     ra.models.unload(sherpa_dir)
     assert ra.models.state().loaded == {}
 
@@ -251,9 +256,12 @@ def test_a_model_detector_that_does_not_load_is_freed(fault, sdk, sherpa_dir, mo
     assert sdk.count("load_vad_model") == 0 and ra.models.state().loaded == {}
 
 
-def test_a_recording_that_fails_leaves_no_session(sdk, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "fault", [SDKException.generation_failed("the engine refused"), KeyboardInterrupt()]
+)
+def test_a_recording_that_fails_leaves_no_session(fault, sdk, monkeypatch) -> None:
     def refuse(session_id: int, audio_bytes: bytes) -> None:
-        raise SDKException.generation_failed("the engine refused")
+        raise fault
 
     def cancel(session_id: int) -> None:
         cancelled.append(session_id)
@@ -262,9 +270,10 @@ def test_a_recording_that_fails_leaves_no_session(sdk, monkeypatch) -> None:
     cancelled: list = []
     monkeypatch.setattr(sdk, "vad_stream_feed", refuse)
     monkeypatch.setattr(sdk, "vad_stream_cancel", cancel)
-    with pytest.raises(SDKException, match="the engine refused"):
+    with pytest.raises(type(fault)) as raised:
         ra.vad.detect(_wav(0.1))
-    assert len(cancelled) == 1 and sdk.count("unload_vad") == 1
+    assert raised.value is fault
+    assert len(cancelled) == 1 and sdk.count("unload_vad") == sdk.count("create_vad")
 
 
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
@@ -304,6 +313,21 @@ def test_detect_stream_fails_before_it_reads_the_audio(sdk, tmp_path) -> None:
     with pytest.raises(SDKException) as refused:
         list(ra.vad.detect_stream(live))
     assert refused.value.code == ErrorCode.NOT_INITIALIZED
+    assert read == []
+
+
+def test_a_refused_threshold_is_told_before_the_audio_is_read(sdk, sherpa_dir, monkeypatch) -> None:
+    def refuse(*args: object) -> None:
+        if args[-1] == 2.0:
+            raise SDKException.invalid_input("a threshold is from 0 to 1")
+
+    read = []
+    live = (read.append(chunk) or chunk for chunk in [_wav(0.1)])
+    for native_call, model in (("create_vad", None), ("vad_set_threshold", sherpa_dir)):
+        options = VadOptions(model=model, activation_threshold=2.0)
+        with monkeypatch.context() as patched, pytest.raises(SDKException, match="from 0 to 1"):
+            patched.setattr(sdk, native_call, refuse)
+            list(ra.vad.detect_stream(live, options))
     assert read == []
 
 
@@ -820,21 +844,23 @@ def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf
     assert sdk.count("load_stt_model") == 2
 
 
-@pytest.mark.parametrize("starts", [True, False])
+@pytest.mark.parametrize(
+    "fault", [None, SDKException.generation_failed("the engine refuses"), KeyboardInterrupt()]
+)
 def test_the_unloads_of_a_voice_session_are_told_when_it_is_gone(
-    starts: bool, sdk, sherpa_dir, gguf, tmp_path, monkeypatch
+    fault, sdk, sherpa_dir, gguf, tmp_path, monkeypatch
 ) -> None:
     from runanywhere._runtime import runtime
 
     def refuse(*_args: object, **_kwargs: object) -> None:
-        raise SDKException.generation_failed("the engine refuses")
+        raise fault
 
     def listen(event) -> None:
         if event.kind == SdkEventKind.MODEL_UNLOADED:
             heard.append((event.model_id, sdk.count("destroy_voice_agent")))
             others.submit(ra.models.load, "mine").result(timeout=5)
 
-    if not starts:
+    if fault is not None:
         monkeypatch.setattr(sdk, "initialize_voice_agent", refuse)
     other = tmp_path / "other.gguf"
     other.write_bytes(b"gguf")
@@ -847,11 +873,12 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_is_gone(
         session = ra.voice.create_session(
             ModelRef(sherpa_dir), ModelRef(str(other)), ModelRef(sherpa_dir)
         )
-        assert starts and heard == [] and runtime.resident_id(ModelCategory.LANGUAGE) is None
+        assert fault is None and heard == []
+        assert runtime.resident_id(ModelCategory.LANGUAGE) is None
         session.close()
         session.close()
-    except SDKException:
-        assert not starts
+    except (SDKException, KeyboardInterrupt) as error:
+        assert error is fault
     finally:
         off()
     others.shutdown()

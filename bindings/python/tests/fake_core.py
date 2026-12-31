@@ -372,9 +372,10 @@ class FakeCore:
 
             opts = vad_pb.VADOptions()
             opts.ParseFromString(self._vad_options_bytes)
-            self._vad_min_speech = int(opts.min_speech_duration_ms) or 100
-            self._vad_min_silence = int(opts.min_silence_duration_ms) or 300
-            self._vad_prefix_ms = int(opts.prefix_padding_ms) or 300
+            # Commons takes its default for all that is not more than 0.
+            self._vad_min_speech = max(0, opts.min_speech_duration_ms) or 100
+            self._vad_min_silence = max(0, opts.min_silence_duration_ms) or 300
+            self._vad_prefix_ms = max(0, opts.prefix_padding_ms) or 300
         except Exception:  # noqa: BLE001
             self._vad_min_speech = 100
             self._vad_min_silence = 300
