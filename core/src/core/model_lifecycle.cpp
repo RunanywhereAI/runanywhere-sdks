@@ -42,6 +42,8 @@
 #include "rac/plugin/rac_engine_vtable.h"
 #include "rac/plugin/rac_plugin_entry.h"
 
+extern "C" void rac_lora_forget_component_state(rac_handle_t handle);
+
 namespace rac::core::model_lifecycle::detail {
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -104,6 +106,11 @@ void destroy_loaded_model(const std::shared_ptr<LoadedModel>& model) {
     {
         std::unique_lock<std::mutex> lock(g_lifecycle_mutex);
         g_lifecycle_cv.wait(lock, [&model] { return model->active_refs == 0; });
+    }
+    if (model->llm_ops) {
+        // The next model can get the same address, so forget the adapters
+        // before this one is freed.
+        rac_lora_forget_component_state(model->impl);
     }
     if (model->destroy) {
         model->destroy();

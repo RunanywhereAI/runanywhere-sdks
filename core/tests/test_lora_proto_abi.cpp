@@ -447,6 +447,70 @@ int test_unload_reverts_to_not_ready(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+// A freed model's address is often reused by the next load. Always hand out the
+// same one, so a list left over from the previous model is always found.
+LifecycleBackend g_reused_backend;
+
+rac_result_t backend_create_reused(const char* /*model_id*/, const char* /*config*/,
+                                   void** out_impl) {
+    if (!out_impl)
+        return RAC_ERROR_NULL_POINTER;
+    g_reused_backend = LifecycleBackend{};
+    *out_impl = &g_reused_backend;
+    return RAC_SUCCESS;
+}
+
+void backend_destroy_reused(void* /*impl*/) {}
+
+int test_reload_starts_without_adapters(rac_model_registry_handle_t registry) {
+    reset_environment();
+
+    rac_llm_service_ops_t ops = make_ops(/*supports_lora=*/true);
+    ops.create = backend_create_reused;
+    ops.destroy = backend_destroy_reused;
+    rac_engine_vtable_t vtable = make_vtable(&ops);
+    CHECK(rac_plugin_register(&vtable) == RAC_SUCCESS, "reload plugin registers");
+    CHECK(register_test_llm(registry, build_test_llm("reload.lora", "Reload LoRA")),
+          "reload.lora model registers");
+    CHECK(register_test_lora_adapter("first-load", "reload.lora"),
+          "first-load adapter registers for reload.lora");
+    CHECK(lifecycle_load(registry, "reload.lora"), "lifecycle loads reload.lora");
+
+    runanywhere::v1::LoraApplyRequest apply;
+    apply.set_request_id("apply-before-reload");
+    auto* adapter = apply.add_adapters();
+    adapter->set_adapter_id("first-load");
+    adapter->set_adapter_path("/tmp/first-load.gguf");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize(apply, &bytes), "apply-before-reload request serializes");
+
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_result_t rc = rac_lora_apply_proto(bytes.data(), bytes.size(), &out);
+    runanywhere::v1::LoraApplyResult apply_result;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &apply_result) && !apply_result.has_error(),
+          "apply-before-reload succeeds");
+    rac_proto_buffer_free(&out);
+
+    rac_model_lifecycle_reset();
+    CHECK(lifecycle_load(registry, "reload.lora"), "lifecycle loads reload.lora again");
+    CHECK(g_reused_backend.loaded_paths.empty(), "reloaded backend has no adapter");
+
+    runanywhere::v1::LoraState request;
+    CHECK(serialize(request, &bytes), "list request serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_lora_list_proto(bytes.data(), bytes.size(), &out);
+    runanywhere::v1::LoraState state;
+    CHECK(rc == RAC_SUCCESS && parse_buffer(out, &state) && !state.has_error(),
+          "list after reload returns LoraState");
+    CHECK(state.base_model_id() == "reload.lora", "list after reload names the loaded model");
+    CHECK(state.loaded_adapters_size() == 0, "list after reload has no adapter");
+    rac_proto_buffer_free(&out);
+
+    reset_environment();
+    return 0;
+}
+
 // Negative-case coverage for the v2 proto ABI. These pin the typed-error
 // contract that platform SDKs rely on so future ABI changes cannot silently
 // weaken the error path.
@@ -795,6 +859,7 @@ int main() {
     try {
         test_apply_remove_via_lifecycle_only(registry);
         test_unload_reverts_to_not_ready(registry);
+        test_reload_starts_without_adapters(registry);
         test_null_inputs_return_typed_errors();
         test_malformed_proto_bytes_return_decoding_error();
         test_apis_before_load_report_component_not_ready();
