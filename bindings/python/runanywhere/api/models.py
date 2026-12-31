@@ -9,7 +9,7 @@ import urllib.parse
 from dataclasses import replace
 from typing import AsyncIterator, Iterator, List, Optional
 
-from .._runtime import _CATEGORY_FOR_TYPE, runtime
+from .._runtime import _CATEGORY_FOR_TYPE, BUILTIN_VAD_ID, runtime
 from .._model_registry_bridge import refresh as refresh_model_registry
 from .._streaming import aiter_tokens, iter_tokens
 from ..catalog import CATALOG, CatalogEntry, CatalogFile
@@ -53,13 +53,16 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
         )
     files = [CatalogFile(url=u, name=_basename(u)) for u in urls]
     names = [f.name for f in files]
-    models = [name for name in names if _pick_gguf([name])]  # not a config file or a projector
-    first = _gguf_shard_set(models[0], names)[0] if models else names[0]
+    first, mmproj = names[0], None
+    if registration.category == ModelCategory.VISION:
+        mmproj = _pick_mmproj(names)
+        models = [name for name in names if _pick_gguf([name])]  # not a config file or a projector
+        first = _gguf_shard_set(models[0], names)[0] if models else first
     return CatalogEntry(
         type=kind,
         files=files,
         primary=registration.primary or first,
-        mmproj=_pick_mmproj(names),
+        mmproj=mmproj,
         archive=registration.archive,
         label=registration.label,
         framework=registration.framework,
@@ -121,6 +124,10 @@ class Models:
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")
+        if model.id == BUILTIN_VAD_ID:
+            raise SDKException.validation_failed(
+                field_path="id", message=f"{BUILTIN_VAD_ID!r} is the built-in voice detector"
+            )
         entry = _entry(model)
         before = CATALOG.get(model.id)
         is_same = before is not None and replace(before, label=entry.label) == entry
@@ -237,7 +244,7 @@ class Models:
             SDKException: the model cannot be resolved or loaded, or ``options`` sets a
                 placement knob the bridge cannot honor.
         """
-        category = runtime.load(id, options)
+        category, handle = runtime.load(id, options)
         info, entry = self.get(id), CATALOG.get(id)
         requested = entry.framework if entry is not None else None
         return LoadedModel(
@@ -245,7 +252,7 @@ class Models:
             category,
             requested_backend=None if requested is None else BackendPreference(requested),
             actual_backend=info.framework if info is not None and requested is None else None,
-            close_handler=self.unload,
+            close_handler=lambda _id: runtime.unload_handle(category, handle),
         )
 
     async def aload(self, id: str, options: Optional[LoadOptions] = None) -> LoadedModel:

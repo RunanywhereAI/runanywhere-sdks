@@ -273,8 +273,8 @@ class Vad:
     ) -> VadStream:
         """Open a live voice-activity stream with one audio format established up front.
 
-        The built-in detector measures the noise in the room for its first two seconds, and
-        reports no speech in them.
+        The built-in detector measures the noise in the room with the first 20 pieces of audio
+        (two seconds when each has 100 ms), and reports no speech in them.
 
         Raises:
             SDKException: ``format`` uses a container encoding — live streams take raw

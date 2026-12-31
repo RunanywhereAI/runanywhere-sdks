@@ -26,7 +26,7 @@ from runanywhere import (  # noqa: E402
     ModelCategory,
     SDKException,
 )
-from runanywhere._runtime import runtime  # noqa: E402
+from runanywhere._runtime import BUILTIN_VAD_ID, runtime  # noqa: E402
 from runanywhere.catalog import CATALOG  # noqa: E402
 from runanywhere.download import models_root  # noqa: E402
 
@@ -242,7 +242,7 @@ def test_unload_by_id_releases_a_model_with_two_categories(sdk, gguf, tmp_path) 
     (tmp_path / "mmproj-model.gguf").write_bytes(b"gguf")
     ra.models.register(ModelRegistration("eyes", ModelCategory.VISION, path=gguf))
     runtime.llm("eyes")
-    model = ra.models.load("eyes")
+    ra.models.load("eyes")
     assert set(ra.models.state().loaded) == {ModelCategory.LANGUAGE, ModelCategory.VISION}
     other = tmp_path / "other.gguf"
     other.write_bytes(b"gguf")
@@ -252,10 +252,29 @@ def test_unload_by_id_releases_a_model_with_two_categories(sdk, gguf, tmp_path) 
         runtime.vlm(str(other))
 
     off = ra.events.on(load_another)  # at the first event, and the unload must leave it alone
-    model.close()
+    ra.models.unload("eyes")
     assert runtime.resident_id(ModelCategory.LANGUAGE) is None
     assert runtime.resident_id(ModelCategory.VISION) == str(other)
     ra.models.unregister("eyes")
+
+
+@pytest.mark.parametrize("category", [ModelCategory.LANGUAGE, ModelCategory.VISION])
+def test_a_late_close_leaves_the_next_model_with_the_same_id_alone(
+    category, sdk, gguf, tmp_path
+) -> None:
+    from runanywhere import ModelRegistration
+
+    (tmp_path / "mmproj-model.gguf").write_bytes(b"gguf")
+    ra.models.register(ModelRegistration("mine", ModelCategory.VISION, path=gguf))
+    first = ra.models.load("mine")
+    ra.models.unload("mine")
+    ra.models.register(ModelRegistration("mine", category, path=gguf, label="another"))
+    second = ra.models.load("mine")
+    first.close()
+    assert runtime.resident_id(category) == "mine"
+    second.close()
+    assert runtime.resident_id(category) is None
+    ra.models.unregister("mine")
 
 
 def test_load_options_are_rejected_until_the_bridge_carries_them(sdk, gguf) -> None:
@@ -552,6 +571,27 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
         )
         assert (CATALOG["eyes"].primary, CATALOG["eyes"].mmproj) == (expected, names[0])
         ra.models.unregister("eyes")
+
+
+def test_only_a_vision_model_looks_for_its_gguf_in_the_files(fake_core) -> None:
+    from runanywhere import ModelRegistration
+
+    names = ["model.onnx", "vocab.txt", "model.gguf", "mmproj-model.gguf"]
+    files = ["https://example.com/" + name for name in names]
+    ra.models.register(ModelRegistration("mine", ModelCategory.EMBEDDING, files=files))
+    assert (CATALOG["mine"].primary, CATALOG["mine"].mmproj) == ("model.onnx", None)
+    ra.models.unregister("mine")
+
+
+def test_the_id_of_the_built_in_detector_is_taken(fake_core, gguf) -> None:
+    from runanywhere import ModelRegistration
+
+    with pytest.raises(SDKException, match="built-in") as refused:
+        ra.models.register(
+            ModelRegistration(BUILTIN_VAD_ID, ModelCategory.VOICE_ACTIVITY_DETECTION, path=gguf)
+        )
+    assert refused.value.code == ErrorCode.INVALID_ARGUMENT
+    assert BUILTIN_VAD_ID not in CATALOG
 
 
 def test_a_loaded_id_cannot_get_another_model(sdk, gguf, tmp_path) -> None:

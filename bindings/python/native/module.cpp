@@ -243,8 +243,8 @@ struct OpScope {
 
 // Wait until handle `id` is idle, then remove and return it from `map` (nullptr if unknown).
 // The CALLER MUST release the GIL first: a streaming worker's token callback needs the GIL to
-// drive the native loop to completion so the in-flight count can drain. Generation is bounded
-// (max_tokens) and never waits for its reader, so the wait is bounded.
+// drive the native loop to completion so the in-flight count can drain. It waits for every call
+// that uses the handle. Generation is bounded (max_tokens) and never waits for its reader.
 rac_handle_t take_handle_when_idle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id) {
     std::unique_lock<std::mutex> lock(g_handles_mutex);
     g_inflight_cv.wait(lock, [&] {

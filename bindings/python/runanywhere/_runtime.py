@@ -128,6 +128,10 @@ _FRAMEWORK_FOR_CATEGORY = {
 }
 
 
+#: The built-in voice detector is loaded under this id, so no model can have it.
+BUILTIN_VAD_ID = "builtin-energy-vad"
+
+
 def _default_framework(category: ModelCategory, primary: str) -> InferenceFramework:
     """The engine for the file ``primary`` when nobody names one."""
     if category == ModelCategory.EMBEDDING and primary.lower().endswith(".gguf"):
@@ -533,16 +537,20 @@ class Runtime:
         """Unload ``model_id`` in every category that has it."""
         self._unload(self.categories_of_resident(model_id), model_id)
 
-    def _unload(self, categories: Sequence[ModelCategory], model_id: Optional[str] = None) -> None:
+    def unload_handle(self, category: ModelCategory, handle: object) -> None:
+        """Unload what :meth:`load` returned, unless something else took its place since."""
+        self._unload([category], handle)
+
+    def _unload(self, categories: Sequence[ModelCategory], only: Optional[object] = None) -> None:
         frees_detector = ModelCategory.VOICE_ACTIVITY_DETECTION in categories
         with self._lock.changing_a_detector() if frees_detector else nullcontext():
-            for event in self._release(categories, model_id):
+            for event in self._release(categories, only):
                 bus.emit(event)
 
     def _release(
-        self, categories: Sequence[ModelCategory], model_id: Optional[str] = None
+        self, categories: Sequence[ModelCategory], only: Optional[object] = None
     ) -> List[SdkEvent]:
-        """Free the resident models of ``categories``, or only ``model_id`` among them.
+        """Free the resident models of ``categories``, or the one with ``only`` as id or handle.
 
         The caller sends the events, whose listeners can load another model.
         """
@@ -550,7 +558,7 @@ class Runtime:
             released = [
                 (cat, *self._resident.pop(cat))
                 for cat in categories
-                if cat in self._resident and model_id in (None, self._resident[cat][0])
+                if cat in self._resident and (only is None or only in self._resident[cat])
             ]
             # The cancel of a stream stops whatever the core generates. So no other language
             # model loads before the stream of this one has ended.
@@ -730,7 +738,7 @@ class Runtime:
     def vad(self, model_id: Optional[str] = None, threshold: Optional[float] = None) -> Vad:
         """The resident detector: the built-in energy VAD, or a model VAD when ``model_id`` is set."""
         with self._lock:
-            key = model_id or "builtin-energy-vad"
+            key = model_id or BUILTIN_VAD_ID
             handle = self._reuse(ModelCategory.VOICE_ACTIVITY_DETECTION, key)
             if handle is not None:
                 if threshold is not None:
@@ -887,8 +895,10 @@ class Runtime:
         entry = self._resident.get(ModelCategory.LANGUAGE)
         return entry[1] if entry else None  # type: ignore[return-value]
 
-    def load(self, model_id: str, options: Optional[LoadOptions] = None) -> ModelCategory:
-        """Load ``model_id`` into its category and return that category."""
+    def load(
+        self, model_id: str, options: Optional[LoadOptions] = None
+    ) -> Tuple[ModelCategory, object]:
+        """Load ``model_id`` into its category and return that category and the handle."""
         self.check_load_options(options)
         category = self.category_for(model_id)
         loaders = {
@@ -905,8 +915,7 @@ class Runtime:
         loader = loaders.get(category)
         if loader is None:
             raise SDKException.not_implemented(f"loading {category.name} models")
-        loader(model_id)
-        return category
+        return category, loader(model_id)
 
     def new_request_id(self) -> str:
         """A fresh id for one request, echoed back in the result and the started event."""

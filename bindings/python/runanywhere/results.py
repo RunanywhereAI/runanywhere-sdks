@@ -369,8 +369,8 @@ class LoraState:
 class LoadedModel:
     """Resident-model ownership handle returned by ``models.load``.
 
-    ``close()`` and ``models.unload(id)`` release the same residency; calling either after
-    the other is a no-op.
+    ``close()`` releases what this load made resident, and nothing that took its place since.
+    ``models.unload(id)`` releases the id in every category. Either after the other is a no-op.
 
     ``requested_backend`` is the engine that the registration names. When that is not in this
     build or not for this category, the core takes another one and does not say so, so
