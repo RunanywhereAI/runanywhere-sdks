@@ -15,7 +15,8 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
-from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from functools import partial
+from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Set, Tuple
 
 from . import _native
 from ._handles import (
@@ -214,6 +215,8 @@ class Runtime:
         # category -> (model id, handle wrapper)
         self._resident: Dict[ModelCategory, Tuple[str, object]] = {}
         self._sessions: List[_Session] = []
+        # What this package put into the registry of the core, which outlives a shutdown.
+        self._registered: Set[str] = set()
 
     # -- lifecycle -----------------------------------------------------------
     def initialize(
@@ -346,16 +349,21 @@ class Runtime:
                 if core is None:
                     return
                 resident = list(self._resident.values())
+                registered = list(self._registered)
                 self._resident.clear()
                 self._sessions.clear()
+                self._registered.clear()
                 self._core = None
                 self._is_resetting = True
             try:
-                for _model_id, handle in resident:
+                cleanups = [handle.unload for _id, handle in resident]  # type: ignore[attr-defined]
+                remove = core.remove_model  # type: ignore[attr-defined]
+                cleanups += [partial(remove, model_id) for model_id in registered]
+                for clean_up in cleanups:
                     try:
-                        handle.unload()  # type: ignore[attr-defined]
-                    except Exception:  # noqa: BLE001 — one bad unload must not block teardown
-                        _LOG.debug("unload failed during reset", exc_info=True)
+                        clean_up()
+                    except Exception:  # noqa: BLE001 — one bad cleanup must not block teardown
+                        _LOG.debug("cleanup failed during reset", exc_info=True)
                 core.shutdown()  # type: ignore[attr-defined]
             finally:
                 self._is_resetting = False
@@ -440,8 +448,8 @@ class Runtime:
     def resolve_for_load(self, model_id: str) -> ResolvedModel:
         """Resolve for a load, refusing a path that is not on disk.
 
-        The core takes the engine for a path from its registry, and keeps that over a reset. So
-        the engine that the catalog has now goes there first.
+        The core takes the engine for a path from its registry, so what the app chose goes there
+        first. Other models are left alone: the core can know more about them than this package.
 
         ``resolve`` alone tolerates an absent local path, as ``models.register`` does for a
         model whose files arrive later; handing one to the engine would surface as an opaque
@@ -456,7 +464,7 @@ class Runtime:
                 f"{model_id}: no file at {resolved.primary}"
             )
         entry = CATALOG.get(model_id)
-        if entry is not None:
+        if entry is not None and (entry.framework is not None or entry.path is not None):
             self.register_native(resolved, _CATEGORY_FOR_TYPE[entry.type], entry.framework)
         return resolved
 
@@ -469,7 +477,16 @@ class Runtime:
         """Register ``id -> path`` in the native model registry so commons can resolve it."""
         if framework is None:
             framework = _default_framework(category, resolved.primary)
-        self.core().register_model(resolved.id, resolved.primary, int(framework), int(category))
+        core = self.core()
+        self._registered.add(resolved.id)
+        core.register_model(resolved.id, resolved.primary, int(framework), int(category))
+
+    def unregister_native(self, model_id: str) -> None:
+        """Take ``model_id`` out of the native model registry. A reset has done that already."""
+        core = self._core
+        if core is not None:
+            core.remove_model(model_id)  # type: ignore[attr-defined]
+            self._registered.discard(model_id)
 
     def model_info(self, model_id: str) -> ModelInfo:
         """Describe a model from the catalog plus its on-disk state."""

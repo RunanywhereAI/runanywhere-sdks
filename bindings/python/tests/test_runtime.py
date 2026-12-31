@@ -466,12 +466,30 @@ def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
         ("register_model", ("mine", path, int(onnx), int(category))),
         ("load_stt_model", (path, "mine", None)),
     ]
-    ra.reset()  # the core keeps the entry
-    ra.models.register(ModelRegistration("mine", category, url=url))
-    ra.initialize()
+    ra.models.unload("mine")
+    ra.models.register(ModelRegistration("mine", category, url=url))  # any engine now
+    assert sdk.get_model("mine") is None
     ra.models.load("mine")
-    registered = [args for name, args in sdk.calls if name == "register_model"]
-    assert registered[-1] == ("mine", path, int(InferenceFramework.SHERPA), int(category))
+    assert sdk.get_model("mine") is None  # the core can know more about it
+
+
+def test_a_reset_takes_the_chosen_engines_out_of_the_core(sdk, gguf) -> None:
+    from runanywhere import ModelRegistration
+
+    for id, engine in (("gone", InferenceFramework.COREML), ("kept", InferenceFramework.MLX)):
+        ra.models.register(
+            ModelRegistration(id, ModelCategory.LANGUAGE, path=gguf, framework=engine)
+        )
+    ra.reset()
+    assert sdk.list_models() == []
+    ra.models.unregister("gone")
+    ra.initialize()
+    ra.models.load(gguf)
+    assert sdk.list_models() == []
+    ra.models.load("kept")
+    assert [(model["id"], model["framework"]) for model in sdk.list_models()] == [
+        ("kept", int(InferenceFramework.MLX))
+    ]
 
 
 def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:

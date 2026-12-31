@@ -136,6 +136,8 @@ class Models:
         if entry.path is not None:
             resolved = resolve_local(model.id, entry.type, entry.path)
             runtime.register_native(resolved, model.category, entry.framework)
+        elif before is not None and not is_same:
+            runtime.unregister_native(model.id)  # it has the engine of the one before
         CATALOG[model.id] = entry
         return runtime.model_info(model.id)
 
@@ -227,8 +229,7 @@ class Models:
         if not os.path.isdir(directory):
             raise SDKException.model_not_found(id)
         shutil.rmtree(directory, ignore_errors=True)
-        if runtime.is_ready:
-            runtime.core().remove_model(id)
+        runtime.unregister_native(id)
 
     def load(self, id: str, options: Optional[LoadOptions] = None) -> LoadedModel:
         """Load a model into its category now, instead of on first use.
@@ -306,8 +307,7 @@ class Models:
                 f"Model '{id}' still has local artifacts. Call models.delete('{id}') before unregister."
             )
         CATALOG.pop(id, None)
-        if runtime.is_ready:
-            runtime.core().remove_model(id)
+        runtime.unregister_native(id)
 
     async def aunregister(self, id: str) -> None:
         """Async form of :meth:`unregister` (runs on the loop's default executor)."""
