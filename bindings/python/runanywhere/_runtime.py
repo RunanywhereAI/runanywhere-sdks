@@ -130,6 +130,9 @@ _FRAMEWORK_FOR_CATEGORY = {
     ModelCategory.SPEAKER_DIARIZATION: InferenceFramework.ONNX,
     ModelCategory.SEMANTIC_SEGMENTATION: InferenceFramework.ONNX,
     ModelCategory.IMAGE_GENERATION: InferenceFramework.COREML,
+    ModelCategory.MULTIMODAL: InferenceFramework.LLAMACPP,
+    ModelCategory.AUDIO: InferenceFramework.UNKNOWN,
+    ModelCategory.UNKNOWN: InferenceFramework.UNKNOWN,
 }
 
 
@@ -141,7 +144,7 @@ def _default_framework(category: ModelCategory, primary: str) -> InferenceFramew
     """The engine for the file ``primary`` when nobody names one."""
     if category == ModelCategory.EMBEDDING and primary.lower().endswith(".gguf"):
         return InferenceFramework.LLAMACPP
-    return _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
+    return _FRAMEWORK_FOR_CATEGORY[category]
 
 
 class _RuntimeLock:

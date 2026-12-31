@@ -625,14 +625,19 @@ def test_the_projector_is_looked_for_next_to_the_model_of_an_archive(sdk) -> Non
 
 
 @pytest.mark.parametrize(
-    "category", [ModelCategory.MULTIMODAL, ModelCategory.AUDIO, ModelCategory.UNKNOWN]
+    "category, framework",
+    [
+        (ModelCategory.MULTIMODAL, InferenceFramework.LLAMACPP),
+        (ModelCategory.AUDIO, InferenceFramework.UNKNOWN),
+        (ModelCategory.UNKNOWN, InferenceFramework.UNKNOWN),
+    ],
 )
-def test_a_model_without_a_loader_can_be_registered(sdk, gguf, category) -> None:
+def test_a_model_without_a_loader_can_be_registered(sdk, gguf, category, framework) -> None:
     from runanywhere import ModelRegistration
 
     info = ra.models.register(ModelRegistration(id="both", category=category, path=gguf))
-    assert info.category == category
-    assert sdk.args_of("register_model")[3] == int(category)
+    assert (info.category, info.framework) == (category, framework)
+    assert sdk.args_of("register_model")[2:] == (int(framework), int(category))
     with pytest.raises(SDKException, match=category.name) as refused:
         ra.models.load("both")
     assert refused.value.code == ErrorCode.NOT_IMPLEMENTED
