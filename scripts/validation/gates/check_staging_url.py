@@ -45,22 +45,30 @@ MAX_HOST = 253  # of DNS; the core refuses more than 255
 MAX_URL = 511  # bytes; the core cuts off the rest (g_base_url in environment.cpp)
 # The runtime treats a URL with one of these as not set (rac_dev_config_usability.cpp).
 PLACEHOLDERS = ("your_", "<your", "replace_me", "placeholder")
-# The default in idl/sdk_defaults.proto: a host that does not exist.
-DEFAULT_HOST = "dev.runanywhere.local"
-# Names that never have an address (RFC 2606).
-RESERVED_ENDS = (".example", ".invalid", ".localhost", ".test")
+# Names that are never a backend (RFC 2606), or only one in the same local network (RFC 6762), like
+# the default in idl/sdk_defaults.proto.
+RESERVED_ENDS = (
+    ".example",
+    ".example.com",
+    ".example.net",
+    ".example.org",
+    ".invalid",
+    ".local",
+    ".localhost",
+    ".test",
+)
 UNIVERSAL_MAGIC = b"\xca\xfe\xba\xbe"
 NATIVE_SUFFIXES = (".a", ".lib", ".so", ".dylib", ".dll", ".wasm", ".node", ".pyd")
 
 
 def is_usable(url: str) -> bool:
     """Whether an app that has this URL compiled in can reach a backend."""
-    is_placeholder = any(text in url.lower() for text in (*PLACEHOLDERS, DEFAULT_HOST))
+    is_placeholder = any(text in url.lower() for text in PLACEHOLDERS)
     match = USABLE_URL.fullmatch(url)
     if match is None or is_placeholder or len(url.encode()) > MAX_URL:
         return False
     host = match["host"].lower()
-    is_host = len(host) <= MAX_HOST and not host.endswith(RESERVED_ENDS)
+    is_host = len(host) <= MAX_HOST and not f".{host}".endswith(RESERVED_ENDS)
     return is_host and int(match["port"] or 443) in range(1, 65536)
 
 
