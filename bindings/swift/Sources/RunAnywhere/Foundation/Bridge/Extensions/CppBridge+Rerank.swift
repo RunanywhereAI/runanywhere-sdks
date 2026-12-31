@@ -11,8 +11,7 @@
 //  a component handle and loads the lifecycle-resolved model into it before
 //  scoring — mirroring the handle-prep half of
 //  `CppBridge.Diarization.prepareStreamingHandle`. Every rerank symbol is
-//  resolved lazily via `dlsym` so the SDK still compiles against a prebuilt
-//  RACommons binary that predates the ABI-v8 rerank export set.
+//  resolved lazily via `NativeProtoABI.load`.
 //
 
 import CRACommons
