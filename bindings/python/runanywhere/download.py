@@ -438,16 +438,17 @@ def _model_name(file: str) -> str:
 def projector_for(model: str, files: list[str]) -> str | None:
     """The projector in ``files`` that belongs to ``model``.
 
-    That is the one with its name. Without one it is the only projector, or any when there is no
-    other model.
+    That is the one with its name. Without one it is the only projector that does not have the
+    name of another model, or any when there is no other model.
 
     Raises:
         SDKException: it can be one of several.
     """
     name = _model_name(model)
-    projectors = _projectors(files)
+    # The converter of llama.cpp writes mmproj-model-f16.gguf for every model.
+    others = {_model_name(f) for f in files if _pick_gguf([f])} - {name, "model"}
+    projectors = [f for f in _projectors(files) if _model_name(f) not in others]
     own = [f for f in projectors if _model_name(f) == name]
-    others = [f for f in files if _pick_gguf([f]) and _model_name(f) != name]
     if not own and len(projectors) > 1 and others:
         raise SDKException.validation_failed(
             field_path="mmproj",

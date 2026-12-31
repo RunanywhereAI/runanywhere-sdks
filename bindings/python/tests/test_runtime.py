@@ -28,7 +28,7 @@ from runanywhere import (  # noqa: E402
 )
 from runanywhere._runtime import BUILTIN_VAD_ID, runtime  # noqa: E402
 from runanywhere.catalog import CATALOG  # noqa: E402
-from runanywhere.download import models_root  # noqa: E402
+from runanywhere.download import models_root, projector_for  # noqa: E402
 
 
 # --------------------------------------------------------------------------- lifecycle
@@ -623,7 +623,6 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
         ("dog.IQ4_XS.gguf", "dog.mmproj-bf16.gguf"),
         ("owl.gguf", "owl-mmproj.gguf"),
         ("ant-Q8_0-00001-of-00002.gguf", "mmproj-ant.gguf"),
-        ("fox.gguf", None),
     ],
 )
 def test_a_projector_belongs_to_the_model_with_its_name(model, projector, sdk, tmp_path) -> None:
@@ -636,27 +635,37 @@ def test_a_projector_belongs_to_the_model_with_its_name(model, projector, sdk, t
     for name in names:
         (tmp_path / name).write_bytes(b"gguf")
     files = ["https://example.com/" + name for name in names]
-    own = ModelRegistration("own", ModelCategory.VISION, path=str(tmp_path / model))
-    remote = ModelRegistration("remote", ModelCategory.VISION, files=files, primary=model)
-    ra.models.register(own)
-    if projector is None:
-        with pytest.raises(SDKException, match="which projector belongs to fox.gguf"):
-            ra.models.load("own")
-        with pytest.raises(SDKException, match="which projector belongs to fox.gguf"):
-            ra.models.register(remote)
-        for name in names:
-            if name != model and "mmproj" not in name:
-                (tmp_path / name).unlink()  # now it is the only model, and all are for it
-        projector = "mmproj-Cat-VL-7B-Q8_0.gguf"
-    else:
-        ra.models.register(remote)
-        assert CATALOG["remote"].mmproj == projector
-        ra.models.unregister("remote")
+    ra.models.register(ModelRegistration("own", ModelCategory.VISION, path=str(tmp_path / model)))
     ra.models.load("own")
     loaded = [os.path.basename(path) for path in sdk.args_of("load_vlm_model")[:2]]
     assert loaded == [model, projector]
     ra.models.unload("own")
     ra.models.unregister("own")
+    ra.models.register(
+        ModelRegistration("own", ModelCategory.VISION, files=files, primary=model)
+    )
+    assert CATALOG["own"].mmproj == projector
+    ra.models.unregister("own")
+
+
+@pytest.mark.parametrize(
+    "others, taken",
+    [
+        (["dog.gguf", "mmproj-dog.gguf"], None),
+        (["dog.gguf", "mmproj-dog.gguf", "mmproj-f16.gguf"], "mmproj-f16.gguf"),
+        (["dog.gguf", "mmproj-f16.gguf", "mmproj-q8_0.gguf"], "which projector belongs to cat"),
+        (["cat-f16.gguf", "mmproj-f16.gguf", "mmproj-q8_0.gguf"], "mmproj-q8_0.gguf"),
+        (["mmproj-dog.gguf"], "mmproj-dog.gguf"),
+        (["dog.gguf", "model.gguf", "mmproj-model-f16.gguf"], "mmproj-model-f16.gguf"),
+    ],
+)
+def test_a_projector_of_another_model_is_not_taken(others, taken) -> None:
+    files = ["cat-q4_0.gguf", *others]
+    if taken is None or taken in files:
+        assert projector_for("cat-q4_0.gguf", files) == taken
+        return
+    with pytest.raises(SDKException, match=taken):
+        projector_for("cat-q4_0.gguf", files)
 
 
 def test_the_projector_is_looked_for_next_to_the_model_of_an_archive(sdk) -> None:

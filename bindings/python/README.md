@@ -142,8 +142,9 @@ with ra.voice.create_session(
 `ra.diarization` and `ra.segmentation` take an ONNX model that you register or a local path, and
 `ra.lora.apply` takes the path of an adapter for the loaded LLM. `ra.rerank` raises
 `SDKException`, and so does `ra.images` in a build without the CoreML backend.
-`ra.capabilities()` lists what your build has. `ra.vad` and `ra.lora` need the protobuf runtime,
-which `runanywhere[rag]` installs.
+`ra.capabilities()` lists what your build has. Text generation, `ra.vad` and `ra.lora` need the
+protobuf runtime, which `runanywhere[rag]` installs. `grpcio-tools` from the install above has it
+too.
 
 ## Embeddings and RAG
 
