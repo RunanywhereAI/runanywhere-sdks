@@ -121,23 +121,11 @@ class DartBridgeAuth {
     }
   }
 
-  /// Reset auth manager
-  static void reset() {
-    try {
-      final lib = PlatformLoader.loadCommons();
-      final resetFn = lib.lookupFunction<Void Function(), void Function()>(
-        'rac_auth_reset',
-      );
-      resetFn();
-    } catch (_) {
-      _logger.debug('Auth reset bridge unavailable');
-    }
-    // Mirror Swift CppBridge.State.shutdown() which resets authStorageInstalled
-    // so that a subsequent initialize() re-wires the secure-storage vtable.
-    // Without this, initialize()'s early-return guard fires and token
-    // persistence silently breaks on logout→login re-init flows.
-    _isInitialized = false;
-  }
+  /// The last step of a shutdown: the next [initialize] installs the secure
+  /// storage again. `rac_shutdown` has reset the native auth manager before the
+  /// last telemetry batch was sent. Another isolate can have signed in since, so
+  /// it is not reset again.
+  static void reset() => _isInitialized = false;
 
   // ============================================================================
   // Authentication Flow
@@ -304,6 +292,7 @@ class _CommonsAccount implements AuthAccount {
 
   @override
   bool get needsRefresh =>
+      _hasSessions &&
       _lib.lookupFunction<Bool Function(), bool Function()>(
         'rac_auth_needs_refresh',
       )();

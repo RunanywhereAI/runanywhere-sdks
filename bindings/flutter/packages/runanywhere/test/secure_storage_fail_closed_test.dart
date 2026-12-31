@@ -76,8 +76,11 @@ void main() {
       final state = File(
         'lib/native/dart_bridge_state.dart',
       ).readAsStringSync();
+      final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
       final publicApi = File('lib/public/runanywhere.dart').readAsStringSync();
 
+      // Another isolate can have signed in by then.
+      expect(auth, isNot(contains("'rac_auth_reset'")));
       expect(bridge, contains('runCleanup(DartBridgeDevice.shutdown);'));
       expect(bridge, contains('runCleanup(DartBridgeFileManager.unregister);'));
       expect(bridge, contains('DartBridgeState.instance.shutdown('));
