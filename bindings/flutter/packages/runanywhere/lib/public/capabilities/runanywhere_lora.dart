@@ -175,12 +175,9 @@ class RunAnywhereLoRACapability {
 
   static const _loraArtifactTag = 'lora-adapter';
 
-  /// Id of the one model record an adapter has, the same as in Swift. Every
-  /// isolate finds it in the shared registry.
-  static String _artifactId(String adapterId) {
-    const prefix = '$_loraArtifactTag:';
-    return adapterId.startsWith(prefix) ? adapterId : '$prefix$adapterId';
-  }
+  /// Id of the one model record an adapter has. Every isolate finds it in the
+  /// shared registry.
+  static String _artifactId(String adapterId) => '$_loraArtifactTag:$adapterId';
 
   /// Where the adapter file is, or null when it is not downloaded. Commons
   /// keeps no path in the catalog entry; the model record has it.
