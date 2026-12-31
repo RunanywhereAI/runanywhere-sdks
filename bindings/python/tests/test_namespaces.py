@@ -731,38 +731,32 @@ def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf
 
 
 @pytest.mark.parametrize("starts", [True, False])
-def test_the_models_of_a_starting_voice_session_cannot_be_replaced(
-    starts: bool, sdk, sherpa_dir, gguf, tmp_path, monkeypatch
+def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
+    starts: bool, sdk, sherpa_dir, gguf, monkeypatch
 ) -> None:
-    def register(path: str) -> None:
-        ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=path))
-
-    def register_another(event) -> None:
-        if event.kind == SdkEventKind.MODEL_UNLOADED:
-            try:
-                register(str(other))
-            except SDKException as error:
-                refused.append(error.code)
+    from runanywhere._runtime import runtime
 
     def refuse(*_args: object, **_kwargs: object) -> None:
         raise SDKException.generation_failed("the engine refuses")
 
-    other = tmp_path / "other.gguf"
-    other.write_bytes(b"gguf")
-    refused: list = []
-    register(gguf)
-    ra.models.load("mine")
+    def listen(event) -> None:
+        if event.kind == SdkEventKind.MODEL_UNLOADED:
+            heard.append((event.model_id, sdk.count(last_step), runtime.is_loaded("mine")))
+
+    last_step = "initialize_voice_agent" if starts else "destroy_voice_agent"
     if not starts:
         monkeypatch.setattr(sdk, "initialize_voice_agent", refuse)
-    off = ra.events.on(register_another)
+    heard: list = []
+    ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=gguf))
+    ra.models.load("mine")
+    off = ra.events.on(listen)
     try:
         ra.voice.create_session(ModelRef(sherpa_dir), ModelRef("mine"), ModelRef(sherpa_dir))
     except SDKException:
-        assert not starts and sdk.count("destroy_voice_agent") == 1
-        register(str(other))  # nothing has the id any more
+        assert not starts
     finally:
         off()
-    assert refused == [ErrorCode.INVALID_STATE]
+    assert heard == [("mine", 1, starts)]
 
 
 @pytest.mark.parametrize("end", ["close", "reset"])

@@ -372,8 +372,9 @@ class LoadedModel:
     ``close()`` and ``models.unload(id)`` release the same residency; calling either after
     the other is a no-op.
 
-    ``actual_backend`` is the engine that the catalog or the registration names. The core asks
-    for that one first, and takes another when it is not in this build or not for this category.
+    ``requested_backend`` is the engine that the registration names. The core takes another one
+    when that is not in this build or not for this category, and does not say so:
+    ``actual_backend`` is None then.
     """
 
     def __init__(

@@ -17,7 +17,7 @@ from ..download import _pick_gguf, _pick_mmproj, models_root, resolve_local
 from ..errors import SDKException
 from ..events import DownloadEvent, DownloadEventKind
 from ..inputs import ModelCategory, ModelFilter, ModelRegistration
-from ..options import LoadOptions, ModelRefreshOptions
+from ..options import BackendPreference, LoadOptions, ModelRefreshOptions
 from ..results import DownloadProgress, LoadedModel, ModelInfo, ModelsState
 
 __all__ = ["models"]
@@ -235,14 +235,13 @@ class Models:
                 placement knob the bridge cannot honor.
         """
         category = runtime.load(id, options)
-        preferences = options.resolved_backend_preferences if options else []
-        requested = preferences[0] if preferences else None
-        info = self.get(id)
+        info, entry = self.get(id), CATALOG.get(id)
+        requested = entry.framework if entry is not None else None
         return LoadedModel(
             id,
             category,
-            requested_backend=requested,
-            actual_backend=requested.backend if requested else (info.framework if info else None),
+            requested_backend=None if requested is None else BackendPreference(requested),
+            actual_backend=info.framework if info is not None and requested is None else None,
             close_handler=self.unload,
         )
 

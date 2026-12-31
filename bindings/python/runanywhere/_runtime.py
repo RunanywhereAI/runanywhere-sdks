@@ -15,7 +15,7 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
-from typing import Callable, Dict, Iterator, List, Optional, Protocol, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from . import _native
 from ._handles import (
@@ -522,24 +522,22 @@ class Runtime:
         """Unload one category's resident model, or every one when ``category`` is None."""
         frees_detector = category in (None, ModelCategory.VOICE_ACTIVITY_DETECTION)
         with self._lock.changing_a_detector() if frees_detector else nullcontext():
-            with self._lock:
-                targets = (
-                    list(self._resident.items())
-                    if category is None
-                    else [(category, self._resident[category])]
-                    if category in self._resident
-                    else []
-                )
-                for cat, _entry in targets:
-                    self._resident.pop(cat, None)
-            for cat, (model_id, handle) in targets:
-                try:
-                    handle.unload()  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001 — teardown is best effort
-                    _LOG.debug("unload failed for %s", model_id, exc_info=True)
-                bus.emit(
-                    SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=model_id, category=cat)
-                )
+            for event in self._release(list(self._resident) if category is None else [category]):
+                bus.emit(event)
+
+    def _release(self, categories: Sequence[ModelCategory]) -> List[SdkEvent]:
+        """Free the resident models of ``categories``. The caller sends the events."""
+        with self._lock:
+            released = [(cat, *self._resident.pop(cat)) for cat in categories if cat in self._resident]
+        for _cat, model_id, handle in released:
+            try:
+                handle.unload()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 — teardown is best effort
+                _LOG.debug("unload failed for %s", model_id, exc_info=True)
+        return [
+            SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=model_id, category=cat)
+            for cat, model_id, _handle in released
+        ]
 
     def _put(self, category: ModelCategory, model_id: str, handle: object) -> None:
         with self._lock:
@@ -814,16 +812,16 @@ class Runtime:
             tts = self.resolve_for_load(tts_id)
             handle_id = core.create_voice_agent()
             agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
-            # Before the unloads: their events run code of the app, which could register an id again.
             self.track_session(agent)
-            try:
-                # Commons has one model of each kind loaded at a time, and the agent takes over.
-                for category in (
+            # Commons has one model of each kind loaded at a time, and the agent takes over.
+            released = self._release(
+                (
                     ModelCategory.SPEECH_RECOGNITION,
                     ModelCategory.LANGUAGE,
                     ModelCategory.SPEECH_SYNTHESIS,
-                ):
-                    self.unload(category)
+                )
+            )
+            try:
                 # Same path shape load_stt_model / load_tts_voice / load_model use.
                 core.initialize_voice_agent(
                     handle_id,
@@ -837,6 +835,10 @@ class Runtime:
             except Exception:
                 agent.unload()
                 raise
+            finally:
+                # Not before: a listener could load a model again, which the agent would replace.
+                for event in released:
+                    bus.emit(event)
             return agent
 
     def llm_if_resident(self) -> Optional[LLMModel]:

@@ -377,18 +377,23 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
     ("category", "chosen", "expected"),
     [
         (ModelCategory.LANGUAGE, None, InferenceFramework.LLAMACPP),
+        (ModelCategory.LANGUAGE, InferenceFramework.MLX, InferenceFramework.MLX),
         (ModelCategory.SPEECH_RECOGNITION, None, InferenceFramework.SHERPA),
         (ModelCategory.SPEECH_RECOGNITION, InferenceFramework.ONNX, InferenceFramework.ONNX),
         (ModelCategory.VOICE_ACTIVITY_DETECTION, None, InferenceFramework.SHERPA),
     ],
 )
 def test_a_registered_model_keeps_its_engine(category, chosen, expected, sdk, gguf) -> None:
-    from runanywhere import ModelRegistration
+    from runanywhere import BackendPreference, ModelRegistration
 
     info = ra.models.register(ModelRegistration("mine", category, path=gguf, framework=chosen))
     assert info.framework == expected
     assert sdk.args_of("register_model")[2] == int(expected)
-    assert ra.models.load("mine").actual_backend == expected
+    loaded = ra.models.load("mine")
+    if chosen is None:
+        assert (loaded.requested_backend, loaded.actual_backend) == (None, expected)
+    else:  # the core may take another one
+        assert (loaded.requested_backend, loaded.actual_backend) == (BackendPreference(chosen), None)
 
 
 def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
@@ -400,7 +405,7 @@ def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
     path = os.path.join(models_root(), "mine", "a.onnx")
     os.makedirs(os.path.dirname(path))
     open(path, "wb").close()
-    assert ra.models.load("mine").actual_backend == onnx
+    ra.models.load("mine")
     names = ("register_model", "load_stt_model")
     assert [call for call in sdk.calls if call[0] in names] == [
         ("register_model", ("mine", path, int(onnx), int(category))),
