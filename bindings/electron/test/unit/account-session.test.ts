@@ -5,6 +5,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 
+import {
+  DownloadCancelRequest,
+  DownloadCancelResult,
+  DownloadStartResult,
+} from '@runanywhere/proto-ts/download_service';
 import { SDKError } from '@runanywhere/proto-ts/errors';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
@@ -571,10 +576,70 @@ test('a shutdown waits for a model that the core is loading', async () => {
 });
 
 test('a shutdown ends the stream of download progress', async () => {
-  const { backend } = host({ others: { downloadSubscribeProgress: () => {} } });
+  const { backend, calls } = host({
+    others: {
+      downloadSubscribeProgress: () => {},
+      downloadUnsubscribeProgress: () => void calls.push('unsubscribe'),
+    },
+  });
   const watched = backend.downloadWatch(() => {});
   await backend.shutdown();
   await watched;
+  assert.deepEqual(calls, ['unsubscribe', 'shutdown begins', 'shutdown ends']);
+});
+
+const STOPPED = DownloadCancelResult.fromPartial({ wasRunning: true });
+const STILL_RUNNING = DownloadCancelResult.fromPartial({
+  wasRunning: true,
+  error: { message: 'cancel timed out' },
+});
+
+/** A host with two downloads, and what the core says to each try to cancel one. */
+async function hostWithDownloads(answer: (attempt: number) => DownloadCancelResult) {
+  const attempts = new Map<string, number>();
+  let started = 0;
+  const { backend, calls } = host({
+    others: {
+      downloadStartProto: async () => {
+        await setImmediate();
+        const taskId = `task-${++started}`;
+        return DownloadStartResult.encode(DownloadStartResult.fromPartial({ taskId })).finish();
+      },
+      downloadCleanupProto: async () => calls.push('forget the finished ones'),
+      downloadCancelProto: async (request: Uint8Array) => {
+        const { taskId, deletePartialBytes } = DownloadCancelRequest.decode(request);
+        assert.equal(deletePartialBytes, false, 'the next download goes on from there');
+        const attempt = (attempts.get(taskId) ?? 0) + 1;
+        attempts.set(taskId, attempt);
+        calls.push(`cancel ${taskId}`);
+        return DownloadCancelResult.encode(answer(attempt)).finish();
+      },
+    },
+  });
+  await backend.downloadStart(new Uint8Array());
+  return { backend, calls, attempts };
+}
+
+test('a shutdown ends the downloads of its run, also one that is just being started', async () => {
+  const { backend, calls } = await hostWithDownloads((attempt) =>
+    attempt === 1 ? STILL_RUNNING : STOPPED
+  );
+  await Promise.all([backend.downloadStart(new Uint8Array()), backend.shutdown()]);
+  assert.deepEqual(calls, [
+    'forget the finished ones',
+    ...['cancel task-1', 'cancel task-2', 'cancel task-1', 'cancel task-2'],
+    ...['shutdown begins', 'shutdown ends'],
+  ]);
+  calls.length = 0;
+  await backend.shutdown();
+  assert.deepEqual(calls, ['shutdown begins', 'shutdown ends'], 'the next run has none');
+});
+
+test('a download that does not stop does not hold up a shutdown for ever', async () => {
+  const { backend, calls, attempts } = await hostWithDownloads(() => STILL_RUNNING);
+  await backend.shutdown();
+  assert.equal(attempts.get('task-1'), 5);
+  assert.equal(calls.at(-1), 'shutdown ends');
 });
 
 for (const works of [true, false]) {

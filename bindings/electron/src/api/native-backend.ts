@@ -21,6 +21,11 @@ import {
 } from '../download';
 import type { DownloadProgress, ModelKind, ResolvedModel } from '../download';
 import { setHuggingFaceToken } from './hf';
+import {
+  DownloadCancelRequest,
+  DownloadCancelResult,
+  DownloadStartResult,
+} from '@runanywhere/proto-ts/download_service';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 import { StorageDeleteRequest, StorageInfoRequest } from '@runanywhere/proto-ts/storage_types';
 import { AccountSession, SIGNED_OUT_MESSAGE } from './account-session';
@@ -106,6 +111,9 @@ const SLOT_KIND: Partial<Record<LoadSlot, ModelKind>> = {
   embedder: 'embedder',
 };
 
+/** How often a shutdown asks a download to stop. The core waits two seconds each time. */
+const DOWNLOAD_CANCEL_ATTEMPTS = 5;
+
 interface Slot {
   handle: number;
   model: LoadedModel;
@@ -155,6 +163,8 @@ export class NativeBackend implements RaBackend {
   private downloadWatchDone: (() => void) | null = null;
   /** What the core is loading or opening. Its shutdown does not wait for that. */
   private readonly openings = new Set<Promise<unknown>>();
+  /** The tasks of the downloads that this run started. The core's shutdown does not end them. */
+  private readonly downloads = new Set<string>();
   private loggingWatchDone: (() => void) | null = null;
   /** Changes when a shutdown is asked for: a start that is older is undone. */
   private run: string = randomUUID();
@@ -250,10 +260,36 @@ export class NativeBackend implements RaBackend {
     for (const session of [...this.voiceSessions.keys()]) {
       await this.voiceClose(session).catch(() => undefined);
     }
-    this.downloadWatchDone?.(); // the addon drops the callback itself
-    this.downloadWatchDone = null;
+    if (this.downloadWatchDone) await this.downloadUnwatch();
     await Promise.allSettled(this.openings); // else a model stays loaded in the next run
+    await this.cancelDownloads().catch(() => undefined);
     await this.addon.shutdown();
+  }
+
+  /**
+   * Else they go on in the next run, which can have another account: it would get their files and
+   * report them. What is there of a file stays, and the next download of it goes on from there.
+   */
+  private async cancelDownloads(): Promise<void> {
+    if (!this.downloads.size) return;
+    const taskIds = [...this.downloads];
+    this.downloads.clear();
+    await this.addon.downloadCleanupProto(); // forgets the ones that are done
+    await Promise.allSettled(taskIds.map((taskId) => this.cancelDownload(taskId)));
+  }
+
+  /** Waits until the download stopped. One that gets no data now only does so when that comes. */
+  private async cancelDownload(taskId: string): Promise<void> {
+    const request = DownloadCancelRequest.encode(
+      DownloadCancelRequest.fromPartial({ taskId })
+    ).finish();
+    for (let attempt = 0; attempt < DOWNLOAD_CANCEL_ATTEMPTS; attempt++) {
+      const { wasRunning, error } = DownloadCancelResult.decode(
+        await this.addon.downloadCancelProto(request)
+      );
+      const isStillRunning = wasRunning && error;
+      if (!isStillRunning) return;
+    }
   }
 
   async memoryInfo(): Promise<MemoryInfo> {
@@ -453,7 +489,14 @@ export class NativeBackend implements RaBackend {
   }
 
   downloadStart(requestBytes: Uint8Array): Promise<Uint8Array> {
-    return this.addon.downloadStartProto(requestBytes);
+    return this.open(this.startDownload(requestBytes));
+  }
+
+  private async startDownload(requestBytes: Uint8Array): Promise<Uint8Array> {
+    const result = await this.addon.downloadStartProto(requestBytes);
+    const { taskId } = DownloadStartResult.decode(result);
+    if (taskId) this.downloads.add(taskId);
+    return result;
   }
 
   downloadCancel(requestBytes: Uint8Array): Promise<Uint8Array> {

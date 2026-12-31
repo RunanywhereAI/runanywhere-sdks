@@ -3422,6 +3422,15 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
                                 state == rav1::DOWNLOAD_STATE_DOWNLOADING ||
                                 state == rav1::DOWNLOAD_STATE_EXTRACTING ||
                                 state == rav1::DOWNLOAD_STATE_RESUMING;
+            if (active && existing->cancel_requested.load()) {
+                // It only ends as cancelled. A second worker would write to the same file.
+                result.set_accepted(false);
+                rac::foundation::populate_sdk_error(result.mutable_error(),
+                                                    RAC_ERROR_INVALID_STATE);
+                result.mutable_error()->set_message(
+                    "the cancelled download of this model has not stopped yet");
+                return serialize_proto_to_buffer(result, out_result);
+            }
             if (active) {
                 result.set_accepted(true);
                 result.set_task_id(existing->task_id);

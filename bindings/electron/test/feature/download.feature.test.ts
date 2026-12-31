@@ -283,6 +283,44 @@ test(
 );
 
 test(
+  'download: a reset ends the transfer, and the next start goes on from its bytes',
+  { timeout: 120000, ...SKIP },
+  async () => {
+    const server = await startServer();
+    const gets = () => server.requests.filter((r) => r.method === 'GET');
+    try {
+      const ra = await sdk();
+      const id = 'dl-reset';
+      await registerModel(ra, id, server.url('reset.gguf'));
+
+      let reset: Promise<void> | undefined;
+      await assert.rejects(async () => {
+        for await (const event of ra.models.download(id)) {
+          if (event.type === 'progress' && event.snapshot.bytesDone > 0) reset ??= ra.reset();
+        }
+      }, /shut down meanwhile/);
+      await reset;
+      const before = gets().length;
+
+      await ra.initialize({ environment: 'production', baseDir: BASE_DIR });
+      await registerModel(ra, id, server.url('reset.gguf'));
+      const events = await drain(ra.models.download(id));
+      assert.ok(events.some((e) => e.type === 'completed'), 'the next one completes');
+      assert.equal(gets().length, before + 1, 'and did not join the one from before the reset');
+      assert.match(gets().at(-1)?.range ?? '', /^bytes=[1-9]\d*-$/, 'but uses what that one got');
+      const row = await ra.models.get(id);
+      assert.ok(row?.localPath, 'the registry row carries a path');
+      assert.equal(
+        crypto.createHash('sha256').update(fs.readFileSync(row.localPath)).digest('hex'),
+        BODY_SHA256
+      );
+    } finally {
+      await server.close();
+    }
+  }
+);
+
+test(
   'download: a checksum that does not match the bytes fails the download',
   { timeout: 120000, ...SKIP },
   async () => {
