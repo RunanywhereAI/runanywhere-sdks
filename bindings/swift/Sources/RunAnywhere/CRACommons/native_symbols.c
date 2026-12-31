@@ -9,6 +9,41 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "rac/connect/rac_connect.h"
+#include "rac/core/rac_model_lifecycle.h"
+#include "rac/features/decision/rac_decision_component.h"
+#include "rac/features/diarization/rac_diarization_service.h"
+#include "rac/features/diarization/rac_diarization_stream.h"
+#include "rac/features/diffusion/rac_diffusion_service.h"
+#include "rac/features/embeddings/rac_embeddings_service.h"
+#include "rac/features/embeddings/rac_embeddings_types.h"
+#include "rac/features/embeddings/rac_image_embedding_service.h"
+#include "rac/features/llm/rac_llm_service.h"
+#include "rac/features/llm/rac_llm_structured_output.h"
+#include "rac/features/llm/rac_tool_calling.h"
+#include "rac/features/lora/rac_lora_service.h"
+#include "rac/features/ocr/rac_ocr_service.h"
+#include "rac/features/rag/rac_rag.h"
+#include "rac/features/rerank/rac_rerank_component.h"
+#include "rac/features/segmentation/rac_segmentation_service.h"
+#include "rac/features/stt/rac_stt_service.h"
+#include "rac/features/stt/rac_stt_stream.h"
+#include "rac/features/tts/rac_tts_service.h"
+#include "rac/features/tts/rac_tts_stream.h"
+#include "rac/features/vad/rac_vad_component.h"
+#include "rac/features/vad/rac_vad_service.h"
+#include "rac/features/vlm/rac_vlm_service.h"
+#include "rac/features/voice_agent/rac_voice_agent.h"
+#include "rac/foundation/rac_proto_buffer.h"
+#include "rac/infrastructure/download/rac_download_orchestrator.h"
+#include "rac/infrastructure/events/rac_sdk_event_stream.h"
+#include "rac/infrastructure/model_management/rac_model_compatibility.h"
+#include "rac/infrastructure/model_management/rac_model_registry.h"
+#include "rac/infrastructure/model_management/rac_model_types.h"
+#include "rac/infrastructure/storage/rac_storage_analyzer.h"
+#include "rac/lifecycle/rac_sdk_init.h"
+#include "rac/solutions/rac_solution.h"
+
 #define RA_NATIVE_SYMBOLS(X) \
     X(rac_artifact_expected_files_proto) \
     X(rac_component_lifecycle_snapshot_proto) \
@@ -156,16 +191,14 @@
     X(rac_voice_agent_initialize_proto) \
     X(rac_voice_agent_process_voice_turn_proto)
 
-#define RA_DECLARE(name) extern void name(void);
-RA_NATIVE_SYMBOLS(RA_DECLARE)
-#undef RA_DECLARE
+typedef void (*ra_native_function)(void);
 
 typedef struct {
     const char* name;
-    void (*function)(void);
+    ra_native_function function;
 } ra_native_symbol_entry;
 
-#define RA_ENTRY(name) {#name, name},
+#define RA_ENTRY(name) {#name, (ra_native_function)name},
 static const ra_native_symbol_entry entries[] = {RA_NATIVE_SYMBOLS(RA_ENTRY)};
 #undef RA_ENTRY
 

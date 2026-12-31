@@ -95,7 +95,7 @@ bindings/swift/
 ├── Sources/
 │   ├── RunAnywhere/
 │   │   ├── Adapters/           ← LLMStreamAdapter, VoiceAgentStreamAdapter, HandleStreamAdapter
-│   │   ├── CRACommons/         ← C bridge module: module.modulemap + include/ (97 rac_*.h) + native_symbols.c
+│   │   ├── CRACommons/         ← C bridge module: module.modulemap + include/ (112 rac_*.h) + native_symbols.c
 │   │   ├── Features/           ← AudioCapture, AudioPlayback, SystemTTS, FoundationModels, Diffusion
 │   │   ├── Foundation/         ← Bridge/, Errors/, Security/, Constants/, Core/
 │   │   ├── Generated/          ← Proto-generated *.pb.swift + RAConvenience + ModalityProtoABI+Generated
@@ -2153,7 +2153,7 @@ module CRACommons {
 }
 ```
 
-The umbrella header `CRACommons.h` includes every `rac_*.h` from `include/` — 96 headers covering all features. A single `import CRACommons` brings the entire C API into scope.
+The umbrella header `CRACommons.h` includes 103 of the 112 `rac_*.h` headers in `include/`. The diarization, segmentation and embeddings service headers are not in it.
 
 `native_symbols.c` is its only source file (§13.6). All implementations live in `RACommons.xcframework`.
 
@@ -2429,7 +2429,7 @@ module CRACommons {
 }
 ```
 
-The `include/` directory contains 97 `rac_*.h` headers. `native_symbols.c` holds the table of functions that Swift looks up by name (§13.6).
+The `include/` directory contains 112 `rac_*.h` headers. `native_symbols.c` holds the table of functions that Swift looks up by name (§13.6).
 
 ### §15.4 Static plugins (RAC_STATIC_PLUGINS=ON)
 
