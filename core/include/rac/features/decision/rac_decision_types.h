@@ -20,7 +20,7 @@ typedef enum rac_decision_question_type {
     RAC_DECISION_QUESTION_UNSPECIFIED = 0,
     /** Pick one of the listed options; the answer carries per-option probabilities. */
     RAC_DECISION_QUESTION_CHOICE = 1,
-    /** Yes / no / unknown; the answer carries the probability of the "true" option. */
+    /** Yes or no, as exactly two options; the answer carries the probability of "true". */
     RAC_DECISION_QUESTION_NOUL = 2,
     /** A level on an ordered scale; the answer carries the expected level index. */
     RAC_DECISION_QUESTION_SCORE = 3,
