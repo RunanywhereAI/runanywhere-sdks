@@ -618,7 +618,8 @@ def test_the_projector_is_looked_for_next_to_the_model_of_an_archive(sdk) -> Non
         )
     )
     ra.models.load("eyes")
-    assert sdk.args_of("load_vlm_model")[:2] == (model, projector)
+    loaded = [os.path.normpath(path) for path in sdk.args_of("load_vlm_model")[:2]]
+    assert loaded == [model, projector]
     ra.models.unload("eyes")
     ra.models.delete("eyes")
     ra.models.unregister("eyes")
