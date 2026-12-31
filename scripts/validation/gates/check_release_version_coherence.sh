@@ -300,6 +300,21 @@ expect_count "bindings/web/package-lock.json" \
   "\"@runanywhere/web\": \">=${VERSION} <1\"" 2
 
 for package_json in \
+  bindings/electron/package.json \
+  bindings/electron/native/package.json; do
+  expect_literal "${package_json}" "\"version\": \"${VERSION}\""
+done
+for package_json in \
+  bindings/electron/packages/llamacpp/package.json \
+  bindings/electron/packages/neurt/package.json \
+  bindings/electron/packages/onnx/package.json \
+  bindings/electron/packages/qhexrt/package.json \
+  bindings/electron/packages/sherpa/package.json; do
+  expect_literal "${package_json}" "\"version\": \"${VERSION}\""
+  expect_literal "${package_json}" "\"@runanywhere/electron\": \">=${VERSION} <1\""
+done
+
+for package_json in \
   bindings/react-native/package.json \
   bindings/react-native/packages/core/package.json \
   bindings/react-native/packages/llamacpp/package.json \

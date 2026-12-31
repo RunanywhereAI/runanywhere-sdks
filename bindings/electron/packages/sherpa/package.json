@@ -33,7 +33,7 @@
     "clean": "rm -rf dist"
   },
   "peerDependencies": {
-    "@runanywhere/electron": ">=0.1.0 <1"
+    "@runanywhere/electron": ">=0.21.0 <1"
   },
   "devDependencies": {
     "@runanywhere/electron": "file:../..",

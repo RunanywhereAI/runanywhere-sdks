@@ -37,7 +37,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "peerDependencies": {
-    "@runanywhere/electron": "^0.20.15"
+    "@runanywhere/electron": ">=0.21.0 <1"
   },
   "devDependencies": {
     "@runanywhere/electron": "file:../..",
