@@ -282,10 +282,16 @@ class _CommonsAccount implements AuthAccount {
 
   static DynamicLibrary get _lib => PlatformLoader.loadCommons();
 
+  /// False with the native files of 0.20.37, which the pins name until 0.21.0.
+  /// The SDK starts and signs in with them too, but does not renew the token.
+  static bool get _hasSessions => _lib.providesSymbol('rac_auth_bind_session');
+
   @override
-  int get sessionId => _lib.lookupFunction<Uint64 Function(), int Function()>(
-    'rac_auth_get_session_id',
-  )();
+  int get sessionId => _hasSessions
+      ? _lib.lookupFunction<Uint64 Function(), int Function()>(
+          'rac_auth_get_session_id',
+        )()
+      : 0;
 
   @override
   String? get baseURL => DartBridgeState.instance.baseURL;
@@ -354,6 +360,7 @@ class _CommonsAccount implements AuthAccount {
 
   @override
   T inSession<T>(int session, T Function() action) {
+    if (!_hasSessions) return action();
     final bind = _lib.lookupFunction<Void Function(Uint64), void Function(int)>(
       'rac_auth_bind_session',
     );
