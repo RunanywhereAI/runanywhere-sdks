@@ -415,12 +415,47 @@ def _pick_gguf(files: list[str]) -> str | None:
     return g[0] if g else None
 
 
+def _projectors(files: list[str]) -> list[str]:
+    return [f for f in files if re.search(r"mmproj", f, re.I) and re.search(r"\.gguf$", f, re.I)]
+
+
 def _pick_mmproj(files: list[str]) -> str | None:
-    m = [f for f in files if re.search(r"mmproj", f, re.I) and re.search(r"\.gguf$", f, re.I)]
+    m = _projectors(files)
     for f in m:
         if re.search(r"q8_0", f, re.I):
             return f
     return m[0] if m else None
+
+
+def _model_name(file: str) -> str:
+    """What the names of a model and its projector share: no folder, part, precision or ``mmproj``."""
+    stem = os.path.splitext(os.path.basename(file).lower())[0]
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", stem)
+    stem = "-".join(part.strip("-._") for part in stem.split("mmproj")).strip("-")
+    return re.sub(r"(^|[-._])(ud[-._])?(i?q\d\w*|b?f\d+|fp\d+)$", "", stem)
+
+
+def projector_for(model: str, files: list[str]) -> str | None:
+    """The projector in ``files`` that belongs to ``model``.
+
+    That is the one with its name. Without one it is the only projector, or any when there is no
+    other model.
+
+    Raises:
+        SDKException: it can be one of several.
+    """
+    name = _model_name(model)
+    projectors = _projectors(files)
+    own = [f for f in projectors if _model_name(f) == name]
+    others = [f for f in files if _pick_gguf([f]) and _model_name(f) != name]
+    if not own and len(projectors) > 1 and others:
+        raise SDKException.validation_failed(
+            field_path="mmproj",
+            message=f"which projector belongs to {os.path.basename(model)}? None of "
+            f"{', '.join(projectors)} has its name. Rename its projector, or keep the two apart "
+            "from other models",
+        )
+    return _pick_mmproj(own or projectors)
 
 
 def _gguf_shard_set(picked: str, files: list[str]) -> list[str]:
@@ -446,7 +481,8 @@ def with_projector(model: ResolvedModel) -> ResolvedModel:
     The engine takes a folder for the other kinds only, so the model in it is chosen here.
 
     Raises:
-        SDKException: the folder cannot be listed.
+        SDKException: the folder cannot be listed, or has several projectors that can belong to
+            the model.
     """
     if model.mmproj:
         return model
@@ -458,12 +494,12 @@ def with_projector(model: ResolvedModel) -> ResolvedModel:
         raise SDKException.storage_error(
             f"could not look for the projector of {model.id} in {folder}: {error}"
         ) from error
-    mmproj, primary = _pick_mmproj(files), _pick_gguf(files)
+    in_folder = _pick_gguf(files) if os.path.isdir(model.primary) else None
+    primary = os.path.join(folder, in_folder) if in_folder else model.primary
+    mmproj = projector_for(primary, files)
     if not mmproj:
         return model
-    if primary and os.path.isdir(model.primary):
-        model = replace(model, primary=os.path.join(folder, primary))
-    return replace(model, mmproj=os.path.join(folder, mmproj))
+    return replace(model, primary=primary, mmproj=os.path.join(folder, mmproj))
 
 
 def resolve_model(

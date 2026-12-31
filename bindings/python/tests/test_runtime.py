@@ -615,6 +615,50 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
         ra.models.unregister("eyes")
 
 
+@pytest.mark.parametrize(
+    "model, projector",
+    [
+        ("Cat-VL-2B-Q4_K_M.gguf", "mmproj-Cat-VL-2B-f16.gguf"),
+        ("Cat-VL-7B-UD-Q4_K_XL.gguf", "mmproj-Cat-VL-7B-Q8_0.gguf"),
+        ("dog.IQ4_XS.gguf", "dog.mmproj-bf16.gguf"),
+        ("owl.gguf", "owl-mmproj.gguf"),
+        ("ant-Q8_0-00001-of-00002.gguf", "mmproj-ant.gguf"),
+        ("fox.gguf", None),
+    ],
+)
+def test_a_projector_belongs_to_the_model_with_its_name(model, projector, sdk, tmp_path) -> None:
+    from runanywhere import ModelRegistration
+
+    names = """Cat-VL-2B-Q4_K_M.gguf Cat-VL-7B-UD-Q4_K_XL.gguf ant-Q8_0-00001-of-00002.gguf
+        ant-Q8_0-00002-of-00002.gguf dog.IQ4_XS.gguf dog.mmproj-bf16.gguf fox.gguf mmproj-ant.gguf
+        mmproj-Cat-VL-2B-f16.gguf mmproj-Cat-VL-7B-Q8_0.gguf mmproj-Cat-VL-7B-f16.gguf
+        owl-mmproj.gguf owl.gguf""".split()
+    for name in names:
+        (tmp_path / name).write_bytes(b"gguf")
+    files = ["https://example.com/" + name for name in names]
+    own = ModelRegistration("own", ModelCategory.VISION, path=str(tmp_path / model))
+    remote = ModelRegistration("remote", ModelCategory.VISION, files=files, primary=model)
+    ra.models.register(own)
+    if projector is None:
+        with pytest.raises(SDKException, match="which projector belongs to fox.gguf"):
+            ra.models.load("own")
+        with pytest.raises(SDKException, match="which projector belongs to fox.gguf"):
+            ra.models.register(remote)
+        for name in names:
+            if name != model and "mmproj" not in name:
+                (tmp_path / name).unlink()  # now it is the only model, and all are for it
+        projector = "mmproj-Cat-VL-7B-Q8_0.gguf"
+    else:
+        ra.models.register(remote)
+        assert CATALOG["remote"].mmproj == projector
+        ra.models.unregister("remote")
+    ra.models.load("own")
+    loaded = [os.path.basename(path) for path in sdk.args_of("load_vlm_model")[:2]]
+    assert loaded == [model, projector]
+    ra.models.unload("own")
+    ra.models.unregister("own")
+
+
 def test_the_projector_is_looked_for_next_to_the_model_of_an_archive(sdk) -> None:
     from runanywhere import ModelRegistration
 

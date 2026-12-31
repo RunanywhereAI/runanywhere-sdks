@@ -13,7 +13,7 @@ from .._runtime import _CATEGORY_FOR_TYPE, BUILTIN_VAD_ID, runtime
 from .._model_registry_bridge import refresh as refresh_model_registry
 from .._streaming import aiter_tokens, iter_tokens
 from ..catalog import CATALOG, CatalogEntry, CatalogFile
-from ..download import _gguf_shard_set, _pick_gguf, _pick_mmproj, models_root, resolve_local
+from ..download import _gguf_shard_set, _pick_gguf, models_root, projector_for, resolve_local
 from ..errors import SDKException
 from ..events import DownloadEvent, DownloadEventKind
 from ..inputs import ModelCategory, ModelFilter, ModelRegistration
@@ -51,15 +51,16 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
         )
     files = [CatalogFile(url=u, name=_basename(u)) for u in urls]
     names = [f.name for f in files]
-    first, mmproj = names[0], None
+    primary, mmproj = registration.primary or names[0], None
     if registration.category == ModelCategory.VISION:
-        mmproj = _pick_mmproj(names)
         models = [name for name in names if _pick_gguf([name])]  # not a config file or a projector
-        first = _gguf_shard_set(models[0], names)[0] if models else first
+        if models and not registration.primary:
+            primary = _gguf_shard_set(models[0], names)[0]
+        mmproj = projector_for(primary, names)
     return CatalogEntry(
         type=kind,
         files=files,
-        primary=registration.primary or first,
+        primary=primary,
         mmproj=mmproj,
         archive=registration.archive,
         label=registration.label,
