@@ -149,15 +149,17 @@ rac_bool_t on_chunk(const uint8_t* chunk, size_t chunk_len, uint64_t /*total_wri
                     uint64_t content_length, void* user) {
     auto* ctx = static_cast<dl_ctx*>(user);
 
-    ctx->out_file->write(reinterpret_cast<const char*>(chunk),
-                         static_cast<std::streamsize>(chunk_len));
-    if (!ctx->out_file->good()) {
-        ctx->io_error = true;
-        return RAC_FALSE;  // cancel → stream returns RAC_ERROR_CANCELLED
-    }
-    ctx->bytes_written += chunk_len;
-    if (ctx->hashing) {
-        sha256_update(ctx->hasher, chunk, chunk_len);
+    if (chunk_len > 0) {  // 0: the transport only asks whether to go on
+        ctx->out_file->write(reinterpret_cast<const char*>(chunk),
+                             static_cast<std::streamsize>(chunk_len));
+        if (!ctx->out_file->good()) {
+            ctx->io_error = true;
+            return RAC_FALSE;  // cancel → stream returns RAC_ERROR_CANCELLED
+        }
+        ctx->bytes_written += chunk_len;
+        if (ctx->hashing) {
+            sha256_update(ctx->hasher, chunk, chunk_len);
+        }
     }
 
     if (ctx->progress_cb) {
@@ -374,6 +376,11 @@ rac_http_download_execute(const rac_http_download_request_t* req,
                     break;
                 sha256_update(&hasher, buf.data(), static_cast<size_t>(read_n));
                 remaining -= static_cast<uint64_t>(read_n);
+                // Gigabytes take a while, so a cancel counts here as well.
+                if (progress_cb &&
+                    progress_cb(effective_resume_from, 0, progress_user_data) == RAC_FALSE) {
+                    return RAC_HTTP_DL_CANCELLED;
+                }
             }
         }
     }
