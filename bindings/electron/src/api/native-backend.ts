@@ -296,13 +296,13 @@ export class NativeBackend implements RaBackend {
    */
   private async cancelDownloads(): Promise<void> {
     if (!this.downloads.size) return;
-    await this.addon.downloadCleanupProto(); // forgets the ones that are done
-    await Promise.all(
-      [...this.downloads].map(async (taskId) => {
-        await this.cancelDownload({ taskId });
-        this.downloads.delete(taskId);
-      })
-    );
+    await this.addon.downloadCleanupProto().catch(() => undefined); // forgets the ones that are done
+    const cancels = [...this.downloads].map(async (taskId) => {
+      await this.cancelDownload({ taskId });
+      this.downloads.delete(taskId);
+    });
+    await Promise.allSettled(cancels); // when one fails, the others still have to stop
+    await Promise.all(cancels);
   }
 
   /**

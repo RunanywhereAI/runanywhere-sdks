@@ -669,7 +669,9 @@ test('a shutdown ends the stream of download progress', async () => {
 });
 
 /** A host with two downloads, and what the core says to each try to cancel one. */
-async function hostWithDownloads(answer: (attempt: number) => DownloadCancelResult) {
+async function hostWithDownloads(
+  answer: (attempt: number, taskId: string) => DownloadCancelResult
+) {
   const attempts = new Map<string, number>();
   let started = 0;
   const { backend, calls } = host({
@@ -686,7 +688,7 @@ async function hostWithDownloads(answer: (attempt: number) => DownloadCancelResu
         const attempt = (attempts.get(taskId) ?? 0) + 1;
         attempts.set(taskId, attempt);
         calls.push(`cancel ${taskId}`);
-        return DownloadCancelResult.encode(answer(attempt)).finish();
+        return DownloadCancelResult.encode(answer(attempt, taskId)).finish();
       },
     },
   });
@@ -723,16 +725,22 @@ test('a shutdown waits for a download that unpacks its archive, however long', a
 
 test('a shutdown that cannot cancel a download says so, and the next one tries again', async () => {
   let isBroken = true;
-  const { backend, calls } = await hostWithDownloads(() => {
-    if (isBroken) throw new Error('no cancel');
-    return STOPPED;
+  const { backend, calls } = await hostWithDownloads((attempt, taskId) => {
+    if (isBroken && taskId === 'task-1') throw new Error('no cancel');
+    return attempt < 3 ? STILL_RUNNING : STOPPED;
   });
+  await backend.downloadStart(new Uint8Array());
   await assert.rejects(backend.shutdown(), /no cancel/);
-  assert.equal(calls.at(-1), 'shutdown ends', 'the rest is shut down all the same');
+  assert.deepEqual(calls, [
+    'forget the finished ones',
+    ...['cancel task-1', 'cancel task-2', 'cancel task-2', 'cancel task-2'],
+    ...['shutdown begins', 'shutdown ends'],
+  ]);
   isBroken = false;
   calls.length = 0;
   await backend.shutdown();
   assert.equal(calls[1], 'cancel task-1');
+  assert.ok(!calls.includes('cancel task-2'), 'that one has stopped');
 });
 
 for (const works of [true, false]) {
