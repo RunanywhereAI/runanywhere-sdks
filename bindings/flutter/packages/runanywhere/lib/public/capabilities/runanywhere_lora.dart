@@ -9,6 +9,8 @@
 //   registerArtifact / download / importAdapter / adaptersForModel /
 //   allRegistered
 
+import 'dart:io';
+
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/generated/download_service.pbenum.dart'
     show DownloadState;
@@ -187,15 +189,19 @@ class RunAnywhereLoRACapability {
       final artifact = await DartBridgeModelRegistry.instance.getProtoModel(
         tag.substring(_artifactIdTag.length),
       );
-      final path = artifact?.localPath ?? '';
-      return path.isEmpty ? null : path;
+      if (artifact == null || artifact.localPath.isEmpty) return null;
+      // After a restart the record has the folder of the file.
+      return FileSystemEntity.isDirectorySync(artifact.localPath)
+          ? DartBridge.modelPaths.resolveModelFilePath(artifact)
+          : artifact.localPath;
     }
     return null;
   }
 
   /// Register both the LoRA catalog entry and its caller-supplied
   /// downloadable artifact record. The entry gets the tag
-  /// `artifact-id:<id of [artifact]>`. Does not fetch bytes. Mirrors Swift
+  /// `artifact-id:<id of [artifact]>`. Does not fetch bytes, and a file that
+  /// is already downloaded stays known. Mirrors Swift
   /// `lora.registerArtifact(_:artifact:)`.
   Future<model_pb.ModelInfo> registerArtifact(
     LoraAdapterCatalogEntry entry,
@@ -204,22 +210,36 @@ class RunAnywhereLoRACapability {
     if (!DartBridge.isInitialized) {
       throw SDKException.notInitialized();
     }
-    final tagged = artifact.deepCopy();
-    final tags = tagged.ensureMetadata().tags;
-    if (!tags.contains(_loraArtifactTag)) {
-      tags.add(_loraArtifactTag);
-    }
-    final saved = await DartBridgeModelRegistry.instance.saveProtoModel(tagged);
-    if (!saved) {
-      throw SDKException.processingFailed(
-        'Failed to save model via proto registry: ${tagged.id}',
+    if (artifact.id.isEmpty) {
+      throw SDKException.validationFailed(
+        'The artifact of a LoRA adapter needs an id',
+        fieldPath: 'ModelInfo.id',
       );
     }
     final linked = entry.deepCopy();
     linked.tags
       ..removeWhere((tag) => tag.startsWith(_artifactIdTag))
-      ..add('$_artifactIdTag${tagged.id}');
+      ..add('$_artifactIdTag${artifact.id}');
+    // First, because commons checks the adapter here: a refused one must not
+    // change a model record.
     await register(linked);
+
+    final tagged = artifact.deepCopy();
+    final tags = tagged.ensureMetadata().tags;
+    if (!tags.contains(_loraArtifactTag)) {
+      tags.add(_loraArtifactTag);
+    }
+    // Saving clears the path of a downloaded file; an update keeps it.
+    final registry = DartBridgeModelRegistry.instance;
+    final isKnown = await registry.getProtoModel(tagged.id) != null;
+    final saved = isKnown
+        ? await registry.updateProtoModel(tagged)
+        : await registry.saveProtoModel(tagged);
+    if (!saved) {
+      throw SDKException.processingFailed(
+        'Failed to save model via proto registry: ${tagged.id}',
+      );
+    }
     return tagged;
   }
 
