@@ -19,6 +19,7 @@ import pytest  # noqa: E402
 import runanywhere as ra  # noqa: E402
 from runanywhere import ErrorCode, LoadOptions, ModelCategory, SDKException  # noqa: E402
 from runanywhere._runtime import runtime  # noqa: E402
+from runanywhere.catalog import CATALOG  # noqa: E402
 
 
 # --------------------------------------------------------------------------- lifecycle
@@ -347,6 +348,78 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
     model_id, path, framework, category = sdk.args_of("register_model")
     assert (model_id, path) == ("my-llm", gguf)
     assert category == int(ModelCategory.LANGUAGE)
+    ra.models.unregister("my-llm")
+
+
+def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:
+    from runanywhere import ModelRegistration
+
+    ra.models.register(ModelRegistration(id="my-llm", category=ModelCategory.LANGUAGE, path=gguf))
+    known = ra.models.get("my-llm")
+    assert known is not None and known.downloaded and known.local_path == gguf
+    ra.models.load("my-llm")
+    assert sdk.args_of("load_model")[:2] == (gguf, "my-llm")
+    assert ra.models.state().storage_used_bytes == 0  # it is not one of our downloads
+    ra.models.unload("my-llm")
+    with pytest.raises(SDKException):
+        ra.models.delete("my-llm")
+    ra.models.unregister("my-llm")
+    assert ra.models.get("my-llm") is None and os.path.exists(gguf)
+
+
+def test_a_model_without_a_catalog_type_can_be_registered(sdk, gguf) -> None:
+    from runanywhere import ModelRegistration
+
+    category = ModelCategory.SPEAKER_DIARIZATION
+    ra.models.register(ModelRegistration(id="who", category=category, path=gguf))
+    ra.models.load("who")
+    assert sdk.args_of("load_diarization_model") == (gguf, "who")
+    ra.models.unload("who")
+    ra.models.unregister("who")
+
+
+def test_a_registered_voice_activity_model_loads_the_path_itself(sdk, tmp_path) -> None:
+    from runanywhere import ModelRegistration
+
+    folder = tmp_path / "vad"
+    folder.mkdir()
+    model = folder / "silero.onnx"
+    model.write_bytes(b"onnx")
+    for path in (str(model), str(folder)):
+        ra.models.register(
+            ModelRegistration(id="ears", category=ModelCategory.VOICE_ACTIVITY_DETECTION, path=path)
+        )
+        ra.models.load("ears")
+        loaded = [args for name, args in sdk.calls if name == "load_vad_model"]
+        assert loaded[-1][1:3] == (path, "ears")
+        ra.models.unload("ears")
+        ra.models.unregister("ears")
+
+
+def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> None:
+    from runanywhere import ModelRegistration
+
+    own = ModelRegistration(id="eyes", category=ModelCategory.VISION, path=gguf)
+    ra.models.register(own)
+    with pytest.raises(SDKException, match="mmproj"):
+        ra.models.load("eyes")
+    projector = tmp_path / "mmproj-model.gguf"
+    projector.write_bytes(b"gguf")
+    ra.models.load("eyes")
+    assert sdk.args_of("load_vlm_model")[:2] == (gguf, str(projector))
+    ra.models.unload("eyes")
+    ra.models.unregister("eyes")
+
+    base = "https://example.com/"
+    ra.models.register(
+        ModelRegistration(
+            id="eyes",
+            category=ModelCategory.VISION,
+            files=[base + "model.gguf", base + "mmproj-model.gguf"],
+        )
+    )
+    assert CATALOG["eyes"].mmproj == "mmproj-model.gguf"
+    ra.models.unregister("eyes")
 
 
 def test_register_url_adds_a_downloadable_catalog_entry(fake_core) -> None:

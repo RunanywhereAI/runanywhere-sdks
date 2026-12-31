@@ -172,13 +172,18 @@ def test_voices_lists_loadable_banks(fake_core) -> None:
 
 # --------------------------------------------------------------------------- vad
 def test_detect_finds_speech_segments(sdk) -> None:
-    # 16 frames of 512 samples: silence, then speech, then silence.
-    sdk.vad_decisions = [False] * 4 + [True] * 6 + [False] * 20
-    result = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64))
+    # 6 frames of 100 ms: silence, then speech, then silence.
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
+    result = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=100, min_silence_ms=100))
     assert result.is_speech is True
     assert result.probability == 1.0
-    assert result.segments and result.segments[0].start_ms >= 0
-    assert result.segments[0].end_ms > result.segments[0].start_ms
+    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(200, 400)]
+
+
+def test_detect_feeds_the_last_part_of_a_frame_too(sdk) -> None:
+    ra.vad.detect(_wav(0.25))
+    fed = [call[1][1] for call in sdk.calls if call[0] == "vad_stream_feed"]
+    assert fed == [3200, 3200, 1600]
 
 
 def test_detect_reports_silence(sdk) -> None:
@@ -194,7 +199,7 @@ def test_activation_threshold_reaches_the_detector(sdk) -> None:
 
 
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
-    sdk.vad_decisions = [False] * 4 + [True] * 8 + [False] * 20
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
     plain = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64))
     padded = ra.vad.detect(
         _wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64, prefix_padding_ms=64)
@@ -203,13 +208,13 @@ def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
 
 
 def test_adetect(sdk) -> None:
-    sdk.vad_decisions = [False] * 4 + [True] * 6 + [False] * 20
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
     result = asyncio.run(ra.vad.adetect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64)))
     assert result.is_speech is True and result.segments
 
 
 def test_detect_stream_emits_boundaries(sdk) -> None:
-    sdk.vad_decisions = [False] * 2 + [True] * 6 + [False] * 20
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
     events = list(
         ra.vad.detect_stream(
             [_wav(0.3), _wav(0.3)], VadOptions(min_speech_ms=32, min_silence_ms=64)
@@ -365,6 +370,7 @@ def test_segmentation_preserves_positional_model(sdk, tmp_path) -> None:
 
     result = ra.segmentation.segment(ImageInput.raw_rgb(bytes(2 * 3 * 3), 2, 3), options)
     assert result.width == 2 and result.height == 3
+    assert sdk.args_of("segment")[4] == 2 * 3  # commons refuses a stride of 0
     assert sdk.args_of("load_segmentation_model")[0] == str(model_dir)
     assert result.confidence_mask is None
 
@@ -554,7 +560,7 @@ def test_diarize_passes_options_through(sdk, sortformer_dir) -> None:
 # --------------------------------------------------------------------------- lora
 # native/module.cpp binds lora_*_proto (rac_lora_*_proto). Commons owns optional
 # scale resolution — unset scale is forwarded without coercing to 1.0.
-def test_lora_apply_remove_and_list_round_trip(sdk, gguf) -> None:
+def test_lora_apply_remove_and_list_round_trip(sdk, gguf, tmp_path) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))  # a resident LLM is required
     assert ra.lora.list().applied == []
 
@@ -564,25 +570,51 @@ def test_lora_apply_remove_and_list_round_trip(sdk, gguf) -> None:
     assert state.applied[0].id == "adapter.gguf" and state.applied[0].scale == 0.5
     _nbytes, recorded, keep_existing = sdk.args_of("lora_apply_proto")
     assert keep_existing is True
-    assert recorded == (("adapter.gguf", "adapter.gguf", True, 0.5),)
+    assert recorded == (("", "adapter.gguf", True, 0.5),)
 
     ra.lora.remove("adapter.gguf")
     assert ra.lora.list().applied == []
-    _nbytes, adapter_ids, clear_all = sdk.args_of("lora_remove_proto")
-    assert adapter_ids == ["adapter.gguf"] and clear_all is False
 
-    ra.lora.apply("a.gguf")
-    ra.lora.apply("b.gguf")
+    first, second = str(tmp_path / "a.gguf"), str(tmp_path / "b.gguf")
+    for path in (first, second):
+        with open(path, "wb") as file:
+            file.write(b"gguf")
+        ra.lora.apply(path)
     # Unset scale must reach commons without a host-side 1.0 default.
     _nbytes, recorded, _keep = [
         args for name, args in sdk.calls if name == "lora_apply_proto"
     ][-1]
-    assert recorded == (("b.gguf", "b.gguf", False, None),)
+    assert recorded == (("", second, False, None),)
+    ra.lora.remove(first)
+    assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(second, 1.0)]
+    with pytest.raises(SDKException):
+        ra.lora.remove(first)
     ra.lora.remove_all()
     assert ra.lora.list().applied == []
     assert any(
         name == "lora_remove_proto" and args[2] is True for name, args in sdk.calls
     )
+
+
+def test_lora_remove_keeps_the_set_when_another_file_is_gone(sdk, gguf, tmp_path) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    here, gone = tmp_path / "here.gguf", tmp_path / "gone.gguf"
+    for path in (here, gone):
+        path.write_bytes(b"gguf")
+        ra.lora.apply(str(path))
+    gone.unlink()
+    with pytest.raises(SDKException, match="gone.gguf"):
+        ra.lora.remove(str(here))
+    assert [adapter.id for adapter in ra.lora.list().applied] == [str(here), str(gone)]
+
+
+def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    ra.lora.apply("adapter.gguf")
+    sdk.lora_clear_error = "the engine refused"
+    with pytest.raises(SDKException, match="the engine refused"):
+        ra.lora.remove_all()
+    assert len(ra.lora.list().applied) == 1
 
 
 def test_lora_list_is_empty_without_a_resident_llm(sdk) -> None:
@@ -608,11 +640,21 @@ def test_voice_session_process_turn(sdk, sherpa_dir, gguf, tmp_path) -> None:
         assert result.transcription == "hello there"
         assert result.response == "hi from the agent"
         assert result.speech_detected is True
-        assert result.audio.data[:4] == b"RIFF"
+        assert result.audio.data[:4] == b"RIFF" and result.audio.sample_rate == 22050
         assert sdk.count("process_voice_turn") == 1
     finally:
         session.close()
     assert sdk.count("destroy_voice_agent") == 1
+
+
+def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf, tmp_path) -> None:
+    ra.stt.transcribe(_wav(0.2), SttOptions(model=sherpa_dir))
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef(gguf), ModelRef(str(tmp_path)))
+    session.close()
+    assert ra.models.state().loaded == {}
+    ra.stt.transcribe(_wav(0.2), SttOptions(model=sherpa_dir))
+    assert sdk.count("load_stt_model") == 2
 
 
 def test_voice_session_reports_unavailable_when_symbols_missing(sdk, monkeypatch) -> None:

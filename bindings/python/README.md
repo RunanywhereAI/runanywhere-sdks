@@ -121,11 +121,24 @@ audio = ra.tts.synthesize("Hello from RunAnywhere.", TtsOptions(voice="piper-amy
 speech = ra.vad.detect(AudioInput.file("speech.wav"))
 ```
 
-`ra.voice.create_session(...)` is defined but not available in this SDK: the native bridge
-binds no voice agent and the package has no microphone or speaker adapter, so it raises
-`SDKException` naming the missing symbols. Compose `stt` → `llm` → `tts` yourself.
-`ra.rerank`, `ra.images`, `ra.diarization`, `ra.segmentation` and `ra.lora` raise for the
-same reason.
+A voice session answers one recording at a time. The package has no microphone or speaker
+adapter, so you pass the audio in and play the reply yourself:
+
+```python
+from runanywhere import ModelRef
+
+with ra.voice.create_session(
+    ModelRef("whisper-base"), ModelRef("qwen2.5-0.5b"), ModelRef("piper-amy")
+) as session:
+    turn = session.process_turn(AudioInput.file("question.wav"))
+    print(turn.transcription, turn.response)
+    open("reply.wav", "wb").write(turn.audio.data)
+```
+
+`ra.diarization` and `ra.segmentation` take an ONNX model that you register or a local path, and
+`ra.lora.apply` takes the path of an adapter for the loaded LLM. `ra.rerank` raises
+`SDKException`, and so does `ra.images` in a build without the CoreML backend.
+`ra.capabilities()` lists what your build has.
 
 ## Embeddings and RAG
 
@@ -160,6 +173,17 @@ ra.models.refresh()                   # reconcile the native registry with local
 ra.models.list(ModelFilter(downloaded=True))
 ra.models.load("smollm2-360m")      # pay the load cost now instead of on first generate
 ra.models.state()                   # what is resident + disk used/free
+```
+
+`ra.models.register` adds a model of your own, to download or already on disk, which then loads
+by its id. A registered `path` is used where it is: `models.unregister` leaves the file there.
+
+```python
+from runanywhere import ModelCategory, ModelRegistration
+
+ra.models.register(
+    ModelRegistration(id="mine", category=ModelCategory.LANGUAGE, path="/models/mine.gguf")
+)
 ```
 
 `models.refresh()` is best-effort and returns `None`; it is a no-op before initialization.

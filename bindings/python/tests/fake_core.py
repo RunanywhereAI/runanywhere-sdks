@@ -130,6 +130,8 @@ class FakeCore:
         self._record("unload_model", handle)
 
     # -- LoRA (rac_lora_*_proto — optional scale presence preserved) ---------
+    lora_clear_error = ""
+
     def __init_lora_state(self) -> None:
         if not hasattr(self, "_lora_state"):
             self._lora_state: list = []
@@ -151,22 +153,23 @@ class FakeCore:
                 )
             )
         self._record("lora_apply_proto", len(bytes(request_bytes)), tuple(recorded), req.keep_existing)
-        if not req.keep_existing:
-            self._lora_state = []
         result = lora_pb.LoraApplyResult()
         result.request_id = req.request_id
+        for adapter in req.adapters:
+            if adapter.adapter_id:  # commons: an id is one of its catalog, and that is empty here
+                result.error.message = f"LoRA adapter '{adapter.adapter_id}' is not registered"
+                return result.SerializeToString()
+        if not req.keep_existing:
+            self._lora_state = []
         for adapter in req.adapters:
             # Simulate commons resolve_effective_lora_scale for list/read-back only.
             resolved = float(adapter.scale) if adapter.HasField("scale") else 1.0
             info = result.adapters.add()
-            info.adapter_id = adapter.adapter_id
             info.adapter_path = adapter.adapter_path
             info.scale = resolved
             info.applied = True
-            self._lora_state = [
-                s for s in self._lora_state if s[0] != (adapter.adapter_id or adapter.adapter_path)
-            ]
-            self._lora_state.append((adapter.adapter_id or adapter.adapter_path, resolved))
+            self._lora_state = [s for s in self._lora_state if s[0] != adapter.adapter_path]
+            self._lora_state.append((adapter.adapter_path, resolved))
         return result.SerializeToString()
 
     def lora_remove_proto(self, request_bytes: bytes) -> bytes:
@@ -176,16 +179,14 @@ class FakeCore:
         req = lora_pb.LoraRemoveRequest()
         req.ParseFromString(bytes(request_bytes))
         self._record("lora_remove_proto", len(bytes(request_bytes)), list(req.adapter_ids), req.clear_all)
-        if req.clear_all:
-            self._lora_state = []
-        else:
-            remove = set(req.adapter_ids)
-            self._lora_state = [s for s in self._lora_state if s[0] not in remove]
         state = lora_pb.LoraState()
-        for adapter_id, scale in self._lora_state:
+        if self.lora_clear_error:
+            state.error.message = self.lora_clear_error
+        elif req.clear_all:
+            self._lora_state = []
+        for adapter_path, scale in self._lora_state:
             info = state.loaded_adapters.add()
-            info.adapter_id = adapter_id
-            info.adapter_path = adapter_id
+            info.adapter_path = adapter_path
             info.scale = float(scale)
             info.applied = True
         return state.SerializeToString()
@@ -196,10 +197,9 @@ class FakeCore:
         self.__init_lora_state()
         self._record("lora_list_proto", len(bytes(state_bytes)))
         state = lora_pb.LoraState()
-        for adapter_id, scale in self._lora_state:
+        for adapter_path, scale in self._lora_state:
             info = state.loaded_adapters.add()
-            info.adapter_id = adapter_id
-            info.adapter_path = adapter_id
+            info.adapter_path = adapter_path
             info.scale = float(scale)
             info.applied = True
         return state.SerializeToString()
@@ -361,45 +361,43 @@ class FakeCore:
 
     def vad_stream_feed(self, session_id: int, audio_bytes: bytes) -> None:
         self._record("vad_stream_feed", session_id, len(bytes(audio_bytes)))
-        # 512 float samples @ 16 kHz = 32 ms; PCM16 is 2 bytes/sample.
-        frame_samples = 512
-        frame_ms = 32
-        raw = bytes(audio_bytes)
-        n_frames = max(1, len(raw) // (frame_samples * 2)) if raw else 0
+        # One verdict for each feed, however long it is, like commons. PCM16 at 16 kHz.
+        frame_ms = len(bytes(audio_bytes)) // 32
+        if not frame_ms:
+            return
         from runanywhere._proto import vad_options_pb2 as vad_pb
 
-        for _ in range(n_frames):
-            speech = False
-            if self.vad_decisions:
-                speech = bool(
-                    self.vad_decisions[min(self._vad_index, len(self.vad_decisions) - 1)]
+        speech = False
+        if self.vad_decisions:
+            speech = bool(
+                self.vad_decisions[min(self._vad_index, len(self.vad_decisions) - 1)]
+            )
+            self._vad_index += 1
+        if speech:
+            self._vad_silence_ms = 0
+            if not self._vad_in_speech:
+                self._vad_in_speech = True
+                self._vad_speech_ms = 0
+                self._vad_start_ms = max(0, self._vad_at_ms - self._vad_prefix_ms)
+            prev = self._vad_speech_ms
+            self._vad_speech_ms += frame_ms
+            # Emit STARTED once speech clears min_speech (simulates commons policy).
+            if prev < self._vad_min_speech <= self._vad_speech_ms:
+                self._emit_activity(
+                    vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_STARTED, self._vad_start_ms
                 )
-                self._vad_index += 1
-            if speech:
-                self._vad_silence_ms = 0
-                if not self._vad_in_speech:
-                    self._vad_in_speech = True
-                    self._vad_speech_ms = 0
-                    self._vad_start_ms = max(0, self._vad_at_ms - self._vad_prefix_ms)
-                prev = self._vad_speech_ms
-                self._vad_speech_ms += frame_ms
-                # Emit STARTED once speech clears min_speech (simulates commons policy).
-                if prev < self._vad_min_speech <= self._vad_speech_ms:
+        elif self._vad_in_speech:
+            self._vad_silence_ms += frame_ms
+            if self._vad_silence_ms >= self._vad_min_silence:
+                if self._vad_speech_ms >= self._vad_min_speech:
+                    end_ms = self._vad_at_ms - self._vad_silence_ms + frame_ms
                     self._emit_activity(
-                        vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_STARTED, self._vad_start_ms
+                        vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_ENDED,
+                        self._vad_start_ms,
+                        max(end_ms, self._vad_start_ms),
                     )
-            elif self._vad_in_speech:
-                self._vad_silence_ms += frame_ms
-                if self._vad_silence_ms >= self._vad_min_silence:
-                    if self._vad_speech_ms >= self._vad_min_speech:
-                        end_ms = self._vad_at_ms - self._vad_silence_ms + frame_ms
-                        self._emit_activity(
-                            vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_ENDED,
-                            self._vad_start_ms,
-                            max(end_ms, self._vad_start_ms),
-                        )
-                    self._vad_in_speech = False
-            self._vad_at_ms += frame_ms
+                self._vad_in_speech = False
+        self._vad_at_ms += frame_ms
 
     def vad_stream_stop(self, session_id: int) -> None:
         self._record("vad_stream_stop", session_id)
@@ -570,9 +568,9 @@ class FakeCore:
             "speech_detected": True,
             "transcription": self.transcript,
             "assistant_response": "hi from the agent",
-            "synthesized_audio": b"RIFF" + b"\x00" * 40,
-            "sample_rate_hz": 22050,
-            "channels": 1,
+            "synthesized_audio": bytes(self.audio_float32_to_wav(np.zeros(8, np.float32), 22050)),
+            "sample_rate_hz": 0,  # commons sends the rate in the WAV header only
+            "channels": 0,
             "stt_time_ms": 10,
             "llm_time_ms": 20,
             "tts_time_ms": 30,

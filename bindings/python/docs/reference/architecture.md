@@ -34,8 +34,8 @@ emitted outside it so a listener cannot deadlock the lifecycle.
 Default dirs: base = `~/.runanywhere` (override with `RUNANYWHERE_HOME`), secure =
 `<base>/secure`.
 
-`runtime.resolve()` tolerates a local path that does not exist yet (`models.register` records
-models whose files arrive later); `runtime.resolve_for_load()` refuses one, so a bad path is a
+`runtime.resolve()` tolerates a local path that does not exist yet, as `models.register` does
+for models whose files arrive later; `runtime.resolve_for_load()` refuses one, so a bad path is a
 `MODEL_NOT_FOUND` instead of an opaque native failure.
 
 ## Model handles (internal)
@@ -64,9 +64,9 @@ share one implementation.
   async-iterator of the event dataclass; one-shot verbs collect that same stream.
 - Options are always the second positional argument and always optional; a prompt is never a
   field inside options.
-- Where the pybind11 bridge binds nothing (rerank, diarization, segmentation, images, lora,
-  the voice agent, streaming STT, TTS playback) the verb exists and raises
-  `SDKException.not_implemented` **naming the exact missing `rac_*` symbols**. Never stub a
+- Where the pybind11 bridge binds nothing (rerank, streaming STT, TTS playback, and images
+  without the CoreML backend) the verb exists and raises
+  `SDKException.unsupported_capability` **naming what is missing**. Never stub a
   plausible-looking result.
 
 ## Single in-flight generation

@@ -8,11 +8,11 @@ import shutil
 import urllib.parse
 from typing import AsyncIterator, Iterator, List, Optional
 
-from .._runtime import runtime
+from .._runtime import _CATEGORY_FOR_TYPE, runtime
 from .._model_registry_bridge import refresh as refresh_model_registry
 from .._streaming import aiter_tokens, iter_tokens
 from ..catalog import CATALOG, CatalogEntry, CatalogFile
-from ..download import models_root
+from ..download import _pick_mmproj, models_root, resolve_local
 from ..errors import SDKException
 from ..events import DownloadEvent, DownloadEventKind
 from ..inputs import ModelCategory, ModelFilter, ModelRegistration
@@ -22,13 +22,7 @@ from ..results import DownloadProgress, LoadedModel, ModelInfo, ModelsState
 __all__ = ["models"]
 
 # Catalog entries carry a coarse type string; these are the categories it maps to.
-_TYPE_FOR_CATEGORY = {
-    ModelCategory.LANGUAGE: "llm",
-    ModelCategory.VISION: "vlm",
-    ModelCategory.EMBEDDING: "embedder",
-    ModelCategory.SPEECH_RECOGNITION: "stt",
-    ModelCategory.SPEECH_SYNTHESIS: "tts",
-}
+_TYPE_FOR_CATEGORY = {category: kind for kind, category in _CATEGORY_FOR_TYPE.items()}
 
 
 def _basename(url: str) -> str:
@@ -40,9 +34,14 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
     """Build the catalog entry a registration describes."""
     kind = _TYPE_FOR_CATEGORY.get(registration.category)
     if kind is None:
-        raise SDKException.not_implemented(
-            f"registering a {registration.category.name} model: this SDK loads language, "
-            "vision, embedding, speech-recognition and speech-synthesis models"
+        raise SDKException.not_implemented(f"registering a {registration.category.name} model")
+    if registration.path:
+        return CatalogEntry(
+            type=kind,
+            files=[],
+            primary=registration.path,
+            label=registration.label,
+            path=registration.path,
         )
     urls = ([registration.url] if registration.url else []) + list(registration.files)
     if not urls:
@@ -56,6 +55,7 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
         type=kind,
         files=files,
         primary=primary,
+        mmproj=_pick_mmproj([f.name for f in files]),
         archive=registration.archive,
         label=registration.label,
     )
@@ -105,28 +105,21 @@ class Models:
     def register(self, model: ModelRegistration) -> ModelInfo:
         """Add a model to the catalog so it can be downloaded and loaded by id.
 
-        A local ``path`` is also written into the native registry, which is what lets a RAG
-        session resolve the id. The catalog itself lives in this process only.
+        A local ``path`` is used where it is, and :meth:`unregister` leaves it there. It is
+        also written into the native registry, which is what lets a RAG session resolve the
+        id. The catalog itself lives in this process only.
 
         Raises:
             SDKException: the registration is incomplete or the category is unsupported.
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")
-        if model.path:
-            resolved = runtime.resolve(model.path)
-            resolved.id = model.id
-            runtime.register_native(resolved, model.category)
-            return ModelInfo(
-                id=model.id,
-                category=model.category,
-                name=model.label,
-                downloaded=os.path.exists(model.path),
-                size_bytes=(os.path.getsize(model.path) if os.path.isfile(model.path) else 0),
-                local_path=model.path,
-                framework=model.framework,
+        entry = _entry(model)
+        if entry.path is not None:
+            runtime.register_native(
+                resolve_local(model.id, entry.type, entry.path), model.category
             )
-        CATALOG[model.id] = _entry(model)
+        CATALOG[model.id] = entry
         return runtime.model_info(model.id)
 
     def download(self, id: str) -> Iterator[DownloadEvent]:
@@ -274,10 +267,10 @@ class Models:
 
     def unregister(self, id: str) -> None:
         """Remove ``id`` from the catalog. Registration metadata only — ``id`` must already
-        be unloaded and have no local artifacts.
+        be unloaded and have no downloaded files.
 
         Raises:
-            SDKException: ``id`` is unknown, still loaded, or still has local artifacts;
+            SDKException: ``id`` is unknown, still loaded, or still has downloaded files;
                 call :meth:`unload`/:meth:`delete` first.
         """
         info = self.get(id)
@@ -287,7 +280,7 @@ class Models:
             raise SDKException.invalid_state(
                 f"Model '{id}' is currently loaded. Call models.unload('{id}') before unregister."
             )
-        if info.downloaded:
+        if info.downloaded and CATALOG[id].path is None:
             raise SDKException.invalid_state(
                 f"Model '{id}' still has local artifacts. Call models.delete('{id}') before unregister."
             )

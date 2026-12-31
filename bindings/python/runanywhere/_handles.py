@@ -8,9 +8,9 @@ and hold these handles through :mod:`runanywhere._runtime`. Each class is a thin
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
 import threading
-from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, TypeVar
 
 import numpy as np
@@ -103,7 +103,6 @@ class LLMModel:
         self._handle = handle
         self._guard = _GenerationGuard()
         self._unloaded = False
-        self._lora_applied: Dict[str, Optional[float]] = {}
 
     def _ensure_loaded(self) -> None:
         if self._unloaded:
@@ -311,19 +310,24 @@ class LLMModel:
     # -- LoRA (lifecycle proto ABI — commons owns optional scale resolution) -
     def lora_apply(self, adapter_path: str, scale: Optional[float]) -> None:
         """Load and apply a LoRA adapter; unset ``scale`` is left unset for commons."""
+        self._apply_adapters({adapter_path: scale}, keep_existing=True)
+
+    def _apply_adapters(
+        self, scale_of: Dict[str, Optional[float]], *, keep_existing: bool
+    ) -> None:
         self._ensure_loaded()
         if not hasattr(self._core, "lora_apply_proto"):
             raise _rebuild_gap("lora.apply", "lora_apply_proto")
         from ._proto import lora_options_pb2 as lora_pb
 
         req = lora_pb.LoraApplyRequest()
-        req.keep_existing = True
-        adapter = req.adapters.add()
-        # Path-only SDK: use the filesystem path as both id and path.
-        adapter.adapter_id = adapter_path
-        adapter.adapter_path = adapter_path
-        if scale is not None:
-            adapter.scale = float(scale)
+        req.keep_existing = keep_existing
+        for path, scale in scale_of.items():
+            # No adapter_id: commons takes one only for an adapter of its catalog.
+            adapter = req.adapters.add()
+            adapter.adapter_path = path
+            if scale is not None:
+                adapter.scale = float(scale)
         raw = self._core.lora_apply_proto(req.SerializeToString())
         result = lora_pb.LoraApplyResult()
         result.ParseFromString(bytes(raw))
@@ -331,22 +335,28 @@ class LLMModel:
             raise SDKException.generation_failed(
                 result.error.message or "lora apply failed"
             )
-        # Mirror commons-resolved scales from the apply result (never invent 1.0).
-        for info in result.adapters:
-            key = info.adapter_id or info.adapter_path or adapter_path
-            self._lora_applied[key] = float(info.scale)
 
     def lora_remove(self, adapter_path: str) -> None:
-        """Remove one adapter by the path used in :meth:`lora_apply`."""
-        self._ensure_loaded()
-        if not hasattr(self._core, "lora_remove_proto"):
-            raise _rebuild_gap("lora.remove", "lora_remove_proto")
-        from ._proto import lora_options_pb2 as lora_pb
+        """Remove one adapter by the path used in :meth:`lora_apply`.
 
-        req = lora_pb.LoraRemoveRequest()
-        req.adapter_ids.append(adapter_path)
-        self._core.lora_remove_proto(req.SerializeToString())
-        self._lora_applied.pop(adapter_path, None)
+        Commons removes by catalog id, which a path does not have, so the other adapters
+        replace the whole set.
+        """
+        others: Dict[str, Optional[float]] = {a.id: a.scale for a in self.lora_list()}
+        if adapter_path not in others:
+            raise SDKException.invalid_input(f"LoRA adapter {adapter_path!r} is not applied")
+        del others[adapter_path]
+        if not others:
+            self.lora_remove_all()
+            return
+        # Commons drops the whole set before it loads the new one.
+        gone = [path for path in others if not os.path.isfile(path)]
+        if gone:
+            raise SDKException.invalid_state(
+                f"cannot remove {adapter_path!r}: the others have to be loaded again, and "
+                f"these files are gone: {', '.join(gone)}. lora.remove_all() still works"
+            )
+        self._apply_adapters(others, keep_existing=False)
 
     def lora_remove_all(self) -> None:
         """Remove every adapter currently applied."""
@@ -357,31 +367,23 @@ class LLMModel:
 
         req = lora_pb.LoraRemoveRequest()
         req.clear_all = True
-        self._core.lora_remove_proto(req.SerializeToString())
-        self._lora_applied.clear()
+        state = lora_pb.LoraState()
+        state.ParseFromString(bytes(self._core.lora_remove_proto(req.SerializeToString())))
+        if state.HasField("error"):
+            raise SDKException.generation_failed(state.error.message or "lora remove failed")
 
     def lora_list(self) -> List[AppliedAdapter]:
-        """Adapters currently applied — prefers commons ``lora_list_proto`` when bound."""
-        if hasattr(self._core, "lora_list_proto"):
-            from ._proto import lora_options_pb2 as lora_pb
+        """Adapters currently applied, as commons reports them."""
+        if not hasattr(self._core, "lora_list_proto"):
+            raise _rebuild_gap("lora.list", "lora_list_proto")
+        from ._proto import lora_options_pb2 as lora_pb
 
-            raw = self._core.lora_list_proto(b"")
-            state = lora_pb.LoraState()
-            state.ParseFromString(bytes(raw))
-            out: List[AppliedAdapter] = []
-            for info in state.loaded_adapters:
-                if not info.applied:
-                    continue
-                out.append(
-                    AppliedAdapter(
-                        id=info.adapter_id or info.adapter_path,
-                        scale=float(info.scale),
-                    )
-                )
-            return out
+        state = lora_pb.LoraState()
+        state.ParseFromString(bytes(self._core.lora_list_proto(b"")))
         return [
-            AppliedAdapter(id=path, scale=float(scale if scale is not None else 0.0))
-            for path, scale in self._lora_applied.items()
+            AppliedAdapter(id=info.adapter_id or info.adapter_path, scale=float(info.scale))
+            for info in state.loaded_adapters
+            if info.applied
         ]
 
 
@@ -628,7 +630,8 @@ class SegmentationModel:
             )
         kwargs = {
             "pixel_format": pixel_format,
-            "stride_bytes": stride_bytes or None,
+            # The engine takes tightly packed rows only, and no 0 for "work it out".
+            "stride_bytes": stride_bytes or width * (3 if pixel_format == 1 else 4),
             "include_diagnostic_rgba": include_diagnostic_rgba,
         }
         if include_confidence:
