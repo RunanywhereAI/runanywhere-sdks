@@ -295,8 +295,8 @@ contextBridge.exposeInMainWorld('runanywhere', {
   logging: v3.logging,
   // Electron platform extras.
   secure: v3.secure,
-  // `v3` does not know of a start that waits here, which would undo the sign-out.
-  auth: { ...v3.auth, clear: () => order.afterStart(v3.auth.clear) },
+  // `v3` does not know of a start or a shutdown that waits here.
+  auth: { ...v3.auth, clear: () => order.afterAll(v3.auth.clear) },
   telemetry: v3.telemetry,
   // Input constructors: a renderer cannot `require` the package, so carrying
   // these is what lets page code build the same AudioInput / ImageInput /

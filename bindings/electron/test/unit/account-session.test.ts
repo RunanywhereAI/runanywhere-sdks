@@ -287,6 +287,18 @@ for (const [call, last] of [
   });
 }
 
+test('auth.clear() right after reset() leaves the account of the run that ends alone', async () => {
+  const { backend, calls, reports } = host({ others: FACADE_READS });
+  const window = createRunAnywhere(backend);
+  await window.initialize(ACCOUNT);
+  calls.length = 0;
+  const shutdown = window.reset();
+  await assert.rejects(window.auth.clear(), /not.*initialized/i, 'as when it waits for reset()');
+  await shutdown;
+  assert.deepEqual(calls, ['shutdown begins', 'shutdown ends']);
+  assert.deepEqual(reports, [], 'and the next host is not told of a sign-out');
+});
+
 /** `window` starts, and `meanwhile` happens in another one while the native `call` is running. */
 async function startWhile(
   call: keyof NativeAddon,

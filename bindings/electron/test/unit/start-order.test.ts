@@ -57,7 +57,7 @@ test('a start fails with the shutdown that it waits for, and nothing fails with 
   const order = new StartOrder();
   const failed = (name: string) => assert.rejects(order.start(() => Promise.reject(new Error(name))));
   const start = failed('start');
-  const sorted = [order.afterStart(run('sign-out')), order.end(run('end'))];
+  const sorted = [order.afterAll(run('sign-out')), order.end(run('end'))];
   await setImmediate();
   assert.deepEqual(begun, ['sign-out', 'end']);
   finish['sign-out']();
@@ -68,6 +68,28 @@ test('a start fails with the shutdown that it waits for, and nothing fails with 
   const next = order.start(run('next start'));
   await Promise.all([assert.rejects(end, /busy/), assert.rejects(next, /busy/)]);
   assert.deepEqual(begun, ['sign-out', 'end']);
+});
+
+test('anything else waits for all that was asked for, also for a shutdown that fails', async () => {
+  const { begun, finish, run } = work();
+  const order = new StartOrder();
+  const start = order.start(run('start'));
+  const end = assert.rejects(
+    order.end(async () => {
+      await run('end')();
+      throw new Error('busy');
+    }),
+    /busy/
+  );
+  const signOut = order.afterAll(run('sign-out'));
+  finish.start();
+  await setImmediate();
+  assert.deepEqual(begun, ['start', 'end'], 'it waits for the shutdown too');
+  finish.end();
+  await setImmediate();
+  assert.deepEqual(begun, ['start', 'end', 'sign-out']);
+  finish['sign-out']();
+  await Promise.all([start, end, signOut]);
 });
 
 test('what waits already comes before what the app does when it is over', async () => {
@@ -86,7 +108,7 @@ test('what waits already comes before what the app does when it is over', async 
   const again = order
     .start(() => Promise.reject(new Error('refused')))
     .catch(() => order.start(run('second try')));
-  const signOut = order.afterStart(run('sign-out'));
+  const signOut = order.afterAll(run('sign-out'));
   await setImmediate();
   assert.deepEqual(begun.slice(3), ['sign-out', 'second try']);
   finish['sign-out']();

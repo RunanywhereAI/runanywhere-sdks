@@ -1623,6 +1623,17 @@ test('auth.clear() at once after reset() and initialize() signs the new account 
   assert.equal(first.last().method, 'v3.clearAuth');
 });
 
+test('auth.clear() at once after reset() fails as it does when the reset is over', { skip: SKIP }, async () => {
+  const { exposed, state } = freshPreload();
+  const api = exposed.runanywhere;
+  const first = connect(state);
+  await Promise.all([api.initialize('/sec', '/base', FIRST_ACCOUNT), pump(first, HOST_REPLIES)]);
+  const reset = api.reset();
+  const signOut = assert.rejects((api.auth as AuthNamespace).clear(), /not initialized/i);
+  await Promise.all([reset, signOut, pump(first, HOST_REPLIES)]);
+  assert.equal(first.posts.some(({ method }) => method === 'v3.clearAuth'), false);
+});
+
 test('auth.clear() during a start that fails does not sign the next account out', { skip: SKIP }, async () => {
   const { exposed, state } = freshPreload();
   const api = exposed.runanywhere;

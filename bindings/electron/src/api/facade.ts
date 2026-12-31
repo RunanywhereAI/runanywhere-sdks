@@ -929,8 +929,9 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
       }
       return authInfo(host);
     },
-    // The sign-in of a start that is still running or due would undo it.
-    clear: () => order.afterStart(signOut),
+    // The sign-in of a start that is still running or due would undo it. After a shutdown there
+    // is nothing to sign out of, and the account of a run that is ending is not touched.
+    clear: () => order.afterAll(signOut),
   };
 
   const telemetry: TelemetryNamespace = {
