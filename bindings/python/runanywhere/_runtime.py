@@ -128,6 +128,13 @@ _FRAMEWORK_FOR_CATEGORY = {
 }
 
 
+def _default_framework(category: ModelCategory, primary: str) -> InferenceFramework:
+    """The engine for the file ``primary`` when nobody names one."""
+    if category == ModelCategory.EMBEDDING and primary.lower().endswith(".gguf"):
+        return InferenceFramework.LLAMACPP
+    return _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
+
+
 class _RuntimeLock:
     """The runtime's re-entrant lock.
 
@@ -457,7 +464,7 @@ class Runtime:
     ) -> None:
         """Register ``id -> path`` in the native model registry so commons can resolve it."""
         if framework is None:
-            framework = _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
+            framework = _default_framework(category, resolved.primary)
         self.core().register_model(resolved.id, resolved.primary, int(framework), int(category))
 
     def model_info(self, model_id: str) -> ModelInfo:
@@ -466,8 +473,8 @@ class Runtime:
         status = model_status().get(model_id)
         category = _CATEGORY_FOR_TYPE[entry.type] if entry is not None else ModelCategory.UNKNOWN
         framework = entry.framework if entry is not None else None
-        if framework is None:
-            framework = _FRAMEWORK_FOR_CATEGORY.get(category)
+        if framework is None and entry is not None:
+            framework = _default_framework(category, entry.primary)
         return ModelInfo(
             id=model_id,
             category=category,

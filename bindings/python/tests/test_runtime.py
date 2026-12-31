@@ -390,6 +390,7 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
         (ModelCategory.SPEECH_RECOGNITION, None, InferenceFramework.SHERPA),
         (ModelCategory.SPEECH_RECOGNITION, InferenceFramework.ONNX, InferenceFramework.ONNX),
         (ModelCategory.VOICE_ACTIVITY_DETECTION, None, InferenceFramework.SHERPA),
+        (ModelCategory.EMBEDDING, None, InferenceFramework.LLAMACPP),  # for a GGUF
     ],
 )
 def test_a_registered_model_keeps_its_engine(category, chosen, expected, sdk, gguf) -> None:
@@ -513,6 +514,7 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
         (names[1:] + names[:1], None, "model.gguf"),
         (names, "model-large.gguf", "model-large.gguf"),
         (["config.json", *names], None, "model.gguf"),
+        ([names[0], "m-00002-of-00002.gguf", "m-00001-of-00002.gguf"], None, "m-00001-of-00002.gguf"),
     ):
         ra.models.register(
             ModelRegistration(
