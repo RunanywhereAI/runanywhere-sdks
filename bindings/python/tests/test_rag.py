@@ -457,8 +457,7 @@ def test_a_session_whose_caller_went_away_is_closed(rag_core, monkeypatch) -> No
 
     async def run():
         opening = asyncio.ensure_future(ra.rag.aopen(ModelRef("minilm"), ModelRef("qwen")))
-        while not is_opening.is_set():
-            await asyncio.sleep(0.01)
+        assert await asyncio.to_thread(is_opening.wait, 5)
         opening.cancel()
         with pytest.raises(asyncio.CancelledError):
             await opening

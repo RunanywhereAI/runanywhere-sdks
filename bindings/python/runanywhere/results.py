@@ -373,8 +373,9 @@ class LoadedModel:
     the other is a no-op.
 
     ``requested_backend`` is the engine that the registration names. When that is not in this
-    build or not for this category, the core takes another one and does not say so (only for
-    Core ML the load fails), so ``actual_backend`` is None then.
+    build or not for this category, the core takes another one and does not say so, so
+    ``actual_backend`` is None then. The load fails when there is no other one, and always for
+    Core ML.
     """
 
     def __init__(
