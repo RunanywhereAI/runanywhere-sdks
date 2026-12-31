@@ -180,6 +180,9 @@ struct PluginServiceCreateSpec {
     // Optional commons-only admission hook, before dereferencing plugin data.
     rac_result_t (*admit_provider)(const rac_engine_vtable_t*, void*) = nullptr;
     void* admission_context = nullptr;
+    // Optional hook to fill extended fields on the service wrapper once ops
+    // and impl are populated.
+    void (*configure_service)(const rac_engine_vtable_t*, ServiceT*) = nullptr;
 };
 
 /**
@@ -336,6 +339,9 @@ rac_result_t create_plugin_service(const PluginServiceCreateSpec<ServiceT, OpsT>
         }
         free(service);
         return RAC_ERROR_OUT_OF_MEMORY;
+    }
+    if (spec.configure_service) {
+        spec.configure_service(vt, service);
     }
 
     *out_service = service;

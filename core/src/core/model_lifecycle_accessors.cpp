@@ -374,7 +374,29 @@ rac_result_t acquire_lifecycle_vad(LifecycleVadRef* out_ref) {
         *out_ref = {};
     return out_ref ? RAC_ERROR_FEATURE_NOT_AVAILABLE : RAC_ERROR_NULL_POINTER;
 #else
-    return acquire_component(runanywhere::v1::SDK_COMPONENT_VAD, out_ref, &LoadedModel::vad_ops);
+    const rac_result_t rc =
+        acquire_component(runanywhere::v1::SDK_COMPONENT_VAD, out_ref, &LoadedModel::vad_ops);
+    if (rc != RAC_SUCCESS || !out_ref->opaque)
+        return rc;
+    auto* token = static_cast<std::shared_ptr<LoadedModel>*>(out_ref->opaque);
+    bool unusable = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        if (*token) {
+            out_ref->get_threshold = (*token)->vad_get_threshold;
+            out_ref->process_with_threshold = (*token)->vad_process_with_threshold;
+            unusable = (*token)->vad_threshold_unusable;
+            if (unusable && (*token)->active_refs > 0)
+                (*token)->active_refs -= 1;
+        }
+    }
+    if (unusable) {
+        g_lifecycle_cv.notify_all();
+        delete token;
+        *out_ref = {};
+        return RAC_ERROR_INVALID_STATE;
+    }
+    return RAC_SUCCESS;
 #endif
 }
 
@@ -384,6 +406,37 @@ void release_lifecycle_vad(LifecycleVadRef* ref) {
 #else
     if (ref)
         *ref = {};
+#endif
+}
+
+std::mutex& lifecycle_vad_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+void mark_lifecycle_vad_unusable(LifecycleVadRef* ref) {
+#if defined(RAC_HAVE_PROTOBUF)
+    if (!ref || !ref->opaque)
+        return;
+    auto* token = static_cast<std::shared_ptr<LoadedModel>*>(ref->opaque);
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    if (*token)
+        (*token)->vad_threshold_unusable = true;
+#else
+    (void)ref;
+#endif
+}
+
+bool lifecycle_vad_is_unusable(const LifecycleVadRef* ref) {
+#if defined(RAC_HAVE_PROTOBUF)
+    if (!ref || !ref->opaque)
+        return true;
+    const auto* token = static_cast<const std::shared_ptr<LoadedModel>*>(ref->opaque);
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    return !*token || (*token)->vad_threshold_unusable;
+#else
+    (void)ref;
+    return true;
 #endif
 }
 

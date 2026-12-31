@@ -3,6 +3,7 @@
  * @brief Lifecycle-owned generated-proto ABI coverage for non-LLM one-shots.
  */
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,9 +11,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "features/rac_nonllm_lifecycle_bridge.h"
+#include "rac/core/capabilities/rac_lifecycle.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_model_lifecycle.h"
 #include "rac/features/diffusion/rac_diffusion_service.h"
@@ -22,6 +27,7 @@
 #include "rac/features/tts/rac_tts_stream.h"
 #include "rac/features/vad/rac_vad_service.h"
 #include "rac/foundation/rac_proto_buffer.h"
+#include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/plugin/rac_plugin_entry.h"
 
@@ -39,6 +45,11 @@
 #include "tts_options.pb.h"
 #include "vad_options.pb.h"
 #include "vlm_options.pb.h"
+#if defined(RAC_TEST_HAVE_SOLUTIONS)
+#include "pipeline.pb.h"
+#include "rac/solutions/operator_registry.hpp"
+#include "rac/solutions/solution_runner.hpp"
+#endif
 #endif
 
 #if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
@@ -96,6 +107,11 @@ struct MockState {
     std::string model_path;
     float vad_threshold{0.015f};
 };
+
+bool g_mock_vad_fail_get_threshold = false;
+bool g_mock_vad_fail_process = false;
+bool g_mock_vad_fail_restore_threshold = false;
+int g_mock_vad_set_threshold_calls = 0;
 
 const std::filesystem::path& test_model_root() {
     static const auto root =
@@ -226,6 +242,8 @@ rac_result_t mock_vad_process(void* impl, const float* samples, size_t num_sampl
                               rac_bool_t* out_is_speech) {
     if (!impl || !samples || !out_is_speech)
         return RAC_ERROR_NULL_POINTER;
+    if (g_mock_vad_fail_process)
+        return RAC_ERROR_INFERENCE_FAILED;
     const auto* state = static_cast<const MockState*>(impl);
     double sum = 0.0;
     for (size_t i = 0; i < num_samples; ++i) {
@@ -239,8 +257,32 @@ rac_result_t mock_vad_process(void* impl, const float* samples, size_t num_sampl
 rac_result_t mock_vad_set_threshold(void* impl, float threshold) {
     if (!impl)
         return RAC_ERROR_NULL_POINTER;
+    ++g_mock_vad_set_threshold_calls;
+    if (g_mock_vad_fail_restore_threshold && g_mock_vad_set_threshold_calls == 2)
+        return RAC_ERROR_INFERENCE_FAILED;
     static_cast<MockState*>(impl)->vad_threshold = threshold;
     return RAC_SUCCESS;
+}
+
+rac_result_t mock_vad_get_threshold(void* impl, float* out_threshold) {
+    if (!impl || !out_threshold)
+        return RAC_ERROR_NULL_POINTER;
+    if (g_mock_vad_fail_get_threshold)
+        return RAC_ERROR_INFERENCE_FAILED;
+    *out_threshold = static_cast<const MockState*>(impl)->vad_threshold;
+    return RAC_SUCCESS;
+}
+
+rac_result_t mock_vad_process_with_threshold(void* impl, const float* samples, size_t num_samples,
+                                             float threshold, rac_bool_t* out_is_speech) {
+    if (!impl || !samples || !out_is_speech)
+        return RAC_ERROR_NULL_POINTER;
+    auto* state = static_cast<MockState*>(impl);
+    const float saved = state->vad_threshold;
+    state->vad_threshold = threshold;
+    const rac_result_t rc = mock_vad_process(impl, samples, num_samples, out_is_speech);
+    state->vad_threshold = saved;
+    return rc;
 }
 
 rac_bool_t mock_vad_is_speech_active(void*) {
@@ -333,7 +375,7 @@ bool load_model(rac_model_registry_handle_t registry, const char* model_id) {
 }
 
 rac_engine_vtable_t make_mock_vtable(rac_stt_service_ops_t* stt_ops, rac_tts_service_ops_t* tts_ops,
-                                     rac_vad_service_ops_t* vad_ops,
+                                     rac_vad_service_ops_ext_v1_t* vad_ops_ext,
                                      rac_embeddings_service_ops_t* embeddings_ops,
                                      rac_diffusion_service_ops_t* diffusion_ops) {
     static const uint32_t kOnnxFormats[] = {
@@ -346,13 +388,16 @@ rac_engine_vtable_t make_mock_vtable(rac_stt_service_ops_t* stt_ops, rac_tts_ser
     v.metadata.priority = 10000;
     v.metadata.formats = kOnnxFormats;
     v.metadata.formats_count = 1;
+    v.metadata.capability_flags = RAC_ENGINE_CAP_VAD_GET_THRESHOLD_V1;
     v.stt_ops = stt_ops;
     v.tts_ops = tts_ops;
-    v.vad_ops = vad_ops;
+    v.vad_ops = &vad_ops_ext->legacy;
     v.embedding_ops = embeddings_ops;
     v.diffusion_ops = diffusion_ops;
     return v;
 }
+
+rac_vad_service_ops_ext_v1_t* g_mock_vad_ops_ext = nullptr;
 
 bool install_mock_plugin() {
     rac_stt_service_ops_t stt_ops{};
@@ -371,13 +416,16 @@ bool install_mock_plugin() {
     tts_ops.destroy = mock_destroy;
     tts_ops.create = mock_create;
 
-    rac_vad_service_ops_t vad_ops{};
+    rac_vad_service_ops_ext_v1_t vad_ops_ext{};
+    rac_vad_service_ops_t& vad_ops = vad_ops_ext.legacy;
     vad_ops.process = mock_vad_process;
     vad_ops.set_threshold = mock_vad_set_threshold;
     vad_ops.is_speech_active = mock_vad_is_speech_active;
     vad_ops.destroy = mock_destroy;
     vad_ops.initialize = mock_initialize_with_path;
     vad_ops.create = mock_create;
+    vad_ops_ext.get_threshold = mock_vad_get_threshold;
+    vad_ops_ext.process_with_threshold = mock_vad_process_with_threshold;
 
     rac_embeddings_service_ops_t embeddings_ops{};
     embeddings_ops.initialize = mock_initialize_with_path;
@@ -395,14 +443,15 @@ bool install_mock_plugin() {
 
     static rac_stt_service_ops_t static_stt_ops;
     static rac_tts_service_ops_t static_tts_ops;
-    static rac_vad_service_ops_t static_vad_ops;
+    static rac_vad_service_ops_ext_v1_t static_vad_ops;
     static rac_embeddings_service_ops_t static_embeddings_ops;
     static rac_diffusion_service_ops_t static_diffusion_ops;
     static rac_engine_vtable_t static_vtable;
 
     static_stt_ops = stt_ops;
     static_tts_ops = tts_ops;
-    static_vad_ops = vad_ops;
+    static_vad_ops = vad_ops_ext;
+    g_mock_vad_ops_ext = &static_vad_ops;
     static_embeddings_ops = embeddings_ops;
     static_diffusion_ops = diffusion_ops;
     static_vtable = make_mock_vtable(&static_stt_ops, &static_tts_ops, &static_vad_ops,
@@ -677,6 +726,99 @@ int test_lifecycle_proto_operations(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+#if defined(RAC_HAVE_PROTOBUF)
+MockState* g_facade_vad_state = nullptr;
+
+rac_result_t facade_vad_create(const char*, void*, rac_handle_t* out_service) {
+    if (!out_service || !g_mock_vad_ops_ext)
+        return RAC_ERROR_NULL_POINTER;
+    auto* state = new MockState();
+    auto* service = static_cast<rac_vad_service_t*>(std::malloc(sizeof(rac_vad_service_t)));
+    if (!state || !service) {
+        delete state;
+        std::free(service);
+        return RAC_ERROR_OUT_OF_MEMORY;
+    }
+    service->ops = &g_mock_vad_ops_ext->legacy;
+    service->impl = state;
+    service->model_id = dup_cstr("facade.vad");
+    service->get_threshold = g_mock_vad_ops_ext->get_threshold;
+    service->process_with_threshold = g_mock_vad_ops_ext->process_with_threshold;
+    g_facade_vad_state = state;
+    *out_service = service;
+    return RAC_SUCCESS;
+}
+
+void facade_vad_destroy(rac_handle_t service, void*) {
+    auto* s = static_cast<rac_vad_service_t*>(service);
+    if (!s)
+        return;
+    if (s->ops && s->ops->destroy)
+        s->ops->destroy(s->impl);
+    if (s->impl == g_facade_vad_state)
+        g_facade_vad_state = nullptr;
+    std::free(const_cast<char*>(s->model_id));
+    std::free(s);
+}
+
+// The per-handle lifecycle facade must expose the VAD extended ops it cached
+// on the service wrapper; otherwise explicit thresholds leak into later
+// omitted-threshold requests.
+int test_lifecycle_facade_vad_threshold() {
+    rac_model_lifecycle_reset();
+    CHECK(install_mock_plugin(), "mock VAD plugin registers for facade threshold test");
+
+    rac_lifecycle_config_t config{};
+    config.resource_type = RAC_RESOURCE_TYPE_VAD_MODEL;
+    config.logger_category = "VAD.Facade.Test";
+    rac_handle_t manager = nullptr;
+    CHECK(rac_lifecycle_create(&config, facade_vad_create, facade_vad_destroy, &manager) ==
+                  RAC_SUCCESS &&
+              manager != nullptr,
+          "VAD lifecycle facade creates");
+    rac_handle_t service = nullptr;
+    CHECK(rac_lifecycle_load(manager, "/tmp/facade-vad", "facade.vad", "Facade VAD",
+                             &service) == RAC_SUCCESS &&
+              service != nullptr,
+          "VAD lifecycle facade loads");
+    CHECK(g_facade_vad_state != nullptr && g_facade_vad_state->vad_threshold == 0.015f,
+          "facade VAD starts at its initial threshold");
+
+    float samples[] = {0.01f, -0.01f, 0.01f, -0.01f};
+    const auto process_request = [&](bool with_threshold, bool expected_speech) {
+        runanywhere::v1::VADProcessRequest request;
+        auto* audio = request.mutable_audio();
+        audio->set_audio_data(reinterpret_cast<const char*>(samples), sizeof(samples));
+        audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+        audio->set_sample_rate(16000);
+        audio->set_channels(1);
+        if (with_threshold)
+            request.mutable_options()->set_activation_threshold(0.0f);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "facade VAD request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc = rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        runanywhere::v1::VADResult result;
+        const bool parsed = rc == RAC_SUCCESS && parse_buffer(out, &result);
+        rac_proto_buffer_free(&out);
+        CHECK(parsed, "facade VAD request succeeds");
+        CHECK(result.is_speech() == expected_speech,
+              "facade VAD applies the request threshold");
+    };
+
+    process_request(true, true);
+    CHECK(g_facade_vad_state != nullptr && g_facade_vad_state->vad_threshold == 0.015f,
+          "facade VAD restores its threshold after an explicit override");
+    process_request(false, false);
+
+    CHECK(rac_lifecycle_unload(manager) == RAC_SUCCESS, "VAD lifecycle facade unloads");
+    rac_lifecycle_destroy(manager);
+    rac_model_lifecycle_reset();
+    return 0;
+}
+#endif
+
 int test_portable_source_blockers() {
     runanywhere::v1::STTTranscriptionRequest stt_request;
     stt_request.mutable_audio()->set_file_uri("file:///tmp/audio.wav");
@@ -856,6 +998,471 @@ int test_vlm_options_explicit_zero() {
     return 0;
 }
 
+#if defined(RAC_TEST_HAVE_SOLUTIONS)
+class DetectVoiceForwardNode final : public rac::solutions::OperatorNode {
+   public:
+    explicit DetectVoiceForwardNode(std::string name)
+        : rac::graph::PipelineNode<rac::solutions::Item, rac::solutions::Item>(std::move(name)) {}
+
+   protected:
+    void process(rac::solutions::Item item, OutputEdge& out) override {
+        out.push(std::move(item), this->cancel_token());
+    }
+};
+
+class DetectVoiceCountingSinkNode final : public rac::solutions::OperatorNode {
+   public:
+    DetectVoiceCountingSinkNode(std::string name, std::shared_ptr<std::atomic<int>> count)
+        : rac::graph::PipelineNode<rac::solutions::Item, rac::solutions::Item>(std::move(name)),
+          count_(std::move(count)) {}
+
+   protected:
+    void process(rac::solutions::Item /*item*/, OutputEdge& /*out*/) override {
+        count_->fetch_add(1, std::memory_order_acq_rel);
+    }
+
+   private:
+    std::shared_ptr<std::atomic<int>> count_;
+};
+
+rac::solutions::OperatorPortSchema detect_voice_audio_schema(std::vector<std::string> inputs,
+                                                            std::vector<std::string> outputs) {
+    rac::solutions::OperatorPortSchema schema;
+    schema.input_ports = std::move(inputs);
+    schema.output_ports = std::move(outputs);
+    for (const auto& port : schema.input_ports) {
+        schema.input_port_types.emplace(port, rac::solutions::kPayloadAudioPcmS16Le);
+    }
+    for (const auto& port : schema.output_ports) {
+        schema.output_port_types.emplace(port, rac::solutions::kPayloadAudioPcmS16Le);
+    }
+    return schema;
+}
+
+// Issue #1394: detect_voice used to drop explicit zero, negative and NaN
+// thresholds. Exercise the operator against the mock VAD backend, whose
+// initial threshold is 0.015 and whose process compares average amplitude
+// against the configured threshold.
+int test_detect_voice_explicit_threshold(rac_model_registry_handle_t registry) {
+    rac_model_lifecycle_reset();
+    CHECK(install_mock_plugin(), "mock VAD plugin registers for detect_voice threshold test");
+    CHECK(register_model(registry,
+                         build_model("operator.detect_voice.vad",
+                                     runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION)),
+          "detect_voice VAD model registers");
+    CHECK(load_model(registry, "operator.detect_voice.vad"), "detect_voice VAD model loads");
+
+    auto& operators = rac::solutions::OperatorRegistry::instance();
+    CHECK(rac::solutions::register_engine_backed_operators(operators) == 7,
+          "engine-backed operators register for detect_voice");
+    operators.register_factory(
+        "test_detect_voice_source",
+        [](const runanywhere::v1::OperatorSpec& spec) {
+            return std::make_shared<DetectVoiceForwardNode>(spec.name());
+        },
+        detect_voice_audio_schema({"in"}, {"out"}));
+    auto captured = std::make_shared<std::atomic<int>>(0);
+    operators.register_factory(
+        "test_detect_voice_sink",
+        [captured](const runanywhere::v1::OperatorSpec& spec) {
+            return std::make_shared<DetectVoiceCountingSinkNode>(spec.name(), captured);
+        },
+        detect_voice_audio_schema({"in"}, {}));
+
+    // Four S16LE samples of amplitude 64 average 0.00195: above an explicit
+    // zero threshold, below the mock backend's initial 0.015 threshold.
+    std::string frame(8, '\0');
+    frame[0] = 0x40;
+    frame[2] = 0x40;
+    frame[4] = 0x40;
+    frame[6] = 0x40;
+
+    // Each case starts from a fresh load so the mock backend's threshold is back
+    // at 0.015 instead of whatever the previous case left behind.
+    const auto reload_model = [&]() {
+        rac_model_lifecycle_reset();
+        CHECK(load_model(registry, "operator.detect_voice.vad"),
+              "detect_voice VAD model reloads with its initial threshold");
+    };
+    const auto run_case = [&](const char* threshold, int expected_count,
+                              const char* expected_error) {
+        captured->store(0, std::memory_order_release);
+        rac_error_clear_details();
+        runanywhere::v1::PipelineSpec spec;
+        spec.set_name("detect_voice_threshold");
+        auto* source = spec.add_operators();
+        source->set_name("audio");
+        source->set_type("test_detect_voice_source");
+        auto* vad = spec.add_operators();
+        vad->set_name("vad");
+        vad->set_type("detect_voice");
+        if (threshold != nullptr) {
+            (*vad->mutable_params())["threshold"] = threshold;
+        }
+        auto* sink = spec.add_operators();
+        sink->set_name("sink");
+        sink->set_type("test_detect_voice_sink");
+        auto* in_edge = spec.add_edges();
+        in_edge->set_from("audio.out");
+        in_edge->set_to("vad.in");
+        auto* out_edge = spec.add_edges();
+        out_edge->set_from("vad.out");
+        out_edge->set_to("sink.in");
+
+        rac::solutions::SolutionRunner runner(spec);
+        CHECK(runner.start() == RAC_SUCCESS, "detect_voice pipeline starts");
+        if (expected_error != nullptr) {
+            // Feed past the edge capacities on a worker: if the failure only
+            // cancels this node instead of the graph root, feed() blocks once
+            // the upstream source fills the VAD input.
+            std::atomic<bool> timed_out{false};
+            std::thread feeder([&]() {
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    const rac_result_t feed_rc =
+                        runner.feed(rac::solutions::Item::audio_pcm_s16le(frame));
+                    if (feed_rc != RAC_SUCCESS)
+                        return;
+                }
+                timed_out.store(true, std::memory_order_release);
+                runner.cancel();
+            });
+            feeder.join();
+            CHECK(!timed_out.load(std::memory_order_acquire),
+                  "invalid detect_voice threshold cancels the graph so feed() unblocks");
+        } else {
+            CHECK(runner.feed(rac::solutions::Item::audio_pcm_s16le(frame)) == RAC_SUCCESS,
+                  "detect_voice pipeline accepts an audio frame");
+        }
+        runner.close_input();
+        runner.wait();
+        CHECK(captured->load(std::memory_order_acquire) == expected_count,
+              expected_error != nullptr ? "invalid detect_voice threshold fails the graph"
+                                        : "detect_voice forwards the threshold as expected");
+        if (expected_error != nullptr) {
+            const char* details = rac_error_get_details();
+            CHECK(details != nullptr &&
+                      std::string(details).find(expected_error) != std::string::npos,
+                  "detect_voice threshold error names the parameter");
+        }
+    };
+
+    reload_model();
+    run_case(nullptr, 0, nullptr);
+    reload_model();
+    run_case("0", 1, nullptr);
+    reload_model();
+    run_case("0.0", 1, nullptr);
+    reload_model();
+    run_case("-0.1", 0, "threshold");
+    reload_model();
+    run_case("nan", 0, "threshold");
+    reload_model();
+    run_case("abc", 0, "threshold");
+    // An explicit threshold is request-scoped: the following call on the same
+    // loaded model, with no threshold set, must see the original 0.015 again.
+    reload_model();
+    run_case("0", 1, nullptr);
+    run_case(nullptr, 0, nullptr);
+
+    operators.unregister_factory("test_detect_voice_source");
+    operators.unregister_factory("test_detect_voice_sink");
+    for (const char* type : {"anomaly_detect", "detect_voice", "embed", "generate_text",
+                             "retrieve", "synthesize", "transcribe"}) {
+        operators.unregister_factory(type);
+    }
+    rac::solutions::register_builtin_operators(operators);
+    rac_model_lifecycle_reset();
+    rac_plugin_unregister("onnx");
+    return 0;
+}
+#endif  // RAC_TEST_HAVE_SOLUTIONS
+
+struct ReentrantVadConfigState {
+    std::vector<uint8_t> config_bytes;
+    std::atomic<int> calls{0};
+    rac_result_t rc{RAC_ERROR_UNKNOWN};
+};
+
+void reentrant_vad_config_cb(const uint8_t*, size_t, void* user_data) {
+    auto* state = static_cast<ReentrantVadConfigState*>(user_data);
+    if (!state || state->calls.fetch_add(1) != 0)
+        return;
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    state->rc = rac_vad_configure_lifecycle_proto(
+        state->config_bytes.data(), state->config_bytes.size(), &out);
+    rac_proto_buffer_free(&out);
+}
+
+struct UnloadOnVadEventState {
+    const char* model_id;
+    std::atomic<int> calls{0};
+    rac_result_t rc{RAC_ERROR_UNKNOWN};
+};
+
+void unload_on_vad_event_cb(const uint8_t*, size_t, void* user_data) {
+    auto* state = static_cast<UnloadOnVadEventState*>(user_data);
+    if (!state || state->calls.fetch_add(1) != 0)
+        return;
+    state->rc = rac::lifecycle::unload_model(state->model_id);
+}
+
+int test_lifecycle_vad_threshold_failures(rac_model_registry_handle_t registry) {
+    rac_model_lifecycle_reset();
+    CHECK(install_mock_plugin(), "mock plugin registers for VAD threshold failure tests");
+    CHECK(g_mock_vad_ops_ext != nullptr, "mock VAD ops available for failure tests");
+    g_mock_vad_ops_ext->process_with_threshold = nullptr;
+    CHECK(register_model(registry,
+                         build_model("failure.vad",
+                                     runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION)),
+          "VAD failure model registers");
+    CHECK(load_model(registry, "failure.vad"), "VAD failure model loads");
+    g_mock_vad_fail_get_threshold = false;
+    g_mock_vad_fail_process = false;
+    g_mock_vad_fail_restore_threshold = false;
+    g_mock_vad_set_threshold_calls = 0;
+
+    float samples[] = {0.0f, 0.4f, -0.4f, 0.0f};
+    auto serialize_process = [&](bool explicit_threshold, std::vector<uint8_t>* out) {
+        runanywhere::v1::VADProcessRequest request;
+        auto* audio = request.mutable_audio();
+        audio->set_audio_data(reinterpret_cast<const char*>(samples), sizeof(samples));
+        audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+        audio->set_sample_rate(16000);
+        audio->set_channels(1);
+        if (explicit_threshold)
+            request.mutable_options()->set_activation_threshold(0.0f);
+        return serialize(request, out);
+    };
+
+    // A getter failure must stop before applying the override.
+    g_mock_vad_fail_get_threshold = true;
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(true, &bytes), "VAD getter failure request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_INFERENCE_FAILED,
+              "VAD threshold getter failure is propagated");
+        CHECK(g_mock_vad_set_threshold_calls == 0,
+              "VAD threshold getter failure does not apply an override");
+        rac_proto_buffer_free(&out);
+    }
+    g_mock_vad_fail_get_threshold = false;
+
+    // A restore failure marks the model unusable; later verbs must not fall
+    // back to the energy detector while that model is still loaded.
+    g_mock_vad_fail_restore_threshold = true;
+    g_mock_vad_set_threshold_calls = 0;
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(true, &bytes), "VAD restore failure request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_INFERENCE_FAILED,
+              "VAD threshold restore failure is propagated");
+        CHECK(g_mock_vad_set_threshold_calls == 2,
+              "VAD threshold restore failure attempts set and restore");
+        rac_proto_buffer_free(&out);
+    }
+    g_mock_vad_fail_restore_threshold = false;
+
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(false, &bytes), "unusable VAD process request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_INVALID_STATE,
+              "unusable VAD model does not fall back to the energy detector");
+        rac_proto_buffer_free(&out);
+    }
+    {
+        runanywhere::v1::VADConfiguration config;
+        config.set_activation_threshold(0.02f);
+        config.set_sample_rate(16000);
+        config.set_frame_length_ms(20);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(config, &bytes), "unusable VAD configure request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_configure_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_INVALID_STATE,
+              "unusable VAD model rejects configure instead of using the energy fallback");
+        rac_proto_buffer_free(&out);
+    }
+
+    // Error-event subscribers run synchronously; a subscriber that configures
+    // the threshold must not deadlock on the processing lock.
+    rac_model_lifecycle_reset();
+    CHECK(load_model(registry, "failure.vad"), "VAD failure model reloads for re-entry test");
+    g_mock_vad_fail_process = true;
+    g_mock_vad_set_threshold_calls = 0;
+    ReentrantVadConfigState reentrant;
+    runanywhere::v1::VADConfiguration config;
+    config.set_activation_threshold(0.02f);
+    config.set_sample_rate(16000);
+    config.set_frame_length_ms(20);
+    CHECK(serialize(config, &reentrant.config_bytes), "reentrant VAD config serializes");
+    uint64_t subscription = rac_sdk_event_subscribe(reentrant_vad_config_cb, &reentrant);
+    CHECK(subscription != 0, "VAD failure event subscriber registers");
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(true, &bytes), "VAD re-entry request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_INFERENCE_FAILED, "VAD process failure is propagated");
+        CHECK(reentrant.calls.load() == 1,
+              "VAD failure event subscriber re-entered configure");
+        CHECK(reentrant.rc == RAC_SUCCESS,
+              "VAD configure re-entered from the error event succeeds");
+        rac_proto_buffer_free(&out);
+    }
+    if (subscription != 0)
+        rac_sdk_event_unsubscribe(subscription);
+    g_mock_vad_fail_process = false;
+
+    // Event subscribers run synchronously; unloading the same model from the
+    // failure event must not wait on a model pin held by this thread.
+    rac_model_lifecycle_reset();
+    CHECK(load_model(registry, "failure.vad"), "VAD failure model reloads for unload test");
+    g_mock_vad_fail_process = true;
+    UnloadOnVadEventState unload_error{"failure.vad"};
+    subscription = rac_sdk_event_subscribe(unload_on_vad_event_cb, &unload_error);
+    CHECK(subscription != 0, "VAD failure-event unload subscriber registers");
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(false, &bytes), "VAD failure unload request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_INFERENCE_FAILED,
+              "VAD process failure is returned after subscriber unload");
+        CHECK(unload_error.calls.load() >= 1,
+              "VAD failure-event subscriber re-entered unload");
+        CHECK(unload_error.rc == RAC_SUCCESS,
+              "VAD model unload from failure event succeeds");
+        rac_proto_buffer_free(&out);
+    }
+    if (subscription != 0)
+        rac_sdk_event_unsubscribe(subscription);
+    g_mock_vad_fail_process = false;
+
+    // The success path publishes telemetry too; release the pin before that
+    // publish so a telemetry subscriber can unload the same model.
+    rac_model_lifecycle_reset();
+    CHECK(load_model(registry, "failure.vad"), "VAD model reloads for success unload test");
+    UnloadOnVadEventState unload_success{"failure.vad"};
+    subscription = rac_sdk_event_subscribe(unload_on_vad_event_cb, &unload_success);
+    CHECK(subscription != 0, "VAD success-event unload subscriber registers");
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(false, &bytes), "VAD success unload request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS,
+              "VAD process succeeds while subscriber unloads model");
+        CHECK(unload_success.calls.load() >= 1,
+              "VAD telemetry subscriber re-entered unload");
+        CHECK(unload_success.rc == RAC_SUCCESS,
+              "VAD model unload from telemetry event succeeds");
+        rac_proto_buffer_free(&out);
+    }
+    if (subscription != 0)
+        rac_sdk_event_unsubscribe(subscription);
+
+    rac_model_lifecycle_reset();
+    rac_plugin_unregister("onnx");
+    return 0;
+}
+
+int test_lifecycle_legacy_vad_override(rac_model_registry_handle_t registry) {
+    rac_model_lifecycle_reset();
+    CHECK(install_mock_plugin(), "mock plugin registers for legacy VAD override test");
+    CHECK(g_mock_vad_ops_ext != nullptr, "mock VAD ops available for legacy override test");
+    g_mock_vad_ops_ext->get_threshold = nullptr;
+    g_mock_vad_ops_ext->process_with_threshold = nullptr;
+    CHECK(register_model(registry,
+                         build_model("legacy.vad",
+                                     runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION)),
+          "legacy VAD model registers");
+    CHECK(load_model(registry, "legacy.vad"), "legacy VAD model loads");
+    g_mock_vad_fail_get_threshold = false;
+    g_mock_vad_fail_process = false;
+    g_mock_vad_fail_restore_threshold = false;
+    g_mock_vad_set_threshold_calls = 0;
+
+    float samples[] = {0.0f, 0.4f, -0.4f, 0.0f};
+    auto serialize_process = [&](bool explicit_threshold, std::vector<uint8_t>* out) {
+        runanywhere::v1::VADProcessRequest request;
+        auto* audio = request.mutable_audio();
+        audio->set_audio_data(reinterpret_cast<const char*>(samples), sizeof(samples));
+        audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+        audio->set_sample_rate(16000);
+        audio->set_channels(1);
+        if (explicit_threshold)
+            request.mutable_options()->set_activation_threshold(0.0f);
+        return serialize(request, out);
+    };
+
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(true, &bytes), "legacy VAD override request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_ERROR_NOT_SUPPORTED,
+              "legacy VAD rejects temporary override without a threshold getter");
+        CHECK(g_mock_vad_set_threshold_calls == 0,
+              "legacy VAD override does not change the shared threshold");
+        rac_proto_buffer_free(&out);
+    }
+    {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize_process(false, &bytes), "legacy VAD plain process request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_process_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS, "legacy VAD ordinary processing still works");
+        rac_proto_buffer_free(&out);
+    }
+    {
+        runanywhere::v1::VADConfiguration config;
+        config.set_activation_threshold(0.02f);
+        config.set_sample_rate(16000);
+        config.set_frame_length_ms(20);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(config, &bytes), "legacy VAD configure request serializes");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_vad_configure_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS, "legacy VAD persistent configure still works");
+        CHECK(g_mock_vad_set_threshold_calls == 1,
+              "legacy VAD persistent configure updates the threshold");
+        rac_proto_buffer_free(&out);
+    }
+
+    rac_model_lifecycle_reset();
+    rac_plugin_unregister("onnx");
+    return 0;
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -877,9 +1484,15 @@ int main() {
               "model registry creates");
 
         test_lifecycle_proto_operations(registry);
+        test_lifecycle_facade_vad_threshold();
         test_portable_source_blockers();
         test_options_adapter_result_codes();
         test_vlm_options_explicit_zero();
+#if defined(RAC_TEST_HAVE_SOLUTIONS)
+        test_detect_voice_explicit_threshold(registry);
+#endif
+        test_lifecycle_vad_threshold_failures(registry);
+        test_lifecycle_legacy_vad_override(registry);
 
         rac_model_lifecycle_reset();
         rac_plugin_unregister("onnx");

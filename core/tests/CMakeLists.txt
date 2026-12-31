@@ -1054,12 +1054,18 @@ target_include_directories(test_nonllm_lifecycle_proto_abi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(test_nonllm_lifecycle_proto_abi PRIVATE rac_commons)
+target_link_libraries(test_nonllm_lifecycle_proto_abi PRIVATE rac_commons Threads::Threads)
 rac_link_archive_deps(test_nonllm_lifecycle_proto_abi)
 target_compile_features(test_nonllm_lifecycle_proto_abi PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_nonllm_lifecycle_proto_abi)
 rac_test_enable_memory_interposition(test_nonllm_lifecycle_proto_abi)
 add_test(NAME nonllm_lifecycle_proto_abi_tests COMMAND test_nonllm_lifecycle_proto_abi)
+# The detect_voice operator test drives a Solutions pipeline against the mock
+# VAD backend, so it needs the Solutions runtime in rac_commons.
+if(RAC_SOLUTIONS_RUNTIME_ENABLED)
+    target_compile_definitions(test_nonllm_lifecycle_proto_abi PRIVATE
+        RAC_TEST_HAVE_SOLUTIONS=1)
+endif()
 
 # --- Standalone speaker-diarization proto/lifecycle/stream ABI tests --------
 add_executable(test_diarization_proto_abi test_diarization_proto_abi.cpp)

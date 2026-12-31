@@ -104,8 +104,8 @@ class GraphScheduler {
     /// not join — call wait() afterwards.
     void cancel_all();
 
-    /// Returns true if any node's worker thread is still alive. Best-
-    /// effort — racy with stop()/wait() so only use for diagnostics.
+    /// Returns true after start() until stop() or root-token cancellation.
+    /// Best-effort — racy with stop() so only use for diagnostics.
     bool running() const noexcept;
 
     size_t node_count() const;

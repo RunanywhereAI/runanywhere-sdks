@@ -461,6 +461,11 @@ class SherpaVAD {
 
     bool configure_vad(const VADConfig& config);
     VADResult process(const std::vector<float>& audio_samples, int sample_rate);
+    // Process one chunk with a temporary threshold without rebuilding the
+    // persistent detector. Returns false if the override detector cannot be
+    // created.
+    bool process_with_threshold(const std::vector<float>& audio_samples, int sample_rate,
+                                float threshold, VADResult* out_result);
 
     void reset();
     VADConfig get_vad_config() const;
@@ -474,12 +479,24 @@ class SherpaVAD {
     // min_speech_duration_ms, window_size_ms, sample_rate — actually reaches the
     // detector instead of getting silently dropped.
     // Caller MUST hold mutex_.
-    void fill_sherpa_vad_config_locked(SherpaOnnxVadModelConfig& out) const;
+    void fill_sherpa_vad_config_locked(const VADConfig& config,
+                                       SherpaOnnxVadModelConfig& out) const;
+    const SherpaOnnxVoiceActivityDetector*
+    create_detector_locked(const VADConfig& config) const;
+    void feed_detectors_locked(const SherpaOnnxVoiceActivityDetector* primary,
+                               const SherpaOnnxVoiceActivityDetector* secondary,
+                               const std::vector<float>& audio_samples,
+                               bool use_secondary_result, VADResult* out_result);
+    void destroy_override_detector_locked();
 #endif
 
     SherpaBackend* backend_;
 #if SHERPA_ONNX_AVAILABLE
     const SherpaOnnxVoiceActivityDetector* sherpa_vad_ = nullptr;
+    // Detector used only for temporary per-request thresholds so the primary
+    // detector keeps its streaming state.
+    const SherpaOnnxVoiceActivityDetector* override_vad_ = nullptr;
+    float override_threshold_ = -1.0f;
 #else
     void* sherpa_vad_ = nullptr;
 #endif

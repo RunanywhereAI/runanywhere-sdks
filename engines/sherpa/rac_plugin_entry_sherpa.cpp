@@ -36,7 +36,7 @@ extern "C" {
 #if RAC_SHERPA_ROUTABLE
 extern RAC_SHERPA_API const rac_stt_service_ops_t g_sherpa_stt_ops;
 extern RAC_SHERPA_API const rac_tts_service_ops_t g_sherpa_tts_ops;
-extern RAC_SHERPA_API const rac_vad_service_ops_t g_sherpa_vad_ops;
+extern RAC_SHERPA_API const rac_vad_service_ops_ext_v1_t g_sherpa_vad_ops;
 #endif
 
 static rac_result_t sherpa_capability_check(void) {
@@ -76,7 +76,12 @@ static const rac_engine_manifest_t k_sherpa_manifest = {
 #else
         0,
 #endif
-    .capability_flags = 0,
+    .capability_flags =
+#if RAC_SHERPA_ROUTABLE
+        RAC_ENGINE_CAP_VAD_GET_THRESHOLD_V1,
+#else
+        0,
+#endif
     .primitives =
 #if RAC_SHERPA_ROUTABLE
         k_sherpa_primitives,
@@ -137,7 +142,7 @@ static const rac_engine_vtable_t g_sherpa_engine_vtable = {
 #endif
 /* vad_ops          */
 #if RAC_SHERPA_ROUTABLE
-    &g_sherpa_vad_ops,
+    &g_sherpa_vad_ops.legacy,
 #else
     nullptr,
 #endif

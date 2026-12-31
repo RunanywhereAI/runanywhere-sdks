@@ -185,6 +185,8 @@ void decompose_service(SDKComponent component, rac_handle_t service, detail::Loa
             auto* s = static_cast<rac_vad_service_t*>(service);
             entry->vad_ops = s->ops;
             entry->impl = s->impl;
+            entry->vad_get_threshold = s->get_threshold;
+            entry->vad_process_with_threshold = s->process_with_threshold;
             break;
         }
         case runanywhere::v1::SDK_COMPONENT_EMBEDDINGS: {
