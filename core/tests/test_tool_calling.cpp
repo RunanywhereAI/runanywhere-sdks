@@ -430,6 +430,23 @@ int test_parse_lfm2_without_tags() {
     return 0;
 }
 
+// A Markdown link whose label looks like a call must never run the tool, in any format.
+int test_markdown_link_is_not_a_call() {
+    for (const char* link :
+         {"[get_time()](https://example.com)", "[get_time()][docs]",
+          "[get_time()]: https://example.com", "[get_time(zone=\"UTC\")](https://example.com)"}) {
+        for (const rac_tool_call_format_t format :
+             {RAC_TOOL_FORMAT_LFM2, RAC_TOOL_FORMAT_PYTHONIC, rac_tool_call_detect_format(link)}) {
+            rac_tool_call_t none = {};
+            ASSERT_EQ_INT(rac_tool_call_parse_with_format(link, format, &none), RAC_SUCCESS);
+            ASSERT_EQ_INT(none.has_tool_call, RAC_FALSE);
+            ASSERT_EQ_STR(none.clean_text, link);
+            rac_tool_call_free(&none);
+        }
+    }
+    return 0;
+}
+
 int test_parse_lfm2_invalid_utf8() {
     const char* input =
         "<|tool_call_start|>[get_weather(location='\xC3\x28')]<|tool_call_end|>";
@@ -1688,6 +1705,7 @@ int main(int argc, char** argv) {
          .fn = test_parse_default_nested_keys_stay_arguments},
         {.name = "parse_lfm2_structured", .fn = test_parse_lfm2_structured},
         {.name = "parse_lfm2_without_tags", .fn = test_parse_lfm2_without_tags},
+        {.name = "markdown_link_is_not_a_call", .fn = test_markdown_link_is_not_a_call},
         {.name = "parse_lfm2_invalid_utf8", .fn = test_parse_lfm2_invalid_utf8},
         {.name = "parse_free_form_returns_false", .fn = test_parse_free_form_returns_false},
         {.name = "format_prompt_default_two_tools", .fn = test_format_prompt_default_two_tools},

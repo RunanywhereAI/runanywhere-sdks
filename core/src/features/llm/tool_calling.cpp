@@ -1831,6 +1831,11 @@ static ToolParseStatus parse_pythonic_format(const char* llm_output, char** out_
     if (!close) {
         return ToolParseStatus::kNoMatch;
     }
+    // `[name()](url)`, `[name()][ref]` and `[name()]: url` are Markdown links to a function's
+    // documentation, not calls.
+    if (*(close + 1) == '(' || *(close + 1) == '[' || *(close + 1) == ':') {
+        return ToolParseStatus::kNoMatch;
+    }
 
     const std::string content(open, static_cast<size_t>(close - open) + 1);
     const ToolParseStatus call_status =
