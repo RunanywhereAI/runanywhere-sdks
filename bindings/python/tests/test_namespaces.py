@@ -30,6 +30,7 @@ from runanywhere import (  # noqa: E402
     ModelRegistration,
     PoolingMode,
     SDKException,
+    SdkEventKind,
     SegmentationOptions,
     SttOptions,
     TtsOptions,
@@ -727,6 +728,41 @@ def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf
     assert ra.models.state().loaded == {}
     ra.stt.transcribe(_wav(0.2), SttOptions(model=sherpa_dir))
     assert sdk.count("load_stt_model") == 2
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_the_models_of_a_starting_voice_session_cannot_be_replaced(
+    starts: bool, sdk, sherpa_dir, gguf, tmp_path, monkeypatch
+) -> None:
+    def register(path: str) -> None:
+        ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=path))
+
+    def register_another(event) -> None:
+        if event.kind == SdkEventKind.MODEL_UNLOADED:
+            try:
+                register(str(other))
+            except SDKException as error:
+                refused.append(error.code)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise SDKException.generation_failed("the engine refuses")
+
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+    refused: list = []
+    register(gguf)
+    ra.models.load("mine")
+    if not starts:
+        monkeypatch.setattr(sdk, "initialize_voice_agent", refuse)
+    off = ra.events.on(register_another)
+    try:
+        ra.voice.create_session(ModelRef(sherpa_dir), ModelRef("mine"), ModelRef(sherpa_dir))
+    except SDKException:
+        assert not starts and sdk.count("destroy_voice_agent") == 1
+        register(str(other))  # nothing has the id any more
+    finally:
+        off()
+    assert refused == [ErrorCode.INVALID_STATE]
 
 
 @pytest.mark.parametrize("end", ["close", "reset"])

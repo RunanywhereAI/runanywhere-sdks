@@ -13,7 +13,7 @@ from .._runtime import _CATEGORY_FOR_TYPE, runtime
 from .._model_registry_bridge import refresh as refresh_model_registry
 from .._streaming import aiter_tokens, iter_tokens
 from ..catalog import CATALOG, CatalogEntry, CatalogFile
-from ..download import _pick_mmproj, models_root, resolve_local
+from ..download import _pick_gguf, _pick_mmproj, models_root, resolve_local
 from ..errors import SDKException
 from ..events import DownloadEvent, DownloadEventKind
 from ..inputs import ModelCategory, ModelFilter, ModelRegistration
@@ -53,7 +53,7 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
         )
     files = [CatalogFile(url=u, name=_basename(u)) for u in urls]
     names = [f.name for f in files]
-    models = [name for name in names if not _pick_mmproj([name])]
+    models = [name for name in names if _pick_gguf([name])]  # not a config file or a projector
     return CatalogEntry(
         type=kind,
         files=files,

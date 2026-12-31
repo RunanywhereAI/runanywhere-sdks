@@ -292,19 +292,25 @@ DETECT_IN_THE_CALLBACK = (
     + """
 import numpy as np
 
+from runanywhere._handles import Vad
+from runanywhere.inputs import ModelCategory
+
 recording = ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)
+runtime._put(ModelCategory.VOICE_ACTIVITY_DETECTION, "loaded", Vad(core, detector))
 
 
 def detect(event):
-    try:
-        ra.vad.detect(recording)
-    except ra.SDKException as error:
-        done.append(error.code.name)
+    for model in (None, "loaded"):
+        try:
+            ra.vad.detect(recording, ra.VadOptions(model=model))
+        except ra.SDKException as error:
+            done.append(error.code.name)
 
 
 core.vad_set_stream_callback(detector, detect)
 core.vad_stream_feed(session, bytes(3200))
-assert done == ["INVALID_STATE"], done
+core.vad_stream_feed(session, bytes(3200))
+assert done == ["INVALID_STATE"] * 4, "the callback was replaced, or a recording was read"
 assert core.create_vad(0.01) == detector + 1, "a detector was left behind"
 ra.reset()
 """

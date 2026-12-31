@@ -144,13 +144,22 @@ class _RuntimeLock:
         # The native module's, once that is loaded. bool() is False.
         self.in_vad_callback: Callable[[], bool] = bool
 
+    def refuse_a_vad_callback(self) -> None:
+        """For what a vad stream callback must not do, because its recording has not ended yet.
+
+        Raises:
+            SDKException: this thread is in a vad stream callback.
+        """
+        if self.in_vad_callback():
+            raise SDKException.invalid_state(
+                "a vad stream callback cannot start a recording with a model, or make or free a "
+                "detector or a voice agent"
+            )
+
     @contextmanager
     def changing_a_detector(self) -> Iterator[None]:
         """For all that makes or frees a detector, with this lock held or without."""
-        if self.in_vad_callback():
-            raise SDKException.invalid_state(
-                "a vad stream callback cannot make or free a detector or a voice agent"
-            )
+        self.refuse_a_vad_callback()
         self._changing.append(threading.get_ident())
         try:
             yield
@@ -679,6 +688,13 @@ class Runtime:
             with self._lock.changing_a_detector():
                 detector.unload()
 
+    def model_detector(self, model_id: str, threshold: Optional[float]) -> Vad:
+        """The resident detector of a model, without what the recording before left in it."""
+        self._lock.refuse_a_vad_callback()
+        detector = self.vad(model_id)
+        detector.start_recording(threshold)
+        return detector
+
     def vad(self, model_id: Optional[str] = None, threshold: Optional[float] = None) -> Vad:
         """The resident detector: the built-in energy VAD, or a model VAD when ``model_id`` is set."""
         with self._lock:
@@ -796,15 +812,18 @@ class Runtime:
             stt = self.resolve_for_load(stt_id)
             llm = self.resolve_for_load(llm_id)
             tts = self.resolve_for_load(tts_id)
-            # Commons has one model of each kind loaded at a time, and the agent takes over.
-            for category in (
-                ModelCategory.SPEECH_RECOGNITION,
-                ModelCategory.LANGUAGE,
-                ModelCategory.SPEECH_SYNTHESIS,
-            ):
-                self.unload(category)
             handle_id = core.create_voice_agent()
+            agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
+            # Before the unloads: their events run code of the app, which could register an id again.
+            self.track_session(agent)
             try:
+                # Commons has one model of each kind loaded at a time, and the agent takes over.
+                for category in (
+                    ModelCategory.SPEECH_RECOGNITION,
+                    ModelCategory.LANGUAGE,
+                    ModelCategory.SPEECH_SYNTHESIS,
+                ):
+                    self.unload(category)
                 # Same path shape load_stt_model / load_tts_voice / load_model use.
                 core.initialize_voice_agent(
                     handle_id,
@@ -816,10 +835,8 @@ class Runtime:
                     tts_id=tts_id,
                 )
             except Exception:
-                core.destroy_voice_agent(handle_id)
+                agent.unload()
                 raise
-            agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
-            self.track_session(agent)
             return agent
 
     def llm_if_resident(self) -> Optional[LLMModel]:

@@ -106,7 +106,7 @@ class _CommonsVadStream(VadStream):
         self._detector = (
             runtime.vad(threshold=opts.activation_threshold)
             if opts.model is None
-            else _model_detector(opts)
+            else runtime.model_detector(opts.model, opts.activation_threshold)
         )
         self._core = self._detector._core
         self._handle = self._detector._handle
@@ -173,14 +173,6 @@ class _CommonsVadStream(VadStream):
             pass
 
 
-def _model_detector(options: VadOptions):
-    """The detector of a model, without what the recording before left in it."""
-    detector = runtime.vad(options.model)
-    # Here and not for each frame, as the core does: a change makes the engine start again.
-    detector.start_recording(options.activation_threshold)
-    return detector
-
-
 @contextmanager
 def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
     """The detector for one whole recording.
@@ -189,7 +181,7 @@ def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
     its own, which hears the start of the recording before the session does.
     """
     if options.model is not None:
-        yield _model_detector(options)
+        yield runtime.model_detector(options.model, options.activation_threshold)
         return
     with runtime.energy_detector(options.activation_threshold) as detector:
         start = np.resize(samples, (_NOISE_FRAMES, _FRAME_SAMPLES))  # repeats a short recording

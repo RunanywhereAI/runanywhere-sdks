@@ -548,7 +548,11 @@ class Vad:
         self._model_threshold = self._core.vad_get_threshold(self._handle)
 
     def start_recording(self, threshold: Optional[float]) -> None:
-        """Forget the recording before. An unset ``threshold`` is the one of the model."""
+        """Forget the recording before. An unset ``threshold`` is the one of the model.
+
+        The threshold is set here and not for each frame, as the core does: a change makes the
+        engine start again.
+        """
         self.set_threshold(self._model_threshold if threshold is None else threshold)
         self.reset()
 

@@ -377,7 +377,8 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
     ("category", "chosen", "expected"),
     [
         (ModelCategory.LANGUAGE, None, InferenceFramework.LLAMACPP),
-        (ModelCategory.LANGUAGE, InferenceFramework.ONNX, InferenceFramework.ONNX),
+        (ModelCategory.SPEECH_RECOGNITION, None, InferenceFramework.SHERPA),
+        (ModelCategory.SPEECH_RECOGNITION, InferenceFramework.ONNX, InferenceFramework.ONNX),
         (ModelCategory.VOICE_ACTIVITY_DETECTION, None, InferenceFramework.SHERPA),
     ],
 )
@@ -393,17 +394,17 @@ def test_a_registered_model_keeps_its_engine(category, chosen, expected, sdk, gg
 def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
     from runanywhere import ModelRegistration
 
-    onnx, url = InferenceFramework.ONNX, "https://example.com/a.bin"
-    ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, url=url, framework=onnx))
-    path = os.path.join(models_root(), "mine", "a.bin")
+    category, onnx = ModelCategory.SPEECH_RECOGNITION, InferenceFramework.ONNX
+    url = "https://example.com/a.onnx"
+    ra.models.register(ModelRegistration("mine", category, url=url, framework=onnx))
+    path = os.path.join(models_root(), "mine", "a.onnx")
     os.makedirs(os.path.dirname(path))
     open(path, "wb").close()
     assert ra.models.load("mine").actual_backend == onnx
-    steps = [(name, args) for name, args in sdk.calls if name in ("register_model", "load_model")]
-    language = int(ModelCategory.LANGUAGE)
-    assert steps == [
-        ("register_model", ("mine", path, int(onnx), language)),
-        ("load_model", (path, "mine", None)),
+    names = ("register_model", "load_stt_model")
+    assert [call for call in sdk.calls if call[0] in names] == [
+        ("register_model", ("mine", path, int(onnx), int(category))),
+        ("load_stt_model", (path, "mine", None)),
     ]
 
 
@@ -494,6 +495,7 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
         (names, None, "model.gguf"),
         (names[1:] + names[:1], None, "model.gguf"),
         (names, "model-large.gguf", "model-large.gguf"),
+        (["config.json", *names], None, "model.gguf"),
     ):
         ra.models.register(
             ModelRegistration(
