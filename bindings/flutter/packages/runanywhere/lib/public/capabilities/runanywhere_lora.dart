@@ -175,6 +175,21 @@ class RunAnywhereLoRACapability {
 
   static const _loraArtifactTag = 'lora-adapter';
 
+  /// Model record of each registered adapter. Commons keeps no path in the
+  /// catalog entry; the model record has it.
+  static final _artifactIds = <String, String>{};
+
+  /// Where the adapter file is, or null when it is not downloaded.
+  Future<String?> localPathOf(String adapterId) async {
+    final artifactId = _artifactIds[adapterId];
+    if (artifactId == null) return null;
+    final artifact = await DartBridgeModelRegistry.instance.getProtoModel(
+      artifactId,
+    );
+    final path = artifact?.localPath ?? '';
+    return path.isEmpty ? null : path;
+  }
+
   /// Register both the LoRA catalog entry and its caller-supplied
   /// downloadable artifact record. Does not fetch bytes. Mirrors Swift
   /// `lora.registerArtifact(_:artifact:)`.
@@ -184,8 +199,9 @@ class RunAnywhereLoRACapability {
   ) async {
     await register(entry);
     final tagged = artifact.deepCopy();
-    if (!tagged.metadata.tags.contains(_loraArtifactTag)) {
-      tagged.metadata.tags.add(_loraArtifactTag);
+    final tags = tagged.ensureMetadata().tags;
+    if (!tags.contains(_loraArtifactTag)) {
+      tags.add(_loraArtifactTag);
     }
     final saved = await DartBridgeModelRegistry.instance.saveProtoModel(
       tagged,
@@ -195,6 +211,7 @@ class RunAnywhereLoRACapability {
         'Failed to save model via proto registry: ${tagged.id}',
       );
     }
+    _artifactIds[entry.id] = tagged.id;
     return tagged;
   }
 

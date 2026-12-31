@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Minified Android apps keep the HTTP transport classes.
 - Tools work with LFM2 models on llama.cpp. The call came back as text and the tool never ran.
 - Speech to text converts float audio to the 16-bit samples the engines read. It returned noise or nothing.
+- `tts.voices()` returns the voices of the loaded model. It failed on every call.
+- `lora.register` and `lora.download` accept a model without metadata, and `lora.apply` finds an adapter that `lora.download` fetched. All three threw an error.
 - Live speech to text goes on after a pause and returns the last sentence. It ended at the first pause, and a sentence that ended with the recording was lost. A failure is a `TranscriptionFailed` event; its message came as a transcript.
 - An OCR model registered by a direct file URL keeps its category. It was loaded as a language model.
 - Log level settings reach the native logger.

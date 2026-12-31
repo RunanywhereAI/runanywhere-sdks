@@ -386,7 +386,8 @@ class LoraApi {
   /// await RunAnywhere.lora.apply('chat-style', 0.8);
   /// ```
   ///
-  /// Throws [SDKException] when the adapter is unknown or incompatible.
+  /// Throws [SDKException] when the adapter is unknown, not downloaded or
+  /// incompatible.
   Future<void> apply(String adapterId, {double? scale}) async {
     if (!DartBridge.isInitialized) {
       throw SDKException.notInitialized();
@@ -397,9 +398,8 @@ class LoraApi {
     if (!lookup.found) {
       throw SDKException.modelNotFound(adapterId);
     }
-    final entry = lookup.entry;
-    final path = entry.localPath;
-    if (path.isEmpty) {
+    final path = await RunAnywhereLoRACapability.shared.localPathOf(adapterId);
+    if (path == null) {
       throw SDKException.modelNotDownloaded(
         'LoRA adapter is not on disk: $adapterId',
       );

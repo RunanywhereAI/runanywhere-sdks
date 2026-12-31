@@ -250,24 +250,8 @@ typedef RacSttTranscribeStreamProtoDart =
       ffi.Pointer<ffi.Void>,
     );
 
-typedef RacTtsProtoVoiceCallbackNative =
-    ffi.Void Function(ffi.Pointer<ffi.Uint8>, ffi.Size, ffi.Pointer<ffi.Void>);
-
 typedef RacTtsProtoChunkCallbackNative =
     ffi.Void Function(ffi.Pointer<ffi.Uint8>, ffi.Size, ffi.Pointer<ffi.Void>);
-
-typedef RacTtsListVoicesProtoNative =
-    ffi.Int32 Function(
-      ffi.Pointer<ffi.Void>,
-      ffi.Pointer<ffi.NativeFunction<RacTtsProtoVoiceCallbackNative>>,
-      ffi.Pointer<ffi.Void>,
-    );
-typedef RacTtsListVoicesProtoDart =
-    int Function(
-      ffi.Pointer<ffi.Void>,
-      ffi.Pointer<ffi.NativeFunction<RacTtsProtoVoiceCallbackNative>>,
-      ffi.Pointer<ffi.Void>,
-    );
 
 typedef RacTtsSynthesizeProtoNative =
     ffi.Int32 Function(
@@ -1318,14 +1302,6 @@ class RacBindings {
                   RacLifecycleRequestProtoDart
                 >('rac_tts_synthesize_lifecycle_proto'),
           ),
-      rac_tts_component_list_voices_proto =
-          _lookupOptional<RacTtsListVoicesProtoDart>(
-            () =>
-                lib.lookupFunction<
-                  RacTtsListVoicesProtoNative,
-                  RacTtsListVoicesProtoDart
-                >('rac_tts_component_list_voices_proto'),
-          ),
       rac_tts_component_synthesize_proto =
           _lookupOptional<RacTtsSynthesizeProtoDart>(
             () =>
@@ -1363,6 +1339,12 @@ class RacBindings {
           'rac_tts_stop_lifecycle_proto',
         ),
       ),
+      rac_tts_list_voices_lifecycle_proto =
+          _lookupOptional<RacOutOnlyProtoDart>(
+            () => lib.lookupFunction<RacOutOnlyProtoNative, RacOutOnlyProtoDart>(
+              'rac_tts_list_voices_lifecycle_proto',
+            ),
+          ),
       rac_stt_state_lifecycle_proto = _lookupOptional<RacOutOnlyProtoDart>(
         () => lib.lookupFunction<RacOutOnlyProtoNative, RacOutOnlyProtoDart>(
           'rac_stt_state_lifecycle_proto',
@@ -2188,8 +2170,6 @@ class RacBindings {
 
   final RacLifecycleRequestProtoDart? rac_tts_synthesize_lifecycle_proto;
 
-  final RacTtsListVoicesProtoDart? rac_tts_component_list_voices_proto;
-
   final RacTtsSynthesizeProtoDart? rac_tts_component_synthesize_proto;
 
   final RacTtsSynthesizeStreamProtoDart?
@@ -2201,6 +2181,10 @@ class RacBindings {
   rac_tts_synthesize_stream_lifecycle_proto;
 
   final RacOutOnlyProtoDart? rac_tts_stop_lifecycle_proto;
+
+  /// `rac_tts_list_voices_lifecycle_proto(out)` — serialized
+  /// runanywhere.v1.TTSVoiceList for the lifecycle-owned TTS service.
+  final RacOutOnlyProtoDart? rac_tts_list_voices_lifecycle_proto;
 
   /// `rac_stt_state_lifecycle_proto(out)` — serialized
   /// runanywhere.v1.STTServiceState for the lifecycle-owned STT service.
