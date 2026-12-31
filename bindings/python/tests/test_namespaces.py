@@ -699,6 +699,35 @@ def test_lora_adapters_applied_at_the_same_time_get_ids_of_their_own(
     assert ra.lora.list().applied == []
 
 
+def test_a_late_lora_removal_leaves_the_next_adapter_alone(
+    sdk, gguf, tmp_path, monkeypatch
+) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    old, new = (str(tmp_path / folder / "style.gguf") for folder in ("a", "b"))
+    ra.lora.apply(old)
+    replaced = threading.Event()
+
+    def replace() -> None:
+        with contextlib.suppress(SDKException):
+            ra.lora.remove(old)
+        ra.lora.apply(new)
+        replaced.set()
+
+    remove = sdk.lora_remove_proto
+    replacing = threading.Thread(target=replace)
+
+    def late_remove(request: bytes) -> bytes:
+        monkeypatch.setattr(sdk, "lora_remove_proto", remove)
+        replacing.start()
+        replaced.wait(0.3)
+        return remove(request)
+
+    monkeypatch.setattr(sdk, "lora_remove_proto", late_remove)
+    ra.lora.remove(old)
+    replacing.join()
+    assert [adapter.id for adapter in ra.lora.list().applied] == [new]
+
+
 def test_a_model_that_is_loaded_again_has_no_adapters(sdk, gguf) -> None:
     ra.models.load(gguf)
     ra.models.unload(gguf)

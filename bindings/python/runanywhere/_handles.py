@@ -129,8 +129,8 @@ class LLMModel:
         self._handle = handle
         self._guard = _GenerationGuard()
         self._unloaded = False
+        # For all that changes the adapters: their ids are chosen, and looked up, in the list.
         self._lora_lock = threading.Lock()
-        self._has_adapters = False
         self._is_generating = False
 
     def _ensure_loaded(self) -> None:
@@ -351,11 +351,12 @@ class LLMModel:
         """Release the model. Idempotent."""
         if self._unloaded:
             return
-        if self._has_adapters:
+        with self._lora_lock:
             # Commons would list them for a model that it loads later at the same address.
             with suppress(Exception):
-                self.lora_remove_all()
-        self._unloaded = True
+                if self._lora_state().loaded_adapters:
+                    self._remove_adapters(clear_all=True)
+            self._unloaded = True
         self._core.unload_model(self._handle)
 
     # -- LoRA (lifecycle proto ABI — commons owns optional scale resolution) -
@@ -366,7 +367,6 @@ class LLMModel:
             raise _rebuild_gap("lora.apply", "lora_register_proto")
         from ._proto import lora_options_pb2 as lora_pb
 
-        # One adapter at a time: its id must differ from the ids of the adapters before it.
         with self._lora_lock:
             state = self._lora_state()
             # Commons removes one adapter only by the id that it has in the catalog of commons.
@@ -375,7 +375,6 @@ class LLMModel:
                 compatible_models=[state.base_model_id],
             )
             self._core.lora_register_proto(entry.SerializeToString())
-            self._has_adapters = True
             req = lora_pb.LoraApplyRequest(keep_existing=True)
             adapter = req.adapters.add(adapter_id=entry.id, adapter_path=adapter_path)
             if scale is not None:
@@ -387,18 +386,20 @@ class LLMModel:
 
     def lora_remove(self, adapter_path: str) -> None:
         """Remove one adapter by the path used in :meth:`lora_apply`."""
-        ids = [
-            adapter.adapter_id
-            for adapter in self._lora_state().loaded_adapters
-            if adapter.adapter_path == adapter_path
-        ]
-        if not ids:
-            raise SDKException.invalid_input(f"LoRA adapter {adapter_path!r} is not applied")
-        self._remove_adapters(adapter_ids=ids)
+        with self._lora_lock:
+            ids = [
+                adapter.adapter_id
+                for adapter in self._lora_state().loaded_adapters
+                if adapter.adapter_path == adapter_path
+            ]
+            if not ids:
+                raise SDKException.invalid_input(f"LoRA adapter {adapter_path!r} is not applied")
+            self._remove_adapters(adapter_ids=ids)
 
     def lora_remove_all(self) -> None:
         """Remove every adapter currently applied."""
-        self._remove_adapters(clear_all=True)
+        with self._lora_lock:
+            self._remove_adapters(clear_all=True)
 
     def lora_list(self) -> List[AppliedAdapter]:
         """Adapters currently applied, as commons reports them."""

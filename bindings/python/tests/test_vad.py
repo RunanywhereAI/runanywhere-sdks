@@ -514,6 +514,28 @@ def test_an_unload_waits_for_the_feed(tmp_path) -> None:
     run_python(UNLOAD_DURING_A_FEED, home=tmp_path)
 
 
+REFUSE_A_DETECTOR_DURING_A_FEED = (
+    START_A_FEED
+    + """
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+threading.Timer(0.2, go_on.set).start()
+try:
+    core.create_vad(2.0)
+except ra.SDKException:
+    done.append("refused")
+feeding.join()
+assert sorted(done) == ["event", "event", "refused"], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_refused_detector_waits_for_the_feed(tmp_path) -> None:
+    run_python(REFUSE_A_DETECTOR_DURING_A_FEED, home=tmp_path)
+
+
 REFUSED_VAD_CALLS = """
 import numpy as np
 

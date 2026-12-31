@@ -168,8 +168,9 @@ def test_list_all_json_shape(capsys) -> None:
     [["list"], ["show", "minilm"], ["pull", "minilm"], ["rm", "-f", "minilm"], ["run", "minilm", "hi"]],
     ids=lambda command: command[0],
 )
+@pytest.mark.parametrize("place", ["before", "after"])
 def test_every_command_uses_the_models_of_the_home_option(
-    command: list, cli, monkeypatch, tmp_path
+    place: str, command: list, cli, monkeypatch, tmp_path
 ) -> None:
     def look(*_args: object, **_kwargs: object) -> None:
         roots.append(models_root())
@@ -181,8 +182,9 @@ def test_every_command_uses_the_models_of_the_home_option(
     for name in ("list", "get", "download", "delete"):
         monkeypatch.setattr(runanywhere.models, name, look)
     monkeypatch.setattr(cli["llm"], "generate_stream", look)
+    home = ["--home", str(tmp_path / "mine")]
     with contextlib.suppress(SDKException):  # list and show do not expect one
-        main(["--home", str(tmp_path / "mine"), *command])
+        main([*home, *command] if place == "before" else [*command, *home])
     assert roots == [str(tmp_path / "mine" / "models")]
 
 

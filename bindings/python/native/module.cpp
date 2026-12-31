@@ -328,6 +328,16 @@ rac_voice_agent_handle_t take_voice_handle_when_idle(int32_t id) {
     }
 }
 
+// Frees a handle whose load failed, and raises `rc`. Without the GIL, like unload_handle().
+template <typename Free>
+[[noreturn]] void fail_load(rac_handle_t h, Free free_handle, rac_result_t rc, const char* what) {
+    {
+        py::gil_scoped_release release;
+        free_handle(h);
+    }
+    raise_rac_error(rc, what);
+}
+
 // Map RUNANYWHERE_LOG_LEVEL (trace/debug/info/warning/error/fatal) to a rac level.
 // Default WARNING so the library is quiet by default: the commons logger otherwise
 // defaults to INFO and forwards every message to stderr on each call.
@@ -831,10 +841,7 @@ int32_t load_model(const std::string& path, std::optional<std::string> id,
         py::gil_scoped_release release;
         rc = rac_llm_component_load_model(h, path.c_str(), model_id.c_str(), model_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_llm_component_destroy(h);
-        raise_rac_error(rc, "load_model");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_llm_component_destroy, rc, "load_model");
     return register_handle(g_llm_handles, h);
 }
 
@@ -911,10 +918,7 @@ int32_t load_vlm_model(const std::string& model_path, const std::string& mmproj_
         rc = rac_vlm_component_load_model(h, model_path.c_str(), mmproj_path.c_str(),
                                           model_id.c_str(), model_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_vlm_component_destroy(h);
-        raise_rac_error(rc, "vlm load_model");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_vlm_component_destroy, rc, "vlm load_model");
     return register_handle(g_vlm_handles, h);
 }
 
@@ -1384,10 +1388,7 @@ int32_t load_stt_model(const std::string& dir, std::optional<std::string> id,
         py::gil_scoped_release release;
         rc = rac_stt_component_load_model(h, dir.c_str(), model_id.c_str(), model_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_stt_component_destroy(h);
-        raise_rac_error(rc, "stt load_model");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_stt_component_destroy, rc, "stt load_model");
     return register_handle(g_stt_handles, h);
 }
 
@@ -1441,10 +1442,7 @@ int32_t load_tts_voice(const std::string& dir, std::optional<std::string> id,
         py::gil_scoped_release release;
         rc = rac_tts_component_load_voice(h, dir.c_str(), voice_id.c_str(), voice_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_tts_component_destroy(h);
-        raise_rac_error(rc, "tts load_voice");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_tts_component_destroy, rc, "tts load_voice");
     return register_handle(g_tts_handles, h);
 }
 
@@ -1524,10 +1522,7 @@ int32_t create_vad(std::optional<float> threshold) {
     rc = rac_vad_component_configure(h, &cfg);
     if (rc == RAC_SUCCESS) rc = rac_vad_component_initialize(h);
     if (rc == RAC_SUCCESS) rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr);
-    if (rc != RAC_SUCCESS) {
-        rac_vad_component_destroy(h);
-        raise_rac_error(rc, "vad create");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_vad_component_destroy, rc, "vad create");
     return register_handle(g_vad_handles, h);
 }
 
@@ -1921,10 +1916,7 @@ int32_t load_diarization_model(const std::string& model_path, std::optional<std:
         py::gil_scoped_release release;
         rc = rac_diarization_initialize(h, model_path.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_diarization_destroy(h);
-        raise_rac_error(rc, "diarization_initialize");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_diarization_destroy, rc, "diarization_initialize");
     return register_handle(g_diar_handles, h);
 }
 
@@ -2006,10 +1998,7 @@ int32_t load_segmentation_model(const std::string& model_path, std::optional<std
         py::gil_scoped_release release;
         rc = rac_segmentation_initialize(h, model_path.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_segmentation_destroy(h);
-        raise_rac_error(rc, "segmentation_initialize");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_segmentation_destroy, rc, "segmentation_initialize");
     return register_handle(g_seg_handles, h);
 }
 
@@ -2308,10 +2297,7 @@ int32_t load_diffusion_model(const std::string& model_path, std::optional<std::s
         py::gil_scoped_release release;
         rc = rac_diffusion_initialize(h, model_path.c_str(), nullptr);
     }
-    if (rc != RAC_SUCCESS) {
-        rac_diffusion_destroy(h);
-        raise_rac_error(rc, "diffusion_initialize");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_diffusion_destroy, rc, "diffusion_initialize");
     return register_handle(g_diff_handles, h);
 }
 
