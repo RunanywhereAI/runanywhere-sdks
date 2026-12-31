@@ -3,29 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import threading
-from typing import Callable, List
+from typing import Callable, Iterable, List
 
 import pytest
 
-from runanywhere._streaming import _DONE, _AsyncBridge, aiter_tokens, iter_tokens
+from runanywhere._streaming import aiter_tokens, iter_tokens
 
 OnToken = Callable[[str], "bool | None"]
 
 
-def _fake_native(tokens: List[str], observed: dict) -> Callable[[OnToken], None]:
+def _fake_native(tokens: Iterable[str], observed: dict) -> Callable[[OnToken], None]:
     """A fake native_call: pushes each token; honours a False return by stopping early.
 
-    ``observed`` records whether the loop saw a False return (stop-on-close) and how many
-    tokens it actually emitted.
+    ``observed`` records whether the loop saw a False return (stop-on-close).
     """
     observed.setdefault("stopped", False)
-    observed.setdefault("emitted", 0)
 
     def native(on_token: OnToken) -> None:
         for tok in tokens:
             keep = on_token(tok)
-            observed["emitted"] += 1
             if keep is False:
                 observed["stopped"] = True
                 return
@@ -56,11 +54,11 @@ def test_iter_tokens_yields_all() -> None:
 
 def test_iter_tokens_break_stops_and_joins() -> None:
     observed: dict = {}
-    # Long stream so a break is guaranteed to happen before the fake finishes.
-    native = _fake_native([str(i) for i in range(1000)], observed)
+    # A stream without an end, so only the break can stop it.
+    native = _fake_native(map(str, itertools.count()), observed)
 
     seen: List[str] = []
-    gen = iter_tokens(native, maxsize=4)
+    gen = iter_tokens(native)
     for tok in gen:
         seen.append(tok)
         if len(seen) == 3:
@@ -69,9 +67,7 @@ def test_iter_tokens_break_stops_and_joins() -> None:
     gen.close()
 
     assert seen == ["0", "1", "2"]
-    # The fake observed a False return and stopped early — it did NOT run all 1000.
     assert observed["stopped"] is True
-    assert observed["emitted"] < 1000
 
     # No lingering stream worker thread == we joined without hanging.
     assert not any(t.name == "ra-stream" and t.is_alive() for t in threading.enumerate())
@@ -110,11 +106,11 @@ def test_aiter_tokens_yields_all() -> None:
 
 def test_aiter_tokens_break_stops_and_joins() -> None:
     observed: dict = {}
-    native = _fake_native([str(i) for i in range(1000)], observed)
+    native = _fake_native(map(str, itertools.count()), observed)
 
     async def run() -> List[str]:
         seen: List[str] = []
-        agen = aiter_tokens(native, maxsize=4)
+        agen = aiter_tokens(native)
         async for tok in agen:
             seen.append(tok)
             if len(seen) == 3:
@@ -125,7 +121,6 @@ def test_aiter_tokens_break_stops_and_joins() -> None:
     seen = asyncio.run(run())
     assert seen == ["0", "1", "2"]
     assert observed["stopped"] is True
-    assert observed["emitted"] < 1000
     assert not any(t.name == "ra-stream" and t.is_alive() for t in threading.enumerate())
 
 
@@ -142,27 +137,31 @@ def test_aiter_tokens_reraises_worker_exception() -> None:
         asyncio.run(run())
 
 
-def test_async_bridge_sentinel_survives_a_full_queue() -> None:
-    """The terminal sentinel must not be lost when the queue is saturated.
+def _native_with_an_end(tokens: List[str], ended: threading.Event) -> Callable[[OnToken], None]:
+    def native(on_token: OnToken) -> None:
+        for tok in tokens:
+            on_token(tok)
+        ended.set()
 
-    `_on_done` runs on the loop thread via `call_soon_threadsafe`. A bare `put_nowait`
-    there raises `QueueFull`, which the loop's exception handler swallows, so the
-    sentinel disappears and `aiter_tokens` waits on `get()` forever. `_enqueue` already
-    reschedules tokens for this reason and the sync bridge blocks in `put`, so the async
-    terminal path was the only one that could drop its message.
-    """
+    return native
 
-    async def run() -> object:
-        loop = asyncio.get_running_loop()
-        bridge = _AsyncBridge(lambda cb: None, maxsize=1, loop=loop)
-        bridge._q.put_nowait("filler")  # saturate: maxsize is 1
 
-        bridge._on_done()  # schedules the sentinel while the queue is full
-        await asyncio.sleep(0)  # let that callback run and hit QueueFull
+def test_a_reader_can_wait_for_the_end_of_the_native_call() -> None:
+    """As a reader does that unloads the model of its own stream."""
+    tokens, ended = [str(i) for i in range(1000)], threading.Event()
+    stream = iter_tokens(_native_with_an_end(tokens, ended))
+    first = next(stream)
+    assert ended.wait(5), "the native call waits for its reader"
+    assert [first, *stream] == tokens
 
-        assert bridge._q.get_nowait() == "filler"  # drain, making room
-        for _ in range(10):  # give a rescheduled sentinel a chance to land
-            await asyncio.sleep(0)
-        return bridge._q.get_nowait()
 
-    assert asyncio.run(run()) is _DONE
+def test_an_async_reader_can_wait_for_the_end_of_the_native_call() -> None:
+    tokens, ended = [str(i) for i in range(1000)], threading.Event()
+
+    async def run() -> List[str]:
+        stream = aiter_tokens(_native_with_an_end(tokens, ended))
+        first = await stream.__anext__()
+        assert ended.wait(5), "the native call waits for its reader"  # the loop stands still
+        return [first] + [tok async for tok in stream]
+
+    assert asyncio.run(run()) == tokens

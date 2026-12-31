@@ -8,6 +8,7 @@ and hold these handles through :mod:`runanywhere._runtime`. Each class is a thin
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import queue
 import threading
@@ -18,7 +19,6 @@ import numpy as np
 
 from ._generation import StreamDelta
 from ._streaming import aiter_tokens, iter_tokens
-from .download import _short_hash
 from .errors import SDKException
 from .results import AppliedAdapter, FinishReason, Synthesis
 
@@ -51,9 +51,9 @@ def _lora_id(path: str, applied: Iterable[Any]) -> str:
     """The id of an adapter: its file name, never its folder, because ids go into telemetry."""
     name = os.path.basename(path)
     name = name[: -len(".gguf")] if name.lower().endswith(".gguf") else name
-    if any(other.adapter_id == name and other.adapter_path != path for other in applied):
-        return f"{name}-{_short_hash(path)}"
-    return name
+    taken = {other.adapter_id for other in applied if other.adapter_path != path}
+    candidates = itertools.chain([name], (f"{name}-{number}" for number in itertools.count(2)))
+    return next(candidate for candidate in candidates if candidate not in taken)
 
 
 def _parse_lora_state(raw: Any) -> Any:

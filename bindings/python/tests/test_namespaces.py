@@ -662,8 +662,7 @@ def test_lora_remove_does_not_touch_the_other_adapters(sdk, gguf, tmp_path) -> N
     for path in paths:
         ra.lora.apply(path, scale=0.5)
     ids = [args[0] for name, args in sdk.calls if name == "lora_register_proto"]
-    assert len(set(ids)) == 3, "adapters with one file name need ids of their own"
-    assert not any(str(tmp_path) in adapter_id for adapter_id in ids), "ids go into telemetry"
+    assert ids == ["style", "style-2", "style-3"], "ids are unique, and never have the folder"
     ra.lora.remove(paths[0])
     ra.lora.remove(paths[2])
     assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(paths[1], 0.5)]
@@ -673,6 +672,15 @@ def test_lora_remove_does_not_touch_the_other_adapters(sdk, gguf, tmp_path) -> N
     ra.lora.remove(paths[1])
     ra.lora.apply(paths[1], scale=0.25)
     assert [adapter.scale for adapter in ra.lora.list().applied] == [0.25]
+
+
+def test_a_lora_id_is_not_the_file_name_of_another_adapter(sdk, gguf, tmp_path) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    paths = [str(tmp_path / name) for name in ("style-2.gguf", "a/style.gguf", "b/style.gguf")]
+    for path in paths:
+        ra.lora.apply(path)
+    ra.lora.remove(paths[2])
+    assert [adapter.id for adapter in ra.lora.list().applied] == paths[:2]
 
 
 def test_lora_adapters_applied_at_the_same_time_get_ids_of_their_own(

@@ -84,14 +84,16 @@ exhausted, broken out of, closed, or raises (`_guarded_iter` / `_aguarded_iter`)
 early) into Python iterators:
 
 - `iter_tokens` (sync) — runs `native_call` on a daemon worker thread; tokens cross to the
-  consumer through a bounded `queue.Queue` (backpressure). On close/break/exception a
-  `threading.Event` is set so the next `on_token` returns `False`, optional `on_stop`
-  fires (wired to `rac_*_component_cancel`), the queue is drained, and the worker joined.
-  Worker exceptions are re-raised in the consumer.
+  consumer through a `queue.Queue`. On close/break/exception a `threading.Event` is set so
+  the next `on_token` returns `False`, optional `on_stop` fires (wired to
+  `rac_*_component_cancel`), and the worker is joined. Worker exceptions are re-raised in the
+  consumer.
 - `aiter_tokens` (async) — same worker model, but hands each token to the running event loop
-  via `loop.call_soon_threadsafe` into a bounded `asyncio.Queue`; the worker blocks on a
-  `concurrent.futures.Future` until the token is accepted (backpressure). Teardown joins the
-  worker off-loop via `run_in_executor` so it never blocks the event loop.
+  via `loop.call_soon_threadsafe` into an `asyncio.Queue`. Teardown joins the worker off-loop
+  via `run_in_executor` so it never blocks the event loop.
+
+The queues have no limit, so the worker never waits for the consumer. An unload waits for the
+end of the native call, and the consumer can be the one that unloads.
 
 The GIL discipline lives on the C++ side: `generate`/`generate_vlm` release the GIL around
 the blocking `rac_*_generate_stream` and re-acquire it inside the token callback; all other

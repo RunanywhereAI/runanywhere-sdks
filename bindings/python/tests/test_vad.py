@@ -517,14 +517,22 @@ def test_an_unload_waits_for_the_feed(tmp_path) -> None:
 REFUSE_A_DETECTOR_DURING_A_FEED = (
     START_A_FEED
     + """
+def refuse():
+    try:
+        core.create_vad(2.0)
+    except ra.SDKException:
+        done.append("refused")
+
+
 feeding.start()
 assert in_event.wait(5), "the callback did not run"
-threading.Timer(0.2, go_on.set).start()
-try:
-    core.create_vad(2.0)
-except ra.SDKException:
-    done.append("refused")
+refusing = threading.Thread(target=refuse)
+refusing.start()
+refusing.join(0.2)
+assert refusing.is_alive(), "the refused detector did not wait"
+go_on.set()
 feeding.join()
+refusing.join()
 assert sorted(done) == ["event", "event", "refused"], done
 ra.reset()
 """

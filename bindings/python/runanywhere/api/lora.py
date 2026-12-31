@@ -28,8 +28,8 @@ class Lora:
 
         Args:
             adapter_id: path to the LoRA adapter GGUF file.
-            scale: optional adapter scale. Unset leaves resolution to commons
-                (``resolve_effective_lora_scale``). An explicit ``0.0`` is honoured.
+            scale: optional adapter scale, more than 0. Unset leaves resolution to commons
+                (``resolve_effective_lora_scale``).
 
         Raises:
             SDKException: no LLM is resident, this native build predates the LoRA
