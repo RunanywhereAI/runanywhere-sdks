@@ -56,7 +56,11 @@ class VoiceSession:
         if self._closed:
             return
         self._closed = True
-        self._agent.unload()
+        try:
+            self._agent.unload()
+        except Exception:
+            self._closed = False  # refused in a vad stream callback
+            raise
 
     def __enter__(self) -> "VoiceSession":
         return self

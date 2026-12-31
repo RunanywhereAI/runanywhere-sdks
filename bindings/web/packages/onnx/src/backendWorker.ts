@@ -4,6 +4,7 @@ import {
   runBackendWorker,
   type BackendWorkerScope,
   type EmscriptenRunanywhereModule,
+  type TelemetryModule,
 } from '@runanywhere/web/backend';
 import { createRAGCallQueue } from './ragCallQueue.js';
 import { WorkerOnnxRuntime, type WorkerOnnxModule } from './workerOnnxRuntime.js';
@@ -370,6 +371,7 @@ interface WorkerInitPayload {
 const workerScope = self as unknown as BackendWorkerScope;
 runBackendWorker(workerScope, {
   setLogLevel: (level) => runtime.setLogLevel(level),
+  telemetryModule: () => runtime.requireModule() as unknown as TelemetryModule,
   async init(payload?: unknown): Promise<void> {
     const options = (payload ?? {}) as WorkerInitPayload;
     await runtime.ensureLoaded({

@@ -46,6 +46,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Compiled into the core. Fork pull requests have no secrets, so their kits keep
+  # the placeholder; attach-release refuses such a kit.
+  STAGING_BASE_URL: ${{ secrets.STAGING_BASE_URL }}
+
 concurrency:
   group: cpp-desktop-kit-${{ github.ref }}
   cancel-in-progress: false
@@ -373,6 +378,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -401,6 +409,11 @@ jobs:
             echo "::error::no public kit artifacts to attach" >&2
             exit 1
           fi
+          archives=()
+          for f in "${kits[@]}"; do
+            [[ "$f" == *.sha256 ]] || archives+=("$f")
+          done
+          python3 scripts/validation/gates/check_staging_url.py "${archives[@]}"
           printf 'attaching:\n'; printf '  %s\n' "${kits[@]}"
           gh release upload "$ATTACH_TAG" "${kits[@]}" \
             --repo "${{ github.repository }}" --clobber

@@ -46,7 +46,9 @@ typedef struct rac_telemetry_manager rac_telemetry_manager_t;
  * @param endpoint The API endpoint path (e.g., "/api/v1/sdk/telemetry")
  * @param json_body The JSON request body (null-terminated string)
  * @param json_length Length of JSON body
- * @param requires_auth Whether request needs authentication
+ * @param requires_auth RAC_TRUE when the app has an account. Without an access token such a batch
+ *                      must not be sent: report a failure, and it is sent again later. A backend
+ *                      that accepts telemetry without a token would count it as anonymous.
  */
 typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpoint,
                                               const char* json_body, size_t json_length,
@@ -55,7 +57,11 @@ typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpo
 /**
  * @brief HTTP response callback from platform SDK to C++
  *
- * Platform SDK calls this after HTTP completes.
+ * For a platform that makes the HTTP call inside the callback: the outcome goes
+ * to the batch of that callback. Called anywhere else, it goes to the oldest
+ * batch still open, which is only right when batches finish in the order they
+ * were sent. A platform that sends in the background must use
+ * rac_telemetry_manager_http_complete_batch().
  *
  * @param manager The telemetry manager
  * @param success Whether HTTP call succeeded
@@ -65,6 +71,51 @@ typedef void (*rac_telemetry_http_callback_t)(void* user_data, const char* endpo
 RAC_API void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager,
                                                  rac_bool_t success, const char* response_json,
                                                  const char* error_message);
+
+/**
+ * @brief Id of the batch the core just handed to the calling thread.
+ *
+ * Read it inside rac_telemetry_http_callback_t, or right after
+ * rac_telemetry_manager_poll_http_request() returned a request, and pass it to
+ * rac_telemetry_manager_http_complete_batch().
+ *
+ * @return The batch id, or 0 when this thread was not handed a batch
+ */
+RAC_API uint32_t rac_telemetry_current_batch_id(void);
+
+/**
+ * @brief Report the outcome of one batch, in any order and from any thread
+ *
+ * The core sends a failed batch again with backoff. An id that is no longer
+ * open is ignored, and so is 0.
+ *
+ * @param manager The telemetry manager
+ * @param batch_id Id from rac_telemetry_current_batch_id()
+ * @param success Whether HTTP call succeeded
+ * @param error_message Error message if failed (can be NULL)
+ */
+RAC_API void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager,
+                                                       uint32_t batch_id, rac_bool_t success,
+                                                       const char* error_message);
+
+/**
+ * @brief Counts the starts of the SDK with another account than the one before
+ */
+RAC_API uint32_t rac_telemetry_current_run(void);
+
+/**
+ * @brief The rac_telemetry_current_run() that the batch of rac_telemetry_current_batch_id() is from
+ *
+ * Read it where you read the id, on the same thread, and keep it with the batch.
+ *
+ * The app can start the SDK with another account while a batch is on its way to
+ * the platform. Read the backend URL, the API key and the access token first, and
+ * then compare the run of the batch with rac_telemetry_current_run(). When they are
+ * the same, all of it is from one account. Otherwise do not send, and report a failure.
+ *
+ * @return The run of the batch; without meaning when this thread was not handed one
+ */
+RAC_API uint32_t rac_telemetry_current_batch_run(void);
 
 // =============================================================================
 // LIFECYCLE
@@ -114,7 +165,8 @@ RAC_API void rac_telemetry_manager_set_http_callback(rac_telemetry_manager_t* ma
 /**
  * @brief Track a telemetry payload directly
  *
- * Queues the payload for batching and sending.
+ * Queues the payload for batching and sending. RAC_ERROR_INVALID_ARGUMENT when
+ * its event_type is NULL or empty.
  */
 RAC_API rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                                                  const rac_telemetry_payload_t* payload);

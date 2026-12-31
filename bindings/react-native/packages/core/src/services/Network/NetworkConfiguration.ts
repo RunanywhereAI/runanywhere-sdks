@@ -1,4 +1,5 @@
 import { environmentDefaults } from '@runanywhere/proto-ts/defaults/pool';
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 /**
  * NetworkConfiguration.ts
  *
@@ -10,8 +11,36 @@ import { environmentDefaults } from '@runanywhere/proto-ts/defaults/pool';
 
 const SCAFFOLD_VALUE_PATTERN = /^(?:<your[^>]*>|your(?:[-_ ][a-z0-9]+)+|replace[-_ ]?me|placeholder(?:[-_ ][a-z0-9]+)*)$/i;
 
-/** Default base URL when the app does not override it. */
-export const DEFAULT_BASE_URL = environmentDefaults.productionBaseUrl;
+/**
+ * An explicit environment is kept. Otherwise a key or a URL means production,
+ * and neither means keyless development, as in the other SDKs.
+ */
+export function resolveEnvironment(options: {
+  apiKey?: string;
+  baseUrl?: string;
+  environment?: SDKEnvironment;
+}): SDKEnvironment {
+  if (options.environment !== undefined) return options.environment;
+  return options.apiKey?.trim() || options.baseUrl?.trim()
+    ? SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+    : SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
+}
+
+/**
+ * The base URL handed to commons when the app gives none. Only production has a
+ * default here. Commons reads every other value as development and fills in the
+ * backend URL baked into the native binary, which accepts keyless requests.
+ */
+export function resolveBaseURL(
+  baseUrl: string | undefined,
+  environment: SDKEnvironment
+): string {
+  const explicit = baseUrl?.trim();
+  if (explicit) return explicit;
+  return environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+    ? environmentDefaults.productionBaseUrl
+    : '';
+}
 
 function looksLikePlaceholder(value?: string | null): boolean {
   const trimmed = value?.trim();

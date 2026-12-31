@@ -171,12 +171,19 @@ def initialize(
     """Bring the SDK up; everything local inference needs happens inside this one call.
 
     Args:
-        api_key: accepted for cross-SDK signature parity. This SDK has no control-plane
-            client, so no authentication, device registration or telemetry is performed.
-        base_url: accepted for the same reason, and equally unused.
+        api_key: with ``base_url``, signs in to the backend and sends usage telemetry for
+            that account.
+        base_url: the backend URL.
+        environment: ``PRODUCTION``, the default, does no network work without a key.
+            ``DEVELOPMENT`` sends usage telemetry without an account when there is no key,
+            to ``base_url`` or the URL built into the wheel, if it has one.
+
+    Sign-in and telemetry need the ``rag`` extra (protobuf). A build without the control
+    plane does neither.
 
     Raises:
-        SDKException: the native library cannot be loaded or initialized.
+        SDKException: the native library cannot be loaded or initialized, or ``reset()`` still
+            runs on another thread.
 
     Example:
         >>> import runanywhere

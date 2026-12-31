@@ -136,7 +136,9 @@ typedef struct {
  * invocation. `content_length` is the server-declared length (0 if
  * the server did not send `Content-Length`). Return `RAC_FALSE` to
  * cancel the transfer; adapters surface this as
- * `RAC_ERROR_CANCELLED`.
+ * `RAC_ERROR_CANCELLED`. An adapter may also call it with no bytes
+ * (`chunk_len` 0) while none arrive, so that a transfer that stands
+ * still can be cancelled.
  */
 typedef rac_bool_t (*rac_http_body_chunk_fn)(const uint8_t* chunk, size_t chunk_len,
                                              uint64_t total_written, uint64_t content_length,

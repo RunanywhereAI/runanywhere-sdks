@@ -136,8 +136,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [[ ! "${STAGING_BASE_URL}" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "::error::STAGING_BASE_URL must be an http(s) origin without whitespace (got '${STAGING_BASE_URL}')."
+          if [[ ! "${STAGING_BASE_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::STAGING_BASE_URL must be an https origin without whitespace (got '${STAGING_BASE_URL}')."
             exit 1
           fi
           echo "STAGING_BASE_URL is set and looks usable for release bake."
@@ -2232,6 +2232,10 @@ jobs:
           done
           (cd release-flat && ls -la > MANIFEST.txt)
           cat release-flat/MANIFEST.txt
+      - name: Refuse files built without a backend URL
+        run: |
+          python3 scripts/validation/gates/check_staging_url.py \
+            release-flat/*.zip release-flat/*.tar.gz release-flat/*.tgz
       - name: Verify complete release asset set and checksums
         # Assert exact, versioned names for every platform and client package.
         # Every public payload must have a checksum sidecar that validates after

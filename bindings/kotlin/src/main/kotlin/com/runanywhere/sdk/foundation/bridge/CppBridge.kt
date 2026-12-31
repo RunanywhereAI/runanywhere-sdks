@@ -331,6 +331,8 @@ object CppBridge {
     /** Shut down native core state while the platform adapter is still valid. */
     private fun shutdownNativeCore(failures: ShutdownFailureCollector): Boolean {
         if (!CppBridgeState.nativeLibraryLoaded) return true
+        // It clears the account before the last telemetry batch is sent, so keep the token.
+        runCatching { CppBridgeTelemetry.holdToken() }
         val succeeded = failures.captureNativeShutdown(RunAnywhereBridge::racShutdown)
         if (!succeeded) {
             logger.warn("Native SDK shutdown failed")
@@ -389,18 +391,12 @@ object CppBridge {
             // driven by rac_sdk_init_phase2_proto through the registered
             // OkHttp transport.
             //
-            // Effective config from commons state, for every environment:
-            // staging resolves the baked keyless base URL, dev/prod use whatever
-            // the app passed. There is no direct-to-datastore (dev Supabase)
-            // path — the backend is always reached through this base URL, and
-            // auth stays in C++. Mirrors Swift's `_performServicesInitialization`
-            // Step 1.
+            // The URL comes from commons state, which resolves keyless
+            // development to the backend URL baked into the binary. No URL means
+            // this build has none to talk to, so the adapter stays off. Mirrors
+            // Swift's `_performServicesInitialization` Step 1.
             if (!HTTPClientAdapter.isConfigured) {
-                val effectiveBaseUrl =
-                    RunAnywhereBridge
-                        .racStateGetBaseUrl()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: CppBridgeTelemetry.getBaseUrl()
+                val effectiveBaseUrl = RunAnywhereBridge.racStateGetBaseUrl()
                 val apiKey = CppBridgeTelemetry.getApiKey()
                 val configured =
                     if (!effectiveBaseUrl.isNullOrEmpty() &&

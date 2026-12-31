@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -43,6 +44,42 @@ def test_reset_unloads_models_and_shuts_down(sdk, gguf) -> None:
     assert sdk.count("unload_model") == 1
     assert sdk.count("shutdown") == 1
     assert ra.is_ready() is False
+
+
+@pytest.mark.parametrize("step", ["unload_model", "shutdown"])
+def test_initialize_during_a_reset_is_refused(sdk, gguf, monkeypatch, step: str) -> None:
+    """The reset would undo it, so it must not look like a start that worked."""
+    is_waiting = threading.Event()
+    go_on = threading.Event()
+
+    def wait(*_args: object) -> None:
+        is_waiting.set()
+        go_on.wait(5)
+
+    ra.models.load(gguf)
+    monkeypatch.setattr(sdk, step, wait)
+    resetting = threading.Thread(target=ra.reset)
+    resetting.start()
+    assert is_waiting.wait(5)
+    try:
+        with pytest.raises(SDKException) as error:
+            ra.initialize()
+    finally:
+        go_on.set()
+        resetting.join()
+    assert error.value.code == ErrorCode.INVALID_STATE
+    assert ra.is_ready() is False
+    ra.initialize()
+    assert ra.is_ready() is True
+
+
+def test_initialize_works_after_a_reset_that_failed(sdk, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(sdk, "shutdown", lambda: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            ra.reset()
+    ra.initialize()
+    assert ra.is_ready() is True
 
 
 def test_reset_before_initialize_is_noop(fake_core) -> None:

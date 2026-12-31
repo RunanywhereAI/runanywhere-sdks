@@ -9,13 +9,11 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/constants/sdk_constants.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
-import 'package:runanywhere/generated/ra_defaults_pool.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
-import 'package:runanywhere/native/dart_bridge_auth.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
+import 'package:runanywhere/native/device_registration_sender.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
@@ -58,28 +56,9 @@ class DartBridgeDevice {
   /// SharedPreferences instance (lazily initialized)
   static SharedPreferences? _prefs;
 
-  /// Base URL for HTTP calls
-  static String? _baseURL;
-
-  /// Access token for authenticated requests
-  static String? _accessToken;
-
-  // ============================================================================
-  // Captured HTTP Request (for deferred async execution)
-  // ============================================================================
-  //
-  // Dart FFI callbacks cannot block for async work (no semaphore equivalent).
-  // Swift uses DispatchSemaphore, Kotlin uses blocking HttpURLConnection —
-  // neither is available in Dart.
-  //
-  // Solution: the C++ http_post callback captures the request and returns
-  // immediate success. DartBridge.initializeServices() drains the captured
-  // request after commons Phase 2 returns. On failure, registration is rolled
-  // back so it retries on next launch.
-
-  static String? _pendingEndpoint;
-  static String? _pendingBody;
-  static bool _pendingRequiresAuth = false;
+  static final _registrationSender = DeviceRegistrationSender(
+    onFailure: _rollBackRegistration,
+  );
 
   // ============================================================================
   // Public API
@@ -157,16 +136,9 @@ class DartBridgeDevice {
 
   static bool _callbacksRegistered = false;
 
-  /// Register device callbacks with C++ (full async init, Phase 2)
-  /// Must be called during SDK init after platform adapter
-  static Future<void> register({
-    required SDKEnvironment environment,
-    String? baseURL,
-    String? accessToken,
-  }) async {
-    _baseURL = baseURL;
-    _accessToken = accessToken;
-
+  /// Load what the device callbacks answer with (Phase 2). The callbacks are not
+  /// set again: another isolate can have set its own since Phase 1.
+  static Future<void> register({required SDKEnvironment environment}) async {
     // Register callbacks if not already done in Phase 1
     if (!_callbacksRegistered) {
       registerCallbacks();
@@ -185,54 +157,15 @@ class DartBridgeDevice {
     await _configureClientInfo();
     await _refreshDeviceInfoSnapshot();
 
-    // Callbacks are already registered (Phase 1 or the guard above).
-    // Refresh the callback snapshot after the asynchronous device metadata
-    // caches are ready. Reuse the existing pointer to avoid leaking the
-    // Phase-1 allocation.
-    try {
-      final lib = PlatformLoader.loadCommons();
-
-      final callbacks = _callbacksPtr;
-      if (callbacks == null) {
-        _logger.warning('No callbacks pointer available for Phase 2');
-        return;
-      }
-
-      // Register with C++ device manager
-      final setCallbacks = lib
-          .lookupFunction<
-            Int32 Function(Pointer<RacDeviceCallbacksStruct>),
-            int Function(Pointer<RacDeviceCallbacksStruct>)
-          >('rac_device_manager_set_callbacks');
-
-      final result = setCallbacks(callbacks);
-      if (result != RacResultCodes.success) {
-        _logger.warning(
-          'Failed to register device callbacks',
-          metadata: {'code': result},
-        );
-        return;
-      }
-
-      _isRegistered = true;
-      _logger.debug('Device callbacks registered successfully');
-    } catch (_) {
-      _logger.debug('Device registration is unavailable');
-      _isRegistered = true; // Mark as registered to avoid retry loops
-    }
-  }
-
-  /// Update access token (called after authentication)
-  static void setAccessToken(String? token) {
-    _accessToken = token;
+    _isRegistered = true;
+    _logger.debug('Device details are ready');
   }
 
   /// Execute the device-registration HTTP request captured by the C callback.
   /// Commons owns the `rac_device_manager_register_if_needed` call; Flutter
   /// only drains the request because Dart FFI callbacks cannot await network I/O.
-  static Future<void> flushPendingRegistrationPost() async {
-    await _executePendingHttpPost();
-  }
+  static Future<void> flushPendingRegistrationPost() =>
+      _registrationSender.flush();
 
   /// Clear process-local device state after native callbacks are quiescent.
   /// Durable identity and registration values remain in platform storage.
@@ -264,113 +197,20 @@ class DartBridgeDevice {
       _cachedDeviceIdPtr = null;
     }
 
+    // Needs `_prefs` to record that an unfinished registration did not happen.
+    _registrationSender.stop();
+
     _callbacksRegistered = false;
     _isRegistered = false;
     _cachedDeviceId = null;
     _cachedRegistrationInfo = _DeviceRegistrationInfoSnapshot.defaults();
     _prefs = null;
-    _baseURL = null;
-    _accessToken = null;
-    _pendingEndpoint = null;
-    _pendingBody = null;
-    _pendingRequiresAuth = false;
-  }
-
-  /// Execute the HTTP POST that was captured by the C++ callback.
-  ///
-  /// The C++ callback returned success immediately (Dart can't block for async).
-  /// Now we do the real HTTP. On failure, we undo set_registered so the device
-  /// will retry registration on next app launch.
-  static Future<void> _executePendingHttpPost() async {
-    final endpoint = _pendingEndpoint;
-    final body = _pendingBody;
-    final requiresAuth = _pendingRequiresAuth;
-
-    // Clear captured state
-    _pendingEndpoint = null;
-    _pendingBody = null;
-    _pendingRequiresAuth = false;
-
-    // No HTTP request was captured — device was already registered
-    if (endpoint == null || body == null) return;
-
-    final logger = SDKLogger('DartBridge.Device.HTTP');
-
-    // Build full URL: baseURL + endpoint path
-    // Matches Kotlin: baseUrl.trimEnd('/') + finalEndpoint
-    final baseURL = _baseURL ?? RADefaultsEnvironment.productionBaseUrl;
-    final trimmedBase = baseURL.endsWith('/')
-        ? baseURL.substring(0, baseURL.length - 1)
-        : baseURL;
-
-    // Every environment registers through the backend endpoint (the C++
-    // callback supplies the resolved path). No datastore-specific rewrite.
-    final fullUrl = '$trimmedBase$endpoint';
-
-    // Build headers matching Kotlin/Swift
-    final headers = <String, String>{
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-    };
-
-    final accessToken =
-        _accessToken ?? DartBridgeAuth.instance.getAccessToken();
-    if (requiresAuth) {
-      // Fall back to the SDK API key when no access token has been issued yet.
-      // Device registration is the first authenticated call (before any JWT
-      // exists), so without this fallback the Authorization header is omitted
-      // and the backend returns 401 "Authorization header missing". Kotlin
-      // parity: HTTPClientAdapter.resolveToken() resolves token -> apiKey.
-      final token = (accessToken != null && accessToken.isNotEmpty)
-          ? accessToken
-          : HTTPClientAdapter.shared.apiKey;
-      if (token.isNotEmpty) {
-        headers['Authorization'] = 'Bearer $token';
-      }
-    }
-
-    logger.debug('Device registration POST started');
-
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10);
-
-    try {
-      final request = await client.postUrl(Uri.parse(fullUrl));
-      // Registration carries a bearer/API credential and a JSON body. Never
-      // replay either to a redirect target.
-      request.followRedirects = false;
-      headers.forEach((key, value) => request.headers.set(key, value));
-      request.write(body);
-
-      final response = await request.close().timeout(
-        const Duration(seconds: 30),
-      );
-
-      final statusCode = response.statusCode;
-      final isSuccess =
-          (statusCode >= 200 && statusCode < 300) || statusCode == 409;
-
-      if (isSuccess) {
-        logger.debug('Device registration successful (status=$statusCode)');
-      } else {
-        await response.drain<void>();
-        logger.warning('Device registration failed (status=$statusCode)');
-        // Roll back set_registered so it retries on next launch
-        _rollBackRegistration(logger);
-      }
-    } catch (_) {
-      logger.warning('Device registration HTTP request failed');
-      // Roll back set_registered so it retries on next launch
-      _rollBackRegistration(logger);
-    } finally {
-      client.close();
-    }
   }
 
   /// Roll back device registration on HTTP failure.
   /// This ensures the device will retry on next app launch.
-  static void _rollBackRegistration(SDKLogger logger) {
-    logger.debug('Rolling back device registration for retry on next launch');
+  static void _rollBackRegistration() {
+    _logger.debug('Rolling back device registration for retry on next launch');
     final prefs = _prefs;
     if (prefs != null) {
       unawaited(prefs.setBool(_keyIsRegistered, false));
@@ -696,9 +536,9 @@ void _setRegisteredCallback(int registered, Pointer<Void> userData) {
 /// Dart FFI callbacks cannot block for async work (unlike Swift's
 /// DispatchSemaphore or Kotlin's blocking HttpURLConnection).
 /// Instead, we capture the request and return immediate success.
-/// The real HTTP POST is executed asynchronously by
-/// DartBridgeDevice.flushPendingRegistrationPost() after commons Phase 2
-/// returns.
+/// The real HTTP POST follows as soon as the call into commons has returned.
+/// Phase 2 waits for it; a sign-in during a token renewal can ask for a
+/// registration as well, and nothing waits for that one.
 int _httpPostCallback(
   Pointer<Utf8> endpoint,
   Pointer<Utf8> jsonBody,
@@ -711,16 +551,16 @@ int _httpPostCallback(
   }
 
   try {
-    // Capture request for deferred async execution after commons Phase 2.
+    // Capture request for deferred async execution.
     // We must copy the strings now — C++ will free its buffers after we return
-    DartBridgeDevice._pendingEndpoint = endpoint.toDartString();
-    DartBridgeDevice._pendingBody = jsonBody != nullptr
-        ? jsonBody.toDartString()
-        : '';
-    DartBridgeDevice._pendingRequiresAuth = requiresAuth != 0;
+    DartBridgeDevice._registrationSender.capture(
+      endpoint: endpoint.toDartString(),
+      body: jsonBody != nullptr ? jsonBody.toDartString() : '',
+      requiresAuth: requiresAuth != 0,
+    );
 
     // Return success so C++ proceeds with set_registered(true).
-    // The post-Phase-2 drain rolls back if the real HTTP fails.
+    // The real HTTP POST rolls back if it fails.
     outResponse.ref.result = RacResultCodes.success;
     outResponse.ref.statusCode = 200;
     outResponse.ref.responseBody = nullptr;

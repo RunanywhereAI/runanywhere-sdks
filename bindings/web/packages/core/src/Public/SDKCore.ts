@@ -118,7 +118,11 @@ let _hasCompletedServicesInit = false;
 // if the HTTP/auth round-trip failed (offline mode). ensureServicesReady()
 // retries HTTP-only on the next API call without re-running Phase 2.
 let _hasCompletedHTTPSetup = false;
+// The core that said it has no backend to ask, so that a retry cannot help. One that is
+// loaded later may have it.
+let _moduleWithoutBackend: SdkInitModule | null = null;
 let _servicesInitPromise: Promise<void> | null = null;
+let _httpRetryPromise: Promise<void> | null = null;
 // Invalidates asynchronous work that belongs to an SDK lifetime which has
 // already been shut down. JavaScript fetches can settle after teardown even
 // when their AbortSignal fires, so state commits must also be generation-safe.
@@ -151,7 +155,6 @@ interface SdkInitModule extends EmscriptenRunanywhereModule {
   _rac_auth_get_user_id?(): number;
   _rac_auth_get_organization_id?(): number;
   _rac_state_is_device_registered?(): number;
-  _rac_device_manager_register_if_needed?(environment: number, buildTokenPtr: number): number;
 }
 
 /** Generate (and cache) a stable device ID, matching Swift's UUID-style. */
@@ -206,25 +209,6 @@ function ensureDeviceId(): string {
         error instanceof Error ? error.message : String(error)
       }`,
     );
-  }
-}
-
-/**
- * `_rac_device_manager_register_if_needed` is a raw WASM export taking the
- * C `rac_environment_t` enum value directly (RAC_ENV_DEVELOPMENT=0,
- * RAC_ENV_PRODUCTION=2; rac_environment.h) -- not the proto
- * `SdkInitEnvironment`, which was deleted outright
- * (idl/sdk_init.proto: "model_types.proto's SDKEnvironment is the single
- * environment vocabulary"). This maps the proto `SDKEnvironment` onto that
- * raw C ABI numeric value for this one non-proto call site.
- */
-function mapToRacEnvironment(env: SDKEnvironment): number {
-  switch (env) {
-    case SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION:
-      return 2; // RAC_ENV_PRODUCTION
-    case SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT:
-    default:
-      return 0; // RAC_ENV_DEVELOPMENT
   }
 }
 
@@ -299,54 +283,6 @@ async function invokeSdkResultProtoAsync(
     (outResult) => asyncCcall(functionName, 'number', ['number'], [outResult], { async: true }),
     functionName,
   );
-}
-
-async function completePendingDeviceRegistration(
-  module: SdkInitModule,
-  environment: SDKEnvironment,
-  buildToken: string,
-  lifecycleGeneration: number,
-): Promise<void> {
-  if (!(await DeviceRegistrationAdapter.waitForPendingRegistration(module))) return;
-  if (lifecycleGeneration !== _lifecycleGeneration) return;
-  const register = module._rac_device_manager_register_if_needed;
-  if (typeof register !== 'function') {
-    logger.warning(
-      'WASM module cannot finalize asynchronous device registration; rebuild the Web artifact.',
-    );
-    return;
-  }
-
-  const token = environment === SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT
-    ? buildToken.trim()
-    : '';
-  let tokenPtr = 0;
-  try {
-    if (token) {
-      const size = module.lengthBytesUTF8(token) + 1;
-      tokenPtr = module._malloc(size);
-      if (!tokenPtr) {
-        logger.warning('Device registration build-token allocation failed.');
-        return;
-      }
-      module.stringToUTF8(token, tokenPtr, size);
-    }
-    // Device registration hits the network; on the main thread it must enter
-    // through ccall({async:true}) so ASYNCIFY can suspend around the fetch. A
-    // synchronous call corrupts memory when the transport suspends.
-    const result = await asyncCcallOf(module)(
-      'rac_device_manager_register_if_needed',
-      'number',
-      ['number', 'number'],
-      [mapToRacEnvironment(environment), tokenPtr],
-      { async: true },
-    );
-    if (result !== 0) {
-      logger.warning(`Device registration remained deferred (code ${result}).`);
-    }
-  } finally {
-    if (tokenPtr) module._free(tokenPtr);
-  }
 }
 
 function normalizeMetadataString(value: string | null | undefined): string | null {
@@ -455,8 +391,16 @@ function throwIfSdkInitFailed(result: ProtoSdkInitResult | null, phase: string):
   }
 }
 
+/** Run phase 1 in a backend's module, unless one in this realm already did. */
 export async function completeNativePhase1ForModule(module: EmscriptenRunanywhereModule): Promise<void> {
-  if (_hasCompletedNativePhase1) return;
+  if (!_hasCompletedNativePhase1) await runNativePhase1(module);
+}
+
+/**
+ * Run phase 1 with the app's options. The commons module always runs its own: a
+ * backend registered before the start ran one in another core, without them.
+ */
+export async function runNativePhase1(module: EmscriptenRunanywhereModule): Promise<void> {
   const sdkModule = module as SdkInitModule;
   if (typeof sdkModule._rac_sdk_init_phase1_proto !== 'function') {
     logger.warning(
@@ -1004,12 +948,21 @@ async function pollDownloadWithRetry(
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether the HTTP setup has to run again. The first sign-in can end while the app runs:
+ * the token renewal drops the account when the backend refuses the key as well.
+ */
+function needsHTTPRetry(): boolean {
+  if (_moduleWithoutBackend && _moduleWithoutBackend === tryRunanywhereModule()) return false;
+  const needsAccount = Boolean(_initOptions?.apiKey?.trim());
+  return !_hasCompletedHTTPSetup || (needsAccount && !SDKCore.isAuthenticated);
+}
+
+/**
  * Retry HTTP/auth after an offline initialization. Commons owns the retry
  * orchestration (auth, device registration, telemetry flush); Web only
  * ensures the fetch-backed transport was registered with the active WASM.
  */
 async function retryHTTPSetup(): Promise<void> {
-  if (_hasCompletedHTTPSetup) return;
   const module = tryRunanywhereModule() as SdkInitModule | null;
   if (!module) {
     throw SDKException.backendNotAvailable(
@@ -1029,6 +982,7 @@ async function retryHTTPSetup(): Promise<void> {
   const result = await invokeSdkResultProtoAsync(module, 'rac_sdk_retry_http_proto');
   throwIfSdkInitFailed(result, 'SDK HTTP retry');
   _hasCompletedHTTPSetup = result?.hasCompletedHttpSetup ?? false;
+  _moduleWithoutBackend = result?.httpApplicable === false ? module : null;
   if (result?.warning) {
     logger.debug('HTTP/Auth retry completed with a warning');
   }
@@ -1212,7 +1166,7 @@ export const SDKCore = {
         // `isInitialized` stays false.
         await CommonsModule.shared.ensureLoaded({
           apiKey: _initOptions.apiKey,
-          baseURL: _initOptions.baseURL,
+          deviceId: ensureDeviceId(),
           environment: env,
           sdkVersion: SDK_VERSION,
         });
@@ -1232,8 +1186,6 @@ export const SDKCore = {
         }
 
         _isInitialized = true;
-
-        ensureDeviceId();
 
         logger.info('RunAnywhere Web SDK initialized successfully');
         EventBus.shared.publish('sdk.initialized', EventCategory.EVENT_CATEGORY_INITIALIZATION, {
@@ -1296,6 +1248,7 @@ export const SDKCore = {
         _hasCompletedNativePhase1 = false;
         _hasCompletedServicesInit = false;
         _hasCompletedHTTPSetup = false;
+        _moduleWithoutBackend = null;
         _servicesInitPromise = null;
         _shutdownRequired = rollbackFailures.length > 0;
         throw error;
@@ -1344,8 +1297,8 @@ export const SDKCore = {
         }
 
         let httpConfigured = false;
+        let hasBackend = true;
         if (typeof module._rac_sdk_init_phase2_proto === 'function') {
-          const environment = _initOptions?.environment ?? SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
           const bytes = SdkInitPhase2Request.encode({
             // No released SDK bakes or forwards a build token; the backend is
             // reached only through the effective base URL (keyless staging).
@@ -1359,14 +1312,10 @@ export const SDKCore = {
           // run through ASYNCIFY so main-thread emscripten_fetch resolves.
           const result = await invokeSdkInitProtoAsync(module, bytes, 'rac_sdk_init_phase2_proto');
           throwIfSdkInitFailed(result, 'SDK Phase 2');
-          await completePendingDeviceRegistration(
-            module,
-            environment,
-            '',
-            lifecycleGeneration,
-          );
+          await DeviceRegistrationAdapter.waitForPendingRegistration(module);
           if (lifecycleGeneration !== _lifecycleGeneration) return;
           httpConfigured = result?.hasCompletedHttpSetup ?? false;
+          hasBackend = result?.httpApplicable !== false;
           const linkedModelsCount = result?.linkedModelsCount ?? 0;
           if (linkedModelsCount > 0) {
             logger.info(`Phase 2 linked ${linkedModelsCount} downloaded models`);
@@ -1380,6 +1329,7 @@ export const SDKCore = {
         if (lifecycleGeneration !== _lifecycleGeneration) return;
         _hasCompletedServicesInit = true;
         _hasCompletedHTTPSetup = httpConfigured;
+        _moduleWithoutBackend = hasBackend ? null : module;
         if (httpConfigured) {
           logger.debug('Services initialization complete (Phase 2)');
         } else {
@@ -1415,7 +1365,8 @@ export const SDKCore = {
    * Internal-style guard used by extensions that need a fully-initialized SDK.
    * Three-branch mirror of Swift's ensureServicesReady():
    *   1. Fast path: services + HTTP both done → return immediately.
-   *   2. Recovery path: services done, HTTP failed (offline init) → retry HTTP only.
+   *   2. Recovery path: services done, HTTP failed (offline init) or the account was
+   *      dropped later → retry HTTP only.
    *   3. Cold-start path: Phase 2 not yet run → completeServicesInitialization().
    */
   async ensureServicesReady(): Promise<void> {
@@ -1427,14 +1378,11 @@ export const SDKCore = {
         'RunAnywhere.initialize() must complete before services can be used.',
       );
     }
-    if (_hasCompletedServicesInit && _hasCompletedHTTPSetup) {
-      return;
-    }
-    if (_hasCompletedServicesInit && !_hasCompletedHTTPSetup) {
-      await retryHTTPSetup();
-      return;
-    }
-    return SDKCore.completeServicesInitialization();
+    if (!_hasCompletedServicesInit) return SDKCore.completeServicesInitialization();
+    if (!needsHTTPRetry()) return;
+    // Concurrent callers share one retry: a WASM module runs one async call at a time.
+    _httpRetryPromise ??= retryHTTPSetup().finally(() => { _httpRetryPromise = null; });
+    return _httpRetryPromise;
   },
 
   // =========================================================================
@@ -1974,7 +1922,7 @@ export const SDKCore = {
     // until the shared shutdown promise drains them below.
     _isInitialized = false;
     const initializingPromise = _initializingPromise;
-    const servicesInitPromise = _servicesInitPromise;
+    const servicesWork = [_servicesInitPromise, _httpRetryPromise];
     const shutdownPromise = (async () => {
       logger.info('Shutting down RunAnywhere Web SDK...');
       const shutdownFailures: unknown[] = [];
@@ -2001,17 +1949,11 @@ export const SDKCore = {
         }
       }
 
-      // Phase 2 may be awaiting browser fetch/device registration while holding
-      // callbacks borrowed from Commons. Join the invalidated operation before
-      // releasing those callbacks or the WASM module.
-      if (servicesInitPromise) {
-        try {
-          await servicesInitPromise;
-        } catch {
-          // The originating caller owns the Phase-2 error. Generation guards
-          // prevent stale state publication; shutdown only needs quiescence.
-        }
-      }
+      // Phase 2 or an HTTP retry may be awaiting browser fetch/device registration
+      // while holding callbacks borrowed from Commons. Join the invalidated operation
+      // before releasing those callbacks or the WASM module. Its caller owns the error;
+      // shutdown only needs quiescence.
+      await Promise.allSettled(servicesWork);
 
       // Stop admitting destructive storage work and drain every delete accepted
       // by this runtime before destroying its analyzer callbacks or WASM module.
@@ -2092,6 +2034,7 @@ export const SDKCore = {
       _hasCompletedNativePhase1 = false;
       _hasCompletedServicesInit = false;
       _hasCompletedHTTPSetup = false;
+      _moduleWithoutBackend = null;
       _servicesInitPromise = null;
 
       if (shutdownFailures.length === 0) {

@@ -221,8 +221,9 @@ public enum RunAnywhere {
     /// call returns as soon as local inference is usable.
     ///
     /// - Parameters:
-    ///   - apiKey: `nil` runs in keyless local mode.
-    ///   - baseUrl: `nil` uses the default control plane for the environment.
+    ///   - apiKey: `nil`, together with a `nil` `baseUrl`, means keyless
+    ///     development whatever `environment` says.
+    ///   - baseUrl: `nil` uses the default backend for the environment.
     /// - Throws: `SDKException` when the parameters fail validation or the
     ///   native core cannot start.
     public static func initialize(
@@ -230,17 +231,27 @@ public enum RunAnywhere {
         baseUrl: String? = nil,
         environment: SDKEnvironment = .production
     ) throws {
-        let params: SDKInitParams
-        if environment == .development {
-            params = SDKInitParams(forDevelopmentWithAPIKey: apiKey ?? "")
-        } else {
-            params = try SDKInitParams(
-                apiKey: apiKey ?? "",
-                baseURL: baseUrl ?? RADefaults.Environment.productionBaseUrl,
-                environment: environment
-            )
-        }
+        let params = try resolveInitParams(apiKey: apiKey, baseUrl: baseUrl, environment: environment)
         try performCoreInit(with: params, startBackgroundServices: true)
+    }
+
+    /// Fill in what the caller left out. Without a key or a URL there is nothing
+    /// to authenticate against, so the call means keyless development.
+    static func resolveInitParams(
+        apiKey: String?,
+        baseUrl: String?,
+        environment: SDKEnvironment
+    ) throws -> SDKInitParams {
+        let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let url = baseUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if url.isEmpty, environment == .development || key.isEmpty {
+            return SDKInitParams(forDevelopmentWithAPIKey: key)
+        }
+        return try SDKInitParams(
+            apiKey: key,
+            baseURL: url.isEmpty ? RADefaults.Environment.productionBaseUrl : url,
+            environment: environment
+        )
     }
 
     /// Initialize with a string base URL.
@@ -439,12 +450,11 @@ public enum RunAnywhere {
         // Step 1: configure the Swift HTTP adapter used by callback-based
         // platform services. Auth and control-plane orchestration stay in C++.
         if await !CppBridge.HTTP.shared.isConfigured {
-            // Effective config from commons state (baked OSS URL fills development when empty)
-            // resolves the baked keyless base URL, dev/prod use whatever the app
-            // passed. There is no direct-to-datastore path — the backend is always
-            // reached through this base URL. Auth stays in C++.
-            let effectiveURLString = CppBridge.State.baseURL ?? params.baseURL.absoluteString
-            if CppBridge.DevConfig.isUsableHTTPURL(effectiveURLString),
+            // The URL comes from commons state, which resolves keyless development
+            // to the backend URL baked into the binary. No URL means this build
+            // has none to talk to, so the adapter stays off. Auth stays in C++.
+            if let effectiveURLString = CppBridge.State.baseURL,
+               CppBridge.DevConfig.isUsableHTTPURL(effectiveURLString),
                let effectiveURL = URL(string: effectiveURLString) {
                 await CppBridge.HTTP.shared.configure(baseURL: effectiveURL, apiKey: params.apiKey)
             } else {

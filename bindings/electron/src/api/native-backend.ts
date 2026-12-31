@@ -5,9 +5,11 @@
 // it directly; the renderer reaches it through the utility host, so a handle never
 // crosses a process boundary.
 
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { setTimeout } from 'timers/promises';
 
 import type { NativeAddon, UnavailablePlugin } from '../bridge';
 import { assertBackendEnginesRegistered } from '../backend/engines';
@@ -17,10 +19,19 @@ import {
   modelStatus as diskModelStatus,
   pathExists as diskPathExists,
   resolveModel,
+  stopDownloads,
 } from '../download';
 import type { DownloadProgress, ModelKind, ResolvedModel } from '../download';
 import { setHuggingFaceToken } from './hf';
+import {
+  DownloadCancelRequest,
+  DownloadCancelResult,
+  DownloadStartResult,
+} from '@runanywhere/proto-ts/download_service';
+import { ModelLoadRequest } from '@runanywhere/proto-ts/model_types';
+import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 import { StorageDeleteRequest, StorageInfoRequest } from '@runanywhere/proto-ts/storage_types';
+import { AccountSession, SIGNED_OUT_MESSAGE } from './account-session';
 import { StorageAbi } from './storage-abi';
 import type {
   NativeDiarizationOptions,
@@ -32,6 +43,7 @@ import type {
 } from './options';
 import type {
   BackendLoadOptions,
+  HostMark,
   LoadSlot,
   LoadedModel,
   AuthState,
@@ -102,6 +114,9 @@ const SLOT_KIND: Partial<Record<LoadSlot, ModelKind>> = {
   embedder: 'embedder',
 };
 
+/** How long a shutdown waits for a model load before it looks for a download in it, each time. */
+const LOAD_CHECK_MS = 250;
+
 interface Slot {
   handle: number;
   model: LoadedModel;
@@ -131,19 +146,41 @@ function llmLoadConfig(
   };
 }
 
+/** What a window is told whose app signed out, unless the core refused the options. */
+function signedOutResult(resultBytes: Uint8Array): Uint8Array {
+  if (SdkInitResult.decode(resultBytes).error) return resultBytes;
+  return SdkInitResult.encode(
+    SdkInitResult.fromPartial({ httpApplicable: true, warning: SIGNED_OUT_MESSAGE })
+  ).finish();
+}
+
 /** In-process backend over the N-API addon. */
 export class NativeBackend implements RaBackend {
   private readonly slots = new Map<LoadSlot, Slot>();
   private vadHandle: number | null = null;
   private ragSessions = new Map<string, number>();
-  private ragCounter = 0;
   private voiceSessions = new Map<string, number>();
-  private voiceCounter = 0;
   private readonly storageAbi = new StorageAbi(this);
   private downloadWatchDone: (() => void) | null = null;
+  /**
+   * What the core is loading or opening, with the id of a model that it downloads first when that
+   * is not there yet. The core's shutdown does not wait for any of it, so this one does.
+   */
+  private readonly openings = new Map<Promise<unknown>, string>();
+  /** The tasks of the downloads that this run started. The core's shutdown does not end them. */
+  private readonly downloads = new Set<string>();
   private loggingWatchDone: (() => void) | null = null;
+  /** Changes when a shutdown is asked for: a start that is older is undone. */
+  private run: string = randomUUID();
+  /** The last shutdown, once there was one. */
+  private ending: Promise<void> | undefined;
 
-  constructor(private readonly addon: NativeAddon) {}
+  /** `onShutdown` tells the other windows that the shutdown ended `run`. */
+  constructor(
+    private readonly addon: NativeAddon,
+    private readonly account = new AccountSession(),
+    private readonly onShutdown: (run: string) => Promise<void> | void = () => {}
+  ) {}
 
   // ---- lifecycle ----
 
@@ -151,13 +188,73 @@ export class NativeBackend implements RaBackend {
     return this.addon.version;
   }
 
-  async initialize(opts: { secureDir?: string; baseDir?: string } = {}): Promise<void> {
+  async initialize(
+    opts: { secureDir?: string; baseDir?: string; restoring?: boolean } = {}
+  ): Promise<HostMark> {
+    if (opts.restoring && this.ending) {
+      throw SDKException.invalidState('the app shut the SDK down, so nothing is restored');
+    }
+    // Now, because another window can ask for more before this has its turn.
+    const begun = { run: this.run, signOuts: this.account.signOuts };
     const base = opts.baseDir ?? path.join(os.homedir(), '.runanywhere');
     const secure = opts.secureDir ?? path.join(base, 'secure');
-    await this.addon.initialize(secure, base);
+    await this.account.inTurn(() => this.addon.initialize(secure, base));
+    return begun;
   }
 
-  async shutdown(): Promise<void> {
+  async hostRun(): Promise<string> {
+    return this.run;
+  }
+
+  /** The shutdown that ended `run`, or undefined while that is the current one. */
+  endOf(run: string): Promise<void> | undefined {
+    return run === this.run ? undefined : this.ending;
+  }
+
+  /** For the steps of a call: none of them may reach the run after the one it began in. */
+  private requireRun(run: string): void {
+    if (run !== this.run) {
+      throw SDKException.invalidState('the SDK was shut down: call initialize() again');
+    }
+  }
+
+  /** The result of `opening`. A shutdown waits for it. */
+  private async open<T>(opening: Promise<T>, modelId = ''): Promise<T> {
+    this.openings.set(opening, modelId);
+    try {
+      return await opening;
+    } finally {
+      this.openings.delete(opening);
+    }
+  }
+
+  /**
+   * Stores the handle that is being opened. When `run` ended first it is released, and the call
+   * fails. The check and the store are one step: a shutdown finds the handle or its release.
+   */
+  private async keep(
+    run: string,
+    opening: Promise<number>,
+    store: (handle: number) => void,
+    release: (handle: number) => Promise<void> | void
+  ): Promise<void> {
+    await this.open(
+      opening.then((handle) => (run === this.run ? store(handle) : release(handle)))
+    );
+    this.requireRun(run);
+  }
+
+  shutdown(): Promise<void> {
+    const ended = this.run;
+    this.run = randomUUID();
+    this.ending = this.account.end(async () => {
+      await this.onShutdown(ended); // first, because the host can die in the rest
+      await this.closeAll();
+    });
+    return this.ending;
+  }
+
+  private async closeAll(): Promise<void> {
     this.slots.clear();
     this.vadHandle = null;
     this.ragSessions.clear();
@@ -167,7 +264,60 @@ export class NativeBackend implements RaBackend {
     for (const session of [...this.voiceSessions.keys()]) {
       await this.voiceClose(session).catch(() => undefined);
     }
-    await this.addon.shutdown();
+    if (this.downloadWatchDone) await this.downloadUnwatch();
+    await stopDownloads();
+    const openings = [...this.openings].map((entry) => this.endOpening(...entry));
+    await Promise.allSettled(openings); // else a model stays loaded in the next run
+    try {
+      await this.cancelDownloads();
+    } finally {
+      await this.addon.shutdown();
+    }
+  }
+
+  /**
+   * Waits for `opening`. The core can download its model first, in a task of its own that may
+   * begin only now. That is cancelled.
+   */
+  private async endOpening(opening: Promise<unknown>, modelId: string): Promise<void> {
+    const isDone = opening.then(
+      () => true,
+      () => true
+    );
+    while (modelId && !(await Promise.race([isDone, setTimeout(LOAD_CHECK_MS, false)]))) {
+      await this.cancelDownload({ modelId }).catch(() => undefined);
+    }
+    await isDone;
+  }
+
+  /**
+   * Else they go on in the next run, which can have another account: it would get their files and
+   * report them. What is there of a file stays, and the next download of it goes on from there.
+   */
+  private async cancelDownloads(): Promise<void> {
+    if (!this.downloads.size) return;
+    await this.addon.downloadCleanupProto().catch(() => undefined); // forgets the ones that are done
+    const cancels = [...this.downloads].map(async (taskId) => {
+      await this.cancelDownload({ taskId });
+      this.downloads.delete(taskId);
+    });
+    await Promise.allSettled(cancels); // when one fails, the others still have to stop
+    await Promise.all(cancels);
+  }
+
+  /**
+   * Waits until the download stopped. The core waits two seconds for that each time. It takes
+   * longer when the download unpacks its archive, which goes on to the end.
+   */
+  private async cancelDownload(which: { taskId: string } | { modelId: string }): Promise<void> {
+    const request = DownloadCancelRequest.encode(DownloadCancelRequest.fromPartial(which)).finish();
+    let isStillRunning = true;
+    while (isStillRunning) {
+      const { wasRunning, error } = DownloadCancelResult.decode(
+        await this.addon.downloadCancelProto(request)
+      );
+      isStillRunning = wasRunning && error !== undefined;
+    }
   }
 
   async memoryInfo(): Promise<MemoryInfo> {
@@ -206,6 +356,27 @@ export class NativeBackend implements RaBackend {
   }
 
   async configureControlPlane(req: ControlPlaneRequest): Promise<Uint8Array> {
+    const { begun, restoring } = req;
+    if (begun) this.requireRun(begun.run);
+    // Without a key there is no account, and phase 2 sends the telemetry.
+    const hasAccount = Boolean(req.apiKey);
+    // An app that signed out stays signed out: only a start that began after that signs in. An
+    // older one also leaves the account alone that another window signed in to since. A window that
+    // signs in after this has its turn later.
+    const isOlderThanSignOut = begun !== undefined && begun.signOuts !== this.account.signOuts;
+    const isLate = restoring || (hasAccount && isOlderThanSignOut);
+    const staysSignedOut = hasAccount && isLate && this.account.isSignedOut;
+    const start = () => this.startControlPlane(req, !staysSignedOut);
+    let result: Uint8Array;
+    if (isLate) result = await this.account.restore(start);
+    else if (hasAccount) result = await this.account.signIn(start);
+    else result = await this.account.start(start);
+    // Another window can have signed out meanwhile.
+    const isSignedOut = staysSignedOut || (hasAccount && this.account.isSignedOut);
+    return isSignedOut ? signedOutResult(result) : result;
+  }
+
+  private async startControlPlane(req: ControlPlaneRequest, signIn: boolean): Promise<Uint8Array> {
     if (!this.addon.configureControlPlane) {
       throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
     }
@@ -221,15 +392,18 @@ export class NativeBackend implements RaBackend {
       req.appName,
       req.appVersion,
       req.phase1Bytes,
-      req.phase2Bytes
+      req.phase2Bytes,
+      signIn
     );
   }
 
   async retryControlPlane(): Promise<Uint8Array> {
-    if (!this.addon.retryControlPlane) {
-      throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
-    }
-    return this.addon.retryControlPlane();
+    return this.account.signIn(async () => {
+      if (!this.addon.retryControlPlane) {
+        throw new Error('control plane unavailable: addon built without RAC_DESKTOP_ADAPTER');
+      }
+      return this.addon.retryControlPlane();
+    });
   }
 
   async authState(): Promise<AuthState> {
@@ -248,7 +422,7 @@ export class NativeBackend implements RaBackend {
   }
 
   async clearAuth(): Promise<void> {
-    await this.addon.clearAuth?.();
+    await this.account.signOut(async () => this.addon.clearAuth?.());
   }
 
   async telemetryFlush(): Promise<void> {
@@ -343,7 +517,14 @@ export class NativeBackend implements RaBackend {
   }
 
   downloadStart(requestBytes: Uint8Array): Promise<Uint8Array> {
-    return this.addon.downloadStartProto(requestBytes);
+    return this.open(this.startDownload(requestBytes));
+  }
+
+  private async startDownload(requestBytes: Uint8Array): Promise<Uint8Array> {
+    const result = await this.addon.downloadStartProto(requestBytes);
+    const { taskId } = DownloadStartResult.decode(result);
+    if (taskId) this.downloads.add(taskId);
+    return result;
   }
 
   downloadCancel(requestBytes: Uint8Array): Promise<Uint8Array> {
@@ -425,13 +606,20 @@ export class NativeBackend implements RaBackend {
     if (current && current.model.id === source) return current.model;
     const kind = SLOT_KIND[slot];
     if (kind) assertRemoteSupported(source, kind);
+    const { run } = this;
     const resolved = await resolveModel(source);
+    this.requireRun(run);
     // Every slot holds one artifact: release the previous occupant before the new
     // load so two multi-GB models are never resident at once.
     if (current) await this.unload(slot);
-    const handle = await this.load(slot, source, resolved, options);
+    this.requireRun(run);
     const model: LoadedModel = { id: source, path: resolved.primary };
-    this.slots.set(slot, { handle, model });
+    await this.keep(
+      run,
+      this.load(slot, source, resolved, options),
+      (handle) => this.slots.set(slot, { handle, model }),
+      (handle) => this.unloadHandle(slot, handle)
+    );
     return model;
   }
 
@@ -617,10 +805,14 @@ export class NativeBackend implements RaBackend {
   // the session id is what crosses a process boundary.
 
   async voiceOpen(configBytes: Uint8Array): Promise<string> {
-    const handle = await this.addon.voiceCreateProto(configBytes);
-    this.voiceCounter += 1;
-    const id = `voice_${this.voiceCounter}`;
-    this.voiceSessions.set(id, handle);
+    const { run } = this;
+    const id = `voice_${randomUUID()}`;
+    await this.keep(
+      run,
+      this.addon.voiceCreateProto(configBytes),
+      (handle) => this.voiceSessions.set(id, handle),
+      (handle) => this.addon.voiceDestroyProto(handle)
+    );
     return id;
   }
 
@@ -713,8 +905,15 @@ export class NativeBackend implements RaBackend {
   // ---- vad ----
 
   async vadOpen(config: NativeVadConfig): Promise<void> {
+    const { run } = this;
     if (this.vadHandle != null) await this.addon.unloadVad(this.vadHandle);
-    this.vadHandle = await this.addon.createVad(config);
+    this.requireRun(run);
+    await this.keep(
+      run,
+      this.addon.createVad(config),
+      (handle) => (this.vadHandle = handle),
+      (handle) => this.addon.unloadVad(handle)
+    );
   }
 
   async vadProcess(samples: Float32Array): Promise<boolean> {
@@ -856,8 +1055,9 @@ export class NativeBackend implements RaBackend {
 
   // ---- model lifecycle and registry ----
 
-  modelLoad(requestBytes: Uint8Array): Promise<Uint8Array> {
-    return this.addon.modelLoad(requestBytes);
+  async modelLoad(requestBytes: Uint8Array): Promise<Uint8Array> {
+    const { modelId } = ModelLoadRequest.decode(requestBytes);
+    return this.open(this.addon.modelLoad(requestBytes), modelId);
   }
 
   modelResolvePaths(requestBytes: Uint8Array): Promise<Uint8Array> {
@@ -965,10 +1165,14 @@ export class NativeBackend implements RaBackend {
   // ---- rag ----
 
   async ragOpen(configBytes: Uint8Array): Promise<string> {
-    const handle = await this.addon.ragCreateSession(configBytes);
-    this.ragCounter += 1;
-    const id = `rag_${this.ragCounter}`;
-    this.ragSessions.set(id, handle);
+    const { run } = this;
+    const id = `rag_${randomUUID()}`;
+    await this.keep(
+      run,
+      this.addon.ragCreateSession(configBytes),
+      (handle) => this.ragSessions.set(id, handle),
+      (handle) => this.addon.ragDestroySession(handle)
+    );
     return id;
   }
 

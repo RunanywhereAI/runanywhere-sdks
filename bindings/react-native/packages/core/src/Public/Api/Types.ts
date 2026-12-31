@@ -60,6 +60,7 @@ export interface InitializeOptions {
   apiKey?: string;
   /** Omit to use the default control plane for the environment. */
   baseUrl?: string;
+  /** Defaults to production with a key or a URL, and to development without. */
   environment?: Environment;
 }
 

@@ -2,32 +2,21 @@
  * Copyright 2026 RunAnywhere SDK
  * SPDX-License-Identifier: Apache-2.0
  *
- * Browser telemetry delivery. Mirrors the desktop bindings
- * (electron_telemetry_http_callback / py_telemetry_http_callback): it creates a
- * commons telemetry manager, installs it as the SDK event sink, and forwards
- * each queued batch to the backend over the browser's fetch transport, calling
- * rac_telemetry_manager_http_complete when the request settles.
+ * Connects one WASM module to telemetry. It creates a commons telemetry manager, installs it as the SDK event sink, hands every
+ * queued batch to a `TelemetryDelivery` and reports the outcome through
+ * rac_telemetry_manager_http_complete_batch.
  *
- * Without this the web SDK loaded commons but never routed SDK analytics events
- * anywhere — device registration went out (DeviceRegistrationAdapter) but no
- * llm/stt/tts/generation telemetry did.
+ * Each module carries its own copy of commons, so each one that produces events
+ * needs its own adapter: the core module and every backend worker.
  */
 
+import { RAC_ENV_DEVELOPMENT, RAC_ENV_PRODUCTION } from '../Foundation/RACEnvironment.js';
 import { SDKLogger } from '../Foundation/SDKLogger.js';
-import type { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 
 const logger = new SDKLogger('TelemetryAdapter');
 
-// rac_environment_t (rac_environment.h): DEVELOPMENT=0, PRODUCTION=2.
-const RAC_ENV_DEVELOPMENT = 0;
-const RAC_ENV_PRODUCTION = 2;
-// runanywhere.v1.SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION wire value.
-const PROTO_ENV_PRODUCTION = 3;
-
-const DEFAULT_TIMEOUT_MS = 15_000;
-// The commons telemetry manager's own periodic flush runs on a background
-// thread that is not reliable under the browser's WASM threading, so the
-// browser drives the flush cadence from JS instead.
+// Commons has no flush timer of its own. Finished operations flush at once;
+// this picks up everything else, including batches waiting for a retry.
 const FLUSH_INTERVAL_MS = 8_000;
 
 /** Minimal view of the emscripten module surface this adapter needs. */
@@ -46,76 +35,69 @@ export interface TelemetryModule {
     sdkVersionPtr: number,
   ): number;
   _rac_telemetry_manager_set_http_callback(managerPtr: number, callbackPtr: number, userData: number): void;
-  _rac_telemetry_manager_http_complete(
+  _rac_telemetry_current_batch_id(): number;
+  _rac_telemetry_manager_http_complete_batch(
     managerPtr: number,
+    batchId: number,
     success: number,
-    responsePtr: number,
     errorPtr: number,
   ): void;
   _rac_telemetry_manager_flush(managerPtr: number): number;
   _rac_telemetry_manager_destroy(managerPtr: number): void;
   _rac_events_set_telemetry_sink(managerPtr: number): void;
-  _rac_state_get_device_id?(): number;
-  _rac_auth_get_access_token?(): number;
 }
 
 const REQUIRED_EXPORTS: ReadonlyArray<keyof TelemetryModule> = [
   '_rac_telemetry_manager_create',
   '_rac_telemetry_manager_set_http_callback',
-  '_rac_telemetry_manager_http_complete',
+  '_rac_telemetry_current_batch_id',
+  '_rac_telemetry_manager_http_complete_batch',
   '_rac_telemetry_manager_flush',
   '_rac_telemetry_manager_destroy',
   '_rac_events_set_telemetry_sink',
 ];
 
-export interface TelemetryConfiguration {
-  baseURL?: string;
-  environment: SDKEnvironment;
+/** Who the events belong to. Plain data, so it can be posted to a worker. */
+export interface TelemetryIdentity {
+  /** Persistent device UUID. The backend rejects a batch without one. */
+  deviceId: string;
   sdkVersion: string;
-  requestTimeoutMs?: number;
 }
 
-/** Build the absolute control-plane URL, rejecting credential-bearing bases. */
-function resolveTelemetryURL(baseURL: string, endpoint: string): string | null {
-  const trimmed = baseURL.trim().replace(/\/+$/, '');
-  if (!trimmed || !endpoint.startsWith('/') || endpoint.startsWith('//')) return null;
-  try {
-    const base = new URL(trimmed);
-    if (
-      (base.protocol !== 'https:' && base.protocol !== 'http:')
-      || base.username.length > 0
-      || base.password.length > 0
-      || base.search.length > 0
-      || base.hash.length > 0
-    ) {
-      return null;
-    }
-    return `${trimmed}/${endpoint.replace(/^\/+/, '')}`;
-  } catch {
-    return null;
-  }
+/** One POST as the core prepared it. */
+export interface TelemetryBatch {
+  endpoint: string;
+  body: string;
 }
+
+/** Resolves once the backend accepted the batch, rejects otherwise. */
+export type TelemetryDelivery = (batch: TelemetryBatch) => Promise<void>;
 
 export class TelemetryAdapter {
   private managerPtr = 0;
   private callbackPtr = 0;
-  private disposed = false;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
 
   private constructor(
     private readonly module: TelemetryModule,
-    private readonly baseURL: string,
-    private readonly sdkVersion: string,
-    private readonly requestTimeoutMs: number,
+    private readonly deliver: TelemetryDelivery,
   ) {}
 
   /**
-   * Create the telemetry manager, install the fetch-backed HTTP callback, and
-   * register it as the SDK event sink. Returns null (leaving telemetry off) if
-   * the module lacks the exports or the manager cannot be created — telemetry
-   * is best-effort and must never block initialization.
+   * Create the telemetry manager and register it as the module's event sink.
+   * Returns null (leaving telemetry off) if the module lacks the exports or the
+   * manager cannot be created — telemetry is best-effort and must never block
+   * initialization.
+   *
+   * `waitForSignIn` makes commons keep events until this module holds an access
+   * token.
    */
-  static install(module: TelemetryModule, configuration: TelemetryConfiguration): TelemetryAdapter | null {
+  static install(
+    module: TelemetryModule,
+    identity: TelemetryIdentity,
+    waitForSignIn: boolean,
+    deliver: TelemetryDelivery,
+  ): TelemetryAdapter | null {
     for (const name of REQUIRED_EXPORTS) {
       if (typeof module[name] !== 'function') {
         logger.warning(`Telemetry disabled: module missing ${String(name)}.`);
@@ -123,17 +105,11 @@ export class TelemetryAdapter {
       }
     }
 
-    const baseURL = configuration.baseURL?.trim() ?? '';
-    const sdkVersion = configuration.sdkVersion;
-    const timeout = Math.trunc(configuration.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS);
-    const adapter = new TelemetryAdapter(module, baseURL, sdkVersion, timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS);
-
-    const env = configuration.environment === PROTO_ENV_PRODUCTION ? RAC_ENV_PRODUCTION : RAC_ENV_DEVELOPMENT;
-    const deviceId = adapter.readNativeString(module._rac_state_get_device_id);
-
-    const deviceIdPtr = adapter.allocString(deviceId);
+    const adapter = new TelemetryAdapter(module, deliver);
+    const env = waitForSignIn ? RAC_ENV_PRODUCTION : RAC_ENV_DEVELOPMENT;
+    const deviceIdPtr = adapter.allocString(identity.deviceId);
     const platformPtr = adapter.allocString('web');
-    const sdkVersionPtr = adapter.allocString(sdkVersion);
+    const sdkVersionPtr = adapter.allocString(identity.sdkVersion);
     try {
       adapter.managerPtr = module._rac_telemetry_manager_create(env, deviceIdPtr, platformPtr, sdkVersionPtr);
     } finally {
@@ -147,14 +123,14 @@ export class TelemetryAdapter {
     }
 
     // Signature: void (i32 userData, i32 endpoint, i32 jsonBody, i32 jsonLen, i32 requiresAuth).
+    // The last one goes unused: a worker's core does not know the account, the main thread does.
     adapter.callbackPtr = module.addFunction(
       (
         _userData: number,
         endpointPtr: number,
         jsonBodyPtr: number,
         jsonLength: number,
-        requiresAuth: number,
-      ) => adapter.onHttpRequest(endpointPtr, jsonBodyPtr, jsonLength, requiresAuth),
+      ) => adapter.onBatch(endpointPtr, jsonBodyPtr, jsonLength),
       'viiiii',
     );
     module._rac_telemetry_manager_set_http_callback(adapter.managerPtr, adapter.callbackPtr, 0);
@@ -164,59 +140,39 @@ export class TelemetryAdapter {
     return adapter;
   }
 
-  private onHttpRequest(endpointPtr: number, jsonBodyPtr: number, jsonLength: number, requiresAuth: number): void {
-    if (this.disposed || !endpointPtr || !jsonBodyPtr) {
-      this.complete(false, null, 'telemetry request had no payload');
+  private onBatch(endpointPtr: number, jsonBodyPtr: number, jsonLength: number): void {
+    // Posts run side by side and can finish in any order.
+    const batchId = this.module._rac_telemetry_current_batch_id();
+    if (!endpointPtr || !jsonBodyPtr) {
+      this.complete(batchId, 'telemetry request had no payload');
       return;
     }
-    const endpoint = this.module.UTF8ToString(endpointPtr);
-    const jsonBody = this.module.UTF8ToString(jsonBodyPtr, jsonLength > 0 ? jsonLength : undefined);
-    const url = this.baseURL ? resolveTelemetryURL(this.baseURL, endpoint) : null;
-    if (!url) {
-      this.complete(false, null, 'telemetry base URL unavailable');
-      return;
-    }
-
-    const headers = new Headers({
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'X-SDK-Client': 'RunAnywhereSDK',
-      'X-SDK-Version': this.sdkVersion,
-      'X-Platform': 'web',
-    });
-    if (requiresAuth !== 0) {
-      const token = this.readNativeString(this.module._rac_auth_get_access_token);
-      if (token) headers.set('Authorization', `Bearer ${token}`);
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
-    fetch(url, { method: 'POST', headers, body: jsonBody, signal: controller.signal })
-      .then(async (response) => {
-        const text = await response.text().catch(() => '');
-        this.complete(response.ok, text || null, response.ok ? null : `HTTP ${response.status}`);
-      })
-      .catch((error: unknown) => {
-        const message = controller.signal.aborted ? 'telemetry request timed out' : String(error);
-        this.complete(false, null, message);
-      })
-      .finally(() => clearTimeout(timer));
+    this.deliver({
+      endpoint: this.module.UTF8ToString(endpointPtr),
+      body: this.module.UTF8ToString(jsonBodyPtr, jsonLength > 0 ? jsonLength : undefined),
+    }).then(
+      () => this.complete(batchId, null),
+      (error: unknown) => this.complete(batchId, error instanceof Error ? error.message : String(error)),
+    );
   }
 
-  private complete(success: boolean, responseBody: string | null, errorMessage: string | null): void {
-    if (this.disposed || !this.managerPtr) return;
-    const responsePtr = responseBody ? this.allocString(responseBody) : 0;
-    const errorPtr = errorMessage ? this.allocString(errorMessage) : 0;
+  /** A batch that settles after `uninstall` has no manager left to report to. */
+  private complete(batchId: number, error: string | null): void {
+    if (!this.managerPtr) return;
+    const errorPtr = error ? this.allocString(error) : 0;
     try {
-      this.module._rac_telemetry_manager_http_complete(this.managerPtr, success ? 1 : 0, responsePtr, errorPtr);
+      this.module._rac_telemetry_manager_http_complete_batch(
+        this.managerPtr,
+        batchId,
+        error === null ? 1 : 0,
+        errorPtr,
+      );
     } finally {
-      if (responsePtr) this.module._free(responsePtr);
       if (errorPtr) this.module._free(errorPtr);
     }
   }
 
   private flushSafely(): void {
-    if (this.disposed || !this.managerPtr) return;
     try {
       this.module._rac_telemetry_manager_flush(this.managerPtr);
     } catch {
@@ -224,28 +180,24 @@ export class TelemetryAdapter {
     }
   }
 
-  /** Flush queued events, detach the sink, and free native + table resources. */
+  /** Hand over queued events, detach the sink, and free native + table resources. */
   uninstall(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (!this.managerPtr) return;
     if (this.flushTimer !== null) {
       clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
+    const managerPtr = this.managerPtr;
     try {
-      if (this.managerPtr) this.module._rac_telemetry_manager_flush(this.managerPtr);
+      this.module._rac_telemetry_manager_flush(managerPtr);
       this.module._rac_events_set_telemetry_sink(0);
     } catch {
       logger.warning('Telemetry flush during teardown did not complete.');
     }
-    if (this.managerPtr) {
-      this.module._rac_telemetry_manager_destroy(this.managerPtr);
-      this.managerPtr = 0;
-    }
-    if (this.callbackPtr) {
-      this.module.removeFunction(this.callbackPtr);
-      this.callbackPtr = 0;
-    }
+    this.managerPtr = 0;
+    this.module._rac_telemetry_manager_destroy(managerPtr);
+    this.module.removeFunction(this.callbackPtr);
+    this.callbackPtr = 0;
   }
 
   private allocString(value: string): number {
@@ -253,15 +205,5 @@ export class TelemetryAdapter {
     const ptr = this.module._malloc(size);
     this.module.stringToUTF8(value, ptr, size);
     return ptr;
-  }
-
-  private readNativeString(fn?: () => number): string {
-    if (typeof fn !== 'function') return '';
-    try {
-      const ptr = fn.call(this.module);
-      return ptr ? this.module.UTF8ToString(ptr) : '';
-    } catch {
-      return '';
-    }
   }
 }
