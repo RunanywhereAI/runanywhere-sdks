@@ -137,9 +137,11 @@ export const test = base.extend<ReleaseTestFixtures, ReleaseWorkerFixtures>({
     const page = await context.newPage();
     const events = observeBrowserDiagnostics(page);
 
-    // The default Playwright trace option only instruments its built-in page
-    // fixture. This context is custom, so trace it explicitly and create one
-    // chunk per named release test in the automatic fixture below.
+    // This context is custom, so trace it explicitly and create one chunk per
+    // named release test in the automatic fixture below. Playwright's own
+    // trace option would also start tracing on this context (it instruments
+    // every context in the worker, not just its built-in page fixture), so the
+    // spec that uses this fixture sets `test.use({ trace: 'off' })`.
     if (RELEASE_TRACE_ENABLED) {
       await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
     }
