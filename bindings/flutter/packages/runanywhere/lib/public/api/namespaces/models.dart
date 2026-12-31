@@ -398,7 +398,9 @@ class LoraApi {
     if (!lookup.found) {
       throw SDKException.modelNotFound(adapterId);
     }
-    final path = await RunAnywhereLoRACapability.shared.localPathOf(adapterId);
+    final path = await RunAnywhereLoRACapability.shared.localPathOf(
+      lookup.entry,
+    );
     if (path == null) {
       throw SDKException.modelNotDownloaded(
         'LoRA adapter is not on disk: $adapterId',
@@ -485,9 +487,7 @@ class LoraApi {
   /// metadata (idl/lora_options.proto: "everything generic about the
   /// artifact ... lives on the ModelInfo record for this adapter"), so the
   /// caller supplies the [artifact] describing where/how to fetch the
-  /// adapter bytes. Its record in the model registry has the id
-  /// `lora-adapter:<adapter id>` with the adapter id percent-encoded, whatever
-  /// id [artifact] has.
+  /// adapter bytes. `RunAnywhere.models.download(artifact.id)` works too.
   ///
   /// Throws [SDKException] when registration fails.
   Future<void> register(

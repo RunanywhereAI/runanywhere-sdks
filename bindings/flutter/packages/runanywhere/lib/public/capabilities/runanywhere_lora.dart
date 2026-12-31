@@ -175,32 +175,36 @@ class RunAnywhereLoRACapability {
 
   static const _loraArtifactTag = 'lora-adapter';
 
-  /// Id of the one model record an adapter has. Every isolate finds it in the
-  /// shared registry. Commons names the model folder after it, so characters
-  /// such as `/` are percent-encoded.
-  static String _artifactId(String adapterId) =>
-      '$_loraArtifactTag:${Uri.encodeComponent(adapterId)}';
+  /// Start of the catalog tag that has the id of an adapter's model record.
+  /// Every isolate reads the same catalog.
+  static const _artifactIdTag = 'artifact-id:';
 
-  /// Where the adapter file is, or null when it is not downloaded. Commons
-  /// keeps no path in the catalog entry; the model record has it.
-  Future<String?> localPathOf(String adapterId) async {
-    final artifact = await DartBridgeModelRegistry.instance.getProtoModel(
-      _artifactId(adapterId),
-    );
-    final path = artifact?.localPath ?? '';
-    return path.isEmpty ? null : path;
+  /// Where the file of the catalog entry [entry] is, or null when it is not
+  /// downloaded. Commons keeps no path in the entry; the model record has it.
+  Future<String?> localPathOf(LoraAdapterCatalogEntry entry) async {
+    for (final tag in entry.tags) {
+      if (!tag.startsWith(_artifactIdTag)) continue;
+      final artifact = await DartBridgeModelRegistry.instance.getProtoModel(
+        tag.substring(_artifactIdTag.length),
+      );
+      final path = artifact?.localPath ?? '';
+      return path.isEmpty ? null : path;
+    }
+    return null;
   }
 
   /// Register both the LoRA catalog entry and its caller-supplied
-  /// downloadable artifact record, stored as `lora-adapter:<adapter id>` with
-  /// the adapter id percent-encoded. Does not fetch bytes. Mirrors Swift
+  /// downloadable artifact record. The entry gets the tag
+  /// `artifact-id:<id of [artifact]>`. Does not fetch bytes. Mirrors Swift
   /// `lora.registerArtifact(_:artifact:)`.
   Future<model_pb.ModelInfo> registerArtifact(
     LoraAdapterCatalogEntry entry,
     model_pb.ModelInfo artifact,
   ) async {
-    await register(entry);
-    final tagged = artifact.deepCopy()..id = _artifactId(entry.id);
+    if (!DartBridge.isInitialized) {
+      throw SDKException.notInitialized();
+    }
+    final tagged = artifact.deepCopy();
     final tags = tagged.ensureMetadata().tags;
     if (!tags.contains(_loraArtifactTag)) {
       tags.add(_loraArtifactTag);
@@ -211,6 +215,11 @@ class RunAnywhereLoRACapability {
         'Failed to save model via proto registry: ${tagged.id}',
       );
     }
+    final linked = entry.deepCopy();
+    linked.tags
+      ..removeWhere((tag) => tag.startsWith(_artifactIdTag))
+      ..add('$_artifactIdTag${tagged.id}');
+    await register(linked);
     return tagged;
   }
 
