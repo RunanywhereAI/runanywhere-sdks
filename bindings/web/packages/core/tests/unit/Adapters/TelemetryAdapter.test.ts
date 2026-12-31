@@ -352,6 +352,25 @@ describe('TelemetryAdapter backend contract', () => {
       expect(sent(ENDPOINT)).toHaveLength(0);
     });
 
+    it('keeps an account that signed in meanwhile with the same tokens', async () => {
+      const fake = signedIn();
+      const refused = () => new Response('no', { status: 401 });
+      answer({
+        [REFRESH]: refused,
+        [AUTHENTICATE]: () => {
+          const tokensOfBoth = { ...fake.state };
+          fake.signOut();
+          Object.assign(fake.state, tokensOfBoth);
+          return refused();
+        },
+      });
+
+      fake.send();
+      await vi.waitFor(() => expect(fake.completions).toHaveLength(1));
+      expect(sent(AUTHENTICATE)).toHaveLength(1);
+      expect(fake.state.accessToken).toBe('old-jwt');
+    });
+
     it.each([404, 503])('keeps the account when the sign-in with the key fails with %i', async (status) => {
       const fake = signedIn();
       answer({

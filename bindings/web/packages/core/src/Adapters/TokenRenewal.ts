@@ -73,6 +73,7 @@ export function createTokenRenewal(
     module._free(ptr);
     return value;
   };
+  const sessionId = (): bigint => module._rac_auth_get_session_id?.() ?? BigInt(0);
   /** The core's token, which it keeps owning. */
   const accessToken = (): string => {
     const ptr = module._rac_auth_get_access_token?.() ?? 0;
@@ -109,11 +110,12 @@ export function createTokenRenewal(
   };
 
   const renew = async (): Promise<void> => {
-    const session = module._rac_auth_get_session_id?.() ?? BigInt(0);
+    const session = sessionId();
     const expiring = accessToken();
     // While a request is under way the app may sign out or switch to another
-    // account, or the core may sign in again. The answer is dropped then.
-    const isCurrent = (): boolean => accessToken() === expiring;
+    // account, or the core may sign in again. The answer is dropped then. The token
+    // alone does not tell: an app can start again with the same one.
+    const isCurrent = (): boolean => sessionId() === session && accessToken() === expiring;
     if (!expiring || await refresh(session, isCurrent) || !isCurrent()) return;
 
     // Sign in with the key instead, as the core does.
