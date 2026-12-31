@@ -331,7 +331,7 @@ test(
 // Four loads are as many as there are workers for the calls to the core.
 for (const [name, options, loads, seconds] of [
   ['a download that is under way', { everyMs: 60 }, 1, 3],
-  ['downloads that get no more data', { stallsAt: BODY.length / 2 }, 4, 5],
+  ['downloads that get no more data', { stallsAt: BODY.length / 2 }, 4, 20],
 ] as const) {
   test(`load: a reset does not wait for ${name}`, { timeout: 120000, ...SKIP }, async () => {
     const server = await startServer(options);

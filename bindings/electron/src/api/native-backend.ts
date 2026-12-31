@@ -114,9 +114,6 @@ const SLOT_KIND: Partial<Record<LoadSlot, ModelKind>> = {
   embedder: 'embedder',
 };
 
-/** How often a shutdown asks a download to stop. The core waits two seconds each time. */
-const DOWNLOAD_CANCEL_ATTEMPTS = 5;
-
 /** How long a shutdown waits for a model load before it looks for a download in it, each time. */
 const LOAD_CHECK_MS = 250;
 
@@ -167,7 +164,7 @@ export class NativeBackend implements RaBackend {
   private downloadWatchDone: (() => void) | null = null;
   /**
    * What the core is loading or opening, with the id of a model that it downloads first when that
-   * is not there yet. Its shutdown does not wait for any of it.
+   * is not there yet. The core's shutdown does not wait for any of it, so this one does.
    */
   private readonly openings = new Map<Promise<unknown>, string>();
   /** The tasks of the downloads that this run started. The core's shutdown does not end them. */
@@ -271,8 +268,11 @@ export class NativeBackend implements RaBackend {
     await stopDownloads();
     const openings = [...this.openings].map((entry) => this.endOpening(...entry));
     await Promise.allSettled(openings); // else a model stays loaded in the next run
-    await this.cancelDownloads().catch(() => undefined);
-    await this.addon.shutdown();
+    try {
+      await this.cancelDownloads();
+    } finally {
+      await this.addon.shutdown();
+    }
   }
 
   /**
@@ -296,21 +296,27 @@ export class NativeBackend implements RaBackend {
    */
   private async cancelDownloads(): Promise<void> {
     if (!this.downloads.size) return;
-    const taskIds = [...this.downloads];
-    this.downloads.clear();
     await this.addon.downloadCleanupProto(); // forgets the ones that are done
-    await Promise.allSettled(taskIds.map((taskId) => this.cancelDownload({ taskId })));
+    await Promise.all(
+      [...this.downloads].map(async (taskId) => {
+        await this.cancelDownload({ taskId });
+        this.downloads.delete(taskId);
+      })
+    );
   }
 
-  /** Waits until the download stopped. */
+  /**
+   * Waits until the download stopped. The core waits two seconds for that each time. It takes
+   * longer when the download unpacks its archive, which goes on to the end.
+   */
   private async cancelDownload(which: { taskId: string } | { modelId: string }): Promise<void> {
     const request = DownloadCancelRequest.encode(DownloadCancelRequest.fromPartial(which)).finish();
-    for (let attempt = 0; attempt < DOWNLOAD_CANCEL_ATTEMPTS; attempt++) {
+    let isStillRunning = true;
+    while (isStillRunning) {
       const { wasRunning, error } = DownloadCancelResult.decode(
         await this.addon.downloadCancelProto(request)
       );
-      const isStillRunning = wasRunning && error;
-      if (!isStillRunning) return;
+      isStillRunning = wasRunning && error !== undefined;
     }
   }
 

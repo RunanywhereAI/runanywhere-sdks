@@ -691,7 +691,7 @@ async function hostWithDownloads(answer: (attempt: number) => DownloadCancelResu
     },
   });
   await backend.downloadStart(new Uint8Array());
-  return { backend, calls, attempts };
+  return { backend, calls };
 }
 
 test('a shutdown ends the downloads of its run, also one that is just being started', async () => {
@@ -709,11 +709,30 @@ test('a shutdown ends the downloads of its run, also one that is just being star
   assert.deepEqual(calls, ['shutdown begins', 'shutdown ends'], 'the next run has none');
 });
 
-test('a download that does not stop does not hold up a shutdown for ever', async () => {
-  const { backend, calls, attempts } = await hostWithDownloads(() => STILL_RUNNING);
+test('a shutdown waits for a download that unpacks its archive, however long', async () => {
+  const { backend, calls } = await hostWithDownloads((attempt) =>
+    attempt < 20 ? STILL_RUNNING : STOPPED
+  );
   await backend.shutdown();
-  assert.equal(attempts.get('task-1'), 5);
-  assert.equal(calls.at(-1), 'shutdown ends');
+  assert.deepEqual(calls, [
+    'forget the finished ones',
+    ...Array(20).fill('cancel task-1'),
+    ...['shutdown begins', 'shutdown ends'],
+  ]);
+});
+
+test('a shutdown that cannot cancel a download says so, and the next one tries again', async () => {
+  let isBroken = true;
+  const { backend, calls } = await hostWithDownloads(() => {
+    if (isBroken) throw new Error('no cancel');
+    return STOPPED;
+  });
+  await assert.rejects(backend.shutdown(), /no cancel/);
+  assert.equal(calls.at(-1), 'shutdown ends', 'the rest is shut down all the same');
+  isBroken = false;
+  calls.length = 0;
+  await backend.shutdown();
+  assert.equal(calls[1], 'cancel task-1');
 });
 
 for (const works of [true, false]) {
