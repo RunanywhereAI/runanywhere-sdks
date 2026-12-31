@@ -30,12 +30,28 @@ defaults and best-effort failure behavior follow Swift's `models.refresh` implem
 
 All SDKs call `rac_model_registry_refresh_proto` with serialized
 `ModelRegistryRefreshRequest` bytes. Some bindings use generated protobuf codecs; React Native
-hand-encodes the wire bytes because its native bridge does not link the protobuf runtime. None
-should return the refreshed model rows as the result of this operation. With `prune_orphans`,
-commons clears download state for models whose recorded path no longer exists, or still exists
-but holds no finished artifact or fails the completeness check (never deleting files), and returns
-a warning when the platform adapter lacks `file_exists`; Web forces it
-off because native probes see only MEMFS, not OPFS. Refreshes with `prune_orphans` defer pruning
-while model artifacts or registry state change concurrently and return a warning when any prune is
-deferred. Python's local catalog remains process-local; refresh reconciles the shared native registry and
-does not rebuild that catalog.
+hand-encodes the request and decodes result warnings from the wire because its native bridge does
+not link the protobuf runtime. None should return the refreshed model rows as the result of this
+operation.
+
+`ModelRegistryRefreshResult` carries repeated `warnings` plus an optional `error`. Commons uses
+warnings for diagnostic conditions such as missing platform filesystem callbacks for a requested
+stage, deferred orphan pruning, or platform-owned `catalog_uri` transport that was not executed.
+The public refresh verbs return `Void`/`Unit`/`None` and do not expose the native result;
+bindings log every native warning at warning level: Swift (`SDKLogger` in
+`CppBridge.ModelRegistry.refresh`), Kotlin (`SDKLogger` through the CppBridge log path), Flutter
+(`SDKLogger` in the Dart registry bridge), React Native (native `LOGW` after decoding the result
+before releasing it), Web (adapter logger), Electron (`console.warn`), and Python
+(`logging.warning`). Internal bridge refresh methods vary: Swift, Kotlin, and Electron return the
+decoded native result, while Flutter, React Native, Web, and Python return only a success status
+or no value. Refresh errors remain binding-specific: adapters may log or contain operational
+failures, result-level `error` is not surfaced by the Swift/Kotlin public verbs, and Kotlin
+native proto failures can propagate as `SDKException`.
+
+With `prune_orphans`, commons clears download state for models whose recorded path no longer
+exists, or still exists but holds no finished artifact or fails the completeness check (never
+deleting files), and returns a warning when the platform adapter lacks `file_exists`; Web forces
+it off because native probes see only MEMFS, not OPFS. Refreshes with `prune_orphans` defer
+pruning while model artifacts or registry state change concurrently and return a warning when any
+prune is deferred. Python's local catalog remains process-local; refresh reconciles the shared
+native registry and does not rebuild that catalog.

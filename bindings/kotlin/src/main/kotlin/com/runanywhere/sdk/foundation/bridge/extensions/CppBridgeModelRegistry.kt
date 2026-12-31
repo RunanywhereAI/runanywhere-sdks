@@ -158,9 +158,18 @@ object CppBridgeModelRegistry {
 
     /**
      * Refresh registered models through the generated ModelRegistryRefresh proto ABI.
+     *
+     * Logs every warning carried by the decoded result at WARN before returning it.
      */
     fun refresh(request: ProtoModelRegistryRefreshRequest): ProtoModelRegistryRefreshResult? =
-        refreshProto(request)
+        refreshProto(request)?.also { result ->
+            for (warning in result.warnings) {
+                log(
+                    CppBridgePlatformAdapter.LogLevel.WARN,
+                    "Model registry refresh warning: $warning",
+                )
+            }
+        }
 
     /**
      * Discover downloaded models on the file system and link them into the

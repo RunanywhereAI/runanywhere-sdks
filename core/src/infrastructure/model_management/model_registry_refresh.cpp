@@ -693,7 +693,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     int32_t adapter_rescan_linked = 0;
     int32_t manifest_restored = 0;
     bool adapter_rescan_ran = false;
-    bool orphan_prune_deferred = false;
+    int32_t orphan_prune_deferred_count = 0;
     if (request.rescan_local()) {
         const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
         if (adapter && adapter->file_list_directory) {
@@ -716,8 +716,9 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
         const rac_platform_adapter_t* adapter = rac_get_platform_adapter();
         if (adapter && adapter->file_exists) {
             const OrphanPruneOutcome prune = prune_orphans_via_platform_adapter(handle);
-            RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads", prune.pruned);
-            orphan_prune_deferred = prune.deferred > 0;
+            RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads (%d deferred)",
+                         prune.pruned, prune.deferred);
+            orphan_prune_deferred_count = prune.deferred;
         }
     }
 
@@ -762,7 +763,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
                 "in the C ABI refresh path");
         }
     }
-    if (orphan_prune_deferred) {
+    if (orphan_prune_deferred_count > 0) {
         result.add_warnings(
             "orphan pruning was deferred: model artifacts or registry state changed concurrently");
     }
