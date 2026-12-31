@@ -403,6 +403,33 @@ int test_parse_lfm2_structured() {
     return 0;
 }
 
+// The two tags are special tokens, so an engine can leave them out of its text.
+int test_parse_lfm2_without_tags() {
+    rac_tool_call_t result = {};
+    ASSERT_EQ_INT(rac_tool_call_parse_with_format(
+                      "[get_weather(location=\"Tokyo\")]Checking the weather in Tokyo.",
+                      RAC_TOOL_FORMAT_LFM2, &result),
+                  RAC_SUCCESS);
+    ASSERT_EQ_INT(result.has_tool_call, RAC_TRUE);
+    ASSERT_EQ_STR(result.tool_name, "get_weather");
+    ASSERT_SUBSTR(result.arguments_json, "Tokyo");
+    ASSERT_EQ_STR(result.clean_text, "Checking the weather in Tokyo.");
+    // The follow-up prompt has to keep speaking the model's own dialect.
+    ASSERT_EQ_INT(result.format, RAC_TOOL_FORMAT_LFM2);
+    rac_tool_call_free(&result);
+
+    for (const char* prose :
+         {"See [1] and [2] for details.", "[link](https://example.com)", "[a list, of, things]"}) {
+        rac_tool_call_t none = {};
+        ASSERT_EQ_INT(rac_tool_call_parse_with_format(prose, RAC_TOOL_FORMAT_LFM2, &none),
+                      RAC_SUCCESS);
+        ASSERT_EQ_INT(none.has_tool_call, RAC_FALSE);
+        ASSERT_EQ_STR(none.clean_text, prose);
+        rac_tool_call_free(&none);
+    }
+    return 0;
+}
+
 int test_parse_lfm2_invalid_utf8() {
     const char* input =
         "<|tool_call_start|>[get_weather(location='\xC3\x28')]<|tool_call_end|>";
@@ -1660,6 +1687,7 @@ int main(int argc, char** argv) {
         {.name = "parse_default_nested_keys_stay_arguments",
          .fn = test_parse_default_nested_keys_stay_arguments},
         {.name = "parse_lfm2_structured", .fn = test_parse_lfm2_structured},
+        {.name = "parse_lfm2_without_tags", .fn = test_parse_lfm2_without_tags},
         {.name = "parse_lfm2_invalid_utf8", .fn = test_parse_lfm2_invalid_utf8},
         {.name = "parse_free_form_returns_false", .fn = test_parse_free_form_returns_false},
         {.name = "format_prompt_default_two_tools", .fn = test_format_prompt_default_two_tools},
