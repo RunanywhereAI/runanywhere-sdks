@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
+import threading
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -670,6 +672,30 @@ def test_lora_remove_does_not_touch_the_other_adapters(sdk, gguf, tmp_path) -> N
     ra.lora.remove(paths[1])
     ra.lora.apply(paths[1], scale=0.25)
     assert [adapter.scale for adapter in ra.lora.list().applied] == [0.25]
+
+
+def test_lora_adapters_applied_at_the_same_time_get_ids_of_their_own(
+    sdk, gguf, tmp_path, monkeypatch
+) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    both_have_an_id = threading.Barrier(2)
+    register = sdk.lora_register_proto
+
+    def slow_register(entry: bytes) -> bytes:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_have_an_id.wait(timeout=0.3)
+        return register(entry)
+
+    monkeypatch.setattr(sdk, "lora_register_proto", slow_register)
+    paths = [str(tmp_path / folder / "style.gguf") for folder in ("a", "b")]
+    threads = [threading.Thread(target=ra.lora.apply, args=(path,)) for path in paths]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for path in paths:
+        ra.lora.remove(path)
+    assert ra.lora.list().applied == []
 
 
 def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:

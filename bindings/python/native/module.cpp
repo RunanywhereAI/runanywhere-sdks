@@ -199,16 +199,6 @@ int32_t register_handle(std::unordered_map<int32_t, rac_handle_t>& map, rac_hand
     return hid;
 }
 
-// Pop a handle out of its map (returns nullptr if the id is unknown).
-rac_handle_t take_handle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id) {
-    std::lock_guard<std::mutex> lock(g_handles_mutex);
-    auto it = map.find(id);
-    if (it == map.end()) return nullptr;
-    rac_handle_t h = it->second;
-    map.erase(it);
-    return h;
-}
-
 // =============================================================================
 // In-flight operation tracking — prevents destroy-during-call use-after-free.
 //
@@ -268,6 +258,14 @@ rac_handle_t take_handle_when_idle(std::unordered_map<int32_t, rac_handle_t>& ma
     rac_handle_t h = it->second;
     map.erase(it);
     return h;
+}
+
+// Take handle `id` out of `map` and free it. Without the GIL to the end: a free waits in the
+// core for a stream of the model, and the callback of that stream needs the GIL.
+template <typename Free>
+void unload_handle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id, Free free_handle) {
+    py::gil_scoped_release release;
+    if (rac_handle_t h = take_handle_when_idle(map, id)) free_handle(h);
 }
 
 // Voice-agent handles are a distinct opaque pointer type (not rac_handle_t).
@@ -880,12 +878,7 @@ void generate(int32_t handle, const std::string& prompt, py::function on_token,
 }
 
 void unload_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;  // let an in-flight generate's callback drain
-        h = take_handle_when_idle(g_llm_handles, handle);
-    }
-    if (h) rac_llm_component_destroy(h);
+    unload_handle(g_llm_handles, handle, rac_llm_component_destroy);
 }
 
 void cancel_generate(int32_t handle) {
@@ -967,12 +960,7 @@ void cancel_generate_vlm(int32_t handle) {
 }
 
 void unload_vlm_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_vlm_handles, handle);
-    }
-    if (h) rac_vlm_component_destroy(h);
+    unload_handle(g_vlm_handles, handle, rac_vlm_component_destroy);
 }
 
 // =============================================================================
@@ -1076,12 +1064,7 @@ py::list embed_batch(int32_t handle, const std::vector<std::string>& texts,
 }
 
 void unload_embedding_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_embed_handles, handle);
-    }
-    if (h) rac_embeddings_destroy(h);
+    unload_handle(g_embed_handles, handle, rac_embeddings_destroy);
 }
 
 // =============================================================================
@@ -1377,12 +1360,7 @@ py::bytes rag_stats(int32_t handle) {
 }
 
 void rag_session_destroy(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_rag_handles, handle);
-    }
-    if (h) rac_rag_session_destroy_proto(h);
+    unload_handle(g_rag_handles, handle, rac_rag_session_destroy_proto);
 }
 #endif  // RAC_HAVE_BACKEND_RAG
 
@@ -1440,12 +1418,7 @@ std::string transcribe(int32_t handle, const py::buffer& pcm16) {
 }
 
 void unload_stt_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_stt_handles, handle);
-    }
-    if (h) rac_stt_component_destroy(h);
+    unload_handle(g_stt_handles, handle, rac_stt_component_destroy);
 }
 
 // =============================================================================
@@ -1502,12 +1475,7 @@ py::tuple synthesize(int32_t handle, const std::string& text) {
 }
 
 void unload_tts_voice(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_tts_handles, handle);
-    }
-    if (h) rac_tts_component_destroy(h);
+    unload_handle(g_tts_handles, handle, rac_tts_component_destroy);
 }
 
 // =============================================================================
@@ -1576,6 +1544,11 @@ bool with_vad(int32_t handle, Call call) {
     return true;
 }
 
+// A reset or an unload on another thread can free the detector between two calls of a recording.
+[[noreturn]] void raise_unloaded_vad() {
+    raise_rac_error(RAC_ERROR_INVALID_HANDLE, "the voice activity detector is unloaded");
+}
+
 // vad_process(handle, float32 ndarray) -> bool (speech in this frame).
 bool vad_process(int32_t handle, py::array_t<float, py::array::c_style | py::array::forcecast> samples) {
     auto buf = samples.request();
@@ -1586,7 +1559,7 @@ bool vad_process(int32_t handle, py::array_t<float, py::array::c_style | py::arr
     if (!with_vad(handle, [&](rac_handle_t h) {
             rc = rac_vad_component_process(h, data, count, &is_speech);
         })) {
-        throw std::runtime_error("invalid vad handle");
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad process");
     return is_speech == RAC_TRUE;
@@ -1603,7 +1576,7 @@ void vad_set_threshold(int32_t handle, float threshold) {
     if (!with_vad(handle, [&](rac_handle_t h) {
             rc = rac_vad_component_set_energy_threshold(h, threshold);
         })) {
-        throw std::runtime_error("invalid vad handle");
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_set_threshold");
 }
@@ -1613,7 +1586,7 @@ float vad_get_threshold(int32_t handle) {
     if (!with_vad(handle, [&](rac_handle_t h) {
             threshold = rac_vad_component_get_energy_threshold(h);
         })) {
-        throw std::runtime_error("invalid vad handle");
+        raise_unloaded_vad();
     }
     return threshold;
 }
@@ -1621,7 +1594,7 @@ float vad_get_threshold(int32_t handle) {
 void vad_reset(int32_t handle) {
     rac_result_t rc = RAC_SUCCESS;
     if (!with_vad(handle, [&](rac_handle_t h) { rc = rac_vad_component_reset(h); })) {
-        throw std::runtime_error("invalid vad handle");
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_reset");
 }
@@ -1636,7 +1609,7 @@ void load_vad_model(int32_t handle, const std::string& model_path,
             rc = rac_vad_component_load_model(h, model_path.c_str(), mid.c_str(), mname.c_str());
             rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr);  // the load clears it
         })) {
-        throw std::runtime_error("invalid vad handle");
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "load_vad_model");
 }
@@ -1648,7 +1621,7 @@ void load_vad_model(int32_t handle, const std::string& model_path,
 // goes on with the callback it began with; a removed callback gets no further event. The old one
 // is freed last, because its finalizer may unload the detector.
 void vad_set_stream_callback(int32_t handle, py::function on_event) {
-    if (!handle_for(g_vad_handles, handle)) throw std::runtime_error("invalid vad handle");
+    if (!handle_for(g_vad_handles, handle)) raise_unloaded_vad();
     auto callback = std::make_shared<VadCallback>(VadCallback{std::move(on_event)});
     std::swap(g_vad_callbacks[handle], callback);
 }
@@ -1666,7 +1639,7 @@ uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
                 h, reinterpret_cast<const uint8_t*>(options_bytes.data()), options_bytes.size(),
                 &session_id);
         })) {
-        throw std::runtime_error("invalid vad handle");
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_start");
     g_vad_sessions[session_id] = handle;
@@ -1721,11 +1694,7 @@ void vad_stream_cancel(uint64_t session_id) {
 
 void unload_vad(int32_t handle) {
     refuse_in_vad_callback("unload a detector");
-    {
-        py::gil_scoped_release release;
-        rac_handle_t h = take_handle_when_idle(g_vad_handles, handle);
-        if (h) rac_vad_component_destroy(h);
-    }
+    unload_handle(g_vad_handles, handle, rac_vad_component_destroy);
     std::erase_if(g_vad_sessions, [&](const auto& session) { return session.second == handle; });
     vad_unset_stream_callback(handle);
 }
@@ -2007,15 +1976,10 @@ py::dict diarize(int32_t handle,
 }
 
 void unload_diarization_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_diar_handles, handle);
-    }
-    if (h) {
+    unload_handle(g_diar_handles, handle, [](rac_handle_t h) {
         rac_diarization_cleanup(h);
         rac_diarization_destroy(h);
-    }
+    });
 }
 
 // =============================================================================
@@ -2131,15 +2095,10 @@ py::dict segment(int32_t handle, const py::buffer& data, int32_t width, int32_t 
 }
 
 void unload_segmentation_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_seg_handles, handle);
-    }
-    if (h) {
+    unload_handle(g_seg_handles, handle, [](rac_handle_t h) {
         rac_segmentation_cleanup(h);
         rac_segmentation_destroy(h);
-    }
+    });
 }
 
 // =============================================================================
@@ -2406,15 +2365,10 @@ py::dict generate_image(int32_t handle, const std::string& prompt,
 }
 
 void unload_diffusion_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_diff_handles, handle);
-    }
-    if (h) {
+    unload_handle(g_diff_handles, handle, [](rac_handle_t h) {
         rac_diffusion_cleanup(h);
         rac_diffusion_destroy(h);
-    }
+    });
 }
 #endif  // RAC_HAVE_BACKEND_NEURT
 

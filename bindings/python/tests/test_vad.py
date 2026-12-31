@@ -203,9 +203,9 @@ voice.close()
 for call in (lambda: vad.process([0.0]), lambda: core.process_voice_turn(agent, b"")):
     try:
         call()
-    except RuntimeError as error:
+    except (ra.SDKException, RuntimeError) as error:
         done.append(str(error))
-assert done[1:] == ["invalid vad handle", "invalid voice agent handle"], done
+assert "detector is unloaded" in done[1] and done[2:] == ["invalid voice agent handle"], done
 ra.reset()
 """
 )
@@ -505,7 +505,9 @@ def test_an_unload_waits_for_the_feed(tmp_path) -> None:
     run_python(UNLOAD_DURING_A_FEED, home=tmp_path)
 
 
-REFUSE_A_THRESHOLD = """
+REFUSED_VAD_CALLS = """
+import numpy as np
+
 import runanywhere as ra
 from runanywhere._runtime import runtime
 
@@ -518,19 +520,22 @@ for call, *args in (
     (core.vad_set_threshold, detector, 2.0),
     (core.vad_set_threshold, detector + 1, 0.02),
     (core.vad_reset, detector + 1),
+    (core.vad_process, detector + 1, np.zeros(1600, np.float32)),
+    (core.vad_set_stream_callback, detector + 1, print),
+    (core.vad_stream_start, detector + 1, b""),
 ):
     try:
         call(*args)
-    except (ra.SDKException, RuntimeError):
+    except ra.SDKException:
         refused.append(call.__name__)
-assert refused == ["vad_set_threshold", "vad_set_threshold", "vad_reset"], refused
+assert len(refused) == 6, refused
 ra.reset()
 """
 
 
 @requires_native
-def test_a_refused_threshold_is_an_error(tmp_path) -> None:
-    run_python(REFUSE_A_THRESHOLD, home=tmp_path)
+def test_a_refused_vad_call_is_an_sdk_exception(tmp_path) -> None:
+    run_python(REFUSED_VAD_CALLS, home=tmp_path)
 
 
 UNLOAD_IN_A_FINALIZER = """

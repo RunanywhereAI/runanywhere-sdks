@@ -128,6 +128,7 @@ class LLMModel:
         self._handle = handle
         self._guard = _GenerationGuard()
         self._unloaded = False
+        self._lora_lock = threading.Lock()
 
     def _ensure_loaded(self) -> None:
         if self._unloaded:
@@ -340,19 +341,21 @@ class LLMModel:
             raise _rebuild_gap("lora.apply", "lora_register_proto")
         from ._proto import lora_options_pb2 as lora_pb
 
-        state = self._lora_state()
-        # Commons removes one adapter only by the id that it has in the catalog of commons.
-        entry = lora_pb.LoraAdapterCatalogEntry(
-            id=_lora_id(adapter_path, state.loaded_adapters),
-            compatible_models=[state.base_model_id],
-        )
-        self._core.lora_register_proto(entry.SerializeToString())
-        req = lora_pb.LoraApplyRequest(keep_existing=True)
-        adapter = req.adapters.add(adapter_id=entry.id, adapter_path=adapter_path)
-        if scale is not None:
-            adapter.scale = float(scale)
-        result = lora_pb.LoraApplyResult()
-        result.ParseFromString(bytes(self._core.lora_apply_proto(req.SerializeToString())))
+        # One adapter at a time: its id must differ from the ids of the adapters before it.
+        with self._lora_lock:
+            state = self._lora_state()
+            # Commons removes one adapter only by the id that it has in the catalog of commons.
+            entry = lora_pb.LoraAdapterCatalogEntry(
+                id=_lora_id(adapter_path, state.loaded_adapters),
+                compatible_models=[state.base_model_id],
+            )
+            self._core.lora_register_proto(entry.SerializeToString())
+            req = lora_pb.LoraApplyRequest(keep_existing=True)
+            adapter = req.adapters.add(adapter_id=entry.id, adapter_path=adapter_path)
+            if scale is not None:
+                adapter.scale = float(scale)
+            result = lora_pb.LoraApplyResult()
+            result.ParseFromString(bytes(self._core.lora_apply_proto(req.SerializeToString())))
         if result.HasField("error"):
             raise SDKException.from_proto(result.error)
 
