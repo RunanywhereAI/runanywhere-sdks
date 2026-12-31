@@ -6,7 +6,11 @@ import {
   registerWasmModule,
   unregisterWasmModule,
 } from '@runanywhere/web/backend';
-import { ModelLifecycleAdapter, ModelRegistryAdapter } from '@runanywhere/web/internal';
+import {
+  getModuleForCapability,
+  ModelLifecycleAdapter,
+  ModelRegistryAdapter,
+} from '@runanywhere/web/internal';
 import { SherpaONNXBridge } from '../../../src/Foundation/SherpaONNXBridge.js';
 import { ONNX } from '../../../src/ONNX.js';
 
@@ -145,12 +149,43 @@ describe('SherpaONNXBridge pending loads', () => {
       expect(modalityModuleFor('stt')).toBe(successor);
       expect(ModelLifecycleAdapter.tryDefault()?.boundModule).toBe(successor);
       expect(ModelRegistryAdapter.tryDefault()?.boundModule).toBe(successor);
-      if (outcome === 'resolve') expect(old._rac_shutdown).toHaveBeenCalledTimes(1);
+      expect(old._rac_shutdown).toHaveBeenCalledTimes(1);
       expect(successor._rac_shutdown).not.toHaveBeenCalled();
     } finally {
       waiting.release();
       await stale;
       unregisterWasmModule(llmOwner as unknown as EmscriptenRunanywhereModule);
+    }
+  });
+
+  it('a failed registry publication releases its partial capability and framework ownership', async () => {
+    const { _rac_model_registry_register_proto: _missingExport, ...module } = moduleFixture();
+    const llmOwner = moduleFixture();
+    const loaded = module as unknown as EmscriptenRunanywhereModule;
+    const sibling = llmOwner as unknown as EmscriptenRunanywhereModule;
+    registerWasmModule(['llm'], sibling, ['llamacpp']);
+    vi.spyOn(SherpaONNXBridge.shared as unknown as LoadableBridge, '_loadCommonsModule')
+      .mockResolvedValue(loaded);
+    try {
+      await expect(ONNX.register({ preferBackendWorker: false })).rejects.toThrow('missing required model-registry exports');
+      expect(ONNX.registrationState).toBe('failed');
+      expect(ONNX.isRegistered).toBe(false);
+      expect(SherpaONNXBridge.shared.isLoaded).toBe(false);
+      expect(module._rac_backend_sherpa_unregister).toHaveBeenCalledTimes(1);
+      expect(module._rac_backend_onnx_unregister).toHaveBeenCalledTimes(1);
+      expect(module._rac_shutdown).toHaveBeenCalledTimes(1);
+      expect(getModuleForCapability('stt')).toBeNull();
+      expect(getModuleForCapability('embedding')).toBeNull();
+      expect(ModelLifecycleAdapter.moduleForFramework('onnx')).toBeNull();
+      expect(ModelLifecycleAdapter.moduleForFramework('sherpa')).toBeNull();
+      expect(getModuleForCapability('llm')).toBe(sibling);
+      expect(ModelLifecycleAdapter.moduleForFramework('llamacpp')).toBe(sibling);
+      expect(ModelLifecycleAdapter.tryDefault()?.boundModule).toBe(sibling);
+      expect(ModelRegistryAdapter.tryDefault()?.boundModule).toBe(sibling);
+      expect(llmOwner._rac_shutdown).not.toHaveBeenCalled();
+    } finally {
+      unregisterWasmModule(loaded);
+      unregisterWasmModule(sibling);
     }
   });
 

@@ -245,9 +245,9 @@ export class SherpaONNXBridge {
   }
 
   /**
-   * Release a module whose load was superseded by a finished teardown. It was
-   * never published to the capability registry, so no model can lease its
-   * plugins; backend unregister results are only logged.
+   * Release a module whose load failed or was superseded by a finished teardown.
+   * No model can lease its plugins before loading completes; backend unregister
+   * results are only logged.
    */
   private _disposeModule(
     module: CommonsModule,
@@ -446,11 +446,12 @@ export class SherpaONNXBridge {
         'rag',
       ];
       // Publish only after every awaited phase belongs to the current generation.
+      // Registration may throw after claiming slots, so cleanup must already be enabled.
+      published = true;
       registerWasmModule(capabilities, module, ['onnx', 'sherpa'], {
         backend: 'onnx-sherpa',
         acceleration: 'cpu',
       });
-      published = true;
       // Cross-WASM composition is installed only through this explicit
       // backend hook once both sibling capability sets are available.
       registerRAGProvider();
