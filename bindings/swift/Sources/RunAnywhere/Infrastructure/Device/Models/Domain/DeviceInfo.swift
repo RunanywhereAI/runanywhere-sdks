@@ -67,7 +67,7 @@ public enum DeviceInfoFactory {
         }()
         #elseif os(macOS)
         // The identifier, never the computer's name: people put their own name in it.
-        let deviceModel = getDeviceModelName(for: modelId) ?? modelId
+        let deviceModel = getDeviceModelName(for: modelId) ?? (modelId.isEmpty ? "Mac" : modelId)
         let platform = "macos"
         let formFactor = modelId.contains("MacBook") ? "laptop" : "desktop"
         let (batteryLevel, batteryState) = getMacBatteryInfo()
