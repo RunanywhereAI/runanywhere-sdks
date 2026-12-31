@@ -56,8 +56,8 @@ void change_account(const std::string& base_url, const std::string& api_key,
  * Tokens stored by a version that did not note their account count as another one. A run
  * without a key has no account. What is stored stays: see rac_auth_load_stored_tokens().
  *
- * On a thread that is bound to a session it is that one, also when it has ended. See
- * rac_auth_bind_session().
+ * On a thread that is bound to a session it has the id of that one. When that one has ended it is
+ * no current session, so nothing is sent or stored for it. See rac_auth_bind_session().
  */
 Session start_session();
 

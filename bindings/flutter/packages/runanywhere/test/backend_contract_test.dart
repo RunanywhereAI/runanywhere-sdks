@@ -15,6 +15,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runanywhere/adapters/http_client_adapter.dart';
 import 'package:runanywhere/foundation/constants/sdk_constants.dart';
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
+import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/dart_bridge_telemetry.dart';
 import 'package:runanywhere/native/device_registration_sender.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
@@ -238,11 +239,21 @@ void main() {
       expect(sender, isNot(contains('HttpClient()')));
       expect(sender, isNot(contains('productionBaseUrl')));
     }
-    expect(
-      publicApi,
-      contains('final baseURL = DartBridgeState.instance.baseURL;'),
-    );
-    expect(publicApi, contains("baseURL: baseURL ?? '',"));
+    expect('baseURL: baseURL,'.allMatches(publicApi), hasLength(2));
+  });
+
+  test('the backend is the one of the options, not of another isolate', () {
+    for (final (environment, url) in <(SDKEnvironment, String)>[
+      (SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION, 'https://backend.test/'),
+      (SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION, ''),
+      (SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT, 'https://backend.test'),
+    ]) {
+      expect(DartBridgeDevConfig.resolveBaseUrl(environment, url), url);
+    }
+    // Commons keeps one for the whole process, and any isolate can replace it.
+    final publicApi = File('lib/public/runanywhere.dart').readAsStringSync();
+    expect(publicApi, isNot(contains('DartBridgeState')));
+    expect(publicApi, contains('DartBridgeDevConfig.resolveBaseUrl('));
   });
 
   group('device registration', () {

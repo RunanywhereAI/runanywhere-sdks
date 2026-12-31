@@ -19,10 +19,10 @@ import 'package:runanywhere/generated/ra_defaults_pool.dart';
 import 'package:runanywhere/generated/sdk_init.pb.dart' show SdkInitResult;
 import 'package:runanywhere/native/dart_bridge.dart';
 import 'package:runanywhere/native/dart_bridge_device.dart';
+import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/dart_bridge_hf_auth.dart';
 import 'package:runanywhere/native/dart_bridge_model_registry.dart';
 import 'package:runanywhere/native/dart_bridge_sdk_init.dart';
-import 'package:runanywhere/native/dart_bridge_state.dart';
 import 'package:runanywhere/native/dart_bridge_telemetry.dart';
 import 'package:runanywhere/public/api/internal/sdk_event_mapper.dart';
 import 'package:runanywhere/public/api/namespaces/embeddings.dart';
@@ -390,11 +390,14 @@ abstract final class RunAnywhere {
     SDKInitParams params,
     String deviceId,
   ) async {
-    // Commons resolves keyless development to the backend URL baked into the
-    // binary. Without one there is no backend and the adapter stays off.
-    final baseURL = DartBridgeState.instance.baseURL;
+    // The backend of this isolate, also when another one has started commons with
+    // another URL by now. Without a backend the adapter stays off.
+    final baseURL = DartBridgeDevConfig.resolveBaseUrl(
+      params.environment,
+      params.baseURL.toString(),
+    );
     HTTPClientAdapter.shared.configure(
-      baseURL: baseURL ?? '',
+      baseURL: baseURL,
       apiKey: params.apiKey,
       environment: params.environment,
     );
