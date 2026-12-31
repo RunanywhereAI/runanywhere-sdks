@@ -128,6 +128,8 @@ class Models:
         if entry.path is not None:
             resolved = resolve_local(model.id, entry.type, entry.path)
             runtime.register_native(resolved, model.category, entry.framework)
+        elif before is not None and not is_same and runtime.is_ready:
+            runtime.core().remove_model(model.id)  # it has the engine of the one before
         CATALOG[model.id] = entry
         return runtime.model_info(model.id)
 
@@ -256,8 +258,7 @@ class Models:
         Raises:
             SDKException: the unload fails.
         """
-        for category in runtime.categories_of_resident(id):
-            runtime.unload(category)
+        runtime.unload_model(id)
 
     async def aunload(self, id: str) -> None:
         """Async form of :meth:`unload` (runs on the loop's default executor)."""

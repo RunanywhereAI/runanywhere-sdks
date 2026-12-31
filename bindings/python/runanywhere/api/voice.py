@@ -104,7 +104,8 @@ class Voice:
         """Create a voice agent that loads ``stt`` / ``llm`` / ``tts`` models.
 
         One model of each kind is loaded at a time, so the ones loaded before are unloaded.
-        Close the session before you call ``ra.stt``, ``ra.llm`` or ``ra.tts`` again.
+        Close the session before you call ``ra.stt``, ``ra.llm`` or ``ra.tts`` again, or open
+        another one: a model that is loaded meanwhile takes the place of the session's.
 
         ``vad``, ``turn_handling``, and ``generation`` are accepted for cross-SDK
         signature parity; the file-PCM turn path uses commons defaults for VAD and

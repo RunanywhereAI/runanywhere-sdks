@@ -1599,7 +1599,13 @@ bool vad_is_active(int32_t handle) {
 }
 
 void vad_set_threshold(int32_t handle, float threshold) {
-    with_vad(handle, [&](rac_handle_t h) { rac_vad_component_set_energy_threshold(h, threshold); });
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_component_set_energy_threshold(h, threshold);
+        })) {
+        throw std::runtime_error("invalid vad handle");
+    }
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_set_threshold");
 }
 
 float vad_get_threshold(int32_t handle) {
@@ -1613,9 +1619,12 @@ float vad_get_threshold(int32_t handle) {
 }
 
 void vad_reset(int32_t handle) {
-    with_vad(handle, [](rac_handle_t h) { rac_vad_component_reset(h); });
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) { rc = rac_vad_component_reset(h); })) {
+        throw std::runtime_error("invalid vad handle");
+    }
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_reset");
 }
-
 
 void load_vad_model(int32_t handle, const std::string& model_path,
                     std::optional<std::string> id, std::optional<std::string> name) {

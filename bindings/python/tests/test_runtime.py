@@ -218,8 +218,17 @@ def test_unload_by_id_releases_a_model_with_two_categories(sdk, gguf, tmp_path) 
     runtime.llm("eyes")
     model = ra.models.load("eyes")
     assert set(ra.models.state().loaded) == {ModelCategory.LANGUAGE, ModelCategory.VISION}
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+
+    def load_another(_event) -> None:
+        off()
+        runtime.vlm(str(other))
+
+    off = ra.events.on(load_another)  # at the first event, and the unload must leave it alone
     model.close()
-    assert ra.models.state().loaded == {}
+    assert runtime.resident_id(ModelCategory.LANGUAGE) is None
+    assert runtime.resident_id(ModelCategory.VISION) == str(other)
     ra.models.unregister("eyes")
 
 
@@ -411,6 +420,9 @@ def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
         ("register_model", ("mine", path, int(onnx), int(category))),
         ("load_stt_model", (path, "mine", None)),
     ]
+    ra.models.unload("mine")
+    ra.models.register(ModelRegistration("mine", category, url=url))  # any engine now
+    assert sdk.args_of("remove_model") == ("mine",)
 
 
 def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:

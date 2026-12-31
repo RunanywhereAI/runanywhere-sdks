@@ -742,6 +742,7 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
     def listen(event) -> None:
         if event.kind == SdkEventKind.MODEL_UNLOADED:
             heard.append((event.model_id, sdk.count(last_step), runtime.is_loaded("mine")))
+            ra.models.load("mine")
 
     last_step = "initialize_voice_agent" if starts else "destroy_voice_agent"
     if not starts:
@@ -757,6 +758,7 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
     finally:
         off()
     assert heard == [("mine", 1, starts)]
+    assert sdk.calls[-1][0] == "load_model"  # nothing took its place
 
 
 @pytest.mark.parametrize("end", ["close", "reset"])

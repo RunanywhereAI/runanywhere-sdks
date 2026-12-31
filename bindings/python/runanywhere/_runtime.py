@@ -520,15 +520,31 @@ class Runtime:
 
     def unload(self, category: Optional[ModelCategory] = None) -> None:
         """Unload one category's resident model, or every one when ``category`` is None."""
-        frees_detector = category in (None, ModelCategory.VOICE_ACTIVITY_DETECTION)
+        self._unload(list(ModelCategory) if category is None else [category])
+
+    def unload_model(self, model_id: str) -> None:
+        """Unload ``model_id`` in every category that has it."""
+        self._unload(self.categories_of_resident(model_id), model_id)
+
+    def _unload(self, categories: Sequence[ModelCategory], model_id: Optional[str] = None) -> None:
+        frees_detector = ModelCategory.VOICE_ACTIVITY_DETECTION in categories
         with self._lock.changing_a_detector() if frees_detector else nullcontext():
-            for event in self._release(list(self._resident) if category is None else [category]):
+            for event in self._release(categories, model_id):
                 bus.emit(event)
 
-    def _release(self, categories: Sequence[ModelCategory]) -> List[SdkEvent]:
-        """Free the resident models of ``categories``. The caller sends the events."""
+    def _release(
+        self, categories: Sequence[ModelCategory], model_id: Optional[str] = None
+    ) -> List[SdkEvent]:
+        """Free the resident models of ``categories``, or only ``model_id`` among them.
+
+        The caller sends the events, whose listeners can load another model.
+        """
         with self._lock:
-            released = [(cat, *self._resident.pop(cat)) for cat in categories if cat in self._resident]
+            released = [
+                (cat, *self._resident.pop(cat))
+                for cat in categories
+                if cat in self._resident and model_id in (None, self._resident[cat][0])
+            ]
         for _cat, model_id, handle in released:
             try:
                 handle.unload()  # type: ignore[attr-defined]

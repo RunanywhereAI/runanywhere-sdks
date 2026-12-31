@@ -443,6 +443,33 @@ def test_aopen_aingest_and_asearch(rag_core) -> None:
     assert all(isinstance(match, Match) for match in asyncio.run(run()))
 
 
+def test_a_session_whose_caller_went_away_is_closed(rag_core, monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    create = rag_core.rag_session_create
+    is_opening, go_on = threading.Event(), threading.Event()
+
+    def create_later(config_bytes):
+        is_opening.set()
+        go_on.wait(5)
+        return create(config_bytes)
+
+    async def run():
+        opening = asyncio.ensure_future(ra.rag.aopen(ModelRef("minilm"), ModelRef("qwen")))
+        while not is_opening.is_set():
+            await asyncio.sleep(0.01)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        go_on.set()
+
+    monkeypatch.setattr(rag_core, "rag_session_create", create_later)
+    asyncio.run(run())
+    assert rag_core.destroyed is True
+    assert not runtime.is_loaded("minilm")
+
+
 # --------------------------------------------------------------------------- lifecycle
 def test_stats_clear_cancel_close(rag_core) -> None:
     session = _open(rag_core)

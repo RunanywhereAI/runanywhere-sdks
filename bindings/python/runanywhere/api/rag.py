@@ -186,6 +186,12 @@ class RagSession:
         self.close()
 
 
+def _close_unclaimed(opening: "asyncio.Future[RagSession]") -> None:
+    """Close a session whose caller went away while it opened."""
+    if not opening.cancelled() and opening.exception() is None:
+        opening.result().close()
+
+
 class Rag:
     """RAG session factory."""
 
@@ -234,9 +240,12 @@ class Rag:
     ) -> RagSession:
         """Async form of :meth:`open` (runs on the loop's default executor)."""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, lambda: self.open(embedding_model, llm_model, config)
-        )
+        opening = loop.run_in_executor(None, lambda: self.open(embedding_model, llm_model, config))
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            opening.add_done_callback(_close_unclaimed)
+            raise
 
 
 #: The ``rag`` namespace.

@@ -340,13 +340,14 @@ def detect():
         while True:
             ra.vad.detect(recording)
             done.append(None)
-    except Exception as error:
+    except ra.SDKException as error:
         done.append(str(error))
 
 
 detecting = threading.Thread(target=detect)
 detecting.start()
 detecting.join(0.3)
+assert detecting.is_alive(), "it ended before the reset"
 ra.reset()
 detecting.join(20)
 assert not detecting.is_alive() and done[-1], "it did not end with an error"
@@ -502,6 +503,34 @@ ra.reset()
 @requires_native
 def test_an_unload_waits_for_the_feed(tmp_path) -> None:
     run_python(UNLOAD_DURING_A_FEED, home=tmp_path)
+
+
+REFUSE_A_THRESHOLD = """
+import runanywhere as ra
+from runanywhere._runtime import runtime
+
+ra.initialize()
+core = runtime.core()
+detector = core.create_vad(0.01)
+core.vad_reset(detector)
+refused = []
+for call, *args in (
+    (core.vad_set_threshold, detector, 2.0),
+    (core.vad_set_threshold, detector + 1, 0.02),
+    (core.vad_reset, detector + 1),
+):
+    try:
+        call(*args)
+    except (ra.SDKException, RuntimeError):
+        refused.append(call.__name__)
+assert refused == ["vad_set_threshold", "vad_set_threshold", "vad_reset"], refused
+ra.reset()
+"""
+
+
+@requires_native
+def test_a_refused_threshold_is_an_error(tmp_path) -> None:
+    run_python(REFUSE_A_THRESHOLD, home=tmp_path)
 
 
 UNLOAD_IN_A_FINALIZER = """
