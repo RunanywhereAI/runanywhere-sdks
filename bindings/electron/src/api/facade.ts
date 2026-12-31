@@ -703,7 +703,7 @@ export function createFacade(backend: RaBackend, { restoring = false } = {}): Fa
   const images = createImagesNamespace(deps);
   const diarization = createDiarizationNamespace(deps);
   const segmentation = createSegmentationNamespace(deps);
-  const rag = createRagNamespace(deps);
+  const rag = perStart(createRagNamespace);
   const lora = perStart((startDeps) => createLoraNamespace({ ...startDeps, models }));
   const storage = createStorageNamespace(deps);
   // Diagnostics are usable before `initialize()`: a level set now is the level

@@ -11,6 +11,7 @@ import {
   DownloadStartResult,
 } from '@runanywhere/proto-ts/download_service';
 import { SDKError } from '@runanywhere/proto-ts/errors';
+import { ModelLoadRequest } from '@runanywhere/proto-ts/model_types';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 
 import { AccountSession } from '../../dist/api/account-session';
@@ -22,6 +23,14 @@ import { Environment } from '../../dist/api/types';
 import type { NativeAddon } from '../../dist/bridge';
 import { clearCatalog, registerCatalog } from '../../dist/catalog';
 import type { Catalog } from '../../dist/catalog';
+
+/** What the core says to a try to cancel a download. */
+const STOPPED = DownloadCancelResult.fromPartial({ wasRunning: true });
+const STILL_RUNNING = DownloadCancelResult.fromPartial({
+  wasRunning: true,
+  error: { message: 'cancel timed out' },
+});
+const NOT_FOUND = DownloadCancelResult.fromPartial({ error: { message: 'not found' } });
 
 const START = { apiKey: 'key' } as ControlPlaneRequest;
 const RESTORE = { ...START, restoring: true };
@@ -452,6 +461,46 @@ test('a call asks for nothing more once its own window shuts the SDK down', asyn
   assert.deepEqual(calls, ['get', 'shutdown']);
 });
 
+test('a RAG session whose files come after a reset is not opened in the next start', async () => {
+  const calls: string[] = [];
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  const { backend } = host({
+    others: {
+      ...FACADE_READS,
+      registerModel: () => void calls.push('register'),
+      ragCreateSession: async () => calls.push('open'),
+    },
+  });
+  backend.resolveModel = async (id) => {
+    calls.push('resolve');
+    await answered;
+    return { id, type: 'path', dir: '/', primary: `/${id}` };
+  };
+  const window = createRunAnywhere(backend);
+  await window.initialize(NO_BACKEND);
+  const refused = assert.rejects(window.rag.open({ id: 'embedder' }), /shut down meanwhile/);
+  await window.reset();
+  await window.initialize(NO_BACKEND);
+  answer();
+  await refused;
+  for (let i = 0; i < 4; i++) await setImmediate();
+  assert.deepEqual(calls, ['resolve']);
+});
+
+test('a RAG session of an earlier start can be closed, and answers nothing', async () => {
+  const { backend } = host({
+    others: { ...FACADE_READS, registerModel: () => {}, ragCreateSession: async () => 1 },
+  });
+  const window = createRunAnywhere(backend);
+  await window.initialize(NO_BACKEND);
+  const [first, second] = [await window.rag.open({ id: '/a' }), await window.rag.open({ id: '/a' })];
+  await window.reset();
+  await assert.rejects(first.stats(), /shut down meanwhile/);
+  await first.close();
+  await second.close();
+});
+
 /** What a window opens in the host, and the calls of the addon that open and release it. */
 const OPENED = [
   {
@@ -575,6 +624,37 @@ test('a shutdown waits for a model that the core is loading', async () => {
   assert.deepEqual(calls, ['shutdown begins', 'shutdown ends']);
 });
 
+for (const stops of [true, false]) {
+  test(`a shutdown ends the download in a model load, ${stops ? 'also a late one' : 'or goes on without it'}`, async () => {
+    const answers = stops ? [NOT_FOUND, STILL_RUNNING, STOPPED] : [];
+    let finish = () => {};
+    const loaded = new Promise<void>((resolve) => (finish = resolve));
+    const { backend, calls } = host({
+      others: {
+        modelLoad: () => loaded.then(() => new Uint8Array()),
+        downloadCancelProto: async (request: Uint8Array) => {
+          const { modelId, deletePartialBytes } = DownloadCancelRequest.decode(request);
+          assert.equal(deletePartialBytes, false, 'the next load goes on from there');
+          calls.push(`cancel ${modelId}`);
+          const answer = answers.shift() ?? STILL_RUNNING;
+          if (answer === STOPPED) finish();
+          return DownloadCancelResult.encode(answer).finish();
+        },
+      },
+    });
+    const request = ModelLoadRequest.fromPartial({ modelId: 'new', validateAvailability: true });
+    const load = backend.modelLoad(ModelLoadRequest.encode(request).finish());
+    await backend.shutdown();
+    const cancels = Array<string>(stops ? 3 : 5).fill('cancel new');
+    assert.deepEqual(calls, [...cancels, 'shutdown begins', 'shutdown ends']);
+    await backend.initialize();
+    await backend.shutdown();
+    assert.equal(calls.filter((call) => call.startsWith('cancel')).length, cancels.length);
+    finish();
+    await load;
+  });
+}
+
 test('a shutdown ends the stream of download progress', async () => {
   const { backend, calls } = host({
     others: {
@@ -586,12 +666,6 @@ test('a shutdown ends the stream of download progress', async () => {
   await backend.shutdown();
   await watched;
   assert.deepEqual(calls, ['unsubscribe', 'shutdown begins', 'shutdown ends']);
-});
-
-const STOPPED = DownloadCancelResult.fromPartial({ wasRunning: true });
-const STILL_RUNNING = DownloadCancelResult.fromPartial({
-  wasRunning: true,
-  error: { message: 'cancel timed out' },
 });
 
 /** A host with two downloads, and what the core says to each try to cancel one. */

@@ -35,11 +35,14 @@ std::string RequireModelId(const Napi::CallbackInfo& info, const char* signature
 Napi::Value ModelLoad(const Napi::CallbackInfo& info) {
     auto request = std::make_shared<std::vector<uint8_t>>(
         RequireProtoBytes(info, 0, "modelLoad(requestBytes)"));
-    return RunProtoCall(info.Env(), "model_lifecycle_load", [request](rac_proto_buffer_t* out) {
-        return WithRegistry(out, [&](rac_model_registry_handle_t registry) {
-            return rac_model_lifecycle_load_proto(registry, request->data(), request->size(), out);
+    // It downloads a model that is not on the disk.
+    return RunProtoCallOnThread(
+        info.Env(), "model_lifecycle_load", [request](rac_proto_buffer_t* out) {
+            return WithRegistry(out, [&](rac_model_registry_handle_t registry) {
+                return rac_model_lifecycle_load_proto(registry, request->data(), request->size(),
+                                                      out);
+            });
         });
-    });
 }
 
 Napi::Value ModelResolvePaths(const Napi::CallbackInfo& info) {

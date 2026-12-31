@@ -17,6 +17,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { AddressInfo } from 'node:net';
 
 import { createRunAnywhere, NativeBackend, clearCatalog } from '../../dist';
@@ -53,9 +54,10 @@ interface ModelHost {
 /**
  * A model host that honours HEAD (commons probes Content-Length before it
  * plans), serves ranged GETs, and records what it was asked for so a resume can
- * be asserted from the wire rather than from a log line.
+ * be asserted from the wire rather than from a log line. With `stallsAt` it sends
+ * nothing more after that many bytes; `everyMs` is the time between two chunks.
  */
-function startServer(): Promise<ModelHost> {
+function startServer({ stallsAt = Infinity, everyMs = 4 } = {}): Promise<ModelHost> {
   const requests: ModelHost['requests'] = [];
   const server = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, range: req.headers.range });
@@ -85,9 +87,10 @@ function startServer(): Promise<ModelHost> {
         res.end();
         return;
       }
+      if (offset >= stallsAt) return;
       res.write(body.subarray(offset, offset + CHUNK));
       offset += CHUNK;
-      setTimeout(pump, 4);
+      setTimeout(pump, everyMs);
     };
     pump();
   });
@@ -97,7 +100,11 @@ function startServer(): Promise<ModelHost> {
       resolve({
         url: (name: string) => `http://127.0.0.1:${port}/${name}`,
         requests,
-        close: () => new Promise<void>((done) => server.close(() => done())),
+        close: () =>
+          new Promise<void>((done) => {
+            server.close(() => done());
+            server.closeAllConnections();
+          }),
       });
     });
   });
@@ -319,6 +326,34 @@ test(
     }
   }
 );
+
+// Four loads are as many as there are workers for the calls to the core.
+for (const [name, options, loads, seconds] of [
+  ['a download that is under way', { everyMs: 60 }, 1, 3],
+  ['downloads that get no more data', { stallsAt: BODY.length / 2 }, 4, 20],
+] as const) {
+  test(`load: a reset does not wait for ${name}`, { timeout: 120000, ...SKIP }, async () => {
+    const server = await startServer(options);
+    try {
+      const ra = await sdk();
+      const ids = Array.from({ length: loads }, (_, i) => `load-reset-${loads}-${i}`);
+      for (const id of ids) await registerModel(ra, id, server.url(`${id}.gguf`));
+      const refused = ids.map((id) => assert.rejects(ra.models.load(id), /shut down meanwhile/));
+      const downloading = () => server.requests.filter((r) => r.method === 'GET').length;
+      while (downloading() < loads) await sleep(20);
+      const begun = Date.now();
+      await ra.reset();
+      await Promise.all(refused);
+      await ra.initialize({ environment: 'production', baseDir: BASE_DIR });
+      assert.ok(Date.now() - begun < seconds * 1000, `took ${Date.now() - begun} ms`);
+      for (const id of ids) {
+        assert.ok(!(await ra.models.get(id))?.downloaded, 'the next start got no file of it');
+      }
+    } finally {
+      await server.close();
+    }
+  });
+}
 
 test(
   'download: a checksum that does not match the bytes fails the download',

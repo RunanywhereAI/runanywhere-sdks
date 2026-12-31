@@ -146,6 +146,22 @@ export function assertEnoughSpace(bytesNeeded: number, dir: string): void {
   }
 }
 
+/** `work`. When it fails because `signal` was aborted, the error says why that was. */
+async function endedBy<T>(signal: AbortSignal | undefined, work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
+}
+
+interface DownloadOptions {
+  sha256?: string;
+  /** Ends the download when it is aborted. */
+  signal?: AbortSignal;
+}
+
 /**
  * Stream a URL to `dest` (following redirects), reporting byte progress. Downloads
  * to `dest + '.part'` and renames on success. If a `.part` from an interrupted
@@ -158,7 +174,7 @@ export function downloadFile(
   url: string,
   dest: string,
   onProgress?: (p: DownloadProgress) => void,
-  opts: { sha256?: string } = {}
+  opts: DownloadOptions = {}
 ): Promise<void> {
   const tmp = dest + '.part';
   let startAt = 0;
@@ -206,7 +222,8 @@ export function downloadFile(
       const bearer = huggingFaceBearer(u);
       if (bearer) headers.Authorization = bearer;
       if (startAt > 0) headers.Range = `bytes=${startAt}-`;
-      const req = lib.get(u, { headers }, (res) => {
+      let fail: (e: Error) => void = reject;
+      const req = lib.get(u, { headers, signal: opts.signal }, (res) => {
         const code = res.statusCode ?? 0;
         if (code >= 300 && code < 400 && res.headers.location) {
           res.resume();
@@ -260,11 +277,13 @@ export function downloadFile(
         // res.pipe(out) does NOT forward source errors to the destination, so a
         // mid-stream TCP reset / TLS error would otherwise settle nothing and the
         // awaiting load would hang forever. Fail explicitly on either stream, and
-        // KEEP the `.part` so the next attempt resumes instead of refetching.
-        const fail = (e: Error): void => {
+        // KEEP the `.part` so the next attempt resumes instead of refetching. A write that is
+        // under way still gets into it, so the next attempt has to wait for its end.
+        fail = (e: Error): void => {
           out.destroy();
           res.destroy();
-          reject(e);
+          if (out.closed) reject(e);
+          else out.once('close', () => reject(e));
         };
         res.on('error', fail);
         // A server/proxy that drops the socket mid-response may emit only 'aborted'
@@ -295,7 +314,7 @@ export function downloadFile(
           out.close(() => finalize(resolve, reject));
         });
       });
-      req.on('error', reject);
+      req.on('error', (e) => fail(e));
       req.setTimeout(DOWNLOAD_IDLE_MS, () => req.destroy(new Error('download timed out: ' + u)));
     };
     get(url);
@@ -316,12 +335,17 @@ function extractTarBz2(archive: string, destDir: string): void {
  * CDN host after a redirect, so comparing them detects silent corruption and a
  * tampered/poisoned CDN object. It is not a defence against HuggingFace itself.
  */
-async function hfSha256(repo: string, file: string, revision = 'main'): Promise<string> {
+async function hfSha256(
+  repo: string,
+  file: string,
+  revision: string,
+  signal: AbortSignal
+): Promise<string> {
   try {
     const rev = encodeURIComponent(revision || 'main');
     const dir = file.includes('/') ? '/' + file.slice(0, file.lastIndexOf('/')) : '';
     const url = `https://huggingface.co/api/models/${repo}/tree/${rev}${dir}`;
-    const { body } = await httpText(url);
+    const { body } = await httpText(url, signal);
     const tree = JSON.parse(body) as Array<{ path?: string; lfs?: { oid?: string; sha256?: string } }>;
     if (!Array.isArray(tree)) return '';
     const hit = tree.find((e) => e && e.path === file);
@@ -341,13 +365,26 @@ function downloadOnce(
   url: string,
   dest: string,
   onProgress?: (p: DownloadProgress) => void,
-  opts: { sha256?: string } = {}
+  opts: DownloadOptions = {}
 ): Promise<void> {
   const existing = inFlight.get(dest);
   if (existing) return existing;
-  const p = downloadFile(url, dest, onProgress, opts).finally(() => inFlight.delete(dest));
+  const p = endedBy(opts.signal, downloadFile(url, dest, onProgress, opts)).finally(() =>
+    inFlight.delete(dest)
+  );
   inFlight.set(dest, p);
   return p;
+}
+
+/** Aborted when the SDK shuts down; the calls after that get a new one. */
+let run = new AbortController();
+
+/** Ends every `resolveModel` that is still downloading. The next one goes on from the bytes that
+ * are there. */
+export async function stopDownloads(): Promise<void> {
+  run.abort(SDKException.invalidState('the SDK was shut down: call initialize() again'));
+  run = new AbortController();
+  await Promise.allSettled(inFlight.values());
 }
 
 const RE_URL = /^https?:\/\//i;
@@ -402,8 +439,11 @@ function shortHash(s: string): string {
 }
 
 /** GET a URL body + headers (following redirects, with an idle timeout). */
-function httpText(url: string): Promise<{ headers: http.IncomingHttpHeaders; body: string }> {
-  return new Promise((resolve, reject) => {
+function httpText(
+  url: string,
+  signal: AbortSignal
+): Promise<{ headers: http.IncomingHttpHeaders; body: string }> {
+  const response = new Promise<{ headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
     const get = (u: string, redirects = 0): void => {
       if (redirects > 6) return reject(new Error('too many redirects: ' + u));
       const lib = new URL(u).protocol === 'http:' ? http : https;
@@ -415,7 +455,7 @@ function httpText(url: string): Promise<{ headers: http.IncomingHttpHeaders; bod
         Accept: 'application/json',
         ...(bearer ? { Authorization: bearer } : {}),
       };
-      const req = lib.get(u, { headers }, (res) => {
+      const req = lib.get(u, { headers, signal }, (res) => {
         const code = res.statusCode ?? 0;
         if (code >= 300 && code < 400 && res.headers.location) {
           res.resume();
@@ -433,16 +473,17 @@ function httpText(url: string): Promise<{ headers: http.IncomingHttpHeaders; bod
     };
     get(url);
   });
+  return endedBy(signal, response);
 }
 
 // List every file path in a HuggingFace repo, following the tree API's
 // `Link: rel="next"` pagination so a GGUF beyond the first page is still found.
-async function hfFiles(repo: string, revision = 'main'): Promise<string[]> {
+async function hfFiles(repo: string, revision: string, signal: AbortSignal): Promise<string[]> {
   const out: string[] = [];
   const rev = encodeURIComponent(revision || 'main');
   let url: string | undefined = `https://huggingface.co/api/models/${repo}/tree/${rev}?recursive=1`;
   for (let page = 0; url && page < 20; page++) {
-    const { headers, body } = await httpText(url);
+    const { headers, body } = await httpText(url, signal);
     let tree: unknown;
     try { tree = JSON.parse(body); } catch { break; }
     if (!Array.isArray(tree)) break;
@@ -533,6 +574,11 @@ export async function resolveModel(
   idOrPath: string,
   opts: { dir?: string; onProgress?: (p: DownloadProgress) => void } = {}
 ): Promise<ResolvedModel> {
+  const { signal } = run;
+  const download = async (url: string, dest: string, sha256?: string): Promise<void> => {
+    signal.throwIfAborted(); // between two files
+    await downloadOnce(url, dest, opts.onProgress, { sha256, signal });
+  };
   if (!isCatalogId(idOrPath)) {
     // A HuggingFace page URL (…/owner/repo, …/tree/…, …/blob/…/file) resolves as a
     // repo — NOT a raw download (fetching the repo's HTML index page was the bug
@@ -562,7 +608,7 @@ export async function resolveModel(
       const dir = path.join(opts.dir ?? modelsRoot(), cid);
       fs.mkdirSync(dir, { recursive: true });
       const dest = path.join(dir, fname);
-      if (!fs.existsSync(dest)) await downloadOnce(idOrPath, dest, opts.onProgress);
+      if (!fs.existsSync(dest)) await download(idOrPath, dest);
       return { id: cid, type: 'path', dir, primary: dest };
     }
     // HuggingFace repo — resolve a GGUF (+ mmproj for VLMs, + shards for splits).
@@ -571,7 +617,7 @@ export async function resolveModel(
       const repo = ci >= 0 ? idOrPath.slice(0, ci) : idOrPath;
       const explicit = ci >= 0 ? idOrPath.slice(ci + 1) : undefined;
       const revision = hfRevision || 'main';
-      const files = await hfFiles(repo, revision);
+      const files = await hfFiles(repo, revision, signal);
       const picked = explicit || pickGguf(files);
       if (!picked) throw new Error(`no GGUF file found in HuggingFace repo ${repo}`);
       const shards = ggufShardSet(picked, files);
@@ -584,8 +630,8 @@ export async function resolveModel(
       for (const g of shards) {
         const d = path.join(dir, path.basename(g));
         if (!fs.existsSync(d)) {
-          const sha = await hfSha256(repo, g, revision);
-          await downloadOnce(`https://huggingface.co/${repo}/resolve/${revSeg}/${g}`, d, opts.onProgress, { sha256: sha });
+          const sha = await hfSha256(repo, g, revision, signal);
+          await download(`https://huggingface.co/${repo}/resolve/${revSeg}/${g}`, d, sha);
         }
       }
       let mmprojPath: string | undefined;
@@ -597,12 +643,11 @@ export async function resolveModel(
         const mmName = path.basename(mmproj);
         mmprojPath = path.join(dir, shardNames.has(mmName) ? 'mmproj-' + mmName : mmName);
         if (!fs.existsSync(mmprojPath)) {
-          const sha = await hfSha256(repo, mmproj, revision);
-          await downloadOnce(
+          const sha = await hfSha256(repo, mmproj, revision, signal);
+          await download(
             `https://huggingface.co/${repo}/resolve/${revSeg}/${mmproj}`,
             mmprojPath,
-            opts.onProgress,
-            { sha256: sha }
+            sha
           );
         }
       }
@@ -621,13 +666,13 @@ export async function resolveModel(
       // downloaded .tar.bz2 alone would skip forever after a failed/interrupted
       // extract. Download the archive if missing, then (re-)extract.
       if (fs.existsSync(path.join(dir, entry.primary))) continue;
-      if (!fs.existsSync(dest)) await downloadOnce(f.url, dest, opts.onProgress);
+      if (!fs.existsSync(dest)) await download(f.url, dest);
       extractTarBz2(dest, dir);
       // The extracted tree is what we load; drop the archive so it isn't kept
       // (and double-counted by dirSize) forever.
       try { fs.rmSync(dest, { force: true }); } catch { /* leave it if locked */ }
     } else if (!fs.existsSync(dest)) {
-      await downloadOnce(f.url, dest, opts.onProgress);
+      await download(f.url, dest);
     }
   }
   return {

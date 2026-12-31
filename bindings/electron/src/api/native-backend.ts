@@ -9,6 +9,7 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { setTimeout } from 'timers/promises';
 
 import type { NativeAddon, UnavailablePlugin } from '../bridge';
 import { assertBackendEnginesRegistered } from '../backend/engines';
@@ -18,6 +19,7 @@ import {
   modelStatus as diskModelStatus,
   pathExists as diskPathExists,
   resolveModel,
+  stopDownloads,
 } from '../download';
 import type { DownloadProgress, ModelKind, ResolvedModel } from '../download';
 import { setHuggingFaceToken } from './hf';
@@ -26,6 +28,7 @@ import {
   DownloadCancelResult,
   DownloadStartResult,
 } from '@runanywhere/proto-ts/download_service';
+import { ModelLoadRequest } from '@runanywhere/proto-ts/model_types';
 import { SdkInitResult } from '@runanywhere/proto-ts/sdk_init';
 import { StorageDeleteRequest, StorageInfoRequest } from '@runanywhere/proto-ts/storage_types';
 import { AccountSession, SIGNED_OUT_MESSAGE } from './account-session';
@@ -114,6 +117,9 @@ const SLOT_KIND: Partial<Record<LoadSlot, ModelKind>> = {
 /** How often a shutdown asks a download to stop. The core waits two seconds each time. */
 const DOWNLOAD_CANCEL_ATTEMPTS = 5;
 
+/** How long a shutdown waits for a model load before it looks for a download in it, each time. */
+const LOAD_CHECK_MS = 250;
+
 interface Slot {
   handle: number;
   model: LoadedModel;
@@ -156,13 +162,14 @@ export class NativeBackend implements RaBackend {
   private readonly slots = new Map<LoadSlot, Slot>();
   private vadHandle: number | null = null;
   private ragSessions = new Map<string, number>();
-  private ragCounter = 0;
   private voiceSessions = new Map<string, number>();
-  private voiceCounter = 0;
   private readonly storageAbi = new StorageAbi(this);
   private downloadWatchDone: (() => void) | null = null;
-  /** What the core is loading or opening. Its shutdown does not wait for that. */
-  private readonly openings = new Set<Promise<unknown>>();
+  /**
+   * What the core is loading or opening, with the id of a model that it downloads first when that
+   * is not there yet. Its shutdown does not wait for any of it.
+   */
+  private readonly openings = new Map<Promise<unknown>, string>();
   /** The tasks of the downloads that this run started. The core's shutdown does not end them. */
   private readonly downloads = new Set<string>();
   private loggingWatchDone: (() => void) | null = null;
@@ -215,8 +222,8 @@ export class NativeBackend implements RaBackend {
   }
 
   /** The result of `opening`. A shutdown waits for it. */
-  private async open<T>(opening: Promise<T>): Promise<T> {
-    this.openings.add(opening);
+  private async open<T>(opening: Promise<T>, modelId = ''): Promise<T> {
+    this.openings.set(opening, modelId);
     try {
       return await opening;
     } finally {
@@ -261,9 +268,27 @@ export class NativeBackend implements RaBackend {
       await this.voiceClose(session).catch(() => undefined);
     }
     if (this.downloadWatchDone) await this.downloadUnwatch();
-    await Promise.allSettled(this.openings); // else a model stays loaded in the next run
+    await stopDownloads();
+    const openings = [...this.openings].map((entry) => this.endOpening(...entry));
+    this.openings.clear(); // one that does not end is not looked at again
+    await Promise.allSettled(openings); // else a model stays loaded in the next run
     await this.cancelDownloads().catch(() => undefined);
     await this.addon.shutdown();
+  }
+
+  /**
+   * Waits for `opening`. The core can download its model first, in a task of its own that may
+   * begin only now. That is cancelled. One that does not stop is not waited for: its load fails.
+   */
+  private async endOpening(opening: Promise<unknown>, modelId: string): Promise<void> {
+    const isDone = opening.then(
+      () => true,
+      () => true
+    );
+    while (modelId && !(await Promise.race([isDone, setTimeout(LOAD_CHECK_MS, false)]))) {
+      if (!(await this.cancelDownload({ modelId }))) return;
+    }
+    await isDone;
   }
 
   /**
@@ -275,21 +300,23 @@ export class NativeBackend implements RaBackend {
     const taskIds = [...this.downloads];
     this.downloads.clear();
     await this.addon.downloadCleanupProto(); // forgets the ones that are done
-    await Promise.allSettled(taskIds.map((taskId) => this.cancelDownload(taskId)));
+    await Promise.allSettled(taskIds.map((taskId) => this.cancelDownload({ taskId })));
   }
 
-  /** Waits until the download stopped. One that gets no data now only does so when that comes. */
-  private async cancelDownload(taskId: string): Promise<void> {
-    const request = DownloadCancelRequest.encode(
-      DownloadCancelRequest.fromPartial({ taskId })
-    ).finish();
+  /**
+   * Waits until the download stopped, and answers whether it did. One that gets no data now only
+   * does so when that comes.
+   */
+  private async cancelDownload(which: { taskId: string } | { modelId: string }): Promise<boolean> {
+    const request = DownloadCancelRequest.encode(DownloadCancelRequest.fromPartial(which)).finish();
     for (let attempt = 0; attempt < DOWNLOAD_CANCEL_ATTEMPTS; attempt++) {
       const { wasRunning, error } = DownloadCancelResult.decode(
         await this.addon.downloadCancelProto(request)
       );
       const isStillRunning = wasRunning && error;
-      if (!isStillRunning) return;
+      if (!isStillRunning) return true;
     }
+    return false;
   }
 
   async memoryInfo(): Promise<MemoryInfo> {
@@ -778,8 +805,7 @@ export class NativeBackend implements RaBackend {
 
   async voiceOpen(configBytes: Uint8Array): Promise<string> {
     const { run } = this;
-    this.voiceCounter += 1;
-    const id = `voice_${this.voiceCounter}`;
+    const id = `voice_${randomUUID()}`;
     await this.keep(
       run,
       this.addon.voiceCreateProto(configBytes),
@@ -1029,7 +1055,8 @@ export class NativeBackend implements RaBackend {
   // ---- model lifecycle and registry ----
 
   async modelLoad(requestBytes: Uint8Array): Promise<Uint8Array> {
-    return this.open(this.addon.modelLoad(requestBytes));
+    const { modelId } = ModelLoadRequest.decode(requestBytes);
+    return this.open(this.addon.modelLoad(requestBytes), modelId);
   }
 
   modelResolvePaths(requestBytes: Uint8Array): Promise<Uint8Array> {
@@ -1138,8 +1165,7 @@ export class NativeBackend implements RaBackend {
 
   async ragOpen(configBytes: Uint8Array): Promise<string> {
     const { run } = this;
-    this.ragCounter += 1;
-    const id = `rag_${this.ragCounter}`;
+    const id = `rag_${randomUUID()}`;
     await this.keep(
       run,
       this.addon.ragCreateSession(configBytes),
