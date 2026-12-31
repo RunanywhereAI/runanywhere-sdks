@@ -8,9 +8,9 @@ and hold these handles through :mod:`runanywhere._runtime`. Each class is a thin
 from __future__ import annotations
 
 import asyncio
-import os
 import queue
 import threading
+from contextlib import suppress
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, TypeVar
 
 import numpy as np
@@ -43,6 +43,30 @@ def _rebuild_gap(name: str, symbols: str) -> SDKException:
         f"this native/_core build predates the {name.split('.')[0]} bindings "
         f"({symbols} are not exported by native/module.cpp) — rebuild the native extension",
     )
+
+
+def _is_gguf(path: str) -> bool:
+    """True when ``path`` can be read and begins like a GGUF file."""
+    try:
+        with open(path, "rb") as file:
+            return file.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _parse_lora_state(raw: Any) -> Any:
+    """The ``LoraState`` that commons answered with.
+
+    Raises:
+        SDKException: the answer carries an error.
+    """
+    from ._proto import lora_options_pb2 as lora_pb
+
+    state = lora_pb.LoraState()
+    state.ParseFromString(bytes(raw))
+    if state.HasField("error"):
+        raise SDKException.from_proto(state.error)
+    return state
 
 
 # on_token callback type: called per token; returning False stops the native loop.
@@ -332,9 +356,7 @@ class LLMModel:
         result = lora_pb.LoraApplyResult()
         result.ParseFromString(bytes(raw))
         if result.HasField("error"):
-            raise SDKException.generation_failed(
-                result.error.message or "lora apply failed"
-            )
+            raise SDKException.from_proto(result.error)
 
     def lora_remove(self, adapter_path: str) -> None:
         """Remove one adapter by the path used in :meth:`lora_apply`.
@@ -342,21 +364,29 @@ class LLMModel:
         Commons removes by catalog id, which a path does not have, so the other adapters
         replace the whole set.
         """
-        others: Dict[str, Optional[float]] = {a.id: a.scale for a in self.lora_list()}
-        if adapter_path not in others:
+        applied: Dict[str, Optional[float]] = {a.id: a.scale for a in self.lora_list()}
+        if adapter_path not in applied:
             raise SDKException.invalid_input(f"LoRA adapter {adapter_path!r} is not applied")
-        del others[adapter_path]
+        others = {path: scale for path, scale in applied.items() if path != adapter_path}
         if not others:
             self.lora_remove_all()
             return
         # Commons drops the whole set before it loads the new one.
-        gone = [path for path in others if not os.path.isfile(path)]
-        if gone:
+        unusable = [path for path in others if not _is_gguf(path)]
+        if unusable:
             raise SDKException.invalid_state(
                 f"cannot remove {adapter_path!r}: the others have to be loaded again, and "
-                f"these files are gone: {', '.join(gone)}. lora.remove_all() still works"
+                f"these files cannot: {', '.join(unusable)}. lora.remove_all() still works"
             )
-        self._apply_adapters(others, keep_existing=False)
+        try:
+            self._apply_adapters(others, keep_existing=False)
+        except SDKException:
+            left = {adapter.id for adapter in self.lora_list()}
+            for path, scale in applied.items():
+                if path not in left:
+                    with suppress(SDKException):  # the one that failed may fail again
+                        self.lora_apply(path, scale)
+            raise
 
     def lora_remove_all(self) -> None:
         """Remove every adapter currently applied."""
@@ -367,19 +397,13 @@ class LLMModel:
 
         req = lora_pb.LoraRemoveRequest()
         req.clear_all = True
-        state = lora_pb.LoraState()
-        state.ParseFromString(bytes(self._core.lora_remove_proto(req.SerializeToString())))
-        if state.HasField("error"):
-            raise SDKException.generation_failed(state.error.message or "lora remove failed")
+        _parse_lora_state(self._core.lora_remove_proto(req.SerializeToString()))
 
     def lora_list(self) -> List[AppliedAdapter]:
         """Adapters currently applied, as commons reports them."""
         if not hasattr(self._core, "lora_list_proto"):
             raise _rebuild_gap("lora.list", "lora_list_proto")
-        from ._proto import lora_options_pb2 as lora_pb
-
-        state = lora_pb.LoraState()
-        state.ParseFromString(bytes(self._core.lora_list_proto(b"")))
+        state = _parse_lora_state(self._core.lora_list_proto(b""))
         return [
             AppliedAdapter(id=info.adapter_id or info.adapter_path, scale=float(info.scale))
             for info in state.loaded_adapters

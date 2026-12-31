@@ -351,7 +351,7 @@ _REMOTE_UNSUPPORTED_KINDS: dict[str, str] = {
 
 def assert_remote_supported(id_or_path: str, kind: str) -> None:
     label = _REMOTE_UNSUPPORTED_KINDS.get(kind)
-    if label and is_remote_source(id_or_path):
+    if label and not is_catalog_id(id_or_path) and is_remote_source(id_or_path):
         raise SDKException.invalid_input(
             f"loading a {label} model from a URL or HuggingFace repo is not supported yet — "
             "use a built-in catalog id or a local path"
@@ -443,15 +443,22 @@ def _gguf_shard_set(picked: str, files: list[str]) -> list[str]:
 def resolve_local(id: str, type: str, path: str) -> ResolvedModel:
     """A model that is already on this machine. ``path`` is its file or its folder.
 
-    A vision model needs its projector too, which is the ``mmproj`` GGUF next to it.
+    A vision model needs its projector too, which is the ``mmproj`` GGUF in the same folder.
     """
-    folder = path if os.path.isdir(path) else os.path.dirname(path)
-    mmproj = _pick_mmproj(sorted(os.listdir(folder or "."))) if os.path.isfile(path) else None
+    is_folder = os.path.isdir(path)
+    folder = path if is_folder else os.path.dirname(path)
+    primary, mmproj = path, None
+    if type in ("vlm", "path") and os.path.exists(path):
+        files = sorted(os.listdir(folder or "."))
+        mmproj = _pick_mmproj(files)
+        model = _pick_gguf(files)
+        if is_folder and mmproj and model:  # the engine takes a folder for the other kinds only
+            primary = os.path.join(folder, model)
     return ResolvedModel(
         id=id,
         type=type,
         dir=folder,
-        primary=path,
+        primary=primary,
         mmproj=os.path.join(folder, mmproj) if mmproj else None,
     )
 

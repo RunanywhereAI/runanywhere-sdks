@@ -131,6 +131,8 @@ class FakeCore:
 
     # -- LoRA (rac_lora_*_proto — optional scale presence preserved) ---------
     lora_clear_error = ""
+    lora_list_error = ""
+    lora_broken_paths: frozenset = frozenset()  # what the engine cannot load
 
     def __init_lora_state(self) -> None:
         if not hasattr(self, "_lora_state"):
@@ -162,6 +164,9 @@ class FakeCore:
         if not req.keep_existing:
             self._lora_state = []
         for adapter in req.adapters:
+            if adapter.adapter_path in self.lora_broken_paths:
+                result.error.message = f"cannot load {adapter.adapter_path}"
+                break
             # Simulate commons resolve_effective_lora_scale for list/read-back only.
             resolved = float(adapter.scale) if adapter.HasField("scale") else 1.0
             info = result.adapters.add()
@@ -182,6 +187,7 @@ class FakeCore:
         state = lora_pb.LoraState()
         if self.lora_clear_error:
             state.error.message = self.lora_clear_error
+            state.error.code = 236  # NOT_SUPPORTED
         elif req.clear_all:
             self._lora_state = []
         for adapter_path, scale in self._lora_state:
@@ -197,6 +203,8 @@ class FakeCore:
         self.__init_lora_state()
         self._record("lora_list_proto", len(bytes(state_bytes)))
         state = lora_pb.LoraState()
+        if self.lora_list_error:
+            state.error.message = self.lora_list_error
         for adapter_path, scale in self._lora_state:
             info = state.loaded_adapters.add()
             info.adapter_path = adapter_path
@@ -292,6 +300,7 @@ class FakeCore:
         return self._handle()
 
     def vad_process(self, handle: int, samples: np.ndarray) -> bool:
+        self._record("vad_process", handle, len(samples))
         index = self._vad_index
         self._vad_index += 1
         if not self.vad_decisions:
@@ -390,11 +399,10 @@ class FakeCore:
             self._vad_silence_ms += frame_ms
             if self._vad_silence_ms >= self._vad_min_silence:
                 if self._vad_speech_ms >= self._vad_min_speech:
-                    end_ms = self._vad_at_ms - self._vad_silence_ms + frame_ms
-                    self._emit_activity(
+                    self._emit_activity(  # commons counts the silence too
                         vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_ENDED,
                         self._vad_start_ms,
-                        max(end_ms, self._vad_start_ms),
+                        self._vad_at_ms + frame_ms,
                     )
                 self._vad_in_speech = False
         self._vad_at_ms += frame_ms

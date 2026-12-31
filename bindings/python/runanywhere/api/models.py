@@ -6,6 +6,7 @@ import asyncio
 import os
 import shutil
 import urllib.parse
+from dataclasses import replace
 from typing import AsyncIterator, Iterator, List, Optional
 
 from .._runtime import _CATEGORY_FOR_TYPE, runtime
@@ -50,12 +51,13 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
             message="give a url, a list of files, or a local path",
         )
     files = [CatalogFile(url=u, name=_basename(u)) for u in urls]
-    primary = registration.primary or files[0].name
+    names = [f.name for f in files]
+    models = [name for name in names if not _pick_mmproj([name])]
     return CatalogEntry(
         type=kind,
         files=files,
-        primary=primary,
-        mmproj=_pick_mmproj([f.name for f in files]),
+        primary=registration.primary or (models or names)[0],
+        mmproj=_pick_mmproj(names),
         archive=registration.archive,
         label=registration.label,
     )
@@ -110,11 +112,19 @@ class Models:
         id. The catalog itself lives in this process only.
 
         Raises:
-            SDKException: the registration is incomplete or the category is unsupported.
+            SDKException: the registration is incomplete, the category is unsupported, or
+                another model is loaded with this id; call :meth:`unload` first.
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")
         entry = _entry(model)
+        before = CATALOG.get(model.id)
+        is_same = before is not None and replace(before, label=entry.label) == entry
+        if not is_same and runtime.category_of_resident(model.id) is not None:
+            raise SDKException.invalid_state(
+                f"Model '{model.id}' is currently loaded. Call models.unload('{model.id}') before "
+                "you register another model with this id."
+            )
         if entry.path is not None:
             runtime.register_native(
                 resolve_local(model.id, entry.type, entry.path), model.category
@@ -234,13 +244,9 @@ class Models:
         Raises:
             SDKException: the unload fails.
         """
-        try:
-            category = runtime.category_for(id)
-        except SDKException:
-            return
-        if runtime.resident_id(category) != id:
-            return
-        runtime.unload(category)
+        category = runtime.category_of_resident(id)
+        if category is not None:
+            runtime.unload(category)
 
     async def aunload(self, id: str) -> None:
         """Async form of :meth:`unload` (runs on the loop's default executor)."""

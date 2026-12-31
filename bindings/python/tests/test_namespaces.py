@@ -177,7 +177,19 @@ def test_detect_finds_speech_segments(sdk) -> None:
     result = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=100, min_silence_ms=100))
     assert result.is_speech is True
     assert result.probability == 1.0
-    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(200, 400)]
+    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(200, 500)]
+
+
+def test_detect_measures_the_noise_of_each_recording(sdk) -> None:
+    for _ in range(2):
+        ra.vad.detect(_wav(0.3))
+    calls = [name for name, _args in sdk.calls]
+    # 20 frames for the noise, then the recording from its start, then the detector is gone.
+    one = ["create_vad"] + ["vad_process"] * 20
+    first = calls.index("create_vad")
+    assert calls[first : first + 21] == one
+    assert calls.count("create_vad") == calls.count("unload_vad") == 2
+    assert ra.models.state().loaded == {}
 
 
 def test_detect_feeds_the_last_part_of_a_frame_too(sdk) -> None:
@@ -196,6 +208,21 @@ def test_detect_reports_silence(sdk) -> None:
 def test_activation_threshold_reaches_the_detector(sdk) -> None:
     ra.vad.detect(_wav(0.1), VadOptions(activation_threshold=0.7))
     assert sdk.args_of("create_vad") == (0.7,)
+
+
+def test_activation_threshold_is_set_on_a_model_before_the_stream(sdk, sherpa_dir) -> None:
+    # The core swaps the threshold for each frame when the detector has another one, and that
+    # makes the engine forget what it heard.
+    ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir, activation_threshold=0.7))
+    calls = [name for name, _args in sdk.calls]
+    assert sdk.args_of("vad_set_threshold")[1] == 0.7
+    assert (
+        calls.index("load_vad_model")
+        < calls.index("vad_set_threshold")
+        < calls.index("vad_stream_start")
+    )
+    ra.models.unload(sherpa_dir)
+    assert ra.models.state().loaded == {}
 
 
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
@@ -578,7 +605,7 @@ def test_lora_apply_remove_and_list_round_trip(sdk, gguf, tmp_path) -> None:
     first, second = str(tmp_path / "a.gguf"), str(tmp_path / "b.gguf")
     for path in (first, second):
         with open(path, "wb") as file:
-            file.write(b"gguf")
+            file.write(b"GGUF")
         ra.lora.apply(path)
     # Unset scale must reach commons without a host-side 1.0 default.
     _nbytes, recorded, _keep = [
@@ -596,25 +623,45 @@ def test_lora_apply_remove_and_list_round_trip(sdk, gguf, tmp_path) -> None:
     )
 
 
-def test_lora_remove_keeps_the_set_when_another_file_is_gone(sdk, gguf, tmp_path) -> None:
+@pytest.mark.parametrize("damage", ["gone", "overwritten", "refused by the engine"])
+def test_lora_remove_keeps_the_set_when_another_file_does_not_load(
+    damage: str, sdk, gguf, tmp_path
+) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))
-    here, gone = tmp_path / "here.gguf", tmp_path / "gone.gguf"
-    for path in (here, gone):
-        path.write_bytes(b"gguf")
-        ra.lora.apply(str(path))
-    gone.unlink()
-    with pytest.raises(SDKException, match="gone.gguf"):
-        ra.lora.remove(str(here))
-    assert [adapter.id for adapter in ra.lora.list().applied] == [str(here), str(gone)]
+    paths = [tmp_path / name for name in ("first.gguf", "other.gguf", "third.gguf")]
+    for path in paths:
+        path.write_bytes(b"GGUF")
+        ra.lora.apply(str(path), scale=0.5)
+    left = {str(path) for path in paths}
+    if damage == "gone":
+        paths[1].unlink()
+    elif damage == "overwritten":
+        paths[1].write_bytes(b"other data")
+    else:
+        sdk.lora_broken_paths = {str(paths[1])}
+        left.discard(str(paths[1]))  # nothing can bring this one back
+    with pytest.raises(SDKException, match="other.gguf"):
+        ra.lora.remove(str(paths[0]))
+    applied = ra.lora.list().applied
+    assert {adapter.id for adapter in applied} == left
+    assert {adapter.scale for adapter in applied} == {0.5}
 
 
 def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))
     ra.lora.apply("adapter.gguf")
     sdk.lora_clear_error = "the engine refused"
-    with pytest.raises(SDKException, match="the engine refused"):
+    with pytest.raises(SDKException, match="the engine refused") as refused:
         ra.lora.remove_all()
+    assert refused.value.code == ErrorCode.NOT_SUPPORTED
     assert len(ra.lora.list().applied) == 1
+
+
+def test_lora_list_reports_a_native_failure(sdk, gguf) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    sdk.lora_list_error = "the core refused"
+    with pytest.raises(SDKException, match="the core refused"):
+        ra.lora.list()
 
 
 def test_lora_list_is_empty_without_a_resident_llm(sdk) -> None:

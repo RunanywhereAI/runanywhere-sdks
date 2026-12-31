@@ -448,6 +448,13 @@ class Runtime:
         )
 
     # -- resident models -----------------------------------------------------
+    def category_of_resident(self, model_id: str) -> Optional[ModelCategory]:
+        """The category in which ``model_id`` is loaded, or ``None``."""
+        for category, (resident_id, _handle) in list(self._resident.items()):
+            if resident_id == model_id:
+                return category
+        return None
+
     def resident_id(self, category: ModelCategory) -> Optional[str]:
         """The id of the model currently resident in ``category``, if any."""
         entry = self._resident.get(category)
@@ -625,6 +632,10 @@ class Runtime:
             self._put(ModelCategory.SPEECH_SYNTHESIS, model_id, voice)
             return voice
 
+    def energy_detector(self, threshold: Optional[float] = None) -> Vad:
+        """A new built-in detector, which belongs to the caller."""
+        return Vad(self.core(), self.core().create_vad(threshold))
+
     def vad(self, model_id: Optional[str] = None, threshold: Optional[float] = None) -> Vad:
         """The resident detector: the built-in energy VAD, or a model VAD when ``model_id`` is set."""
         with self._lock:
@@ -636,10 +647,12 @@ class Runtime:
                 return handle  # type: ignore[return-value]
             with self._lock.changing_a_detector():
                 self.unload(ModelCategory.VOICE_ACTIVITY_DETECTION)
-                detector = Vad(self.core(), self.core().create_vad(threshold))
+                detector = self.energy_detector(threshold)
                 if model_id is not None:
                     resolved = self.resolve_for_load(model_id)
                     detector.load_model(resolved.primary, id=model_id)
+                    if threshold is not None:  # the model starts with its own
+                        detector.set_threshold(threshold)
                 self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
                 return detector
 

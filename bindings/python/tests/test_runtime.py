@@ -410,16 +410,76 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
     ra.models.unload("eyes")
     ra.models.unregister("eyes")
 
-    base = "https://example.com/"
     ra.models.register(
-        ModelRegistration(
-            id="eyes",
-            category=ModelCategory.VISION,
-            files=[base + "model.gguf", base + "mmproj-model.gguf"],
-        )
+        ModelRegistration(id="eyes", category=ModelCategory.VISION, path=str(tmp_path))
     )
-    assert CATALOG["eyes"].mmproj == "mmproj-model.gguf"
+    ra.models.load("eyes")
+    loads = [args[:2] for name, args in sdk.calls if name == "load_vlm_model"]
+    assert loads == [(gguf, str(projector))] * 2
+    ra.models.unload("eyes")
     ra.models.unregister("eyes")
+
+    base = "https://example.com/"
+    names = ["mmproj-model.gguf", "model.gguf", "model-large.gguf"]
+    for files, primary, expected in (
+        (names, None, "model.gguf"),
+        (names[1:] + names[:1], None, "model.gguf"),
+        (names, "model-large.gguf", "model-large.gguf"),
+    ):
+        ra.models.register(
+            ModelRegistration(
+                id="eyes",
+                category=ModelCategory.VISION,
+                files=[base + name for name in files],
+                primary=primary,
+            )
+        )
+        assert (CATALOG["eyes"].primary, CATALOG["eyes"].mmproj) == (expected, names[0])
+        ra.models.unregister("eyes")
+
+
+def test_a_loaded_id_cannot_get_another_model(sdk, gguf, tmp_path) -> None:
+    from runanywhere import ModelRegistration
+
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+
+    def register(path: str, label: str) -> None:
+        ra.models.register(
+            ModelRegistration(
+                id="mine", category=ModelCategory.LANGUAGE, path=path, label=label
+            )
+        )
+
+    register(gguf, "one")
+    ra.models.load("mine")
+    register(gguf, "the same model, as an app does at each start")
+    with pytest.raises(SDKException, match="currently loaded"):
+        register(str(other), "two")
+    assert CATALOG["mine"].path == gguf
+    ra.models.unload("mine")
+    register(str(other), "two")
+    ra.models.load("mine")
+    assert [args[0] for name, args in sdk.calls if name == "load_model"] == [gguf, str(other)]
+    ra.models.unload("mine")
+    ra.models.unregister("mine")
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        ModelCategory.SPEECH_RECOGNITION,
+        ModelCategory.SPEECH_SYNTHESIS,
+        ModelCategory.EMBEDDING,
+    ],
+)
+def test_a_registered_id_may_look_like_a_repo(category, sdk, gguf) -> None:
+    from runanywhere import ModelRegistration
+
+    ra.models.register(ModelRegistration(id="company/model", category=category, path=gguf))
+    assert ra.models.load("company/model").id == "company/model"
+    ra.models.unload("company/model")
+    ra.models.unregister("company/model")
 
 
 def test_register_url_adds_a_downloadable_catalog_entry(fake_core) -> None:

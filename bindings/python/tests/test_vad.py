@@ -1,10 +1,47 @@
-"""When the native module frees a voice activity detector and its stream callback."""
+"""The voice activity detector of the native module: what it hears, and when it is freed."""
 
 from __future__ import annotations
 
 import pytest
 
 from conftest import requires_native, run_python
+
+DETECT_IN_A_SHORT_RECORDING = """
+import numpy as np
+
+import runanywhere as ra
+from runanywhere import AudioInput, VadOptions
+
+ra.initialize()
+rng = np.random.default_rng(1)
+room = rng.normal(0, 0.002, 16000).astype(np.float32)
+speech = room.copy()
+speech[6400:11200] += 0.1 * np.sin(np.arange(4800) * 0.1).astype(np.float32)
+
+
+def segments(samples, **options):
+    options = VadOptions(prefix_padding_ms=100, **options)
+    result = ra.vad.detect(AudioInput.float32(samples, 16000), options)
+    return [(segment.start_ms, segment.end_ms) for segment in result.segments]
+
+
+# The result does not depend on the recordings before it.
+for _ in range(2):
+    assert segments(room) == [], "a quiet room"
+    assert segments(speech) == [(300, 1000)], segments(speech)
+    assert segments(speech[6400:11200]) == [(0, 300)], "speech from the first sample to the last"
+    assert segments(speech, activation_threshold=0.5) == [], "louder than this recording"
+    assert segments(np.zeros(0, np.float32)) == []
+kinds = [event.kind.name for event in ra.vad.detect_stream([AudioInput.float32(speech, 16000)])]
+assert kinds == ["SPEECH_STARTED", "SPEECH_ENDED"], kinds
+ra.reset()
+"""
+
+
+@requires_native
+def test_a_short_recording_is_heard_from_its_start(tmp_path) -> None:
+    run_python(DETECT_IN_A_SHORT_RECORDING, home=tmp_path)
+
 
 START_A_FEED = """
 import array
