@@ -67,24 +67,34 @@ public extension RunAnywhere {
             )
 
             let requestId = UUID().uuidString
-            let events = AsyncThrowingStream<TranscriptionEvent, Error> { continuation in
-                let task = Task {
-                    await RunAnywhere.pumpTranscriptionEvents(
-                        partials: partials,
-                        requestId: requestId,
-                        into: continuation
-                    )
-                    continuation.finish()
-                }
-                continuation.onTermination = { @Sendable _ in task.cancel() }
+            let (events, eventContinuation) = AsyncThrowingStream<TranscriptionEvent, Error>.makeStream()
+            let task = Task {
+                await RunAnywhere.pumpTranscriptionEvents(
+                    partials: partials,
+                    requestId: requestId,
+                    into: eventContinuation
+                )
+                eventContinuation.finish()
             }
+            eventContinuation.onTermination = { @Sendable _ in task.cancel() }
 
             return SttStream(
                 events: events,
                 pushHandler: { frame in
                     // The native session reads 16-bit samples.
                     let isFloat = format.encoding == .pcmF32Le
-                    audioContinuation.yield(isFloat ? RunAnywhere.float32ToPcm16(frame.samples) : frame.samples)
+                    let pcm16 = isFloat ? RunAnywhere.float32ToPcm16(frame.samples) : frame.samples
+                    guard pcm16.isEmpty, !frame.samples.isEmpty else {
+                        audioContinuation.yield(pcm16)
+                        return
+                    }
+                    eventContinuation.yield(.failed(requestId: requestId, error: SDKException(
+                        code: .invalidInput,
+                        message: "A float audio frame ends inside a sample",
+                        category: .validation
+                    )))
+                    eventContinuation.finish()
+                    audioContinuation.finish()
                 },
                 flushHandler: { /* frames are fed to the native session as they arrive */ },
                 finishHandler: { audioContinuation.finish() },
