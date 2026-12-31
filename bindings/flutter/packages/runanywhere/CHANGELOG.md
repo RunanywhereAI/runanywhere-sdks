@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - RAG: BM25, reciprocal rank fusion and vector store settings on query options.
-- Structured output: the mode is explicit on every SDK.
+- `StructuredOutput` takes a `mode`: `constrained`, `validationOnly` or `repair`. Only llama.cpp enforces `constrained`.
 - Segmentation returns confidence masks.
 
 ### Fixed
@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Minified Android apps keep the HTTP transport classes.
 - Log level settings reach the native logger.
 - The caller's system prompt is kept during structured generation.
-- An explicit zero for `topP`, `maxOutputTokens` and `repeatPenalty` is respected.
+- An explicit zero for `topP` is respected.
 - An incomplete directory listing is an error instead of an empty list.
 
 ## [0.20.40] - 2026-10-17

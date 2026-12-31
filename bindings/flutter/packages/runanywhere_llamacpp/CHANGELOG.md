@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.21.0] - 2026-12-31
 
 - llama.cpp v1.2.0.
-- Decision models, including pplx-decider v1.2.
+- The engine runs decision models, including pplx-decider v1.2. Flutter has no API for decisions yet.
 
 ## [0.20.40] - 2026-10-17
 
