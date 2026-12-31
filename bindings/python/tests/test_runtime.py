@@ -317,6 +317,22 @@ def test_list_and_get_describe_catalog_models(fake_core) -> None:
     assert ra.models.get(infos[0].id).id == infos[0].id
 
 
+def test_a_list_reads_the_folder_of_each_model_once(sdk, tmp_path, monkeypatch) -> None:
+    from runanywhere import ModelRegistration
+
+    ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=str(tmp_path)))
+    read: list = []
+    monkeypatch.setattr("runanywhere.download._dir_size", lambda folder: read.append(folder) or 7)
+    infos = {info.id: info for info in ra.models.list()}
+    assert len(read) == len(set(read)) == len(infos) == len(CATALOG)
+    assert (infos["mine"].downloaded, infos["mine"].size_bytes) == (True, 7)
+    read.clear()
+    ra.models.get("mine")
+    assert read == [str(tmp_path)]
+    # What the app keeps in its own folder is not storage of the SDK.
+    assert ra.models.state().storage_used_bytes == 7 * (len(CATALOG) - 1)
+
+
 def test_model_refresh_serializes_options(sdk) -> None:
     """Refresh options are serialized into the native protobuf request."""
     from runanywhere import ModelRefreshOptions

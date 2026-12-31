@@ -501,20 +501,20 @@ class Runtime:
     def model_info(self, model_id: str) -> ModelInfo:
         """Describe a model from the catalog plus its on-disk state."""
         entry = CATALOG.get(model_id)
-        status = model_status().get(model_id)
-        category = _CATEGORY_FOR_TYPE[entry.type] if entry is not None else ModelCategory.UNKNOWN
-        framework = entry.framework if entry is not None else None
-        if framework is None and entry is not None:
+        if entry is None:
+            return ModelInfo(id=model_id)
+        status = model_status(model_id, entry)
+        category = _CATEGORY_FOR_TYPE[entry.type]
+        framework = entry.framework
+        if framework is None:
             framework = _default_framework(category, entry.primary)
         return ModelInfo(
             id=model_id,
             category=category,
-            name=(entry.label if entry is not None else None),
-            downloaded=bool(status and status.downloaded),
-            size_bytes=(status.size_bytes if status else 0),
-            local_path=(
-                (entry.path or os.path.join(models_root(), model_id)) if entry is not None else None
-            ),
+            name=entry.label,
+            downloaded=status.downloaded,
+            size_bytes=status.size_bytes,
+            local_path=entry.path or os.path.join(models_root(), model_id),
             framework=framework,
         )
 
@@ -545,9 +545,9 @@ class Runtime:
         loaded = {cat: self.model_info(mid) for cat, (mid, _handle) in self._resident.items()}
         root = models_root()
         used = sum(
-            status.size_bytes
-            for model_id, status in model_status().items()
-            if (entry := CATALOG.get(model_id)) is not None and entry.path is None
+            model_status(model_id, entry).size_bytes
+            for model_id, entry in list(CATALOG.items())
+            if entry.path is None
         )
         try:
             os.makedirs(root, exist_ok=True)

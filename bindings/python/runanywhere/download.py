@@ -13,7 +13,7 @@ import urllib.request
 from dataclasses import replace
 from typing import Callable
 
-from .catalog import CATALOG, is_catalog_id
+from .catalog import CATALOG, CatalogEntry, is_catalog_id
 from .errors import ErrorCode, SDKException
 from .results import DownloadProgress, ModelStatus, ResolvedModel
 
@@ -79,27 +79,20 @@ def _path_size(path: str) -> int:
         return 0
 
 
-def model_status(root: str | None = None) -> dict[str, ModelStatus]:
-    """Downloaded state + on-disk size for every catalog model."""
-    base = root if root is not None else models_root()
-    out: dict[str, ModelStatus] = {}
-    for model_id, entry in CATALOG.items():
-        if entry.path is not None:
-            out[model_id] = ModelStatus(
-                downloaded=path_exists(entry.path), size_bytes=_path_size(entry.path)
-            )
-            continue
-        directory = os.path.join(base, model_id)
-        # Archives: the extracted primary is the completeness signal (the .tar.bz2 is
-        # removed after extract). Everything else: EVERY file must be present — a VLM
-        # missing its mmproj, or an embedder missing vocab.txt, is not loadable, so a
-        # primary-only check would wrongly report it downloaded.
-        if entry.archive:
-            downloaded = path_exists(os.path.join(directory, entry.primary))
-        else:
-            downloaded = all(path_exists(os.path.join(directory, f.name)) for f in entry.files)
-        out[model_id] = ModelStatus(downloaded=downloaded, size_bytes=_dir_size(directory))
-    return out
+def model_status(model_id: str, entry: CatalogEntry) -> ModelStatus:
+    """Downloaded state + on-disk size of one catalog model."""
+    if entry.path is not None:
+        return ModelStatus(downloaded=path_exists(entry.path), size_bytes=_path_size(entry.path))
+    directory = os.path.join(models_root(), model_id)
+    # Archives: the extracted primary is the completeness signal (the .tar.bz2 is
+    # removed after extract). Everything else: EVERY file must be present — a VLM
+    # missing its mmproj, or an embedder missing vocab.txt, is not loadable, so a
+    # primary-only check would wrongly report it downloaded.
+    if entry.archive:
+        downloaded = path_exists(os.path.join(directory, entry.primary))
+    else:
+        downloaded = all(path_exists(os.path.join(directory, f.name)) for f in entry.files)
+    return ModelStatus(downloaded=downloaded, size_bytes=_dir_size(directory))
 
 
 def _open(url: str, headers: dict[str, str], timeout: float):

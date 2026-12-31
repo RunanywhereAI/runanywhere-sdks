@@ -113,9 +113,12 @@ print(result.tool_calls, result.text)
 ## Vision, speech, and voice
 
 ```python
-from runanywhere import AudioInput, ImageInput, SttOptions, TtsOptions
+from runanywhere import AudioInput, ImageInput, LlmOptions, SttOptions, TtsOptions
 
-print(ra.vlm.generate(ImageInput.file("photo.jpg"), "Describe this image.").text)
+answer = ra.vlm.generate(
+    ImageInput.file("photo.jpg"), "Describe this image.", LlmOptions(model="smolvlm-256m")
+)
+print(answer.text)
 
 transcript = ra.stt.transcribe(AudioInput.file("speech.wav"), SttOptions(model="whisper-base"))
 audio = ra.tts.synthesize("Hello from RunAnywhere.", TtsOptions(voice="piper-amy"))
