@@ -248,6 +248,10 @@ static std::vector<rac_model_info_t*> parse_models_json(const char* json_str, si
             model->category = RAC_MODEL_CATEGORY_SPEAKER_DIARIZATION;
         else if (category == "semantic-segmentation" || category == "segmentation")
             model->category = RAC_MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
+        else if (category == "ocr")
+            model->category = RAC_MODEL_CATEGORY_OCR;
+        else if (category == "decision")
+            model->category = RAC_MODEL_CATEGORY_DECISION;
         else if (category == "multimodal")
             model->category = RAC_MODEL_CATEGORY_MULTIMODAL;
         else
@@ -972,6 +976,10 @@ static ModelCategory category_from_assignment_token(const std::string& token) {
                 return runanywhere::v1::MODEL_CATEGORY_SPEAKER_DIARIZATION;
             case 11:
                 return runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
+            case 13:
+                return runanywhere::v1::MODEL_CATEGORY_OCR;
+            case 14:
+                return runanywhere::v1::MODEL_CATEGORY_DECISION;
             default:
                 return runanywhere::v1::MODEL_CATEGORY_UNSPECIFIED;
         }
@@ -1011,6 +1019,10 @@ static ModelCategory category_from_assignment_token(const std::string& token) {
         lower == "semantic-segmentation") {
         return runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
     }
+    if (lower == "ocr")
+        return runanywhere::v1::MODEL_CATEGORY_OCR;
+    if (lower == "decision")
+        return runanywhere::v1::MODEL_CATEGORY_DECISION;
     return runanywhere::v1::MODEL_CATEGORY_UNSPECIFIED;
 }
 
