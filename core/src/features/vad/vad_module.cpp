@@ -882,7 +882,6 @@ extern "C" rac_result_t rac_vad_component_load_model(rac_handle_t handle, const 
     (void)model_name;  // Reserved for future use
 
     auto* component = reinterpret_cast<rac_vad_component*>(handle);
-    std::lock_guard<std::mutex> lock(component->mtx);
 
     // Clear any prior proto-stream callback
     // registration BEFORE re-creating the internal model service. The
@@ -893,8 +892,11 @@ extern "C" rac_result_t rac_vad_component_load_model(rac_handle_t handle, const 
     rac_vad_unset_stream_proto_callback(handle);
     // Drain any in-flight dispatcher bound to the
     // previous model before swapping in the new one so user_data captured by
-    // the previous registration can be safely freed.
+    // the previous registration can be safely freed. This is done before the
+    // component is locked: a callback that runs may call the same component.
     rac_vad_proto_quiesce();
+
+    std::lock_guard<std::mutex> lock(component->mtx);
 
     // Unload any previously loaded model
     if (component->model_service) {

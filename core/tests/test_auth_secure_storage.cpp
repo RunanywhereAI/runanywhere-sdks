@@ -3,12 +3,17 @@
  * @brief Fail-closed auth persistence and secure-storage status coverage.
  */
 
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
 
 namespace {
@@ -93,6 +98,103 @@ constexpr const char* kAuthResponse =
 constexpr const char* kAuthResponseWithoutOptionalIdentity =
     R"({"access_token":"access-2","refresh_token":"refresh-2","token_type":"bearer","expires_in":3600})";
 
+/** While the app starts with one key after another, a thread reads the key and then the token. */
+void run_reads_during_a_switch() {
+    constexpr int kAccounts = 3000;
+    std::atomic<bool> done{false};
+    std::atomic<int> old_tokens{0};
+    std::thread reader([&] {
+        while (!done) {
+            const int key = std::atoi(rac_state_get_api_key());
+            const char* token = rac_auth_get_access_token();
+            if (token != nullptr && std::atoi(token) < key) {
+                ++old_tokens;
+            }
+        }
+    });
+    for (int account = 1; account <= kAccounts; ++account) {
+        const std::string name = std::to_string(account);
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, name.c_str(), "https://api.example.test",
+                             "device");
+        (void)rac_auth_handle_authenticate_response(
+            (R"({"access_token":")" + name + R"(","refresh_token":"refresh","expires_in":3600})")
+                .c_str());
+    }
+    done = true;
+    reader.join();
+    CHECK(rac_auth_is_authenticated(), "the last account is signed in");
+    CHECK(old_tokens == 0, "a token of the last account is never read with the new key");
+    rac_state_shutdown();
+    rac_auth_reset();
+}
+
+/** A thread loads the stored tokens while the app starts with a key and without one in turn. */
+void run_loads_during_a_switch(const FakeSecureStorage& stored) {
+    constexpr int kStarts = 3000;
+    const auto start = [](const char* api_key) {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, api_key, "https://api.example.test", "device");
+    };
+    start("key");
+    CHECK(rac_auth_handle_authenticate_response(kAuthResponse) == RAC_SUCCESS, "signed in");
+    std::atomic<bool> done{false};
+    std::thread loader([&] {
+        while (!done) {
+            (void)rac_auth_load_stored_tokens();
+        }
+    });
+    int tokens_without_a_key = 0;
+    for (int i = 0; i < kStarts; ++i) {
+        start("");
+        tokens_without_a_key += rac_auth_get_access_token() != nullptr ? 1 : 0;
+        start("key");
+    }
+    done = true;
+    loader.join();
+    CHECK(tokens_without_a_key == 0, "a start without a key has no token");
+    CHECK(stored.values.count(RAC_KEY_ACCESS_TOKEN) == 1, "the stored account is kept for the key");
+    rac_state_shutdown();
+    rac_auth_reset();
+}
+
+void run_restore_of_long_tokens() {
+    const std::string access_token(5000, 'a');
+    const std::string refresh_token(5000, 'r');
+    const std::string answer = R"({"access_token":")" + access_token + R"(","refresh_token":")" +
+                               refresh_token + R"(","device_id":"d","expires_in":3600})";
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
+    CHECK(rac_auth_handle_authenticate_response(answer.c_str()) == RAC_SUCCESS, "signed in");
+    rac_state_shutdown();
+    rac_auth_reset();
+    CHECK(rac_auth_load_stored_tokens() == RAC_SUCCESS, "long tokens are restored");
+    const char* restored = rac_auth_get_access_token();
+    CHECK(restored && access_token == restored, "the access token whole");
+    char* request = rac_auth_build_refresh_request();
+    CHECK(request && std::string(request).find(refresh_token) != std::string::npos,
+          "the refresh token too");
+    std::free(request);
+    rac_auth_reset();
+}
+
+/** Some platforms restore before the start says which account it is. */
+void run_restore_before_a_start(FakeSecureStorage& stored) {
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
+    CHECK(rac_auth_handle_authenticate_response(kAuthResponse) == RAC_SUCCESS, "signed in");
+    rac_state_shutdown();
+    rac_auth_reset();
+    CHECK(rac_auth_load_stored_tokens() == RAC_SUCCESS, "what was stored together is restored");
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, "key", "https://api.example.test", "device");
+    CHECK(rac_auth_is_authenticated(), "and a start with the same account keeps it");
+    rac_state_shutdown();
+    rac_auth_reset();
+
+    const std::string refresh_token =
+        std::exchange(stored.values[RAC_KEY_REFRESH_TOKEN], "of-another-account");
+    CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_FILE_NOT_FOUND, "a mix is not");
+    CHECK(!rac_auth_is_authenticated(), "and signs nobody in");
+    stored.values[RAC_KEY_REFRESH_TOKEN] = refresh_token;
+    CHECK(rac_auth_load_stored_tokens() == RAC_SUCCESS, "until the other process has stored all");
+}
+
 }  // namespace
 
 int main() {
@@ -132,7 +234,8 @@ int main() {
     CHECK(rac_auth_handle_authenticate_response(kAuthResponse) == RAC_ERROR_SECURE_STORAGE_FAILED,
           "authentication reports durable persistence failure");
     CHECK(!rac_auth_is_authenticated(), "persistence failure clears in-memory auth state");
-    CHECK(fake.delete_calls == 5, "persistence rollback attempts every auth-key deletion");
+    // Without an API key there is no account to store, so saving deletes that one too.
+    CHECK(fake.delete_calls == 1 + 6, "persistence rollback attempts every auth-key deletion");
     CHECK(fake.values.empty(), "persistence rollback removes partial durable state");
 
     fake.failing_store_key.clear();
@@ -143,7 +246,8 @@ int main() {
     fake.delete_calls = 0;
     CHECK(rac_auth_handle_refresh_response(kAuthResponseWithoutOptionalIdentity) == RAC_SUCCESS,
           "refresh succeeds when optional identity is omitted");
-    CHECK(fake.delete_calls == 3, "refresh deletes every omitted optional identity value");
+    CHECK(fake.delete_calls == 4,
+          "refresh deletes every omitted optional identity value, and the account without a key");
     CHECK(fake.values.size() == 2 && fake.values.count(RAC_KEY_ACCESS_TOKEN) == 1 &&
               fake.values.count(RAC_KEY_REFRESH_TOKEN) == 1,
           "durable auth snapshot contains no stale optional identity");
@@ -152,7 +256,7 @@ int main() {
     fake.delete_calls = 0;
     CHECK(rac_auth_clear() == RAC_ERROR_SECURE_STORAGE_FAILED,
           "logout reports a durable deletion failure");
-    CHECK(fake.delete_calls == 5, "logout attempts every deletion after one fails");
+    CHECK(fake.delete_calls == 6, "logout attempts every deletion after one fails");
     CHECK(!rac_auth_is_authenticated(), "logout always clears process-local auth state");
     CHECK(fake.values.size() == 1 && fake.values.count(RAC_KEY_REFRESH_TOKEN) == 1,
           "only the injected failed deletion remains persisted");
@@ -242,6 +346,10 @@ int main() {
     }
 
     rac_auth_clear();
+    run_reads_during_a_switch();
+    run_loads_during_a_switch(fake);
+    run_restore_of_long_tokens();
+    run_restore_before_a_start(fake);
 
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;

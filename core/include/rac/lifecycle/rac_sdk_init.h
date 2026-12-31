@@ -126,6 +126,25 @@ RAC_API rac_result_t rac_sdk_init_phase2_proto(const uint8_t* in_request_bytes, 
  */
 RAC_API rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult);
 
+/**
+ * @brief The access token for a request that is about to be sent.
+ *
+ * An access token lives for hours and an app can run for longer. This renews one
+ * that is about to expire (refresh first, the API key when the refresh is
+ * refused) and returns the result. It blocks on the network while it renews, so
+ * call it from a thread that may send HTTP, without a lock that the transport
+ * needs: only one thread renews, the others wait for it. A core built without
+ * protobuf or for the browser does not renew here and always returns the token
+ * it has.
+ *
+ * @return The token, or NULL when the SDK is not signed in, also because the
+ *         backend refused both the refresh and the API key (401 or 403), or
+ *         because the app signed out or switched to another account meanwhile.
+ *         When the renewal fails for any other reason, the token it had. Valid
+ *         until the next rac_auth_* or rac_sdk_* call on this thread.
+ */
+RAC_API const char* rac_sdk_get_fresh_access_token(void);
+
 #ifdef __cplusplus
 }
 #endif

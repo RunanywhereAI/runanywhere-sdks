@@ -5,19 +5,25 @@
  * Handles event queuing, batching by modality, and HTTP callbacks.
  */
 
+#include "telemetry_manager_internal.h"
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../device/rac_device_live_state_internal.h"
+#include "core/internal/sdk_state_internal.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
@@ -48,6 +54,12 @@ struct rac_telemetry_manager {
     // session/operation id, so the dashboard can group a run's telemetry and no
     // row has a blank Session Id. Generated at manager creation.
     std::string sdk_session_id;
+    // The run that the lists below belong to; see drop_other_runs(). A list takes an event, or
+    // what a flush took out of it, only while the run that it is from goes on; checked under the
+    // list's lock.
+    uint32_t run = rac::telemetry::current_run();
+    // The manager goes by the runs of the SDK since it was made; see rac::state::account_need().
+    const uint32_t made_at = rac::state::shutdown_count();
 
     // HTTP callback
     rac_telemetry_http_callback_t http_callback;
@@ -57,6 +69,7 @@ struct rac_telemetry_manager {
     // enqueues each request here and signals http_wakeup instead of invoking
     // http_callback directly — see rac_telemetry_manager_poll_http_request.
     struct PendingHttpRequest {
+        uint32_t batch_id;
         std::string endpoint;
         std::string json;
         bool requires_auth;
@@ -77,7 +90,8 @@ struct rac_telemetry_manager {
     // Cap the poll-path HTTP queue (drop-oldest) — it was unbounded, so a
     // platform that never drains (Flutter isolate gone) grew it without limit.
     static constexpr size_t MAX_HTTP_QUEUE_SIZE = 64;
-    int64_t last_flush_time_ms = 0;  // Track last flush time for timeout
+    // For the timeout. A platform's timer flushes on another thread than the events come from.
+    std::atomic<int64_t> last_flush_time_ms{0};
 
     // Live device-state snapshot cached across events. Sampling goes through
     // the device manager's platform callback (JNI/Swift/FFI), so a short TTL
@@ -94,6 +108,7 @@ struct rac_telemetry_manager {
     // flush. Safe at-least-once: the backend dedupes on the per-event unique
     // id, so a batch retried after an ambiguous failure never double-counts.
     struct PendingBatch {
+        uint32_t id = 0;
         std::string endpoint;
         std::string json;
         int attempts = 0;
@@ -103,9 +118,13 @@ struct rac_telemetry_manager {
     std::deque<PendingBatch> retry_queue;
     std::mutex retry_mutex;
     static constexpr int MAX_SEND_ATTEMPTS = 3;
-    static constexpr size_t MAX_RETRY_QUEUE = 16;
-    static constexpr size_t MAX_INFLIGHT = 16;
+    static constexpr size_t MAX_RETRY_QUEUE = MAX_HTTP_QUEUE_SIZE;
+    // Every batch in the HTTP queue is also in flight, as are those polled last.
+    static constexpr size_t MAX_INFLIGHT = MAX_HTTP_QUEUE_SIZE + 16;
     static constexpr int64_t RETRY_BASE_DELAY_MS = 5000;
+    // One flush starts no further retry after this long. A platform that sends inside the
+    // callback waits for its timeout on each one when the backend does not answer.
+    static constexpr int64_t RESEND_BUDGET_MS = 5000;
 };
 
 // =============================================================================
@@ -113,6 +132,52 @@ struct rac_telemetry_manager {
 // =============================================================================
 
 namespace {
+
+std::atomic<uint32_t> g_run{0};  // see rac::telemetry::current_run()
+
+/**
+ * Forgets the events and batches of an earlier run, and those being sent. Every way in asks for
+ * this, because a manager that is not the SDK's sink hears of no start.
+ */
+void drop_other_runs(rac_telemetry_manager_t* manager);
+
+// A batch that this thread was handed; its id is 0 when there is none.
+struct HandedBatch {
+    uint32_t id = 0;
+    uint32_t run = 0;
+};
+
+// The batch whose HTTP callback is running on this thread, and the one this
+// thread polled last. Platforms read them through rac_telemetry_current_batch_id()
+// and rac_telemetry_current_batch_run().
+thread_local HandedBatch t_callback_batch;
+thread_local HandedBatch t_polled_batch;
+
+const HandedBatch& handed_batch() {
+    return t_callback_batch.id != 0 ? t_callback_batch : t_polled_batch;
+}
+
+/**
+ * Sending a batch can ask for a token, and that publishes these events: the answer to a sign-in
+ * can ask for a registration of the device. A batch of their own would ask again, so they go with
+ * the next one. The end of a start sends one.
+ */
+bool comes_from_token_request(const char* event_type) {
+    const std::string_view type = event_type;
+    return type.substr(0, 5) == "auth." || type == "device" || type == "device.registered" ||
+           type == "device.registration.failed";
+}
+
+// Ids are unique across managers: a late outcome from a destroyed manager must
+// not match a batch of the one that replaced it. 0 means "no batch".
+uint32_t next_batch_id() {
+    static std::atomic<uint32_t> last{0};
+    uint32_t id = 0;
+    while (id == 0) {
+        id = ++last;
+    }
+    return id;
+}
 
 // Get current timestamp in milliseconds
 int64_t get_current_timestamp_ms() {
@@ -305,16 +370,17 @@ void rac_telemetry_manager_destroy(rac_telemetry_manager_t* manager) {
     rac_telemetry_manager_flush(manager);
 
     // Anything still queued (e.g. flush deferred pre-auth) is freed, not sent
+    std::vector<rac_telemetry_payload_t> unsent;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
-        if (!manager->queue.empty()) {
-            RAC_LOG_WARNING("Telemetry", "Dropping %zu unsent telemetry event(s) on destroy",
-                            manager->queue.size());
-        }
-        for (auto& event : manager->queue) {
-            free_payload_strings(event);
-        }
-        manager->queue.clear();
+        unsent.swap(manager->queue);
+    }
+    if (!unsent.empty()) {
+        RAC_LOG_WARNING("Telemetry", "Dropping %zu unsent telemetry event(s) on destroy",
+                        unsent.size());
+    }
+    for (auto& event : unsent) {
+        free_payload_strings(event);
     }
 
     delete manager;
@@ -356,14 +422,17 @@ rac_result_t rac_telemetry_manager_poll_http_request(rac_telemetry_manager_t* ma
         return RAC_ERROR_INVALID_ARGUMENT;
     }
 
+    drop_other_runs(manager);
+    t_polled_batch = {};
     rac_telemetry_manager::PendingHttpRequest req;
     {
         std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
-        if (manager->http_queue.empty()) {
+        if (manager->http_queue.empty() || manager->run != g_run) {
             return RAC_ERROR_NOT_FOUND;
         }
         req = std::move(manager->http_queue.front());
         manager->http_queue.pop_front();
+        t_polled_batch = {req.batch_id, manager->run};
     }
 
     // Framing: [u8 requires_auth][u32 LE endpoint_len][endpoint utf8][json utf8].
@@ -483,13 +552,16 @@ void stamp_live_device_state(rac_telemetry_manager_t* manager, rac_telemetry_pay
     copy.online_core_count = rac_cpu_online_core_count();
 }
 
-}  // namespace
-
-rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
-                                         const rac_telemetry_payload_t* payload) {
-    if (!manager || !payload) {
+// `run` is read when the event comes in: the app can start with another account while it is told
+// about the event or the device is read, and the event is not for that one.
+rac_result_t track_event(rac_telemetry_manager_t* manager, const rac_telemetry_payload_t* payload,
+                         uint32_t run) {
+    // The backend refuses a whole batch for one event without a type.
+    if (!payload || !payload->event_type || payload->event_type[0] == '\0') {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+
+    drop_other_runs(manager);
 
     // Deep copy payload for queue
     rac_telemetry_payload_t copy = *payload;
@@ -519,19 +591,31 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
     copy.output_format = dup_string(payload->output_format);
     copy.routed_backend = dup_string(payload->routed_backend);
 
+    bool is_full = false;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
-        if (manager->queue.size() >= rac_telemetry_manager::MAX_QUEUE_SIZE) {
-            RAC_LOG_WARNING("Telemetry", "Queue full (%zu events), dropping oldest",
-                            manager->queue.size());
+        if (run != g_run) {
+            free_payload_strings(copy);
+            return RAC_SUCCESS;
+        }
+        is_full = manager->queue.size() >= rac_telemetry_manager::MAX_QUEUE_SIZE;
+        if (is_full) {
             free_payload_strings(manager->queue.front());
             manager->queue.erase(manager->queue.begin());
         }
         manager->queue.push_back(copy);
     }
+    if (is_full) {
+        RAC_LOG_WARNING("Telemetry", "Queue full (%zu events), dropped the oldest",
+                        rac_telemetry_manager::MAX_QUEUE_SIZE);
+    }
 
     // Use WARN level for production visibility (INFO is filtered in production)
     RAC_LOG_DEBUG("Telemetry", "Telemetry event queued: %s", payload->event_type);
+
+    if (comes_from_token_request(payload->event_type)) {
+        return RAC_SUCCESS;
+    }
 
     // Auto-flush logic
     if (!manager->http_callback && !manager->http_wakeup) {
@@ -541,7 +625,7 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
 
     bool should_flush = false;
     size_t queue_size = 0;
-    int64_t current_time = get_current_timestamp_ms();
+    const int64_t since_last_flush = get_current_timestamp_ms() - manager->last_flush_time_ms;
 
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
@@ -563,11 +647,10 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
                           queue_size, rac_telemetry_manager::BATCH_SIZE_PRODUCTION);
         }
         // Flush if timeout reached (5 seconds since last flush)
-        else if (manager->last_flush_time_ms > 0 && (current_time - manager->last_flush_time_ms) >=
-                                                        rac_telemetry_manager::BATCH_TIMEOUT_MS) {
+        else if (since_last_flush >= rac_telemetry_manager::BATCH_TIMEOUT_MS) {
             should_flush = true;
             RAC_LOG_DEBUG("Telemetry", "Auto-flushing: timeout reached (%lld ms since last flush)",
-                          current_time - manager->last_flush_time_ms);
+                          static_cast<long long>(since_last_flush));
         }
     }
 
@@ -578,6 +661,14 @@ rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
     }
 
     return RAC_SUCCESS;
+}
+
+}  // namespace
+
+rac_result_t rac_telemetry_manager_track(rac_telemetry_manager_t* manager,
+                                         const rac_telemetry_payload_t* payload) {
+    return manager ? track_event(manager, payload, rac::telemetry::current_run())
+                   : RAC_ERROR_INVALID_ARGUMENT;
 }
 
 #if defined(RAC_HAVE_PROTOBUF)
@@ -927,6 +1018,11 @@ bool telemetry_records(const SDKEvent& ev) {
 
 rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
                                                const uint8_t* sdk_event_bytes, size_t len) {
+    return rac::telemetry::track(manager, rac::telemetry::current_run(), sdk_event_bytes, len);
+}
+
+rac_result_t rac::telemetry::track(rac_telemetry_manager_t* manager, uint32_t run,
+                                   const uint8_t* sdk_event_bytes, size_t len) {
     if (!manager) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
@@ -1588,7 +1684,7 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
         }
     }
 
-    rac_result_t result = rac_telemetry_manager_track(manager, &payload);
+    rac_result_t result = track_event(manager, &payload, run);
 
     if (result == RAC_SUCCESS && manager->environment != RAC_ENV_DEVELOPMENT && is_completion &&
         (manager->http_callback || manager->http_wakeup)) {
@@ -1606,6 +1702,11 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
     return manager ? RAC_SUCCESS : RAC_ERROR_INVALID_ARGUMENT;
 }
 
+rac_result_t rac::telemetry::track(rac_telemetry_manager_t* manager, uint32_t /*run*/,
+                                   const uint8_t* sdk_event_bytes, size_t len) {
+    return rac_telemetry_manager_track_proto(manager, sdk_event_bytes, len);
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 // =============================================================================
@@ -1614,43 +1715,94 @@ rac_result_t rac_telemetry_manager_track_proto(rac_telemetry_manager_t* manager,
 
 namespace {
 
-// Deliver one serialized batch and record it in the in-flight window so
-// rac_telemetry_manager_http_complete can retry it on failure. Delivery is
-// FIFO per manager (URLSession/OkHttp callbacks preserve submission order for
-// these sequential posts), so completions are matched front-of-queue; a
-// mismatch only re-sends a real batch, which the backend dedupes by event id.
-void send_batch_json(rac_telemetry_manager_t* manager, const std::string& endpoint,
-                     const char* json, size_t json_len, int attempts) {
+// Deliver one serialized batch of this run and record it in the in-flight window
+// so its completion can retry it on failure.
+void send_batch_json(rac_telemetry_manager_t* manager, uint32_t run, const std::string& endpoint,
+                     const char* json, size_t json_len, int attempts, bool requires_auth) {
+    const uint32_t batch_id = next_batch_id();
     {
         std::lock_guard<std::mutex> lock(manager->retry_mutex);
+        if (run != g_run) {
+            return;
+        }
         while (manager->inflight.size() >= rac_telemetry_manager::MAX_INFLIGHT) {
             // Platform never reported these completions — age them out.
             manager->inflight.pop_front();
         }
-        manager->inflight.push_back({endpoint, std::string(json, json_len), attempts, 0});
+        manager->inflight.push_back({batch_id, endpoint, std::string(json, json_len), attempts, 0});
     }
 
     if (manager->http_wakeup) {
         // Isolate-safe path: enqueue an owned copy and signal the platform to
         // drain it from its own thread/isolate (see poll_http_request). Used
         // by Flutter, whose Dart FFI data callbacks are isolate-bound.
+        bool is_full = false;
         {
             std::lock_guard<std::mutex> lock(manager->http_queue_mutex);
-            while (manager->http_queue.size() >= rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE) {
-                RAC_LOG_WARNING("Telemetry",
-                                "HTTP queue full (%zu) — dropping oldest pending batch",
-                                manager->http_queue.size());
+            if (run != g_run) {
+                return;
+            }
+            is_full = manager->http_queue.size() >= rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE;
+            if (is_full) {
                 manager->http_queue.pop_front();
             }
-            manager->http_queue.push_back({endpoint, std::string(json, json_len), true});
+            manager->http_queue.push_back(
+                {batch_id, endpoint, std::string(json, json_len), requires_auth});
+        }
+        if (is_full) {
+            RAC_LOG_WARNING("Telemetry", "HTTP queue full (%zu) — dropped oldest pending batch",
+                            rac_telemetry_manager::MAX_HTTP_QUEUE_SIZE);
         }
         manager->http_wakeup(manager->http_wakeup_user_data);
     } else if (manager->http_callback) {
-        manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len, RAC_TRUE);
+        const HandedBatch outer_batch = t_callback_batch;
+        t_callback_batch = {batch_id, run};
+        manager->http_callback(manager->http_user_data, endpoint.c_str(), json, json_len,
+                               requires_auth ? RAC_TRUE : RAC_FALSE);
+        t_callback_batch = outer_batch;
     }
 }
 
+void drop_other_runs(rac_telemetry_manager_t* manager) {
+    // All at once, or a flush in between takes old events for those of the new run.
+    const std::scoped_lock lock(manager->queue_mutex, manager->http_queue_mutex,
+                                manager->retry_mutex);
+    const uint32_t run = g_run;
+    if (manager->run == run) {
+        return;
+    }
+    manager->run = run;
+    for (auto& event : manager->queue) {
+        free_payload_strings(event);
+    }
+    manager->queue.clear();
+    manager->http_queue.clear();
+    manager->retry_queue.clear();
+    manager->inflight.clear();
+}
+
 }  // namespace
+
+uint32_t rac::telemetry::current_run() {
+    return g_run;
+}
+
+void rac::telemetry::start_run_of_another_account(rac_telemetry_manager_t* sink) {
+    ++g_run;
+    if (sink) {
+        drop_other_runs(sink);
+    }
+}
+
+rac_result_t rac::telemetry::flush_with_failed_batches(rac_telemetry_manager_t* manager) {
+    {
+        std::lock_guard<std::mutex> lock(manager->retry_mutex);
+        for (auto& batch : manager->retry_queue) {
+            batch.next_attempt_ms = 0;
+        }
+    }
+    return rac_telemetry_manager_flush(manager);
+}
 
 rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     if (!manager) {
@@ -1667,17 +1819,25 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     // is fire-and-forget). Keep events queued — rac_auth_handle_*_response
     // kicks a flush the moment a token lands. Keyless staging never expects a
     // token: events flush unauthenticated and the backend attributes them to
-    // the PUBLIC org.
-    if (rac_env_auth_expected(manager->environment, rac_state_get_api_key()) &&
-        !rac_auth_is_authenticated()) {
+    // the PUBLIC org. The first event of a start is published before the key is
+    // known, so it waits for the next one.
+    const uint32_t run = rac::telemetry::current_run();
+    drop_other_runs(manager);
+    using rac::state::AccountNeed;
+    const AccountNeed need = rac::state::account_need(manager->made_at);
+    // An app can use the telemetry without the SDK, in the environment of its manager.
+    const bool requires_auth = need == AccountNeed::kNoRun
+                                   ? rac_env_auth_expected(manager->environment, nullptr)
+                                   : need == AccountNeed::kYes;
+    if (need == AccountNeed::kStarting || (requires_auth && !rac_auth_is_authenticated())) {
         size_t queued = 0;
         {
             std::lock_guard<std::mutex> lock(manager->queue_mutex);
             queued = manager->queue.size();
         }
         if (queued > 0) {
-            RAC_LOG_DEBUG("Telemetry", "Deferring flush of %zu events: not authenticated yet",
-                          queued);
+            RAC_LOG_DEBUG("Telemetry", "Deferring flush of %zu events: %s", queued,
+                          requires_auth ? "not authenticated yet" : "SDK not started yet");
         }
         return RAC_SUCCESS;
     }
@@ -1688,6 +1848,9 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         std::vector<rac_telemetry_manager::PendingBatch> due;
         {
             std::lock_guard<std::mutex> lock(manager->retry_mutex);
+            if (run != g_run) {
+                return RAC_SUCCESS;  // the SDK started with another account: these are for that one
+            }
             const int64_t now = get_current_timestamp_ms();
             auto it = manager->retry_queue.begin();
             while (it != manager->retry_queue.end()) {
@@ -1699,11 +1862,26 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
                 }
             }
         }
-        for (auto& batch : due) {
+        const int64_t resend_until =
+            get_current_timestamp_ms() + rac_telemetry_manager::RESEND_BUDGET_MS;
+        auto batch = due.begin();
+        for (; batch != due.end() && get_current_timestamp_ms() < resend_until; ++batch) {
             RAC_LOG_DEBUG("Telemetry", "Retrying telemetry batch (attempt %d): %s",
-                          batch.attempts + 1, batch.endpoint.c_str());
-            send_batch_json(manager, batch.endpoint, batch.json.c_str(), batch.json.size(),
-                            batch.attempts);
+                          batch->attempts + 1, batch->endpoint.c_str());
+            send_batch_json(manager, run, batch->endpoint, batch->json.c_str(), batch->json.size(),
+                            batch->attempts, requires_auth);
+        }
+        if (batch != due.end()) {
+            std::lock_guard<std::mutex> lock(manager->retry_mutex);
+            if (run == g_run) {
+                // Back in front: sent first the next time, and first to go when there are too many.
+                auto& waiting = manager->retry_queue;
+                waiting.insert(waiting.begin(), std::make_move_iterator(batch),
+                               std::make_move_iterator(due.end()));
+                while (waiting.size() > rac_telemetry_manager::MAX_RETRY_QUEUE) {
+                    waiting.pop_front();
+                }
+            }
         }
     }
 
@@ -1711,6 +1889,9 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     std::vector<rac_telemetry_payload_t> events;
     {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
+        if (run != g_run) {
+            return RAC_SUCCESS;  // the SDK started with another account: these are for that one
+        }
         events = std::move(manager->queue);
         manager->queue.clear();
     }
@@ -1761,7 +1942,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
 
         const std::string endpoint = std::string(RAC_ENDPOINT_TELEMETRY_V2_PREFIX) + modality;
         RAC_LOG_DEBUG("Telemetry", "POST %s (%zu bytes): %.500s", endpoint.c_str(), json_len, json);
-        send_batch_json(manager, endpoint, json, json_len, 0);
+        send_batch_json(manager, run, endpoint, json, json_len, 0, requires_auth);
         free(json);
     }
 
@@ -1776,7 +1957,7 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
         std::lock_guard<std::mutex> lock(manager->queue_mutex);
         for (auto& event : events) {
             const std::string modality = event.modality ? event.modality : "system";
-            if (failed_modalities.count(modality) > 0) {
+            if (run == g_run && failed_modalities.count(modality) > 0) {
                 manager->queue.push_back(event);  // shallow copy keeps owned strings
             } else {
                 free_payload_strings(event);
@@ -1787,35 +1968,49 @@ rac_result_t rac_telemetry_manager_flush(rac_telemetry_manager_t* manager) {
     return RAC_SUCCESS;
 }
 
-void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
-                                         const char* /*response_json*/, const char* error_message) {
-    if (!manager)
-        return;
+uint32_t rac_telemetry_current_run(void) {
+    return rac::telemetry::current_run();
+}
 
-    rac_telemetry_manager::PendingBatch batch;
-    bool have_batch = false;
-    {
-        std::lock_guard<std::mutex> lock(manager->retry_mutex);
-        if (!manager->inflight.empty()) {
-            batch = std::move(manager->inflight.front());
-            manager->inflight.pop_front();
-            have_batch = true;
-        }
-    }
+uint32_t rac_telemetry_current_batch_id(void) {
+    return handed_batch().id;
+}
 
+uint32_t rac_telemetry_current_batch_run(void) {
+    return handed_batch().run;
+}
+
+namespace {
+
+// Close the open batch with this id; 0 means the oldest one.
+void complete_open_batch(rac_telemetry_manager_t* manager, uint32_t batch_id, rac_bool_t success,
+                         const char* error_message) {
     if (success == RAC_TRUE) {
         RAC_LOG_DEBUG("Telemetry", "Telemetry HTTP request completed successfully");
-        return;
+    } else {
+        RAC_LOG_WARNING("Telemetry", "Telemetry HTTP request failed: %s",
+                        error_message ? error_message : "unknown");
     }
 
-    RAC_LOG_WARNING("Telemetry", "Telemetry HTTP request failed: %s",
-                    error_message ? error_message : "unknown");
-    if (!have_batch) {
+    // One lock for both lists: a restart in between would not see the batch.
+    std::unique_lock<std::mutex> lock(manager->retry_mutex);
+    auto& inflight = manager->inflight;
+    const auto it = batch_id == 0
+                        ? inflight.begin()
+                        : std::find_if(inflight.begin(), inflight.end(),
+                                       [&](const auto& sent) { return sent.id == batch_id; });
+    if (it == inflight.end()) {
+        return;
+    }
+    rac_telemetry_manager::PendingBatch batch = std::move(*it);
+    inflight.erase(it);
+    if (success == RAC_TRUE) {
         return;
     }
 
     batch.attempts += 1;
     if (batch.attempts >= rac_telemetry_manager::MAX_SEND_ATTEMPTS) {
+        lock.unlock();
         RAC_LOG_WARNING("Telemetry", "Dropping telemetry batch after %d failed attempts: %s",
                         batch.attempts, batch.endpoint.c_str());
         return;
@@ -1824,10 +2019,30 @@ void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_b
     // Exponential backoff: 5s, 10s, ... — re-sent by a later flush.
     batch.next_attempt_ms = get_current_timestamp_ms() +
                             (rac_telemetry_manager::RETRY_BASE_DELAY_MS << (batch.attempts - 1));
-    std::lock_guard<std::mutex> lock(manager->retry_mutex);
+    bool is_full = false;
     while (manager->retry_queue.size() >= rac_telemetry_manager::MAX_RETRY_QUEUE) {
-        RAC_LOG_WARNING("Telemetry", "Retry queue full — dropping oldest pending batch");
         manager->retry_queue.pop_front();
+        is_full = true;
     }
     manager->retry_queue.push_back(std::move(batch));
+    lock.unlock();
+    if (is_full) {
+        RAC_LOG_WARNING("Telemetry", "Retry queue full — dropped oldest pending batch");
+    }
+}
+
+}  // namespace
+
+void rac_telemetry_manager_http_complete(rac_telemetry_manager_t* manager, rac_bool_t success,
+                                         const char* /*response_json*/, const char* error_message) {
+    if (manager) {
+        complete_open_batch(manager, t_callback_batch.id, success, error_message);
+    }
+}
+
+void rac_telemetry_manager_http_complete_batch(rac_telemetry_manager_t* manager, uint32_t batch_id,
+                                               rac_bool_t success, const char* error_message) {
+    if (manager && batch_id != 0) {
+        complete_open_batch(manager, batch_id, success, error_message);
+    }
 }

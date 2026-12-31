@@ -956,19 +956,27 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_sdk_reset"
     "_rac_wasm_set_client_info"
 
-    # Auth manager (read-only state query — used by RunAnywhere auth properties).
-    # Future auth flows (authenticate/refresh) will need additional exports
-    # paired with HTTP transport + secure storage wiring.
+    # Auth manager. The core signs in during init. The build and handle calls
+    # let the browser renew the token later without suspending the module.
     "_rac_auth_is_authenticated"
+    "_rac_auth_needs_refresh"
+    "_rac_auth_build_authenticate_request"
+    "_rac_auth_build_refresh_request"
+    "_rac_auth_get_session_id"
+    "_rac_auth_handle_session_response"
+    "_rac_auth_clear"
     "_rac_auth_get_user_id"
     "_rac_auth_get_organization_id"
     "_rac_auth_get_access_token"
+    "_rac_auth_get_token_expires_at"
+    "_rac_state_get_base_url"
     "_rac_state_get_device_id"
     "_rac_state_set_device_registered"
     "_rac_state_is_device_registered"
     "_rac_device_manager_register_if_needed"
 
     # Telemetry
+    "_rac_telemetry_current_batch_id"
     "_rac_telemetry_manager_create"
     "_rac_telemetry_manager_destroy"
     "_rac_telemetry_manager_set_device_info"
@@ -976,6 +984,7 @@ set(RAC_EXPORTED_FUNCTIONS_BASE
     "_rac_telemetry_manager_track"
     "_rac_telemetry_manager_track_proto"
     "_rac_telemetry_manager_http_complete"
+    "_rac_telemetry_manager_http_complete_batch"
     "_rac_telemetry_manager_flush"
     "_rac_telemetry_payload_default"
     "_rac_telemetry_payload_free"

@@ -35,11 +35,8 @@ class DartBridgeState {
   /// Phase 2. This method only wires the Keychain/KeyStore-backed auth vtable
   /// and restores any persisted auth tokens.
   ///
-  Future<void> initialize({
-    required SDKEnvironment environment,
-    String? baseURL,
-  }) async {
-    await DartBridgeAuth.initialize(environment: environment, baseURL: baseURL);
+  void initialize({required SDKEnvironment environment}) {
+    DartBridgeAuth.initialize(environment: environment);
     _logger.debug('Auth secure storage initialized');
   }
 

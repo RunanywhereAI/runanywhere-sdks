@@ -7,11 +7,14 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <string>
 #include <vector>
 
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/infrastructure/model_management/rac_model_assignment.h"
+#include "rac/infrastructure/network/rac_auth_manager.h"
 
 #ifdef RAC_HAVE_PROTOBUF
 #include "model_types.pb.h"
@@ -46,6 +49,7 @@ struct FakeAssignmentTransport {
     std::string error_message;
     bool saw_requires_auth = false;
     std::vector<std::string> endpoints;
+    std::function<void()> during;  // runs before the answer
 };
 
 template <typename Message>
@@ -90,6 +94,10 @@ rac_result_t fake_assignment_http_get(const char* endpoint, rac_bool_t requires_
     fake->call_count++;
     fake->saw_requires_auth = requires_auth == RAC_TRUE;
     fake->endpoints.emplace_back(endpoint ? endpoint : "");
+
+    if (fake->during) {
+        fake->during();
+    }
 
     if (fake->callback_result != RAC_SUCCESS) {
         return fake->callback_result;
@@ -180,6 +188,73 @@ int test_cache_refresh_policy() {
     ASSERT_EQ(result.models().models(0).name(), "Cache Two");
     ASSERT_EQ(fake.call_count, 2);
 
+    reset_assignment_state();
+    return 0;
+}
+
+// The app signs out, or starts with another key and then with the first one again, while the
+// platform's own request is on its way.
+int test_an_answer_for_an_ended_session_is_dropped() {
+    const auto start = [](const char* api_key) {
+        rac_state_initialize(RAC_ENV_DEVELOPMENT, api_key, "https://api.contract.test", "device");
+    };
+    const std::function<void()> changes[] = {
+        [] { rac_auth_clear(); },
+        [&start] {
+            start("another-key");
+            start("first-key");
+        },
+    };
+    for (const auto& change : changes) {
+        reset_assignment_state();
+        start("first-key");
+        FakeAssignmentTransport fake;
+        fake.payloads.push_back(make_model_list_payload({make_assignment_model("kept", "Kept")}));
+        fake.payloads.push_back(make_model_list_payload({make_assignment_model("late", "Late")}));
+        ASSERT_TRUE(install_fake_transport(&fake));
+
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
+        ASSERT_TRUE(!result.has_error());
+
+        fake.during = change;
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
+        ASSERT_EQ(result.error().c_abi_code(), RAC_ERROR_CANCELLED);
+        ASSERT_EQ(result.models().models_size(), 0);
+        rac_model_info_t** models = nullptr;
+        size_t count = 0;
+        ASSERT_EQ(rac_model_assignment_fetch(RAC_TRUE, &models, &count), RAC_ERROR_CANCELLED);
+        ASSERT_EQ(fake.call_count, 3);
+
+        // The account is the same one, so what it had is still there.
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(false), &result));
+        ASSERT_EQ(result.models().models_size(), 1);
+        ASSERT_EQ(result.models().models(0).name(), "Kept");
+        rac_state_shutdown();
+    }
+    reset_assignment_state();
+    return 0;
+}
+
+// A platform can report the end of its request in the result of the call or in the answer.
+int test_a_cancelled_request_does_not_return_the_stored_list() {
+    for (const bool in_answer : {false, true}) {
+        reset_assignment_state();
+        FakeAssignmentTransport fake;
+        fake.payloads.push_back(make_model_list_payload({make_assignment_model("kept", "Kept")}));
+        ASSERT_TRUE(install_fake_transport(&fake));
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
+        ASSERT_EQ(result.models().models_size(), 1);
+
+        (in_answer ? fake.response_result : fake.callback_result) = RAC_ERROR_CANCELLED;
+        ASSERT_TRUE(call_assignment_refresh(make_refresh_request(true), &result));
+        ASSERT_EQ(result.error().c_abi_code(), RAC_ERROR_CANCELLED);
+        ASSERT_EQ(result.models().models_size(), 0);
+        rac_model_info_t** models = nullptr;
+        size_t count = 0;
+        ASSERT_EQ(rac_model_assignment_fetch(RAC_TRUE, &models, &count), RAC_ERROR_CANCELLED);
+    }
     reset_assignment_state();
     return 0;
 }
@@ -320,6 +395,8 @@ int main() {
     } while (0)
 
         RUN_TEST(test_cache_refresh_policy);
+        RUN_TEST(test_an_answer_for_an_ended_session_is_dropped);
+        RUN_TEST(test_a_cancelled_request_does_not_return_the_stored_list);
         RUN_TEST(test_invalid_request_returns_typed_error);
         RUN_TEST(test_metadata_normalization_into_model_info);
         RUN_TEST(test_json_diarization_and_segmentation_categories);

@@ -8,17 +8,17 @@
 // of the ctest suite. Requires a build configured with STAGING_BASE_URL (or a
 // filled local development_config.cpp), or set RAC_LIVE_BASE_URL.
 
-#include <curl/curl.h>
-
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <curl/curl.h>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
 
 #include "rac/core/rac_sdk_state.h"
+#include "rac/core/rac_uuid.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_types.h"
@@ -34,8 +34,15 @@ int64_t now_ms() {
         .count();
 }
 
-size_t discard_body(char*, size_t size, size_t nmemb, void*) {
+size_t append_body(char* data, size_t size, size_t nmemb, void* body) {
+    static_cast<std::string*>(body)->append(data, size * nmemb);
     return size * nmemb;
+}
+
+/** A count in the backend's answer, or -1 when it is not there. */
+int read_count(const nlohmann::json& answer, const char* field) {
+    const auto count = answer.is_object() ? answer.find(field) : answer.end();
+    return count != answer.end() && count->is_number_integer() ? count->get<int>() : -1;
 }
 
 void http_send(void*, const char* endpoint, const char* json_body, size_t json_length,
@@ -51,28 +58,23 @@ void http_send(void*, const char* endpoint, const char* json_body, size_t json_l
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_length));
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_body);
+    std::string answer;
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
     const CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    std::printf("POST %s requires_auth=%d -> curl=%d http=%ld\n", endpoint,
-                static_cast<int>(requires_auth), static_cast<int>(rc), status);
-    (rc == CURLE_OK && status == 200) ? g_ok++ : g_failed++;
+    const auto json = nlohmann::json::parse(answer, nullptr, /*allow_exceptions=*/false);
+    const int stored = read_count(json, "events_stored");
+    const int skipped = read_count(json, "events_skipped");
+    std::printf("POST %s requires_auth=%d -> curl=%d http=%ld stored=%d skipped=%d\n", endpoint,
+                static_cast<int>(requires_auth), static_cast<int>(rc), status, stored, skipped);
+    // Every modality has a batch of its own, with one event. Without a key none may ask for auth.
+    const bool accepted = rc == CURLE_OK && status == 200 && stored == 1 && skipped == 0;
+    (accepted && !requires_auth) ? g_ok++ : g_failed++;
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-}
-
-std::string random_uuid() {
-#if defined(__linux__)
-    std::ifstream f("/proc/sys/kernel/random/uuid");
-    std::string uuid;
-    std::getline(f, uuid);
-    if (!uuid.empty()) {
-        return uuid;
-    }
-#endif
-    return "live-" + std::to_string(now_ms());
 }
 
 }  // namespace
@@ -122,9 +124,10 @@ int main() {
     };
 
     for (const Case& c : cases) {
-        const std::string id = random_uuid();
+        char id[37] = {};
+        rac_uuid_v4(id, sizeof(id));
         rac_telemetry_payload_t p = rac_telemetry_payload_default();
-        p.id = id.c_str();
+        p.id = id;
         p.event_type = c.event_type;
         p.modality = c.modality;
         p.timestamp_ms = now_ms();

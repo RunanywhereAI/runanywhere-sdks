@@ -139,6 +139,12 @@ target_compile_features(test_jni_request_cancellation_relay PRIVATE cxx_std_20)
 target_link_libraries(test_jni_request_cancellation_relay PRIVATE Threads::Threads)
 add_test(NAME jni_request_cancellation_relay_tests COMMAND test_jni_request_cancellation_relay)
 
+# --- Kotlin JNI telemetry callback ----------------------------------
+# Header-only lookup of onHttpRequest(), with and without the batch id.
+add_executable(test_jni_telemetry_http_method test_jni_telemetry_http_method.cpp)
+target_compile_features(test_jni_telemetry_http_method PRIVATE cxx_std_20)
+add_test(NAME jni_telemetry_http_method_tests COMMAND test_jni_telemetry_http_method)
+
 # --- DAG graph primitives unit tests --------------------------
 # CancelToken + RingBuffer + StreamEdge. Header-only
 # primitives; no backend dependency. Always built.
@@ -694,7 +700,7 @@ target_include_directories(test_auth_secure_storage PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(test_auth_secure_storage PRIVATE rac_commons)
+target_link_libraries(test_auth_secure_storage PRIVATE rac_commons Threads::Threads)
 rac_link_archive_deps(test_auth_secure_storage)
 target_compile_features(test_auth_secure_storage PRIVATE cxx_std_17)
 add_test(NAME auth_secure_storage_tests COMMAND test_auth_secure_storage)
@@ -713,6 +719,21 @@ rac_link_archive_deps(test_sdk_init)
 target_compile_features(test_sdk_init PRIVATE cxx_std_17)
 rac_test_define_have_protobuf(test_sdk_init)
 add_test(NAME sdk_init_tests COMMAND test_sdk_init)
+
+# --- Backend request contract -----------------------------------------
+# Runs the real two-phase init against a fake HTTP transport and checks path,
+# method, headers and body of every control-plane and telemetry request.
+add_executable(test_backend_contract test_backend_contract.cpp)
+target_include_directories(test_backend_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/core/src
+)
+target_link_libraries(test_backend_contract PRIVATE rac_commons Threads::Threads)
+rac_link_archive_deps(test_backend_contract)
+target_compile_features(test_backend_contract PRIVATE cxx_std_17)
+rac_test_define_have_protobuf(test_backend_contract)
+add_test(NAME backend_contract_tests COMMAND test_backend_contract)
 
 # Telemetry extraction → routing → JSON pipeline (regression guards for the
 # per-modality telemetry field bugs). Needs protobuf for the SDKEvent builders.
@@ -1823,7 +1844,9 @@ endif()
 if(TARGET rac_server)
     add_executable(test_openai_server test_openai_server.cpp)
     target_include_directories(test_openai_server PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/server)
-    target_link_libraries(test_openai_server PRIVATE rac_server)
+    # rac_commons is named so that it comes before the static Protobuf. Otherwise a shared build
+    # links a second copy of Protobuf and Abseil into the test.
+    target_link_libraries(test_openai_server PRIVATE rac_server rac_commons)
     rac_test_define_have_protobuf(test_openai_server)
     rac_link_archive_deps(test_openai_server)
     add_test(NAME openai_server_tests COMMAND test_openai_server)

@@ -85,6 +85,17 @@ ProtoOutcome Consume(rac_proto_buffer_t* buffer, rac_result_t call_status,
     return outcome;
 }
 
+void Settle(Napi::Env env, const Napi::Promise::Deferred& deferred, const std::string& context,
+            const ProtoOutcome& outcome) {
+    Napi::HandleScope scope(env);
+    if (outcome.ok) {
+        deferred.Resolve(
+            Napi::Buffer<uint8_t>::Copy(env, outcome.bytes.data(), outcome.bytes.size()));
+    } else {
+        deferred.Reject(ProtoError(env, outcome.code, context, nullptr, &outcome.details).Value());
+    }
+}
+
 class LeaseHolder {
    public:
     explicit LeaseHolder(LeaseRelease release) : release_(std::move(release)) {}
@@ -127,17 +138,7 @@ class ProtoCallWorker : public Napi::AsyncWorker {
         lease_->Release();
     }
 
-    void OnOK() override {
-        Napi::Env env = Env();
-        Napi::HandleScope scope(env);
-        if (outcome_.ok) {
-            deferred_.Resolve(
-                Napi::Buffer<uint8_t>::Copy(env, outcome_.bytes.data(), outcome_.bytes.size()));
-        } else {
-            deferred_.Reject(
-                ProtoError(env, outcome_.code, context_, nullptr, &outcome_.details).Value());
-        }
-    }
+    void OnOK() override { Settle(Env(), deferred_, context_, outcome_); }
 
     void OnError(const Napi::Error& error) override {
         lease_->Release();
@@ -205,6 +206,17 @@ class NativeCallWorker : public Napi::AsyncWorker {
     std::unique_ptr<LeaseHolder> lease_;
     rac_result_t status_ = RAC_SUCCESS;
     std::string details_;
+};
+
+struct ProtoThreadCall {
+    Napi::ThreadSafeFunction done;
+    Napi::Promise::Deferred deferred;
+    std::thread runner;
+    std::string context;
+    ProtoCall work;
+    ProtoOutcome outcome;
+
+    explicit ProtoThreadCall(Napi::Env env) : deferred(Napi::Promise::Deferred::New(env)) {}
 };
 
 struct ProtoStreamSession {
@@ -311,6 +323,51 @@ Napi::Promise RunProtoUnary(Napi::Env env, std::string context, ProtoUnaryFn fn,
     return RunProtoCall(env, std::move(context), [fn, payload](rac_proto_buffer_t* out) {
         return fn(payload->empty() ? nullptr : payload->data(), payload->size(), out);
     });
+}
+
+Napi::Promise RunProtoCallOnThread(Napi::Env env, std::string context, ProtoCall work) {
+    auto owned = std::make_unique<ProtoThreadCall>(env);
+    ProtoThreadCall* const call = owned.get();
+    call->context = std::move(context);
+    call->work = std::move(work);
+
+    Napi::Promise promise = call->deferred.Promise();
+
+    // Nothing calls it: its end, once the thread is done, is what settles the promise.
+    const Napi::Function unused = Napi::Function::New(env, [](const Napi::CallbackInfo&) {});
+    call->done = Napi::ThreadSafeFunction::New(
+        env, unused, "runanywhere_proto_thread", 0, 1, [call](Napi::Env finalizer_env) {
+            if (call->runner.joinable())
+                call->runner.join();
+            Settle(finalizer_env, call->deferred, call->context, call->outcome);
+            delete call;
+        });
+    owned.release();  // that function deletes it
+
+    // An exception would end the process on that thread, and leave the promise open on this one.
+    const auto fail = [call](const std::exception& error) {
+        call->outcome.code = RAC_ERROR_INTERNAL;
+        call->outcome.details = error.what();
+        call->done.Release();
+    };
+    try {
+        call->runner = std::thread([call, fail]() {
+            rac_proto_buffer_t out;
+            rac_proto_buffer_init(&out);
+            try {
+                const rac_result_t status = call->work(&out);
+                call->outcome = Consume(&out, status, call->context);
+                call->done.Release();
+            } catch (const std::exception& error) {
+                rac_proto_buffer_free(&out);
+                fail(error);
+            }
+        });
+    } catch (const std::exception& error) {
+        fail(error);
+    }
+
+    return promise;
 }
 
 Napi::Promise RunProtoOnHandle(Napi::Env env, std::string context, ProtoHandleFn fn,

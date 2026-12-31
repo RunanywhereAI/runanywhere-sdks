@@ -154,6 +154,10 @@ std::atomic<bool> g_resume_returns_200{false};
 // Android / iOS / Web targets.
 std::atomic<bool> g_resume_returns_416_html{false};
 
+// The offset of the resume is the size of the file: 416 with "Content-Range: bytes */<size>".
+std::atomic<bool> g_resume_returns_416_complete{false};
+std::atomic<int> g_resume_requests{0};
+
 // Regression: when a resume request returns 206 but the body
 // stream is truncated mid-way (network drop), the first resume attempt must
 // surface an error AND leave the partial file intact so that a second
@@ -172,6 +176,19 @@ rac_result_t test_transport_resume(void*, const rac_http_request_t* req, uint64_
     std::string path = path_from_url(req->url);
     if (path != "/payload") {
         out_resp_meta->status = 404;
+        return RAC_SUCCESS;
+    }
+    ++g_resume_requests;
+    if (g_resume_returns_416_complete.load()) {
+        const std::string range = "bytes */" + std::to_string(g_payload.size());
+        out_resp_meta->status = 416;
+        out_resp_meta->headers =
+            static_cast<rac_http_header_kv_t*>(std::calloc(1, sizeof(rac_http_header_kv_t)));
+        if (out_resp_meta->headers) {
+            out_resp_meta->headers[0].name = strdup("Content-Range");
+            out_resp_meta->headers[0].value = strdup(range.c_str());
+            out_resp_meta->header_count = 1;
+        }
         return RAC_SUCCESS;
     }
     if (g_resume_returns_200.load()) {
@@ -1015,6 +1032,67 @@ void test_fresh_download_with_416_tiny_html_body_removes_stub() {
     fs::remove(dest);  // no-op safety
 }
 
+// A resume reads what is on the disk for the checksum, for gigabytes several times. A cancel ends
+// that at once, and the app does not get an event for each block that is read.
+void test_cancel_while_the_file_on_the_disk_is_read() {
+    struct Listener {
+        int cancel_after_requests;  // -1: never
+        int calls = 0;
+    };
+    const auto resume = [](Listener& listener, size_t bytes_on_disk) {
+        const auto dest = tmp_file("resume-read.bin");
+        const std::string dest_str = dest.string();
+        const fs::path part(dest_str + ".part");
+        {
+            std::ofstream out(part, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(g_payload.data()),
+                      static_cast<std::streamsize>(bytes_on_disk));
+        }
+        g_resume_requests = 0;
+        rac_http_download_request_t req{};
+        const auto u = url("/payload");
+        req.url = u.c_str();
+        req.destination_path = dest_str.c_str();
+        req.timeout_ms = 10000;
+        req.follow_redirects = RAC_TRUE;
+        req.resume_from_byte = bytes_on_disk;
+        req.expected_sha256_hex = g_expected_sha.c_str();
+        int32_t status = 0;
+        const auto rc = rac_http_download_execute(
+            &req,
+            [](uint64_t, uint64_t, void* user) -> rac_bool_t {
+                auto* self = static_cast<Listener*>(user);
+                ++self->calls;
+                return g_resume_requests == self->cancel_after_requests ? RAC_FALSE : RAC_TRUE;
+            },
+            &listener, &status);
+        T_CHECK(fs::exists(dest) == (rc == RAC_HTTP_DL_OK));
+        if (rc == RAC_HTTP_DL_CANCELLED) {
+            std::ifstream in(part, std::ios::binary);
+            const std::vector<uint8_t> kept((std::istreambuf_iterator<char>(in)),
+                                            std::istreambuf_iterator<char>());
+            T_CHECK(kept.size() <= g_payload.size());
+            T_CHECK(std::equal(kept.begin(), kept.end(), g_payload.begin()));
+        }
+        fs::remove(dest);
+        fs::remove(part);
+        return rc;
+    };
+
+    g_resume_returns_416_complete = true;
+    Listener patient{-1};
+    T_CHECK(resume(patient, g_payload.size()) == RAC_HTTP_DL_OK);
+    constexpr size_t kBlock = static_cast<size_t>(64) * 1024;
+    T_CHECK(static_cast<size_t>(patient.calls) < g_payload.size() / kBlock);
+
+    Listener before_the_request{0};
+    T_CHECK(resume(before_the_request, g_payload.size()) == RAC_HTTP_DL_CANCELLED);
+    T_CHECK(g_resume_requests == 0);
+    Listener after_the_answer{1};
+    T_CHECK(resume(after_the_answer, g_payload.size()) == RAC_HTTP_DL_CANCELLED);
+    g_resume_returns_416_complete = false;
+}
+
 }  // namespace
 
 int main() {
@@ -1047,6 +1125,7 @@ int main() {
         // 416 + tiny html body must NOT overwrite valid on-disk prefix.
         test_resume_with_416_tiny_html_body_preserves_prefix();
         test_fresh_download_with_416_tiny_html_body_removes_stub();
+        test_cancel_while_the_file_on_the_disk_is_read();
 
         rac_http_transport_register(nullptr, nullptr);
         stop();

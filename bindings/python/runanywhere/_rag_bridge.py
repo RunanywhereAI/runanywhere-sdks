@@ -101,6 +101,14 @@ def build_document(text: str, doc_id: str, metadata: Optional[dict]) -> bytes:
     return doc.SerializeToString()
 
 
+def _shown(value: Any) -> str:
+    """Return ``repr(value)``, or the type name for a number too long for Python to print."""
+    try:
+        return repr(value)
+    except ValueError:
+        return type(value).__name__
+
+
 def _int32_option(name: str, value: Any) -> int:
     """Return ``value`` for an int32 proto field, rejecting non-integers and overflow.
 
@@ -110,7 +118,7 @@ def _int32_option(name: str, value: Any) -> int:
     checked by commons, the single source of truth for every SDK.
     """
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must be an int, got {value!r}")
+        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must be an int, got {_shown(value)}")
     as_int = int(value)
     if not -(2**31) <= as_int < 2**31:
         # Not named: formatting an int past Python's digit limit raises a bare ValueError.
@@ -122,7 +130,7 @@ def _vector_store_option(value: Any) -> int:
     """Return the wire value of a :class:`RagVectorStore`, rejecting anything else."""
     if not isinstance(value, RagVectorStore):
         raise SDKException.invalid_input(
-            f"RagRetrievalOptions.vector_store must be a RagVectorStore, got {value!r}"
+            f"RagRetrievalOptions.vector_store must be a RagVectorStore, got {_shown(value)}"
         )
     return int(value)
 
@@ -133,7 +141,10 @@ def _float_option(name: str, value: Any) -> float:
         raise SDKException.invalid_input(
             f"RagRetrievalOptions.{name} must be a number, got {type(value).__name__}"
         )
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} is too large") from None
 
 
 def build_query(

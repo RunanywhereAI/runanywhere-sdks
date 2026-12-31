@@ -73,6 +73,10 @@ RAC_API rac_result_t rac_init(const rac_config_t* config);
  * configuration/credentials, and the platform adapter. A real initialized
  * lifetime emits exactly one canonical shutdown event. Any active handles
  * become invalid after this call. The operation is idempotent.
+ *
+ * A start during this call, also one from the handler of the shutdown event, is
+ * refused with RAC_ERROR_INVALID_STATE, and so is rac_init() from that handler.
+ * Start again after it has returned.
  */
 RAC_API void rac_shutdown(void);
 

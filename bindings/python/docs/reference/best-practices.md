@@ -38,8 +38,9 @@ applications of it:)
 - Document what is actually true today. Do not claim encryption, remote auth, or NPU
   support that is not wired.
   - Secure store: DPAPI on Windows; **plaintext mode-0600 files on POSIX**.
-  - `initialize` runs the control plane only with credentials: authenticate + telemetry flush
-    over a stdlib-`urllib` transport (no libcurl). Keyless, it does no network work;
+  - `initialize` with credentials runs the control plane: authenticate + telemetry flush
+    over a stdlib-`urllib` transport (no libcurl). Keyless, it does no network work in
+    `PRODUCTION`; in `DEVELOPMENT` it sends telemetry without an account.
     `api_key`/`base_url` map to that handshake. The HTTP server's optional Bearer `api_key`
     is a separate thing, configured on `serve()` / the CLI.
   - Desktop wheels report CPU backends (llamacpp/onnx/sherpa). QHexRT/Windows Snapdragon

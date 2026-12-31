@@ -94,6 +94,12 @@ before changing its checks, the full story is there:
   unresolvable `"workspace:*"` dependency; and `@runanywhere/core` 0.20.18 shipped missing
   a generated header that five other shipped headers `#include`. None of those are visible
   to `npm pack`, artifact size, or `nm -gU` — only to this script.
+- **`STAGING_BASE_URL=... validation/gates/check_staging_url.py FILE...`** — refuses a file
+  whose core was built without that backend URL; without it an app that gives neither an
+  API key nor a URL sends no telemetry. `release.yml` and `cpp-desktop-kit.yml` run it
+  before they publish. Run it yourself on every archive with the core in it that you upload
+  to a GitHub Release by hand: the 0.20.37 iOS and Linux files were replaced by hand-built
+  ones that failed exactly this.
 - **`release/bump-consumer-apps.sh <version> [apps-root]`** — bumps and opens a PR against
   each of the six extracted consumer/starter apps once `<version>` is already *published*.
   Refreshes the manifest **and** the ecosystem's real enforcement layer, because editing

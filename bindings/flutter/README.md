@@ -192,10 +192,10 @@ try {
 ## FAQ
 
 **Do I need an internet connection?**
-Only for initial model download. Inference runs entirely on-device afterward.
+Only to download models and to send usage telemetry. Inference runs entirely on-device and works offline.
 
 **Is user data sent to the cloud?**
-No. All inference is local. Production mode may collect anonymous telemetry (configurable).
+Prompts, responses, audio and images are not: all inference is local. The SDK sends usage telemetry (model names, timings, token counts, error messages and device details). Without an API key it is sent without an account.
 
 **Can I use custom models?**
 Yes — register GGUF, ONNX/Sherpa, or MLX bundles via `RunAnywhere.models.register()`.

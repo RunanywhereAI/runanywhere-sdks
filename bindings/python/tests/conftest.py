@@ -16,11 +16,15 @@ exists so the suite is a no-op (all skipped) on a clean machine.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Optional
 
 import pytest
 
 # The package resolves even before its native build exists — these imports are pure Python.
+import runanywhere
 from runanywhere.catalog import CATALOG
 from runanywhere.download import models_root as _models_root
 
@@ -52,6 +56,20 @@ requires_native = pytest.mark.skipif(
     not _NATIVE_AVAILABLE,
     reason="native runanywhere._core extension is not built/loadable",
 )
+
+
+def run_python(code: str, *args: str, home: Path) -> None:
+    """Run ``code`` in a process of its own, with the package that this one uses.
+
+    For tests of native code that can stop all of Python when it is wrong.
+    """
+    package_parent = Path(runanywhere.__file__).parents[1]
+    subprocess.run(
+        [sys.executable, "-c", code, *args],
+        env={**os.environ, "PYTHONPATH": str(package_parent), "RUNANYWHERE_HOME": str(home)},
+        check=True,
+        timeout=30,
+    )
 
 
 def model_dir(model_id: str, root: Optional[str] = None) -> str:

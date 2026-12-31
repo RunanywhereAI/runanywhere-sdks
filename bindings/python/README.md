@@ -1,6 +1,6 @@
 # RunAnywhere Python SDK
 
-On-device AI for Python — LLM, VLM, STT, TTS, embeddings, and voice pipelines run entirely on the host. Inference needs no network; the network is used only to download models.
+On-device AI for Python — LLM, VLM, STT, TTS, embeddings, and voice pipelines run entirely on the host. Inference needs no network. The SDK uses it to download models and, with an `api_key` or `Environment.DEVELOPMENT`, to sign in and to send usage telemetry (see [Notes](#notes)).
 
 **Current release:** `0.20.37`
 
@@ -227,10 +227,13 @@ raises rather than being silently ignored.
 - One generation at a time per resident model; a concurrent `generate` raises immediately.
 - One model per category is resident; asking for a different id in the same category swaps it.
 - Prompts, responses, audio, and images never leave the host during inference.
-- Pass `api_key` + `base_url` (production) and `initialize` runs the two-phase control-plane
+- Pass `api_key` + an `https://` `base_url` (production) and `initialize` runs the two-phase control-plane
   handshake — authenticate, then flush telemetry. HTTP uses a stdlib-`urllib` transport (no
-  libcurl / third-party client), so the wheel stays dependency-free. With no credentials
-  `initialize` does no network work.
+  libcurl / third-party client), so the wheel stays dependency-free. Without credentials
+  `initialize` does no network work, unless you pass `environment=ra.Environment.DEVELOPMENT`:
+  that sends usage telemetry without an account, to `base_url` or the URL built into the wheel.
+  A wheel built without `STAGING_BASE_URL` has none and sends nothing. Both need the `rag` extra
+  (protobuf).
 
 ## Support
 

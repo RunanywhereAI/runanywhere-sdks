@@ -1007,7 +1007,7 @@ Guards `baseURL`; throws `.serviceNotAvailable` if nil. Builds the full URL via 
 
 #### Token resolution — `resolveToken(requiresAuth:)` (lines 132–146)
 
-Calls `rac_auth_get_valid_token(&tokenPtr, &needsRefresh)`. If `status == 1` or `needsRefresh`, calls `CppBridge.Auth.refreshToken()` then retries. Falls back to `apiKey` or throws `.authenticationFailed`.
+Calls `rac_auth_get_valid_token(&tokenPtr, &needsRefresh)`. If `needsRefresh`, calls `CppBridge.SdkInit.retryHTTP()` and reads the token the core has then. Returns nil when nobody is signed in; the API key is never used as the bearer token.
 
 #### `dispatch(...)` / `syncDispatch(...)` (lines 170–264)
 

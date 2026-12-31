@@ -84,8 +84,12 @@ rac_result_t validate_live_rag_session(rac_handle_t rag_session) {
 
 extern "C" {
 
+// Each call below clears the thread's error detail first, so a detail read after a
+// failure always belongs to the call that failed.
+
 RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, size_t len,
                                                     rac_solution_handle_t* out_handle) {
+    rac_error_clear_details();
     if (!out_handle)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_handle = nullptr;
@@ -103,6 +107,7 @@ RAC_API rac_result_t rac_solution_create_from_proto(const void* proto_bytes, siz
 
 RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
                                                 rac_solution_kind_t* out_kind) try {
+    rac_error_clear_details();
     if (!out_kind)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_kind = RAC_SOLUTION_KIND_UNKNOWN;
@@ -133,6 +138,7 @@ RAC_API rac_result_t rac_solution_classify_yaml(const char* yaml_text,
 
 RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
                                                    rac_solution_handle_t* out_handle) try {
+    rac_error_clear_details();
     if (!out_handle)
         return RAC_ERROR_INVALID_ARGUMENT;
     *out_handle = nullptr;
@@ -156,6 +162,7 @@ RAC_API rac_result_t rac_solution_create_from_yaml(const char* yaml_text,
 
 RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handle,
                                                      rac_handle_t rag_session) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -170,6 +177,7 @@ RAC_API rac_result_t rac_solution_attach_rag_session(rac_solution_handle_t handl
 }
 
 RAC_API rac_result_t rac_solution_start(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -177,6 +185,7 @@ RAC_API rac_result_t rac_solution_start(rac_solution_handle_t handle) {
 }
 
 RAC_API rac_result_t rac_solution_stop(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -185,6 +194,7 @@ RAC_API rac_result_t rac_solution_stop(rac_solution_handle_t handle) {
 }
 
 RAC_API rac_result_t rac_solution_cancel(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -193,6 +203,7 @@ RAC_API rac_result_t rac_solution_cancel(rac_solution_handle_t handle) {
 }
 
 RAC_API rac_result_t rac_solution_feed(rac_solution_handle_t handle, const char* item) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
@@ -202,6 +213,7 @@ RAC_API rac_result_t rac_solution_feed(rac_solution_handle_t handle, const char*
 }
 
 RAC_API rac_result_t rac_solution_close_input(rac_solution_handle_t handle) {
+    rac_error_clear_details();
     auto* runner = as_runner(handle);
     if (!runner)
         return RAC_ERROR_INVALID_HANDLE;
