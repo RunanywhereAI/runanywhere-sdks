@@ -1687,7 +1687,8 @@ static TestResult test_proto_second_cancel_keeps_the_deletion() {
     rav1::DownloadCancelResult cancelled;
     ASSERT_TRUE(cancel_task(start.task_id(), true, &cancelled) && cancelled.has_error(),
                 "The first cancel gives up");
-    ASSERT_TRUE(cancel_task(start.task_id(), false, &cancelled), "The second one is accepted");
+    ASSERT_TRUE(cancel_task(start.task_id(), false, &cancelled) && cancelled.was_running(),
+                "The second one is accepted");
 
     rav1::DownloadProgress progress;
     ASSERT_TRUE(wait_for_terminal_ms(start.task_id(), 5000, &progress) &&
