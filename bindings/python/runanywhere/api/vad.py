@@ -18,8 +18,6 @@ from ..results import AudioFrame, Segment, VadResult, VadStream
 __all__ = ["vad"]
 
 _SAMPLE_RATE = STT_SAMPLE_RATE
-# 100 ms of PCM16, the frame length of the detector.
-_FRAME_BYTES = _SAMPLE_RATE // 10 * 2
 
 
 def _vad_options_bytes(options: Optional[VadOptions]) -> bytes:
@@ -170,10 +168,7 @@ def _run_session(
     pcm16: bytes,
     options: Optional[VadOptions],
 ) -> tuple[List[Segment], List[VadEvent]]:
-    """Feed one PCM buffer through a commons VAD stream session.
-
-    Commons gives one verdict for each feed, so the buffer goes in frame by frame.
-    """
+    """Feed one PCM buffer through a commons VAD stream session."""
     core = detector._core
     handle = detector._handle
     segments: List[Segment] = []
@@ -199,8 +194,8 @@ def _run_session(
     core.vad_set_stream_callback(handle, _on_event)
     try:
         session_id = int(core.vad_stream_start(handle, _vad_options_bytes(options)))
-        for start in range(0, len(pcm16), _FRAME_BYTES):
-            core.vad_stream_feed(session_id, pcm16[start : start + _FRAME_BYTES])
+        if pcm16:
+            core.vad_stream_feed(session_id, pcm16)
         core.vad_stream_stop(session_id)
     finally:
         core.vad_unset_stream_callback(handle)

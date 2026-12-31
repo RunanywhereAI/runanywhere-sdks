@@ -31,13 +31,7 @@ from ._handles import (
     VoiceAgent,
 )
 from .catalog import CATALOG, is_catalog_id
-from .download import (
-    assert_remote_supported,
-    home_dir,
-    model_status,
-    models_root,
-    resolve_model,
-)
+from .download import assert_remote_supported, model_status, models_root, resolve_model
 from .errors import SDKException
 from .events import SdkEvent, SdkEventKind, bus
 from .inputs import InferenceFramework, ModelCategory
@@ -47,6 +41,13 @@ from .results import DownloadProgress, ModelInfo, ModelsState, ResolvedModel
 __all__ = ["Runtime", "runtime"]
 
 _LOG = logging.getLogger("runanywhere")
+
+
+def _home() -> str:
+    """The RunAnywhere home directory, overridable with ``RUNANYWHERE_HOME``."""
+    return os.environ.get("RUNANYWHERE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".runanywhere"
+    )
 
 
 def _os_platform() -> str:
@@ -108,10 +109,6 @@ _CATEGORY_FOR_TYPE = {
     "embedder": ModelCategory.EMBEDDING,
     "stt": ModelCategory.SPEECH_RECOGNITION,
     "tts": ModelCategory.SPEECH_SYNTHESIS,
-    "vad": ModelCategory.VOICE_ACTIVITY_DETECTION,
-    "diarization": ModelCategory.SPEAKER_DIARIZATION,
-    "segmentation": ModelCategory.SEMANTIC_SEGMENTATION,
-    "diffusion": ModelCategory.IMAGE_GENERATION,
 }
 
 _FRAMEWORK_FOR_CATEGORY = {
@@ -211,7 +208,7 @@ class Runtime:
                     "reset() still shuts the runtime down: call initialize() again after it"
                 )
             core = _native.get_core()
-            base = home_dir()
+            base = _home()
             core.initialize(os.path.join(base, "secure"), base)
             self._core = core
             # Native extensions from before this check do not have the function.
@@ -354,7 +351,7 @@ class Runtime:
         with self._lock:
             if self._device_id is not None:
                 return self._device_id
-            base = home_dir()
+            base = _home()
             path = os.path.join(base, "device_id")
             try:
                 os.makedirs(base, exist_ok=True)
@@ -411,9 +408,9 @@ class Runtime:
     def resolve_for_load(self, model_id: str) -> ResolvedModel:
         """Resolve for a load, refusing a path that is not on disk.
 
-        ``resolve`` alone tolerates an absent local path, as ``models.register`` does for a
-        model whose files arrive later; handing one to the engine would surface as an opaque
-        native failure instead.
+        ``resolve`` alone tolerates an absent local path (``models.register`` uses it to
+        record a model whose files arrive later); handing one to the engine would surface as
+        an opaque native failure instead.
 
         Raises:
             SDKException: the resolved artifact does not exist.
@@ -441,9 +438,7 @@ class Runtime:
             name=(entry.label if entry is not None else None),
             downloaded=bool(status and status.downloaded),
             size_bytes=(status.size_bytes if status else 0),
-            local_path=(
-                (entry.path or os.path.join(models_root(), model_id)) if entry is not None else None
-            ),
+            local_path=os.path.join(models_root(), model_id) if status else None,
             framework=_FRAMEWORK_FOR_CATEGORY.get(category),
         )
 
@@ -457,11 +452,7 @@ class Runtime:
         """Snapshot the resident models and disk usage."""
         loaded = {cat: self.model_info(mid) for cat, (mid, _handle) in self._resident.items()}
         root = models_root()
-        used = sum(
-            status.size_bytes
-            for model_id, status in model_status().items()
-            if CATALOG[model_id].path is None
-        )
+        used = sum(s.size_bytes for s in model_status().values())
         try:
             os.makedirs(root, exist_ok=True)
             free = shutil.disk_usage(root).free
@@ -737,13 +728,6 @@ class Runtime:
             stt = self.resolve_for_load(stt_id)
             llm = self.resolve_for_load(llm_id)
             tts = self.resolve_for_load(tts_id)
-            # Commons has one model of each kind loaded at a time, and the agent takes over.
-            for category in (
-                ModelCategory.SPEECH_RECOGNITION,
-                ModelCategory.LANGUAGE,
-                ModelCategory.SPEECH_SYNTHESIS,
-            ):
-                self.unload(category)
             handle_id = core.create_voice_agent()
             try:
                 # Same path shape load_stt_model / load_tts_voice / load_model use.

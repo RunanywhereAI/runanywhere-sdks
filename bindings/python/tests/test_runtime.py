@@ -347,34 +347,6 @@ def test_register_local_path_writes_the_native_registry(sdk, gguf) -> None:
     model_id, path, framework, category = sdk.args_of("register_model")
     assert (model_id, path) == ("my-llm", gguf)
     assert category == int(ModelCategory.LANGUAGE)
-    ra.models.unregister("my-llm")
-
-
-def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:
-    from runanywhere import ModelRegistration
-
-    ra.models.register(ModelRegistration(id="my-llm", category=ModelCategory.LANGUAGE, path=gguf))
-    known = ra.models.get("my-llm")
-    assert known is not None and known.downloaded and known.local_path == gguf
-    ra.models.load("my-llm")
-    assert sdk.args_of("load_model")[:2] == (gguf, "my-llm")
-    assert ra.models.state().storage_used_bytes == 0  # it is not one of our downloads
-    ra.models.unload("my-llm")
-    with pytest.raises(SDKException):
-        ra.models.delete("my-llm")
-    ra.models.unregister("my-llm")
-    assert ra.models.get("my-llm") is None and os.path.exists(gguf)
-
-
-def test_a_model_without_a_catalog_type_can_be_registered(sdk, gguf) -> None:
-    from runanywhere import ModelRegistration
-
-    category = ModelCategory.SPEAKER_DIARIZATION
-    ra.models.register(ModelRegistration(id="who", category=category, path=gguf))
-    ra.models.load("who")
-    assert sdk.args_of("load_diarization_model") == (gguf, "who")
-    ra.models.unload("who")
-    ra.models.unregister("who")
 
 
 def test_register_url_adds_a_downloadable_catalog_entry(fake_core) -> None:

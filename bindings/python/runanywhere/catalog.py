@@ -30,9 +30,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-ModelType = Literal[
-    "llm", "vlm", "embedder", "stt", "tts", "vad", "diarization", "segmentation", "diffusion"
-]
+ModelType = Literal["llm", "vlm", "embedder", "stt", "tts"]
 
 _HF = "https://huggingface.co"
 _K2 = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
@@ -59,7 +57,6 @@ class CatalogEntry:
     params: str | None = None
     size_mb: int | None = None
     heavy: bool = False
-    path: str | None = None  # the caller's own file or folder: nothing to download or delete
 
 
 def _llm(
