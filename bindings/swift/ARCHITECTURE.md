@@ -2153,7 +2153,7 @@ module CRACommons {
 }
 ```
 
-The umbrella header `CRACommons.h` includes 103 of the 112 `rac_*.h` headers in `include/`. The diarization, segmentation and embeddings service headers are not in it.
+The umbrella header `CRACommons.h` lists 103 of the 112 `rac_*.h` headers in `include/`. The other nine come in through `rac_diarization.h`, `rac_segmentation.h` and `rac_embeddings.h`.
 
 `native_symbols.c` is its only source file (§13.6). All implementations live in `RACommons.xcframework`.
 
