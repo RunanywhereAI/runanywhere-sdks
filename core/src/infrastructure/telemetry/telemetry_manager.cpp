@@ -19,6 +19,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../device/rac_device_live_state_internal.h"
@@ -162,7 +163,9 @@ const HandedBatch& handed_batch() {
  * the next one. The end of a start sends one.
  */
 bool comes_from_token_request(const char* event_type) {
-    return std::strncmp(event_type, "auth.", 5) == 0 || std::strncmp(event_type, "device", 6) == 0;
+    const std::string_view type = event_type;
+    return type.substr(0, 5) == "auth." || type == "device" || type == "device.registered" ||
+           type == "device.registration.failed";
 }
 
 // Ids are unique across managers: a late outcome from a destroyed manager must
