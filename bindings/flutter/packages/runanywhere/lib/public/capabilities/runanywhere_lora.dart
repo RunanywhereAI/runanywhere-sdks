@@ -176,8 +176,10 @@ class RunAnywhereLoRACapability {
   static const _loraArtifactTag = 'lora-adapter';
 
   /// Id of the one model record an adapter has. Every isolate finds it in the
-  /// shared registry.
-  static String _artifactId(String adapterId) => '$_loraArtifactTag:$adapterId';
+  /// shared registry. Commons names the model folder after it, so characters
+  /// such as `/` are percent-encoded.
+  static String _artifactId(String adapterId) =>
+      '$_loraArtifactTag:${Uri.encodeComponent(adapterId)}';
 
   /// Where the adapter file is, or null when it is not downloaded. Commons
   /// keeps no path in the catalog entry; the model record has it.
@@ -190,8 +192,9 @@ class RunAnywhereLoRACapability {
   }
 
   /// Register both the LoRA catalog entry and its caller-supplied
-  /// downloadable artifact record, stored as `lora-adapter:<adapter id>`. Does
-  /// not fetch bytes. Mirrors Swift `lora.registerArtifact(_:artifact:)`.
+  /// downloadable artifact record, stored as `lora-adapter:<adapter id>` with
+  /// the adapter id percent-encoded. Does not fetch bytes. Mirrors Swift
+  /// `lora.registerArtifact(_:artifact:)`.
   Future<model_pb.ModelInfo> registerArtifact(
     LoraAdapterCatalogEntry entry,
     model_pb.ModelInfo artifact,

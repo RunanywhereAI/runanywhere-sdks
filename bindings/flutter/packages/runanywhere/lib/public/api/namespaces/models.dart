@@ -486,7 +486,8 @@ class LoraApi {
   /// artifact ... lives on the ModelInfo record for this adapter"), so the
   /// caller supplies the [artifact] describing where/how to fetch the
   /// adapter bytes. Its record in the model registry has the id
-  /// `lora-adapter:<adapter id>`, whatever id [artifact] has.
+  /// `lora-adapter:<adapter id>` with the adapter id percent-encoded, whatever
+  /// id [artifact] has.
   ///
   /// Throws [SDKException] when registration fails.
   Future<void> register(
