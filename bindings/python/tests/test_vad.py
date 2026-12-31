@@ -322,45 +322,54 @@ def test_a_callback_cannot_look_for_speech_in_a_recording(tmp_path) -> None:
     run_python(DETECT_IN_THE_CALLBACK, home=tmp_path)
 
 
-RESET_DURING_A_RECORDING = (
-    """
-import threading
+RESET_DURING_A_RECORDING = """
+import sys
 
 import numpy as np
 
 import runanywhere as ra
+from runanywhere._runtime import runtime
 
+recording = ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)
 ra.initialize()
-recording = ra.AudioInput.float32(np.zeros(16000 * 600, np.float32), 16000)
-done = []
+core = runtime.core()
+name = sys.argv[1]
+step = getattr(core, name)
 
 
-def detect():
-    try:
-        while True:
-            ra.vad.detect(recording)
-            done.append(None)
-    except ra.SDKException as error:
-        done.append(str(error))
+def step_after_a_reset(*args):
+    setattr(core, name, step)
+    ra.reset()
+    return step(*args)
 
 
-detecting = threading.Thread(target=detect)
-detecting.start()
-detecting.join(0.3)
-assert detecting.is_alive(), "it ended before the reset"
-ra.reset()
-detecting.join(20)
-assert not detecting.is_alive() and done[-1], "it did not end with an error"
+setattr(core, name, step_after_a_reset)
+try:
+    ra.vad.detect(recording)
+except ra.SDKException:
+    pass
+else:
+    raise AssertionError("the recording did not end with an error")
+assert getattr(core, name) is step, "the recording did not come to this step"
 ra.initialize()
-assert ra.vad.detect(ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)).segments == []
+assert ra.vad.detect(recording).segments == []
 ra.reset()
 """
-)
 
 
 @requires_native
-def test_a_reset_ends_a_recording_with_an_error(tmp_path) -> None:
-    run_python(RESET_DURING_A_RECORDING, home=tmp_path)
+@pytest.mark.parametrize(
+    "step",
+    [
+        "vad_process",
+        "vad_set_stream_callback",
+        "vad_stream_start",
+        "vad_stream_feed",
+        "vad_stream_stop",
+    ],
+)
+def test_a_reset_ends_a_recording_with_an_error(step: str, tmp_path) -> None:
+    run_python(RESET_DURING_A_RECORDING, step, home=tmp_path)
 
 
 START_DURING_A_RESET = (
@@ -523,12 +532,13 @@ for call, *args in (
     (core.vad_process, detector + 1, np.zeros(1600, np.float32)),
     (core.vad_set_stream_callback, detector + 1, print),
     (core.vad_stream_start, detector + 1, b""),
+    (core.create_vad, 2.0),
 ):
     try:
         call(*args)
     except ra.SDKException:
         refused.append(call.__name__)
-assert len(refused) == 6, refused
+assert len(refused) == 7, refused
 ra.reset()
 """
 

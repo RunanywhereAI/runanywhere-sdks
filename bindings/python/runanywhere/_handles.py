@@ -11,6 +11,7 @@ import asyncio
 import os
 import queue
 import threading
+from contextlib import suppress
 from typing import Any, AsyncIterator, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
 import numpy as np
@@ -129,6 +130,7 @@ class LLMModel:
         self._guard = _GenerationGuard()
         self._unloaded = False
         self._lora_lock = threading.Lock()
+        self._has_adapters = False
         self._is_generating = False
 
     def _ensure_loaded(self) -> None:
@@ -349,6 +351,10 @@ class LLMModel:
         """Release the model. Idempotent."""
         if self._unloaded:
             return
+        if self._has_adapters:
+            # Commons would list them for a model that it loads later at the same address.
+            with suppress(Exception):
+                self.lora_remove_all()
         self._unloaded = True
         self._core.unload_model(self._handle)
 
@@ -369,6 +375,7 @@ class LLMModel:
                 compatible_models=[state.base_model_id],
             )
             self._core.lora_register_proto(entry.SerializeToString())
+            self._has_adapters = True
             req = lora_pb.LoraApplyRequest(keep_existing=True)
             adapter = req.adapters.add(adapter_id=entry.id, adapter_path=adapter_path)
             if scale is not None:

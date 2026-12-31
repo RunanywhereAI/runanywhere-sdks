@@ -210,6 +210,32 @@ def test_unload_by_id_is_idempotent_and_scoped_to_that_model(sdk, gguf) -> None:
     ra.models.unload(gguf)  # already unloaded — must not raise
 
 
+def test_no_other_language_model_loads_before_the_stream_of_this_one_ends(
+    sdk, gguf, tmp_path, monkeypatch
+) -> None:
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+    is_waiting, stream_ended = threading.Event(), threading.Event()
+
+    def wait(_handle: int) -> None:
+        is_waiting.set()
+        stream_ended.wait(5)
+
+    ra.models.load(gguf)
+    monkeypatch.setattr(sdk, "unload_model", wait)
+    unloading = threading.Thread(target=ra.models.unload, args=(gguf,))
+    loading = threading.Thread(target=ra.models.load, args=(str(other),))
+    unloading.start()
+    assert is_waiting.wait(5)
+    loading.start()
+    loading.join(0.1)
+    assert sdk.count("load_model") == 1
+    stream_ended.set()
+    unloading.join()
+    loading.join()
+    assert sdk.count("load_model") == 2
+
+
 def test_unload_by_id_releases_a_model_with_two_categories(sdk, gguf, tmp_path) -> None:
     from runanywhere import ModelRegistration
 

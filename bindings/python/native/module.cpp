@@ -1517,16 +1517,16 @@ void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* /*
 int32_t create_vad(std::optional<float> threshold) {
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_handle_t h = nullptr;
-    if (rac_vad_component_create(&h) != RAC_SUCCESS || !h) {
-        throw std::runtime_error("vad create failed");
-    }
+    rac_result_t rc = rac_vad_component_create(&h);
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad create");
     rac_vad_config_t cfg = RAC_VAD_CONFIG_DEFAULT;
     if (threshold.has_value()) cfg.energy_threshold = *threshold;
-    if (rac_vad_component_configure(h, &cfg) != RAC_SUCCESS ||
-        rac_vad_component_initialize(h) != RAC_SUCCESS ||
-        rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr) != RAC_SUCCESS) {
+    rc = rac_vad_component_configure(h, &cfg);
+    if (rc == RAC_SUCCESS) rc = rac_vad_component_initialize(h);
+    if (rc == RAC_SUCCESS) rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr);
+    if (rc != RAC_SUCCESS) {
         rac_vad_component_destroy(h);
-        throw std::runtime_error("vad configure/initialize failed");
+        raise_rac_error(rc, "vad create");
     }
     return register_handle(g_vad_handles, h);
 }

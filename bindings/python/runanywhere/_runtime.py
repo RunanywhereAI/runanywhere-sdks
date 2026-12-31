@@ -552,15 +552,26 @@ class Runtime:
                 for cat in categories
                 if cat in self._resident and model_id in (None, self._resident[cat][0])
             ]
-        for _cat, model_id, handle in released:
-            try:
-                handle.unload()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 — teardown is best effort
-                _LOG.debug("unload failed for %s", model_id, exc_info=True)
+            # The cancel of a stream stops whatever the core generates. So no other language
+            # model loads before the stream of this one has ended.
+            for cat, loaded_id, handle in released:
+                if cat == ModelCategory.LANGUAGE:
+                    self._free(loaded_id, handle)
+        # Without the lock: a detector waits for its callback, which can need the lock.
+        for cat, loaded_id, handle in released:
+            if cat != ModelCategory.LANGUAGE:
+                self._free(loaded_id, handle)
         return [
-            SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=model_id, category=cat)
-            for cat, model_id, _handle in released
+            SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=loaded_id, category=cat)
+            for cat, loaded_id, _handle in released
         ]
+
+    @staticmethod
+    def _free(model_id: str, handle: object) -> None:
+        try:
+            handle.unload()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — teardown is best effort
+            _LOG.debug("unload failed for %s", model_id, exc_info=True)
 
     def _put(self, category: ModelCategory, model_id: str, handle: object) -> None:
         with self._lock:
@@ -821,48 +832,55 @@ class Runtime:
         tts_id: str,
     ) -> VoiceAgent:
         """Create and initialize a voice agent from STT/LLM/TTS model refs."""
-        with self._lock.changing_a_detector(), self._lock:
-            core = self.core()
-            if not hasattr(core, "create_voice_agent"):
-                raise SDKException.unsupported_capability(
-                    "voice.create_session",
-                    "this native/_core build predates the voice-agent bindings "
-                    "(create_voice_agent / initialize_voice_agent / process_voice_turn "
-                    "are not exported by native/module.cpp) — rebuild the native extension",
-                )
-            stt = self.resolve_for_load(stt_id)
-            llm = self.resolve_for_load(llm_id)
-            tts = self.resolve_for_load(tts_id)
-            handle_id = core.create_voice_agent()
-            agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
-            self.track_session(agent)
-            # Commons has one model of each kind loaded at a time, and the agent takes over.
-            released = self._release(
-                (
-                    ModelCategory.SPEECH_RECOGNITION,
-                    ModelCategory.LANGUAGE,
-                    ModelCategory.SPEECH_SYNTHESIS,
-                )
+        released: List[SdkEvent] = []
+        try:
+            with self._lock.changing_a_detector(), self._lock:
+                return self._start_voice_agent(stt_id, llm_id, tts_id, released)
+        finally:
+            # Not before: a listener could load a model again, which the agent would replace.
+            for event in released:
+                bus.emit(event)
+
+    def _start_voice_agent(
+        self, stt_id: str, llm_id: str, tts_id: str, released: List[SdkEvent]
+    ) -> VoiceAgent:
+        core = self.core()
+        if not hasattr(core, "create_voice_agent"):
+            raise SDKException.unsupported_capability(
+                "voice.create_session",
+                "this native/_core build predates the voice-agent bindings "
+                "(create_voice_agent / initialize_voice_agent / process_voice_turn "
+                "are not exported by native/module.cpp) — rebuild the native extension",
             )
-            try:
-                # Same path shape load_stt_model / load_tts_voice / load_model use.
-                core.initialize_voice_agent(
-                    handle_id,
-                    stt.primary,
-                    llm.primary,
-                    tts.primary,
-                    stt_id=stt_id,
-                    llm_id=llm_id,
-                    tts_id=tts_id,
-                )
-            except Exception:
-                agent.unload()
-                raise
-            finally:
-                # Not before: a listener could load a model again, which the agent would replace.
-                for event in released:
-                    bus.emit(event)
-            return agent
+        stt = self.resolve_for_load(stt_id)
+        llm = self.resolve_for_load(llm_id)
+        tts = self.resolve_for_load(tts_id)
+        handle_id = core.create_voice_agent()
+        agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
+        self.track_session(agent)
+        # Commons has one model of each kind loaded at a time, and the agent takes over.
+        released += self._release(
+            (
+                ModelCategory.SPEECH_RECOGNITION,
+                ModelCategory.LANGUAGE,
+                ModelCategory.SPEECH_SYNTHESIS,
+            )
+        )
+        try:
+            # Same path shape load_stt_model / load_tts_voice / load_model use.
+            core.initialize_voice_agent(
+                handle_id,
+                stt.primary,
+                llm.primary,
+                tts.primary,
+                stt_id=stt_id,
+                llm_id=llm_id,
+                tts_id=tts_id,
+            )
+        except Exception:
+            agent.unload()
+            raise
+        return agent
 
     def llm_if_resident(self) -> Optional[LLMModel]:
         """The resident LLM, or ``None`` — never loads one (used by ``lora.list``)."""

@@ -7,6 +7,7 @@ import contextlib
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -698,6 +699,17 @@ def test_lora_adapters_applied_at_the_same_time_get_ids_of_their_own(
     assert ra.lora.list().applied == []
 
 
+def test_a_model_that_is_loaded_again_has_no_adapters(sdk, gguf) -> None:
+    ra.models.load(gguf)
+    ra.models.unload(gguf)
+    assert sdk.count("lora_remove_proto") == 0
+    ra.models.load(gguf)
+    ra.lora.apply("adapter.gguf")
+    ra.models.unload(gguf)
+    ra.models.load(gguf)
+    assert ra.lora.list().applied == []
+
+
 def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))
     ra.lora.apply("adapter.gguf")
@@ -768,12 +780,14 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
     def listen(event) -> None:
         if event.kind == SdkEventKind.MODEL_UNLOADED:
             heard.append((event.model_id, sdk.count(last_step), runtime.is_loaded("mine")))
-            ra.models.load("mine")
+            loaded.append(others.submit(ra.models.load, "mine").result(timeout=5).id)
 
     last_step = "initialize_voice_agent" if starts else "destroy_voice_agent"
     if not starts:
         monkeypatch.setattr(sdk, "initialize_voice_agent", refuse)
     heard: list = []
+    loaded: list = []
+    others = ThreadPoolExecutor(1)  # a listener can wait for another thread
     ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=gguf))
     ra.models.load("mine")
     off = ra.events.on(listen)
@@ -783,7 +797,8 @@ def test_the_unloads_of_a_voice_session_are_told_when_it_has_its_models(
         assert not starts
     finally:
         off()
-    assert heard == [("mine", 1, starts)]
+    others.shutdown()
+    assert heard == [("mine", 1, starts)] and loaded == ["mine"]
     assert sdk.calls[-1][0] == "load_model"  # nothing took its place
 
 

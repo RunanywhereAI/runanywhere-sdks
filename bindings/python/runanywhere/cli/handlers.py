@@ -46,11 +46,6 @@ DEFAULT_TTS = "piper-lessac"
 class _Sdk:
     """Bring the SDK up for one command and tear it down afterwards."""
 
-    def __init__(self, args: argparse.Namespace) -> None:
-        home = getattr(args, "home", None)
-        if home:
-            os.environ["RUNANYWHERE_HOME"] = home
-
     def __enter__(self) -> None:
         ra.initialize()
 
@@ -129,7 +124,7 @@ def handle_run(args: argparse.Namespace) -> int:
     if prompt is None and not sys.stdin.isatty():
         prompt = sys.stdin.read().strip() or None
     try:
-        with _Sdk(args):
+        with _Sdk():
             if args.image:
                 model = args.model or DEFAULT_VLM
                 options = _llm_options(args, model)
@@ -185,7 +180,7 @@ def _repl(options: LlmOptions, args: argparse.Namespace, model: str) -> int:
 def handle_chat(args: argparse.Namespace) -> int:
     model = args.model or DEFAULT_LLM
     try:
-        with _Sdk(args):
+        with _Sdk():
             options = _llm_options(args, model)
             history: list = []
             if args.system:
@@ -331,7 +326,7 @@ def handle_embed(args: argparse.Namespace) -> int:
         return 2
     model = args.model or DEFAULT_EMBEDDER
     try:
-        with _Sdk(args):
+        with _Sdk():
             vectors = ra.embeddings.embed(texts, EmbedOptions(model=model))
     except (SDKException, OSError) as exc:
         output.error(str(exc))
@@ -363,7 +358,7 @@ def handle_embed(args: argparse.Namespace) -> int:
 def handle_stt(args: argparse.Namespace) -> int:
     model = args.model or DEFAULT_STT
     try:
-        with _Sdk(args):
+        with _Sdk():
             transcription = ra.stt.transcribe(
                 AudioInput.file(args.input), SttOptions(model=model)
             )
@@ -386,7 +381,7 @@ def handle_stt(args: argparse.Namespace) -> int:
 def handle_tts(args: argparse.Namespace) -> int:
     voice = getattr(args, "model", None) or args.voice or DEFAULT_TTS
     try:
-        with _Sdk(args):
+        with _Sdk():
             audio = ra.tts.synthesize(args.text, TtsOptions(model=voice, format=AudioFormat.WAV))
         with open(args.output, "wb") as handle:
             handle.write(audio.data)
@@ -409,7 +404,7 @@ def handle_tts(args: argparse.Namespace) -> int:
 
 def handle_vad(args: argparse.Namespace) -> int:
     try:
-        with _Sdk(args):
+        with _Sdk():
             result = ra.vad.detect(AudioInput.file(args.input))
     except (SDKException, OSError) as exc:
         output.error(str(exc))
@@ -438,7 +433,7 @@ def handle_voice(args: argparse.Namespace) -> int:
     this SDK has, so the CLI composes the three namespaces for this file-in / file-out demo.
     """
     try:
-        with _Sdk(args):
+        with _Sdk():
             transcript = ra.stt.transcribe(
                 AudioInput.file(args.input), SttOptions(model=args.stt or DEFAULT_STT)
             ).text.strip()
@@ -470,7 +465,7 @@ def handle_voice(args: argparse.Namespace) -> int:
 def handle_rag(args: argparse.Namespace) -> int:
     """Ingest text files, then answer one question over them."""
     try:
-        with _Sdk(args):
+        with _Sdk():
             with ra.rag.open(
                 ModelRef(args.embedder or DEFAULT_EMBEDDER),
                 ModelRef(args.model or DEFAULT_LLM),
@@ -500,7 +495,7 @@ def handle_rag(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- diarize / segment
 def handle_diarize(args: argparse.Namespace) -> int:
     try:
-        with _Sdk(args):
+        with _Sdk():
             result = ra.diarization.diarize(
                 AudioInput.file(args.input), DiarizationOptions(model=args.model or None)
             )
@@ -531,7 +526,7 @@ def handle_segment(args: argparse.Namespace) -> int:
     try:
         with open(args.input, "rb") as handle:
             pixels = handle.read()
-        with _Sdk(args):
+        with _Sdk():
             result = ra.segmentation.segment(
                 ImageInput.raw_rgb(pixels, args.width, args.height),
                 SegmentationOptions(model=args.model or None),
