@@ -294,7 +294,7 @@ test(
   'download: a reset ends the transfer, and the next start goes on from its bytes',
   { timeout: 120000, ...SKIP },
   async () => {
-    const server = await startServer();
+    const server = await startServer({ everyMs: 60 }); // so the reset comes before its end
     const gets = () => server.requests.filter((r) => r.method === 'GET');
     try {
       const ra = await sdk();
@@ -341,7 +341,11 @@ for (const [name, options, loads, seconds] of [
       for (const id of ids) await registerModel(ra, id, server.url(`${id}.gguf`));
       const refused = ids.map((id) => assert.rejects(ra.models.load(id), /shut down meanwhile/));
       const downloading = () => server.requests.filter((r) => r.method === 'GET').length;
-      while (downloading() < loads) await sleep(20);
+      const deadline = Date.now() + 10_000;
+      while (downloading() < loads) {
+        assert.ok(Date.now() < deadline, `${downloading()} of ${loads} loads asked the server`);
+        await sleep(20);
+      }
       const begun = Date.now();
       await ra.reset();
       await Promise.all(refused);

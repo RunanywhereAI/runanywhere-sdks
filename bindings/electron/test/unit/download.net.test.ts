@@ -170,14 +170,21 @@ test('a shutdown ends a download, and the next one goes on from its bytes', asyn
 test('a shutdown waits for the last write, so the next download starts after it', async (t) => {
   let isWritten = false;
   const { write } = fs;
+  type WriteEnd = (error: Error | null, written: number, data: Buffer) => void;
   const writing = new Promise<void>((begun) => {
-    t.mock.method(fs, 'write', (fd: number, data: Buffer, ...rest: [number, number, null, () => void]) => {
-      begun();
-      setTimeout(() => {
-        isWritten = true;
-        write(fd, data, ...rest);
-      }, 100);
-    });
+    t.mock.method(
+      fs,
+      'write',
+      (fd: number, data: Buffer, offset: number, length: number, at: null, end: WriteEnd) => {
+        begun();
+        setTimeout(() => {
+          write(fd, data, offset, length, at, (...result) => {
+            isWritten = true;
+            end(...result);
+          });
+        }, 100);
+      }
+    );
   });
   const ended = assert.rejects(resolveModel(url('/stalls.gguf?late'), { dir: tmpDir }), /shut down/);
   await writing;

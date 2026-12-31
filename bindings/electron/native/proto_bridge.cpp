@@ -326,7 +326,8 @@ Napi::Promise RunProtoUnary(Napi::Env env, std::string context, ProtoUnaryFn fn,
 }
 
 Napi::Promise RunProtoCallOnThread(Napi::Env env, std::string context, ProtoCall work) {
-    auto* call = new ProtoThreadCall(env);
+    auto owned = std::make_unique<ProtoThreadCall>(env);
+    ProtoThreadCall* const call = owned.get();
     call->context = std::move(context);
     call->work = std::move(work);
 
@@ -341,6 +342,7 @@ Napi::Promise RunProtoCallOnThread(Napi::Env env, std::string context, ProtoCall
             Settle(finalizer_env, call->deferred, call->context, call->outcome);
             delete call;
         });
+    owned.release();  // that function deletes it
 
     // An exception would end the process on that thread, and leave the promise open on this one.
     const auto fail = [call](const std::exception& error) {
