@@ -139,6 +139,12 @@ void route(const runanywhere::v1::SDKEvent& event, uint32_t run, const uint8_t* 
 
 rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
                      runanywhere::v1::EventCategory category) {
+    // Before the app is told: its handler can start the SDK with another account.
+    return publish(event, component, category, rac::telemetry::current_run());
+}
+
+rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
+                     runanywhere::v1::EventCategory category, uint32_t run) {
     // Stamp envelope metadata that every canonical SDKEvent carries. Only fill
     // fields the caller did not already set, so a richer payload (explicit
     // session id, operation id, severity, properties, etc.) is preserved.
@@ -158,7 +164,7 @@ rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKCompo
     }
 
     // Envelope is stamped; emit through the shared serialize + dual-sink path.
-    return publish_prebuilt(event);
+    return publish_prebuilt(event, run);
 }
 
 rac_result_t publish_prebuilt(const runanywhere::v1::SDKEvent& event) {

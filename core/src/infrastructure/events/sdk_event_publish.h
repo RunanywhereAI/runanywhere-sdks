@@ -53,6 +53,10 @@ namespace rac::events {
 rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
                      runanywhere::v1::EventCategory category);
 
+/** The same for an event of the telemetry run `run`. Telemetry drops it when that is over. */
+rac_result_t publish(runanywhere::v1::SDKEvent& event, runanywhere::v1::SDKComponent component,
+                     runanywhere::v1::EventCategory category, uint32_t run);
+
 // ---------------------------------------------------------------------------
 // Publish an already-fully-populated SDKEvent. Unlike publish() above this does
 // NOT stamp envelope metadata — the caller owns id/timestamp/component/category/

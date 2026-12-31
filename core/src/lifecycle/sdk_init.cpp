@@ -318,7 +318,8 @@ rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Sess
     };
     const AuthenticationScope scope;
 
-    // Nothing to send. What there is does not count when it belongs to another account.
+    // There is a token, or none is needed. It does not count when it belongs to another
+    // account: whoever hears of a sign-in can sign out or start with another key.
     const auto is_done = [&] {
         const bool is_ours = session == rac::auth::current_session();
         result->set_has_completed_http_setup(is_ours);
@@ -347,7 +348,7 @@ rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Sess
     if (renewing) {
         const rac_result_t refresh_rc = perform_token_refresh(result, session, end_turn);
         if (refresh_rc == RAC_SUCCESS) {
-            return RAC_SUCCESS;
+            return is_done();
         }
         if (refresh_rc != RAC_ERROR_UNAUTHORIZED && refresh_rc != RAC_ERROR_HTTP_ERROR &&
             refresh_rc != RAC_ERROR_INVALID_RESPONSE &&
@@ -397,8 +398,7 @@ rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Sess
         return dropped != RAC_SUCCESS ? dropped : rc;
     }
 
-    result->set_has_completed_http_setup(true);
-    return RAC_SUCCESS;
+    return is_done();
 }
 
 rac_result_t perform_token_refresh(SdkInitResult* result, const rac::auth::Session& session,
@@ -419,11 +419,8 @@ rac_result_t perform_token_refresh(SdkInitResult* result, const rac::auth::Sessi
     std::free(request_json);
     if (rc != RAC_SUCCESS) {
         result->set_has_completed_http_setup(false);
-        return rc;
     }
-
-    result->set_has_completed_http_setup(true);
-    return RAC_SUCCESS;
+    return rc;
 }
 
 uint32_t clamp_count_to_u32(int count) {

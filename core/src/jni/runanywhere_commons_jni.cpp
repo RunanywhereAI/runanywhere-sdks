@@ -3734,7 +3734,8 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAnalyticsEventEmitDo
 
     switch (eventType) {
         case kEvtModelDownloadStarted:
-            rac::events::emit_model_download_started(modelIdPtr, totalBytes, archiveTypePtr);
+            rac::events::emit_model_download_started(modelIdPtr, totalBytes, archiveTypePtr,
+                                                     rac_telemetry_current_run());
             break;
         case kEvtModelDownloadProgress:
             rac::events::emit_model_download_progress(modelIdPtr, progress, bytesDownloaded,
@@ -3742,14 +3743,15 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAnalyticsEventEmitDo
             break;
         case kEvtModelDownloadCompleted:
             rac::events::emit_model_download_completed(modelIdPtr, sizeBytes, durationMs,
-                                                       archiveTypePtr);
+                                                       archiveTypePtr, rac_telemetry_current_run());
             break;
         case kEvtModelDownloadFailed:
-            rac::events::emit_model_download_failed(
-                modelIdPtr, static_cast<rac_result_t>(errorCode), errorMsgPtr);
+            rac::events::emit_model_download_failed(modelIdPtr,
+                                                    static_cast<rac_result_t>(errorCode),
+                                                    errorMsgPtr, rac_telemetry_current_run());
             break;
         case kEvtModelDownloadCancelled:
-            rac::events::emit_model_download_cancelled(modelIdPtr);
+            rac::events::emit_model_download_cancelled(modelIdPtr, rac_telemetry_current_run());
             break;
         case kEvtModelExtractionStarted:
             rac::events::emit_model_extraction_started(modelIdPtr, archiveTypePtr);

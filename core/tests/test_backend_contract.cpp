@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
@@ -38,15 +39,18 @@
 #include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/device/rac_device_manager.h"
+#include "rac/infrastructure/download/rac_download_orchestrator.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/model_management/rac_model_assignment.h"
+#include "rac/infrastructure/model_management/rac_model_paths.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/lifecycle/rac_sdk_init.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
+#include "download_service.pb.h"
 #include "model_types.pb.h"
 #include "sdk_events.pb.h"
 #include "sdk_init.pb.h"
@@ -124,6 +128,8 @@ bool g_flag_cannot_clear = false;  // it can only be set
 std::function<void()> g_on_refresh;
 std::function<void()> g_on_authenticate;
 std::function<void()> g_on_assignments;
+std::function<void()> g_on_size_request;
+std::function<void()> g_on_download;  // on the thread of the download
 
 const SentRequest* find_http(const std::string& path) {
     for (const auto& request : g_http) {
@@ -161,6 +167,14 @@ std::string token_response(const char* access_token) {
            (g_backend_says_registered ? registered : "") + "}";
 }
 
+rac_result_t fake_download(void*, const rac_http_request_t*, rac_http_body_chunk_fn, void*,
+                           rac_http_response_t* response) {
+    if (const auto hook = std::exchange(g_on_download, nullptr))
+        hook();
+    response->status = 404;
+    return RAC_SUCCESS;
+}
+
 rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_response_t* response) {
     SentRequest sent;
     sent.method = request->method;
@@ -172,6 +186,10 @@ rac_result_t fake_send(void*, const rac_http_request_t* request, rac_http_respon
         sent.body.assign(reinterpret_cast<const char*>(request->body_bytes), request->body_len);
     }
     g_http.push_back(sent);
+    if (sent.method == "HEAD") {
+        if (const auto hook = std::exchange(g_on_size_request, nullptr))
+            hook();
+    }
     if (g_sign_out_during && sent.url.find(g_sign_out_during) != std::string::npos)
         rac_auth_clear();
 
@@ -395,6 +413,7 @@ class SdkSession {
         rac_auth_load_stored_tokens();
 
         transport_.request_send = fake_send;
+        transport_.request_stream = fake_download;
         rac_http_transport_register(&transport_, nullptr);
 
         rac_device_callbacks_t device = {};
@@ -1348,6 +1367,103 @@ void run_switch_while_an_event_is_tracked() {
     CHECK(count_telemetry("contract.event") == 0, "the event is not sent for the new run");
     session.send_telemetry();
     CHECK(count_telemetry("contract.event") == 1, "the next one is");
+}
+
+/** What the core answers to a download request. */
+template <typename Result, typename Request>
+Result ask_download(rac_result_t (*call)(const uint8_t*, size_t, rac_proto_buffer_t*),
+                    const Request& request) {
+    const std::string bytes = request.SerializeAsString();
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    call(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &out);
+    Result result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)),
+          "the core answers");
+    rac_proto_buffer_free(&out);
+    return result;
+}
+
+/** A model that the server does not have. */
+void register_missing_model() {
+    ::runanywhere::v1::ModelInfo model;
+    model.set_id("missing-model");
+    model.set_name("Missing");
+    model.set_download_url("https://models.contract.test/model.gguf");
+    model.set_download_size_bytes(1024);
+    model.set_framework(::runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    model.set_format(::runanywhere::v1::MODEL_FORMAT_GGUF);
+    const std::string bytes = model.SerializeAsString();
+    CHECK(rac_model_registry_register_proto(rac_get_model_registry(),
+                                            reinterpret_cast<const uint8_t*>(bytes.data()),
+                                            bytes.size()) == RAC_SUCCESS,
+          "the model is known");
+}
+
+/** Downloads it, up to the end of the worker. The app does `during` in the transfer. */
+void run_failing_download(const std::function<void()>& during = [] {}) {
+    std::promise<void> accepted;
+    std::promise<void> failed;
+    g_on_download = [&] {
+        accepted.get_future().wait();
+        during();
+    };
+    rac_download_set_progress_proto_callback(
+        [](const uint8_t* bytes, size_t size, void* done) {
+            ::runanywhere::v1::DownloadProgress progress;
+            if (progress.ParseFromArray(bytes, static_cast<int>(size)) &&
+                progress.state() == ::runanywhere::v1::DOWNLOAD_STATE_FAILED)
+                static_cast<std::promise<void>*>(done)->set_value();
+        },
+        &failed);
+    ::runanywhere::v1::DownloadStartRequest request;
+    request.set_model_id("missing-model");
+    const std::string bytes = request.SerializeAsString();
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_download_start_proto(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &out);
+    ::runanywhere::v1::DownloadStartResult result;
+    CHECK(out.data && result.ParseFromArray(out.data, static_cast<int>(out.size)) &&
+              result.accepted(),
+          "the download begins");
+    rac_proto_buffer_free(&out);
+    accepted.set_value();
+    // No CHECK before that: `during` counts its own on the worker.
+    failed.get_future().wait();
+    rac_download_set_progress_proto_callback(nullptr, nullptr);
+    g_on_download = nullptr;
+}
+
+/** The app starts with another key while a model is downloaded for the last account. */
+void run_switch_during_a_download(const char* next_key, bool before_the_transfer) {
+    std::fprintf(stdout, "-- a start with key '%s' %s --\n", next_key,
+                 before_the_transfer ? "while a download asks for the size" : "during a download");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const auto models =
+        std::filesystem::temp_directory_path() /
+        ("contract-download-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    rac_model_paths_set_base_dir(models.string().c_str());
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    register_missing_model();
+    const auto start_with_next_key = [&] {
+        session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, next_key);
+        g_telemetry.clear();
+    };
+    if (before_the_transfer) {
+        g_on_size_request = start_with_next_key;
+        run_failing_download();
+        CHECK(g_on_size_request == nullptr, "the start happens in between");
+    } else {
+        run_failing_download(start_with_next_key);
+    }
+    session.flush_telemetry();
+    CHECK(count_telemetry("model.download") == 0, "it is not reported for the new account");
+    run_failing_download();
+    session.flush_telemetry();
+    CHECK(count_telemetry("model.download.failed") == 1, "the next one is");
+    std::filesystem::remove_all(models);
 }
 
 /** The app starts without a key when it is told about an event of the last account. */
@@ -2473,6 +2589,33 @@ void run_switch_during_a_renewal() {
     CHECK(token && std::strcmp(token, "another-token") == 0, "the next one gets the new account's");
 }
 
+/** An app that signs out when it hears of the sign-in, or of a renewed token. */
+void run_sign_out_when_a_sign_in_reports(const char* label, int token_lifetime_seconds) {
+    std::fprintf(stdout, "-- a sign-out in the event handler of %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = token_lifetime_seconds;
+    static bool signs_out = false;
+    const char* first_key = token_lifetime_seconds > 0 ? kApiKey : "";
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, first_key);
+    g_token_lifetime_seconds = 3600;
+    rac_state_initialize(RAC_ENV_DEVELOPMENT, kApiKey, kBaseUrl, "contract-device");
+    signs_out = true;
+    const uint64_t subscription = rac_sdk_event_subscribe(
+        [](const uint8_t* bytes, size_t size, void*) {
+            ::runanywhere::v1::SDKEvent event;
+            if (event.ParseFromArray(bytes, static_cast<int>(size)) && event.has_auth() &&
+                std::exchange(signs_out, false))
+                rac_auth_clear();
+        },
+        nullptr);
+    const SdkInitResult result = retry_http();
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(!signs_out, "the app hears of it");
+    CHECK(!rac_auth_is_authenticated(), "and signs out");
+    CHECK(!result.has_completed_http_setup(), "so it is not reported as signed in");
+    CHECK(retry_http().has_completed_http_setup(), "the next one is");
+}
+
 void run_sign_in_request() {
     rac_sdk_config_t config = {};
     config.device_id = "a-device";
@@ -2665,6 +2808,8 @@ int main() {
     run_retry_before_phase_1("another backend", kApiKey, "https://other.contract.test");
     run_retry_before_phase_1("no key", "", kBaseUrl);
     run_switch_during_a_renewal();
+    run_sign_out_when_a_sign_in_reports("a sign-in", 0);
+    run_sign_out_when_a_sign_in_reports("a renewal", 1);
     // These change the process for all that follow.
     run_switch_while_an_event_is_tracked();
     use_platform_storage();
@@ -2686,6 +2831,10 @@ int main() {
     run_sign_out_before_the_files_are_looked_at();
     for (const auto& [label, send] : refreshes)
         run_switch_while_a_refresh_waits(label, send);
+    for (const char* next_key : {"another-key", ""}) {
+        run_switch_during_a_download(next_key, true);
+        run_switch_during_a_download(next_key, false);
+    }
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);
     return fail_count == 0 ? 0 : 1;
 #endif
