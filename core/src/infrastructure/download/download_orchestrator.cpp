@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "core/internal/platform_compat.h"
+#include "infrastructure/download/download_shutdown_internal.h"
 #include "infrastructure/download/partial_download_internal.h"
 #include "infrastructure/model_management/artifact_write_internal.h"
 #include "infrastructure/model_management/model_manifest_internal.h"
@@ -503,6 +504,10 @@ struct proto_service_state {
     std::mutex mutex;
     std::map<std::string, std::shared_ptr<proto_download_task>> tasks;
     std::atomic<uint64_t> next_task_id{1};
+    // Set by rac_shutdown(), cleared by rac_init(). Written under `mutex` so a
+    // start either registers its task before the shutdown snapshot (and is
+    // cancelled) or sees the flag (and is refused).
+    std::atomic<bool> shutting_down{false};
 };
 
 proto_service_state& proto_state() {
@@ -3356,6 +3361,16 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
         request.model_id().empty() ? request.plan().model_id() : request.model_id();
     result.set_model_id(model_id);
 
+    auto refuse_shutdown = [&]() {
+        result.set_accepted(false);
+        rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_NOT_INITIALIZED);
+        result.mutable_error()->set_message("SDK is shut down; call rac_init before downloading");
+        return serialize_proto_to_buffer(result, out_result);
+    };
+    if (proto_state().shutting_down.load()) {
+        return refuse_shutdown();
+    }
+
     if (model_id.empty()) {
         result.set_accepted(false);
         rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_INVALID_ARGUMENT);
@@ -3587,11 +3602,14 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
         resume_from, plan->total_bytes(), 0,
         task->files.front().storage_key, "", "");
     {
-        std::lock_guard<std::mutex> lock(task->mutex);
-        task->running = true;
-    }
-    {
         std::lock_guard<std::mutex> lock(proto_state().mutex);
+        if (proto_state().shutting_down.load()) {
+            return refuse_shutdown();
+        }
+        {
+            std::lock_guard<std::mutex> task_lock(task->mutex);
+            task->running = true;
+        }
         proto_state().tasks[task->task_id] = task;
     }
 
@@ -3799,6 +3817,50 @@ extern "C" rac_result_t rac_download_cleanup_terminal_tasks_proto(size_t* out_pu
     }
     return RAC_SUCCESS;
 }
+
+namespace rac::download {
+
+void cancel_downloads_for_shutdown() {
+    std::vector<std::shared_ptr<proto_download_task>> running;
+    {
+        std::lock_guard<std::mutex> lock(proto_state().mutex);
+        proto_state().shutting_down.store(true);
+        for (const auto& entry : proto_state().tasks) {
+            const auto& task = entry.second;
+            if (!task) {
+                continue;
+            }
+            std::lock_guard<std::mutex> task_lock(task->mutex);
+            if (task->running) {
+                task->delete_partial_on_cancel = false;  // the next start resumes
+                task->cancel_requested.store(true);
+                running.push_back(task);
+            }
+        }
+    }
+
+#if !defined(__EMSCRIPTEN__)
+    // One shared deadline, so many tasks cannot stretch the shutdown. (On Web
+    // the download callbacks run on this same thread, so waiting only delays.)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (const auto& task : running) {
+        std::unique_lock<std::mutex> lock(task->mutex);
+        if (!task->cv.wait_until(lock, deadline, [&task] { return !task->running; })) {
+            RAC_LOG_WARNING(LOG_TAG, "Shutdown: download %s did not stop in time",
+                            task->task_id.c_str());
+        }
+    }
+#else
+    (void)running;
+#endif
+}
+
+void allow_downloads() {
+    std::lock_guard<std::mutex> lock(proto_state().mutex);
+    proto_state().shutting_down.store(false);
+}
+
+}  // namespace rac::download
 #else
 extern "C" rac_result_t
 rac_download_set_progress_proto_callback(rac_download_proto_progress_callback_fn, void*) {
@@ -3849,6 +3911,11 @@ extern "C" rac_result_t rac_download_progress_poll_proto(const uint8_t*, size_t,
     }
     return RAC_ERROR_FEATURE_NOT_AVAILABLE;
 }
+
+namespace rac::download {
+void cancel_downloads_for_shutdown() {}
+void allow_downloads() {}
+}  // namespace rac::download
 
 extern "C" rac_result_t rac_download_cleanup_terminal_tasks_proto(size_t* out_purged_count) {
     if (out_purged_count) {

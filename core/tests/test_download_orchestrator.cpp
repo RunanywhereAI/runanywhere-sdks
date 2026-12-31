@@ -22,6 +22,7 @@
 #include <thread>
 #include <utility>
 
+#include "../src/infrastructure/download/download_shutdown_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/foundation/rac_sha256.h"
 #include "rac/infrastructure/download/rac_download_orchestrator.h"
@@ -1633,6 +1634,67 @@ static TestResult test_proto_failed_transfer_no_stale_completion() {
 // Test runner
 // =============================================================================
 
+// rac_shutdown() cancels running core downloads, keeps their partial bytes and
+// refuses new starts until the next rac_init(), so no download carries on into
+// the next start (or another account).
+static TestResult test_proto_shutdown_cancels_downloads() {
+    TestResult r;
+    r.test_name = "proto_shutdown_cancels_downloads";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 2;
+    ScopedFakeTransport scoped(&fake);
+    ProgressCapture capture;
+    ScopedProgressCallback progress_scope(&capture);
+
+    std::string base_dir = create_temp_dir("proto_shutdown_cancels");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-shutdown", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+    rav1::DownloadStartResult start;
+    ASSERT_TRUE(start_from_plan(plan, &start), "Start should succeed");
+    ASSERT_TRUE(start.accepted(), "Start should be accepted");
+    ASSERT_TRUE(wait_for_downloaded_progress(&capture),
+                "Downloaded progress should arrive before shutdown");
+
+    rac_shutdown();
+
+    // The shutdown waits for the worker, so the task is already terminal.
+    rav1::DownloadProgress stopped;
+    ASSERT_TRUE(wait_for_terminal_ms(start.task_id(), 0, &stopped),
+                "Shutdown should stop the running download before it returns");
+    ASSERT_TRUE(stopped.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Shutdown should cancel the download, not let it complete");
+    std::ifstream partial(plan.files(0).destination_path() + ".part",
+                          std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(partial.good() && partial.tellg() > 0,
+                "Shutdown should keep the partial bytes for the next start");
+
+    rav1::DownloadStartResult refused;
+    ASSERT_TRUE(start_from_plan(plan, &refused), "Start after shutdown should return a result");
+    ASSERT_TRUE(!refused.accepted(), "Start after shutdown should be refused");
+    ASSERT_TRUE(refused.error().c_abi_code() == RAC_ERROR_NOT_INITIALIZED,
+                "Start after shutdown should report NOT_INITIALIZED");
+
+    // rac_init() does this; the tests run without a platform adapter.
+    rac::download::allow_downloads();
+    rac_model_paths_set_base_dir(base_dir.c_str());
+    rav1::DownloadStartResult resumed;
+    ASSERT_TRUE(start_from_plan(plan, &resumed), "Start after re-init should succeed");
+    ASSERT_TRUE(resumed.accepted(), "Start after re-init should be accepted");
+    rav1::DownloadProgress completed;
+    ASSERT_TRUE(wait_for_state(resumed.task_id(), rav1::DOWNLOAD_STATE_COMPLETED, &completed),
+                "Download should finish after re-init");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
 int main(int argc, char** argv) {
     try {
         TestSuite suite("download_orchestrator");
@@ -1686,6 +1748,7 @@ int main(int argc, char** argv) {
         suite.add("proto_cancel_resume", test_proto_cancel_resume);
         suite.add("proto_failed_transfer_no_stale_completion",
                   test_proto_failed_transfer_no_stale_completion);
+        suite.add("proto_shutdown_cancels_downloads", test_proto_shutdown_cancels_downloads);
 #endif
 
         return suite.run(argc, argv);

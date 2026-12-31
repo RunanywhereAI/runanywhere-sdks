@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 
+#include "infrastructure/download/download_shutdown_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_model_lifecycle.h"
@@ -214,6 +215,7 @@ rac_result_t rac_init(const rac_config_t* config) {
     s_log_level.store(config->log_level, std::memory_order_release);
     s_platform_adapter.store(config->platform_adapter, std::memory_order_release);
 
+    rac::download::allow_downloads();
     s_initialized.store(true);
 
     // Optional discovery / capability slots — warn but proceed (graceful
@@ -262,6 +264,10 @@ void rac_shutdown(void) {
     if (core_was_initialized || state_was_initialized) {
         internal_log(RAC_LOG_INFO, "RunAnywhere Commons shutting down");
     }
+
+    // Stop core downloads first, while the adapter and HTTP transport they use
+    // are still live, so none carries on into the next start (or account).
+    rac::download::cancel_downloads_for_shutdown();
 
     // The global lifecycle owns backend service implementations independently
     // of platform component handles. Destroy them while every borrowed platform
