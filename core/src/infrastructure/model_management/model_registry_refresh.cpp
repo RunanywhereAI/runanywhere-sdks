@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "infrastructure/download/partial_download_internal.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -655,6 +656,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     // transport the SDK wired up.
     rac_result_t refresh_rc = RAC_SUCCESS;
     if (request.include_remote_catalog()) {
+        const rac::auth::Session session = rac::auth::start_session();
         rac_model_info_t** remote_models = nullptr;
         size_t remote_count = 0;
         rac_result_t remote_rc =
@@ -667,6 +669,13 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
         } else {
             RAC_LOG_WARNING("ModelRegistry", "Remote catalog refresh failed: %d", remote_rc);
             refresh_rc = remote_rc;
+        }
+        if (session != rac::auth::current_session()) {
+            // The account that asked is gone. In Flutter the file callbacks can belong to another
+            // isolate by now, and calling them from this one ends the process.
+            ModelRegistryRefreshResult result;
+            rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_CANCELLED);
+            return serialize_proto_to_buffer(result, out_result);
         }
     }
 

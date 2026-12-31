@@ -43,6 +43,7 @@ static bool g_storage_available = false;
 static uint64_t g_session = 0;         // the id of rac::auth::Session
 static std::string g_session_backend;  // what that session talks to, see current_backend()
 static std::string g_account;          // whose tokens g_auth_state holds, see current_account()
+static thread_local uint64_t t_bound_session = 0;  // see rac_auth_bind_session()
 
 // =============================================================================
 // Helpers
@@ -572,6 +573,10 @@ rac_result_t rac_auth_clear_session(uint64_t session_id) {
     return session.id == session_id ? rac::auth::drop_tokens(session) : RAC_ERROR_CANCELLED;
 }
 
+void rac_auth_bind_session(uint64_t session_id) {
+    t_bound_session = session_id;
+}
+
 rac::auth::Session rac::auth::current_session() {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
     return current_session_locked();
@@ -613,7 +618,9 @@ rac::auth::Session rac::auth::start_session() {
     if (!account.empty() || rac_state_is_initialized()) {
         forget_other_accounts_locked(account);
     }
-    return {g_session, backend, rac::telemetry::current_run()};
+    // One that ended is no current session, so nothing is sent or stored for it.
+    const uint64_t id = t_bound_session != 0 ? t_bound_session : g_session;
+    return {id, backend, rac::telemetry::current_run()};
 }
 
 const char* rac::auth::access_token(const Session& session) {

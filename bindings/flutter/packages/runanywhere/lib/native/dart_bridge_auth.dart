@@ -253,7 +253,11 @@ class DartBridgeAuth {
   /// Adapter-facing refresh hook, for a token that the backend refused.
   Future<String?> _refreshForAdapter() => _renewal.freshToken();
 
-  /// Runs [action] when no token renewal is on its way.
+  /// Waits until no token renewal is on its way.
+  Future<void> renewalsDone() => _renewal.idle();
+
+  /// Runs [action] for the account that is signed in now, when no token renewal
+  /// is on its way. See [TokenRenewal.whenIdle].
   Future<T> whenNotRenewing<T>(T Function() action) =>
       _renewal.whenIdle(action);
 }
@@ -332,6 +336,19 @@ class _CommonsAccount implements AuthAccount {
     // Another isolate can have started the SDK with another account.
     if (result == RacResultCodes.errorCancelled) return;
     SDKException.throwIfError(result);
+  }
+
+  @override
+  T inSession<T>(int session, T Function() action) {
+    final bind = _lib.lookupFunction<Void Function(Uint64), void Function(int)>(
+      'rac_auth_bind_session',
+    );
+    bind(session);
+    try {
+      return action();
+    } finally {
+      bind(0);
+    }
   }
 
   /// A string that commons allocated for the caller.

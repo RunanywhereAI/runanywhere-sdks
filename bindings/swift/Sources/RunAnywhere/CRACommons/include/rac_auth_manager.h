@@ -288,6 +288,22 @@ RAC_API rac_result_t rac_auth_clear(void);
  */
 RAC_API rac_result_t rac_auth_clear_session(uint64_t session_id);
 
+/**
+ * @brief Make what this thread starts belong to one session
+ *
+ * For a platform whose parts share the SDK without knowing of each other, like the isolates of
+ * Dart: another one can start it with another account just before a call. A call that needs a
+ * token then ends with RAC_ERROR_CANCELLED, and does not use or renew the token of the other one.
+ * Calls that only read or write the state here, like rac_auth_get_access_token(), are not bound:
+ * they are about the account that is signed in now.
+ *
+ * It lasts until the thread passes 0, which is never the id of a session. Do that before the
+ * thread does anything else.
+ *
+ * @param session_id rac_auth_get_session_id() from when the call was asked for, or 0
+ */
+RAC_API void rac_auth_bind_session(uint64_t session_id);
+
 // =============================================================================
 // Persistence
 // =============================================================================

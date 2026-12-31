@@ -373,7 +373,7 @@ static rac_result_t register_if_needed_locked(DeviceManagerState& state,
 }
 
 rac_result_t rac_device_manager_register_if_needed(rac_environment_t env, const char* build_token) {
-    return rac::device::register_if_needed(rac::auth::current_session(), env, build_token);
+    return rac::device::register_if_needed(rac::auth::start_session(), env, build_token);
 }
 
 rac_bool_t rac_device_manager_is_registered(void) {

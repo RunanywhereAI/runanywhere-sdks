@@ -516,6 +516,7 @@ _rac_http_transport_register
 
 # Auth manager — device auth, refresh tokens, persisted-state bridge.
 # Swift CppBridge+Auth.swift / Kotlin CppBridgeAuth.kt / Dart dart_bridge_auth.dart call these.
+_rac_auth_bind_session
 _rac_auth_build_authenticate_request
 _rac_auth_build_refresh_request
 _rac_auth_clear

@@ -387,9 +387,7 @@ class DartBridge {
     // CppBridge.shutdown() order at CppBridge.swift:181-186). Each destroy()
     // is best-effort and swallows its own errors internally.
     if (wasInitialized) {
-      await runAsyncCleanup(
-        () => DartBridgeAuth.instance.whenNotRenewing(() {}),
-      );
+      await runAsyncCleanup(DartBridgeAuth.instance.renewalsDone);
       runCleanup(DartBridgeLLM.shared.destroy);
       runCleanup(DartBridgeSTT.shared.destroy);
       runCleanup(DartBridgeTTS.shared.destroy);

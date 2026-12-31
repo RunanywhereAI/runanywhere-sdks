@@ -318,6 +318,13 @@ rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Sess
     };
     const AuthenticationScope scope;
 
+    // Nothing to send. What there is does not count when it belongs to another account.
+    const auto is_done = [&] {
+        const bool is_ours = session == rac::auth::current_session();
+        result->set_has_completed_http_setup(is_ours);
+        return is_ours ? RAC_SUCCESS : RAC_ERROR_CANCELLED;
+    };
+
     // Single gate, shared with phase-2 step 2 (register/assignments): a JWT is
     // fetched and renewed exactly when this env+key combination expects one. A
     // split predicate previously let "skip auth" (env says development) coexist
@@ -327,16 +334,14 @@ rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Sess
     if (!rac_env_auth_expected(env, rac_state_get_api_key())) {
         // Keyless development: requests go out unauthenticated (PUBLIC org),
         // there is no token to fetch.
-        result->set_has_completed_http_setup(true);
-        return RAC_SUCCESS;
+        return is_done();
     }
 
     const auto has_fresh_token = [] {
         return rac_auth_is_authenticated() && !rac_auth_needs_refresh();
     };
     if (has_fresh_token()) {
-        result->set_has_completed_http_setup(true);
-        return RAC_SUCCESS;
+        return is_done();
     }
     const bool renewing = rac_auth_is_authenticated();
     if (renewing) {
@@ -357,8 +362,7 @@ rac_result_t perform_authentication(SdkInitResult* result, const rac::auth::Sess
         if (!turn.owns_lock()) {
             turn.lock();
             if (has_fresh_token()) {  // from another thread meanwhile
-                result->set_has_completed_http_setup(true);
-                return RAC_SUCCESS;
+                return is_done();
             }
         }
     }
@@ -795,7 +799,8 @@ rac_result_t rac_sdk_retry_http_proto(rac_proto_buffer_t* out_RASdkInitResult) {
     const rac::auth::Session session = rac::auth::start_session();
 
     // Idempotent fast path: authenticated and token is still valid.
-    if (rac_auth_is_authenticated() && !rac_auth_needs_refresh()) {
+    if (rac_auth_is_authenticated() && !rac_auth_needs_refresh() &&
+        session == rac::auth::current_session()) {
         result.set_has_completed_http_setup(true);
         result.set_warning("already authenticated");
         return serialize_result(result, out_RASdkInitResult);

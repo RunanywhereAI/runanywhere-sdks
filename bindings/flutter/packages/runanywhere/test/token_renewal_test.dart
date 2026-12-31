@@ -84,6 +84,19 @@ class _FakeAccount implements AuthAccount {
     beforeClear?.call();
     if (session == sessionId) signOut();
   }
+
+  /// The session that the calls into commons belong to now.
+  int? boundSession;
+
+  @override
+  T inSession<T>(int session, T Function() action) {
+    boundSession = session;
+    try {
+      return action();
+    } finally {
+      boundSession = null;
+    }
+  }
 }
 
 HttpClientResponse _response(int status, [String body = '']) =>
@@ -388,7 +401,26 @@ void main() {
   test('commons can wait until no renewal is running', () async {
     final held = holdRequests();
     unawaited(renewal.freshToken());
-    final seen = renewal.whenIdle(() => account.accessToken);
+    final seen = renewal.whenIdle(
+      () => (account.accessToken, account.boundSession),
+    );
+    await pumpEventQueue();
+    held.single.complete(_response(200, 'new'));
+    expect(await seen, ('new', 1), reason: 'its calls are for this session');
+    expect(account.boundSession, isNull);
+  });
+
+  test('without a renewal it does not wait', () {
+    var done = false;
+    unawaited(renewal.whenIdle(() => done = true));
+    expect(done, isTrue, reason: 'no renewal can start in between');
+  });
+
+  test('a shutdown waits for the renewals of all accounts', () async {
+    final held = holdRequests();
+    unawaited(renewal.freshToken());
+    var done = false;
+    unawaited(renewal.idle().then((_) => done = true));
     await pumpEventQueue();
     // Another account asks for a token before the first one has its answer.
     account.signOut();
@@ -397,14 +429,48 @@ void main() {
 
     held.first.complete(_response(200, 'new'));
     await pumpEventQueue();
+    expect(done, isFalse);
     held.last.complete(_response(200, 'other-new'));
-    expect(await seen, 'other-new');
+    await pumpEventQueue();
+    expect(done, isTrue);
   });
 
-  test('without a renewal it does not wait', () {
-    var done = false;
-    unawaited(renewal.whenIdle(() => done = true));
-    expect(done, isTrue, reason: 'no renewal can start in between');
+  for (final (name, change) in <(String, void Function(_FakeAccount))>[
+    ('a sign-out', (account) => account.signOut()),
+    (
+      'a start with another account',
+      (account) => account
+        ..sessionId += 1
+        ..apiKey = 'other-key',
+    ),
+  ]) {
+    test('commons does nothing for the account from before $name', () async {
+      final held = holdRequests();
+      unawaited(renewal.freshToken());
+      var ran = false;
+      final action = renewal.whenIdle(() => ran = true);
+      final refused = expectLater(action, throwsStateError);
+      await pumpEventQueue();
+      change(account);
+      held.single.complete(_response(200, 'new'));
+      await refused;
+      expect(ran, isFalse);
+    });
+  }
+
+  test('commons does nothing for the account of another isolate', () async {
+    account.apiKey = 'other-key';
+    var ran = false;
+    await expectLater(renewal.whenIdle(() => ran = true), throwsStateError);
+    expect(ran, isFalse);
+  });
+
+  test('a start without a key and a backend is an account too', () async {
+    account
+      ..baseURL = null
+      ..apiKey = null;
+    adapter.configure(baseURL: '', apiKey: '');
+    expect(await renewal.whenIdle(() => true), isTrue);
   });
 
   // The bridge needs the native library, so its side is checked in the source.
@@ -421,7 +487,7 @@ void main() {
     }
 
     final bridge = File('lib/native/dart_bridge.dart').readAsStringSync();
-    final wait = bridge.indexOf('DartBridgeAuth.instance.whenNotRenewing(');
+    final wait = bridge.indexOf('DartBridgeAuth.instance.renewalsDone');
     expect(wait, isNonNegative);
     for (final later in <String>[
       'runCleanup(DartBridgeDevice.shutdown)',
@@ -432,10 +498,20 @@ void main() {
     }
   });
 
-  test('commons does not renew while a renewal is running', () {
-    final publicApi = File('lib/public/runanywhere.dart').readAsStringSync();
-    expect(publicApi, contains('whenNotRenewing(_retryHttpSetup)'));
-    expect('_retryHttpSetup'.allMatches(publicApi), hasLength(2));
+  test('commons uses the token itself only for the account of the isolate', () {
+    final auth = File('lib/native/dart_bridge_auth.dart').readAsStringSync();
+    expect(auth, contains("'rac_auth_bind_session'"));
+
+    // Each call that signs in or renews inside of commons goes through it.
+    String withoutSpaces(String path) =>
+        File(path).readAsStringSync().replaceAll(RegExp(r'\s+'), '');
+    final publicApi = withoutSpaces('lib/public/runanywhere.dart');
+    expect(
+      publicApi,
+      contains('whenNotRenewing(()=>DartBridge.isInitialized'),
+      reason: 'and not in a shutdown that began during the wait',
+    );
+    expect('retryHTTP'.allMatches(publicApi), hasLength(1));
 
     final registry = File(
       'lib/native/dart_bridge_model_registry.dart',

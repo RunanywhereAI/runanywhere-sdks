@@ -560,11 +560,15 @@ class DartBridgeModelRegistry {
         includeDownloadedState: true,
       ),
     );
-    // Commons can renew the token for the catalog, and would send the refresh
-    // token of a running renewal again.
-    return includeRemoteCatalog
-        ? DartBridgeAuth.instance.whenNotRenewing(refresh)
-        : refresh();
+    if (!includeRemoteCatalog) return refresh();
+    try {
+      // Commons can renew the token for the catalog, and would send the refresh
+      // token of a running renewal again.
+      return await DartBridgeAuth.instance.whenNotRenewing(refresh);
+    } catch (e) {
+      _logger.debug('Remote catalog not refreshed: $e');
+      return false;
+    }
   }
 
   bool _refresh(model_pb.ModelRegistryRefreshRequest request) {

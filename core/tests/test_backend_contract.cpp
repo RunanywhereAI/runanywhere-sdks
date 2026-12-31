@@ -1901,30 +1901,41 @@ void run_sign_out_during_renewal(const char* label, Answer refresh, const char* 
 
 using RefreshCall = std::function<void(const uint8_t*, size_t, rac_proto_buffer_t*)>;
 
-/** Whether a refresh with the remote catalog answers without an error. Also used on a thread of
- *  its own, so it checks nothing itself. */
-bool send_refresh(const RefreshCall& call) {
+/** What a refresh with the remote catalog and the local files answers. Also used on a thread of its
+ *  own, so it checks nothing itself. */
+::runanywhere::v1::ModelRegistryRefreshResult send_refresh(const RefreshCall& call) {
     ::runanywhere::v1::ModelRegistryRefreshRequest request;
     request.set_include_remote_catalog(true);
     request.set_force_refresh(true);
+    request.set_rescan_local(true);
     const std::string bytes = request.SerializeAsString();
     rac_proto_buffer_t out;
     rac_proto_buffer_init(&out);
     call(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &out);
     ::runanywhere::v1::ModelRegistryRefreshResult result;
-    const bool answers = out.data && result.ParseFromArray(out.data, static_cast<int>(out.size));
+    if (!out.data || !result.ParseFromArray(out.data, static_cast<int>(out.size)))
+        result.mutable_error();
     rac_proto_buffer_free(&out);
-    return answers && !result.has_error();
+    return result;
 }
 
-bool refresh_catalog() {
+::runanywhere::v1::ModelRegistryRefreshResult send_catalog_refresh() {
     return send_refresh([](const uint8_t* bytes, size_t size, rac_proto_buffer_t* out) {
         rac_model_registry_refresh_proto(rac_get_model_registry(), bytes, size, out);
     });
 }
 
+bool refresh_catalog() {
+    return !send_catalog_refresh().has_error();
+}
+
+/** It says that it has no way to look at the files, so it came as far as that. */
+bool refreshes_local_models() {
+    return send_catalog_refresh().warnings_size() > 0;
+}
+
 bool refresh_assignments() {
-    return send_refresh(rac_model_assignment_refresh_proto);
+    return !send_refresh(rac_model_assignment_refresh_proto).has_error();
 }
 
 bool fetch_assignments(rac_bool_t force_refresh) {
@@ -2024,6 +2035,48 @@ void run_switch_during_a_catalog_refresh(const char* label, std::function<void()
     CHECK(fetches == expected_fetches, "and no other fetch is sent");
 }
 
+/** Another part of the process starts the SDK with another account just before a call. */
+void run_calls_bound_to_a_session() {
+    std::fprintf(stdout, "-- calls that are bound to a session --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    const uint64_t first = rac_auth_get_session_id();
+    rac_auth_bind_session(first);
+    CHECK(refresh_catalog() && rac_sdk_get_fresh_access_token(), "they work while it goes on");
+    rac_auth_bind_session(0);
+
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    CHECK(rac_auth_is_authenticated(), "another account signs in");
+    g_http.clear();
+    g_device.clear();
+    g_secure_storage_calls = 0;
+    rac_auth_bind_session(first);
+    CHECK(!refresh_catalog() && !refresh_assignments() && !fetch_assignments(RAC_TRUE),
+          "a refresh for the first one says it was stopped");
+    CHECK(!refreshes_local_models(), "and does not go on with the files");
+    CHECK(rac_sdk_get_fresh_access_token() == nullptr, "it gets no token");
+    CHECK(rac_device_manager_register_if_needed(RAC_ENV_DEVELOPMENT, nullptr) ==
+                  RAC_ERROR_CANCELLED &&
+              g_device.empty(),
+          "and registers no device");
+    CHECK(!retry_http().has_completed_http_setup(), "it is not signed in");
+    CHECK(g_http.empty() && g_secure_storage_calls == 0, "nothing is sent, renewed or stored");
+    CHECK(std::async(std::launch::async, refresh_catalog).get(), "other threads are not bound");
+    rac_auth_bind_session(0);
+    CHECK(refreshes_local_models() && refresh_catalog(), "nor is this one after that");
+
+    // Nothing has to be sent for these two, so there is nothing to refuse on the way.
+    g_token_lifetime_seconds = 3600;
+    for (const char* next_key : {"a-third-key", ""}) {
+        session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, next_key);
+        rac_auth_bind_session(first);
+        CHECK(!retry_http().has_completed_http_setup(), "what the next one has does not count");
+        rac_auth_bind_session(0);
+        CHECK(retry_http().has_completed_http_setup(), "but it does for that one");
+    }
+}
+
 /** The same while the refresh waits for another one to end. */
 void run_switch_while_a_refresh_waits(const char* label, const std::function<bool()>& send) {
     std::fprintf(stdout, "-- %s waits for another refresh: another key --\n", label);
@@ -2093,6 +2146,17 @@ void run_sign_out_while_the_last_model_is_kept(const char* label,
     CHECK(g_on_log.hook == nullptr, "after the sign-out");
     rac_logger_set_min_level(level);
     CHECK(count_assigned_models() == 0, "nothing is stored");
+}
+
+void run_sign_out_before_the_files_are_looked_at() {
+    std::fprintf(stdout, "-- a refresh: a sign-out right after the catalog came --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(refreshes_local_models(), "a refresh goes on with the files");
+    g_on_log.text = "Remote catalog refreshed";
+    g_on_log.hook = [] { rac_auth_clear(); };
+    CHECK(!refreshes_local_models() && g_on_log.hook == nullptr, "but not after the sign-out");
 }
 
 void run_keyless_session() {
@@ -2573,6 +2637,7 @@ int main() {
                                         use_another_key, 1);
     run_switch_during_a_catalog_refresh("another backend during the fetch", g_on_assignments,
                                         use_another_backend, 1);
+    run_calls_bound_to_a_session();
     run_keyless_session();
     run_keyless_session_after_an_account();
     run_start_with_another_account("another key", "another-api-key", kBaseUrl);
@@ -2618,6 +2683,7 @@ int main() {
                                               refresh_assignments);
     run_sign_out_while_the_last_model_is_kept("a fetch", force_fetch);
     run_sign_out_while_the_last_model_is_kept("a refresh", refresh_assignments);
+    run_sign_out_before_the_files_are_looked_at();
     for (const auto& [label, send] : refreshes)
         run_switch_while_a_refresh_waits(label, send);
     std::fprintf(stdout, "  %d checks, %d failures\n", test_count, fail_count);

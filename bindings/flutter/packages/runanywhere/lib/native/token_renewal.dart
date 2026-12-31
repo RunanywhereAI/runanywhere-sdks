@@ -32,6 +32,11 @@ abstract interface class AuthAccount {
 
   /// Drops the tokens, unless [session] ended.
   void clear(int session);
+
+  /// Runs [action], whose calls into commons fail once [session] ended. It has
+  /// to be synchronous, because the isolate can be on another thread after an
+  /// `await`.
+  T inSession<T>(int session, T Function() action);
 }
 
 /// Renews the access token without blocking the isolate.
@@ -66,13 +71,24 @@ class TokenRenewal {
     return _isOurAccount(session) ? token : null;
   }
 
-  /// Runs [action] when no renewal is on its way. It is for what commons does
-  /// with the token itself: it would send the same refresh token.
-  Future<T> whenIdle<T>(T Function() action) async {
+  /// Waits until no renewal is on its way.
+  Future<void> idle() async {
     for (var running = _running; running != null; running = _running) {
       await running.done;
     }
-    return action();
+  }
+
+  /// Runs [action] when no renewal is on its way. It is for what commons does
+  /// with the token itself: it would send the same refresh token. [action] is
+  /// for the account that is signed in now, so it does not run when that signed
+  /// out meanwhile, or when commons has another account than the HTTP client.
+  Future<T> whenIdle<T>(T Function() action) async {
+    final session = _account.sessionId;
+    while (_running != null) {
+      await idle();
+    }
+    _requireOurAccount(session);
+    return _account.inSession(session, action);
   }
 
   /// Callers that ask while a renewal of their session is running share it.
@@ -128,9 +144,15 @@ class TokenRenewal {
   /// session is compared last.
   bool _isOurAccount(int session) {
     final client = HTTPClientAdapter.shared;
-    return _account.baseURL == client.baseURL &&
-        _account.apiKey == client.apiKey &&
+    return (_account.baseURL ?? '') == client.baseURL &&
+        (_account.apiKey ?? '') == client.apiKey &&
         _account.sessionId == session;
+  }
+
+  void _requireOurAccount(int session) {
+    if (!_isOurAccount(session)) {
+      throw StateError('Signed out, or started with another account');
+    }
   }
 
   /// [body] is built before the check, so the credentials in it never go to the
@@ -140,9 +162,7 @@ class TokenRenewal {
     String path,
     String body,
   ) async {
-    if (!_isOurAccount(session)) {
-      throw StateError('The SDK was started with another account');
-    }
+    _requireOurAccount(session);
     // The credentials must never be replayed to a redirect target.
     final response = await HTTPClientAdapter.shared.send(
       method: 'POST',
