@@ -182,10 +182,11 @@ def test_voices_lists_loadable_banks(fake_core) -> None:
 def test_detect_finds_speech_segments(sdk) -> None:
     # 6 frames of 100 ms: silence, then speech, then silence.
     sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
-    result = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=100, min_silence_ms=100))
+    options = VadOptions(min_speech_ms=100, min_silence_ms=100, prefix_padding_ms=100)
+    result = ra.vad.detect(_wav(0.6), options)
     assert result.is_speech is True
     assert result.probability == 1.0
-    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(200, 500)]
+    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(100, 500)]
 
 
 def test_detect_measures_the_noise_of_each_recording(sdk) -> None:
@@ -268,7 +269,9 @@ def test_a_recording_that_fails_leaves_no_session(sdk, monkeypatch) -> None:
 
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
     sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
-    plain = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64))
+    plain = ra.vad.detect(
+        _wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64, prefix_padding_ms=32)
+    )
     padded = ra.vad.detect(
         _wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64, prefix_padding_ms=64)
     )
@@ -290,6 +293,18 @@ def test_detect_stream_emits_boundaries(sdk) -> None:
     )
     kinds = [event.kind.name for event in events]
     assert "SPEECH_STARTED" in kinds and "SPEECH_ENDED" in kinds
+
+
+def test_detect_stream_fails_before_it_reads_the_audio(sdk, tmp_path) -> None:
+    read = []
+    live = (read.append(chunk) or chunk for chunk in [_wav(0.1)])
+    with pytest.raises(SDKException):
+        list(ra.vad.detect_stream(live, VadOptions(model=str(tmp_path / "gone.onnx"))))
+    ra.reset()
+    with pytest.raises(SDKException) as refused:
+        list(ra.vad.detect_stream(live))
+    assert refused.value.code == ErrorCode.NOT_INITIALIZED
+    assert read == []
 
 
 # --------------------------------------------------------------------------- embeddings

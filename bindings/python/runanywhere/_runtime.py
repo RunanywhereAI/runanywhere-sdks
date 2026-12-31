@@ -755,6 +755,18 @@ class Runtime:
             with self._lock.changing_a_detector():
                 detector.unload()
 
+    def prepare_detector(self, model_id: Optional[str]) -> None:
+        """Load the model of a recording, or fail, before the audio is read.
+
+        Raises:
+            SDKException: the SDK is not initialized, this is a vad stream callback, or the
+                model cannot be loaded.
+        """
+        self.core()
+        self._lock.refuse_a_vad_callback()
+        if model_id is not None:
+            self.vad(model_id)
+
     def model_detector(self, model_id: str, threshold: Optional[float]) -> Vad:
         """The resident detector of a model, without what the recording before left in it."""
         self._lock.refuse_a_vad_callback()

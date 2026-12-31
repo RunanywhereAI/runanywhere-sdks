@@ -24,6 +24,7 @@ _FRAME_SAMPLES = _SAMPLE_RATE // 10
 _FRAME_BYTES = _FRAME_SAMPLES * 2  # PCM16
 # RAC_VAD_CALIBRATION_FRAMES_NEEDED: with these frames the built-in detector measures the noise.
 _NOISE_FRAMES = 20
+_NOISE_SAMPLES = _SAMPLE_RATE // 20
 
 
 def _vad_options_bytes(options: Optional[VadOptions]) -> bytes:
@@ -174,15 +175,15 @@ class _CommonsVadStream(VadStream):
 
 
 def _noise_in(samples: np.ndarray) -> np.ndarray:
-    """The frame of a recording that is louder than only a tenth of the others.
+    """The 50 ms of a recording that are louder than only a tenth of the others.
 
-    That is the noise between the words, also when somebody speaks from the start. Up to a
-    second it is the quietest frame, because so short a recording can have one pause only.
+    That is the noise between the words, also when somebody speaks from the start: a pause of
+    100 ms has a whole piece in it.
     """
-    count = -(-len(samples) // _FRAME_SAMPLES) or 1
-    frames = np.resize(samples, (count, _FRAME_SAMPLES))  # fills the last one from the start
-    loudness = np.einsum("ij,ij->i", frames, frames)  # the sum of the squares of each frame
-    return frames[np.argsort(loudness)[(count - 1) // 10]]
+    count = max(1, len(samples) // _NOISE_SAMPLES)
+    pieces = np.resize(samples, (count, _NOISE_SAMPLES))  # without the rest at the end
+    loudness = np.einsum("ij,ij->i", pieces, pieces)  # the sum of the squares of each piece
+    return pieces[np.argsort(loudness)[(count - 1) // 10]]
 
 
 @contextmanager
@@ -263,11 +264,15 @@ class Vad:
         Endpointing (min-speech / min-silence / prefix padding) is applied by
         commons ``rac_vad_stream_*``; this method only feeds PCM and maps events.
 
+        The built-in detector takes the quietest tenth of the audio as the noise. So it can miss
+        quiet speech without any pause.
+
         Raises:
             SDKException: the SDK is not initialized, or the audio cannot be decoded.
         """
-        samples = audio.samples(_SAMPLE_RATE)
-        segments, _events = _run_session(samples, options or VadOptions())
+        opts = options or VadOptions()
+        runtime.prepare_detector(opts.model)
+        segments, _events = _run_session(audio.samples(_SAMPLE_RATE), opts)
         speech = bool(segments)
         return VadResult(
             is_speech=speech, probability=1.0 if speech else 0.0, segments=segments
@@ -286,7 +291,8 @@ class Vad:
         """Open a live voice-activity stream with one audio format established up front.
 
         The built-in detector measures the noise in the room with the first 20 pieces of audio
-        (two seconds when each has 100 ms), and reports no speech in them.
+        (two seconds when each has 100 ms), and reports no speech in them. The streams after it
+        use the same detector until it is unloaded.
 
         Raises:
             SDKException: ``format`` uses a container encoding — live streams take raw
@@ -303,9 +309,11 @@ class Vad:
         self, audio: Iterable[AudioInput], options: Optional[VadOptions] = None
     ) -> Iterator[VadEvent]:
         """Emit speech-started / speech-ended events from a stream of audio chunks."""
+        opts = options or VadOptions()
+        runtime.prepare_detector(opts.model)  # first, because the audio can be a live source
         chunks = [chunk.samples(_SAMPLE_RATE) for chunk in audio]
         samples = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
-        _segments, events = _run_session(samples, options or VadOptions())
+        _segments, events = _run_session(samples, opts)
         yield from events
 
 

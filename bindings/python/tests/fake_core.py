@@ -374,11 +374,11 @@ class FakeCore:
             opts.ParseFromString(self._vad_options_bytes)
             self._vad_min_speech = int(opts.min_speech_duration_ms) or 100
             self._vad_min_silence = int(opts.min_silence_duration_ms) or 300
-            self._vad_prefix_ms = int(opts.prefix_padding_ms)
+            self._vad_prefix_ms = int(opts.prefix_padding_ms) or 300
         except Exception:  # noqa: BLE001
             self._vad_min_speech = 100
             self._vad_min_silence = 300
-            self._vad_prefix_ms = 0
+            self._vad_prefix_ms = 300
         return self._vad_session
 
     def _emit_activity(self, kind: int, start_ms: int, end_ms: int = 0) -> None:
