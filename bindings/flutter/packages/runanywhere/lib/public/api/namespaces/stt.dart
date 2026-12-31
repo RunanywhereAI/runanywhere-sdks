@@ -10,6 +10,7 @@ import 'package:runanywhere/generated/model_types.pb.dart' as model_pb;
 import 'package:runanywhere/generated/stt_options.pb.dart'
     show STTTranscriptionRequest;
 import 'package:runanywhere/native/dart_bridge.dart';
+import 'package:runanywhere/native/dart_bridge_audio.dart';
 import 'package:runanywhere/native/dart_bridge_stt.dart';
 import 'package:runanywhere/public/api/internal/model_gate.dart';
 import 'package:runanywhere/public/api/types/events.dart';
@@ -174,7 +175,13 @@ class SttApi {
       pushHandler: (frame) {
         if (closed || finished) return;
         announceStarted();
-        if (!frameController.isClosed) frameController.add(frame.samples);
+        // The native session reads 16-bit samples.
+        final pcm16 = format.encoding == AudioEncoding.float32
+            ? DartBridgeAudio.float32ToPcm16(frame.samples, format.sampleRate)
+            : frame.samples;
+        if (pcm16 != null && !frameController.isClosed) {
+          frameController.add(pcm16);
+        }
       },
       flushHandler: () {
         // Frames are fed to the native session as they arrive.

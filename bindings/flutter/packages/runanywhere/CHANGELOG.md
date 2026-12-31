@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - iOS: when the backend redirects a request, the API key is not sent on to the new host.
 - The package on pub.dev contains the generated Dart and Kotlin code.
 - Minified Android apps keep the HTTP transport classes.
+- Speech to text converts float audio to the 16-bit samples the engines read. It returned noise or nothing.
+- An OCR model registered by a direct file URL keeps its category. It was loaded as a language model.
 - Log level settings reach the native logger.
 - The caller's system prompt is kept during structured generation.
 - An explicit zero for `topP` is passed to the engine in text generation without tools. llama.cpp applies it; MLX treats zero as no top-p filter.

@@ -81,7 +81,11 @@ public extension RunAnywhere {
 
             return SttStream(
                 events: events,
-                pushHandler: { frame in audioContinuation.yield(frame.samples) },
+                pushHandler: { frame in
+                    // The native session reads 16-bit samples.
+                    let isFloat = format.encoding == .pcmF32Le
+                    audioContinuation.yield(isFloat ? RunAnywhere.float32ToPcm16(frame.samples) : frame.samples)
+                },
                 flushHandler: { /* frames are fed to the native session as they arrive */ },
                 finishHandler: { audioContinuation.finish() },
                 closeHandler: { audioContinuation.finish() }

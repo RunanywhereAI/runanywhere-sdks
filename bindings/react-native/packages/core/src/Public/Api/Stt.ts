@@ -8,6 +8,8 @@ import {
 } from '@runanywhere/proto-ts/stt_options';
 
 import { SDKException } from '../../Foundation/Errors/SDKException';
+import { arrayBufferToBytes, bytesToArrayBuffer } from '../../services/ProtoBytes';
+import { float32ToPcm16 } from '../Extensions/Audio/RunAnywhere+AudioConvert';
 import {
   sttState as sttStateProto,
   transcribeStream as transcribePartials,
@@ -25,6 +27,15 @@ import type {
   TranscriptionEvent,
 } from './Types';
 
+/** The bytes of one chunk as the 16-bit samples the native session reads. */
+function toPcm16Bytes(audio: AudioInput): Uint8Array {
+  const bytes = toAudioBytes(audio, 'stt.transcribeStream');
+  if (audio.encoding !== 'float32') return bytes;
+  return arrayBufferToBytes(
+    float32ToPcm16(bytesToArrayBuffer(bytes), audio.sampleRate)
+  );
+}
+
 /** Turn a public audio stream into the raw PCM stream the session driver feeds. */
 function toByteStream(
   audio: AsyncIterable<AudioInput>
@@ -37,7 +48,7 @@ function toByteStream(
           const step = await iterator.next();
           if (step.done) return { value: new Uint8Array(), done: true };
           return {
-            value: toAudioBytes(step.value, 'stt.transcribeStream'),
+            value: toPcm16Bytes(step.value),
             done: false,
           };
         },

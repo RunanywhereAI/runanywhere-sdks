@@ -17,11 +17,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <random>
-#include <map>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -32,6 +32,7 @@
 #include "features/stt/rac_stt_stream_internal.h"
 #include "features/stt/stt_transcript_text.h"
 #include "rac/core/capabilities/rac_lifecycle.h"
+#include "rac/core/rac_audio_utils.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
@@ -1714,14 +1715,27 @@ rac_audio_format_enum_t c_audio_format(runanywhere::v1::AudioFormat format) {
     }
 }
 
-// 3-arg variant carried from the nonllm slice. Coexists as an overload with the
-// 2-arg estimate_audio_length_ms in the component section above.
-int64_t estimate_audio_length_ms(size_t byte_count, int32_t sample_rate, size_t bytes_per_sample) {
-    const int32_t rate = sample_rate > 0 ? sample_rate : RAC_STT_DEFAULT_SAMPLE_RATE;
-    const size_t width = bytes_per_sample > 0 ? bytes_per_sample : RAC_STT_BYTES_PER_SAMPLE;
-    return static_cast<int64_t>(
-        (static_cast<double>(byte_count) / static_cast<double>(width) / static_cast<double>(rate)) *
-        1000.0);
+// Engines read raw audio as 16-bit samples whatever the request says, so float
+// audio is converted here, before it reaches one.
+rac_result_t convert_float_audio_to_pcm16(runanywhere::v1::STTAudioSource* audio) {
+    if (audio->encoding() != runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE) {
+        return RAC_SUCCESS;
+    }
+    const std::string& bytes = audio->audio_data();
+    if (bytes.size() % sizeof(float) != 0) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    std::vector<float> samples(bytes.size() / sizeof(float));
+    std::memcpy(samples.data(), bytes.data(), bytes.size());
+    std::vector<int16_t> pcm16(samples.size());
+    const rac_result_t rc =
+        rac_audio_float32_to_pcm16(samples.data(), samples.size(), pcm16.data());
+    if (rc != RAC_SUCCESS) {
+        return rc;
+    }
+    audio->set_audio_data(pcm16.data(), pcm16.size() * sizeof(int16_t));
+    audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE);
+    return RAC_SUCCESS;
 }
 
 rac_result_t parse_stt_request(const uint8_t* request_proto_bytes, size_t request_proto_size,
@@ -1742,6 +1756,10 @@ rac_result_t parse_stt_request(const uint8_t* request_proto_bytes, size_t reques
     if (!out_request->has_audio() || out_request->audio().audio_data().empty()) {
         return rac_proto_buffer_set_error(out_error, RAC_ERROR_INVALID_ARGUMENT,
                                           "STTTranscriptionRequest.audio.audio_data is required");
+    }
+    if (convert_float_audio_to_pcm16(out_request->mutable_audio()) != RAC_SUCCESS) {
+        return rac_proto_buffer_set_error(out_error, RAC_ERROR_INVALID_ARGUMENT,
+                                          "STT PCM_F32_LE audio byte length is invalid");
     }
     return RAC_SUCCESS;
 }
@@ -1845,14 +1863,9 @@ rac_result_t rac_stt_transcribe_lifecycle_proto(const uint8_t* request_proto_byt
         output.clear_words();
     }
     output.set_timestamp_ms(rac_get_current_time_ms());
-    const size_t sample_width =
-        request.audio().encoding() == runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE
-            ? sizeof(float)
-            : RAC_STT_BYTES_PER_SAMPLE;
-    const int64_t duration_ms =
-        request.audio().duration_ms() > 0
-            ? request.audio().duration_ms()
-            : estimate_audio_length_ms(audio.size(), options.sample_rate, sample_width);
+    const int64_t duration_ms = request.audio().duration_ms() > 0
+                                    ? request.audio().duration_ms()
+                                    : estimate_audio_length_ms(audio.size(), options.sample_rate);
     output.set_duration_ms(duration_ms);
     auto* metadata = output.mutable_metadata();
     metadata->set_model_id(ref.model_id ? ref.model_id : "");
@@ -1945,9 +1958,13 @@ rac_result_t rac_stt_transcribe_stream_lifecycle_proto(
     if (!request.has_audio() || request.audio().audio_data().empty()) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+    rac_result_t rc = convert_float_audio_to_pcm16(request.mutable_audio());
+    if (rc != RAC_SUCCESS) {
+        return rc;
+    }
 
     rac::lifecycle::LifecycleSttRef ref;
-    rac_result_t rc = rac::lifecycle::acquire_lifecycle_stt(&ref);
+    rc = rac::lifecycle::acquire_lifecycle_stt(&ref);
     if (rc != RAC_SUCCESS) {
         return rc;
     }
@@ -1987,18 +2004,12 @@ rac_result_t rac_stt_transcribe_stream_lifecycle_proto(
         std::string language;
         size_t audio_size;
         int32_t sample_rate;
-        size_t sample_width;
     };
 
     const std::string request_id =
         request.request_id().empty()
             ? std::string("stt-lifecycle-") + std::to_string(rac_get_current_time_ms())
             : request.request_id();
-
-    const size_t sample_width =
-        request.audio().encoding() == runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE
-            ? sizeof(float)
-            : RAC_STT_BYTES_PER_SAMPLE;
 
     const int32_t effective_sample_rate =
         options.sample_rate > 0 ? options.sample_rate : RAC_STT_DEFAULT_SAMPLE_RATE;
@@ -2014,8 +2025,7 @@ rac_result_t rac_stt_transcribe_stream_lifecycle_proto(
                   .next_seq = 1,
                   .language = request_language,
                   .audio_size = request.audio().audio_data().size(),
-                  .sample_rate = effective_sample_rate,
-                  .sample_width = sample_width};
+                  .sample_rate = effective_sample_rate};
 
     auto emit_event = [](const runanywhere::v1::STTStreamEvent& event,
                          rac_stt_lifecycle_stream_event_callback_fn fn, void* user_ctx) {
@@ -2065,8 +2075,7 @@ rac_result_t rac_stt_transcribe_stream_lifecycle_proto(
             if (!c->language.empty()) {
                 final_output->set_language(c->language);
             }
-            const int64_t audio_length_ms =
-                estimate_audio_length_ms(c->audio_size, c->sample_rate, c->sample_width);
+            const int64_t audio_length_ms = estimate_audio_length_ms(c->audio_size, c->sample_rate);
             final_output->set_duration_ms(audio_length_ms);
         }
         const size_t size = event.ByteSizeLong();
