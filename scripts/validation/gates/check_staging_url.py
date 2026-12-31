@@ -106,7 +106,7 @@ def main(paths: list[str]) -> int:
         print("STAGING_BASE_URL is not set to a usable https URL, so nothing can be checked.", file=sys.stderr)
         return 2
     # The URL has to end there: a longer one is a different one.
-    expected = re.compile(re.escape(URL_LABEL + url.encode()) + rb"(?![!-~])")
+    expected = re.compile(re.escape(URL_LABEL + url.encode()) + rb"(?![!-~\x80-\xff])")
     cores = 0
     bad: list[str] = []
     for path in map(Path, paths):

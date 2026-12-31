@@ -89,7 +89,7 @@ class CheckStagingUrlTest(unittest.TestCase):
         self.assertEqual(self.check("librac_commons.so", BAD), 1)
 
     def test_refuses_an_empty_a_malformed_and_another_url(self) -> None:
-        for baked in ("", "backend.example.org", "https://", "https://other.example.org", f"{URL}.other.org"):
+        for baked in ("", "backend.example.org", "https://", "https://other.example.org", f"{URL}.other.org", f"{URL}é"):
             with self.subTest(baked=baked):
                 self.assertEqual(self.check("librac_commons.so", core(baked)), 1)
 
