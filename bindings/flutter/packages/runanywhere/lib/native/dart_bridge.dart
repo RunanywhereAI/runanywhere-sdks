@@ -284,10 +284,19 @@ class DartBridge {
     // Another isolate can have started the SDK with another account while this
     // one waited above. Commons keeps one account for the whole process, so that
     // one stays: it is not signed out, and nothing is sent with its key.
-    SdkInitResult? phase2Result;
+    final SdkInitResult? phase2Result;
+    final Future<void> registration;
     try {
-      phase2Result = await DartBridgeAuth.instance.whenNotRenewing(
-        () => _startAccountServices(buildToken ?? ''),
+      (
+        phase2Result,
+        registration,
+      ) = await DartBridgeAuth.instance.whenNotRenewing(
+        () => (
+          _startAccountServices(buildToken ?? ''),
+          // Commons Phase 2 owns device registration, but the Dart FFI
+          // http_post callback can only capture the request. It goes out now.
+          DartBridgeDevice.flushPendingRegistrationPost(),
+        ),
       );
     } on OtherAccountException {
       _logger.warning('The SDK runs with the account of another isolate');
@@ -295,10 +304,7 @@ class DartBridge {
       return null;
     }
 
-    // Flutter-only async bridge: commons Phase 2 owns device registration,
-    // but the Dart FFI device http_post callback can only capture the request.
-    // Drain the captured POST after the C ABI returns.
-    await DartBridgeDevice.flushPendingRegistrationPost();
+    await registration;
 
     _servicesInitialized = true;
     _logger.info('Phase 2 services initialization complete');

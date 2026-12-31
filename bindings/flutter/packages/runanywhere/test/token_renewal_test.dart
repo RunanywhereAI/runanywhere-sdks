@@ -538,7 +538,7 @@ void main() {
     // The start waits for the device before it signs in, and another isolate can
     // start meanwhile. What works with the account runs without a wait in between.
     final bridge = withoutSpaces('lib/native/dart_bridge.dart');
-    expect(bridge, contains('whenNotRenewing(()=>_startAccountServices('));
+    expect(bridge, contains('whenNotRenewing(()=>(_startAccountServices('));
     expect('_startAccountServices('.allMatches(bridge), hasLength(2));
     final signIn = bridge.substring(
       bridge.indexOf('SdkInitResult?_startAccountServices('),
@@ -550,6 +550,18 @@ void main() {
       hasLength(1),
     );
     expect('DartBridgeSdkInit.phase2('.allMatches(bridge), hasLength(1));
+    // The registration it asks for goes out before anything else can take it.
+    expect(
+      bridge,
+      contains('DartBridgeDevice.flushPendingRegistrationPost(),),)'),
+    );
+    expect(bridge, contains('awaitregistration;'));
+    final device = withoutSpaces('lib/native/dart_bridge_device.dart');
+    expect(
+      "'rac_device_manager_set_callbacks'".allMatches(device),
+      hasLength(1),
+      reason: 'the wait is over then, and another isolate can have set its own',
+    );
 
     final registry = File(
       'lib/native/dart_bridge_model_registry.dart',
