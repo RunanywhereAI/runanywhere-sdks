@@ -12,6 +12,7 @@ from typing import Optional
 
 from .._handles import VoiceAgent
 from .._runtime import runtime
+from ..audio import decode_wav
 from ..inputs import STT_SAMPLE_RATE, AudioFormat, AudioInput, ModelRef
 from ..options import LlmOptions, TurnHandlingOptions, VadOptions
 from ..results import Audio, VoiceTurnResult
@@ -69,17 +70,16 @@ class VoiceSession:
         self.close()
 
 
+def _reply_audio(data: bytes) -> Audio:
+    """The reply as WAV, whose header has the sample rate, or no audio."""
+    return Audio(data=data, sample_rate=decode_wav(data)[0], format=AudioFormat.WAV) if data else Audio()
+
+
 def _turn_result(raw: dict) -> VoiceTurnResult:
-    audio_bytes = bytes(raw.get("synthesized_audio") or b"")
-    sample_rate = int(raw.get("sample_rate_hz") or 0)
     return VoiceTurnResult(
         transcription=str(raw.get("transcription") or ""),
         response=str(raw.get("assistant_response") or ""),
-        audio=Audio(
-            data=audio_bytes,
-            sample_rate=sample_rate,
-            format=AudioFormat.WAV if audio_bytes[:4] == b"RIFF" else AudioFormat.PCM,
-        ),
+        audio=_reply_audio(bytes(raw.get("synthesized_audio") or b"")),
         speech_detected=bool(raw.get("speech_detected")),
         stt_time_ms=int(raw.get("stt_time_ms") or 0),
         llm_time_ms=int(raw.get("llm_time_ms") or 0),
@@ -102,6 +102,9 @@ class Voice:
         download_if_needed: bool = True,
     ) -> VoiceSession:
         """Create a voice agent that loads ``stt`` / ``llm`` / ``tts`` models.
+
+        One model of each kind is loaded at a time, so the ones loaded before are unloaded.
+        Close the session before you call ``ra.stt``, ``ra.llm`` or ``ra.tts`` again.
 
         ``vad``, ``turn_handling``, and ``generation`` are accepted for cross-SDK
         signature parity; the file-PCM turn path uses commons defaults for VAD and

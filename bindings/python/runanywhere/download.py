@@ -27,9 +27,16 @@ _USER_AGENT = "runanywhere-python"
 _CHUNK = 64 * 1024
 
 
+def home_dir() -> str:
+    """The RunAnywhere home directory, overridable with ``RUNANYWHERE_HOME``."""
+    return os.environ.get("RUNANYWHERE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".runanywhere"
+    )
+
+
 def models_root() -> str:
-    """~/.runanywhere/models."""
-    return os.path.join(os.path.expanduser("~"), ".runanywhere", "models")
+    """The folder that downloaded models go to: ``models`` in the home directory."""
+    return os.path.join(home_dir(), "models")
 
 
 def path_exists(p: str) -> bool:
@@ -61,11 +68,26 @@ def _dir_size(directory: str, depth: int = 0) -> int:
     return total
 
 
+def _path_size(path: str) -> int:
+    """Size of a file, or of a folder with all its files. 0 when there is none."""
+    if os.path.isdir(path):
+        return _dir_size(path)
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def model_status(root: str | None = None) -> dict[str, ModelStatus]:
     """Downloaded state + on-disk size for every catalog model."""
     base = root if root is not None else models_root()
     out: dict[str, ModelStatus] = {}
     for model_id, entry in CATALOG.items():
+        if entry.path is not None:
+            out[model_id] = ModelStatus(
+                downloaded=path_exists(entry.path), size_bytes=_path_size(entry.path)
+            )
+            continue
         directory = os.path.join(base, model_id)
         # Archives: the extracted primary is the completeness signal (the .tar.bz2 is
         # removed after extract). Everything else: EVERY file must be present — a VLM
@@ -497,6 +519,10 @@ def resolve_model(
         )
 
     entry = CATALOG[id_or_path]
+    if entry.path is not None:
+        return ResolvedModel(
+            id=id_or_path, type=entry.type, dir=os.path.dirname(entry.path), primary=entry.path
+        )
     model_dir = os.path.join(root, id_or_path)
     os.makedirs(model_dir, exist_ok=True)
     for f in entry.files:
