@@ -43,6 +43,7 @@
 #include "desktop/desktop_internal.h"
 #include "infrastructure/device/device_registration_internal.h"
 #include "infrastructure/network/auth_session_internal.h"
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/desktop/rac_desktop.h"
@@ -59,9 +60,6 @@ namespace {
 // Secure-store key for the "this device already registered" flag. Sits beside
 // the "device_id" key rac_device_identity writes through the same adapter.
 constexpr const char* kRegisteredKey = "device_registered";
-
-// Backend os_version column caps at 20 characters.
-constexpr size_t kOsVersionMax = 20;
 
 std::string query_hostname() {
 #if defined(_WIN32)
@@ -107,7 +105,7 @@ std::string query_os_version() {
 #else
     struct utsname info{};
     if (uname(&info) == 0 && info.release[0] != '\0') {
-        return std::string(info.release).substr(0, kOsVersionMax);
+        return std::string(info.release).substr(0, rac::telemetry::kOsVersionMax);
     }
     return {};
 #endif

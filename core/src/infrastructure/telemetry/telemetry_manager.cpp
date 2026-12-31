@@ -24,6 +24,7 @@
 
 #include "../device/rac_device_live_state_internal.h"
 #include "core/internal/sdk_state_internal.h"
+#include "features/common/utf8_stream_boundary.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
@@ -394,6 +395,11 @@ void rac_telemetry_manager_set_device_info(rac_telemetry_manager_t* manager,
 
     manager->device_model = device_model ? device_model : "";
     manager->os_version = os_version ? os_version : "";
+    constexpr size_t kMax = rac::telemetry::kOsVersionMax;
+    if (manager->os_version.size() > kMax) {
+        manager->os_version.resize(kMax);
+        manager->os_version.resize(kMax - rac::tokens::incomplete_utf8_tail(manager->os_version));
+    }
 }
 
 void rac_telemetry_manager_set_http_callback(rac_telemetry_manager_t* manager,

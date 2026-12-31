@@ -13,6 +13,9 @@
 
 namespace rac::telemetry {
 
+/** The backend refuses a whole batch when its os_version is longer than this. */
+inline constexpr size_t kOsVersionMax = 20;
+
 /**
  * Counts the starts of the SDK with another account than before. An event is only for the
  * account of the run it happened in.
