@@ -438,23 +438,22 @@ def _model_name(file: str) -> str:
 def projector_for(model: str, files: list[str]) -> str | None:
     """The projector in ``files`` that belongs to ``model``.
 
-    That is the one with its name. Without one it is the only projector that does not have the
-    name of another model, or any when there is no other model.
+    That is the one with its name. One with another name counts only when ``files`` have no other
+    model.
 
     Raises:
-        SDKException: it can be one of several.
+        SDKException: there are other models, and no projector has the name of this one.
     """
     name = _model_name(model)
-    # The converter of llama.cpp writes mmproj-model-f16.gguf for every model.
-    others = {_model_name(f) for f in files if _pick_gguf([f])} - {name, "model"}
-    projectors = [f for f in _projectors(files) if _model_name(f) not in others]
+    projectors = _projectors(files)
     own = [f for f in projectors if _model_name(f) == name]
-    if not own and len(projectors) > 1 and others:
+    has_other_models = any(_pick_gguf([f]) and _model_name(f) != name for f in files)
+    if projectors and not own and has_other_models:
         raise SDKException.validation_failed(
             field_path="mmproj",
-            message=f"which projector belongs to {os.path.basename(model)}? None of "
-            f"{', '.join(projectors)} has its name. Rename its projector, or keep the two apart "
-            "from other models",
+            message=f"which projector belongs to {os.path.basename(model)}? "
+            f"{', '.join(projectors)} can be for another model. Give its projector its name "
+            "(mmproj-<model>.gguf), or keep the two apart from other models",
         )
     return _pick_mmproj(own or projectors)
 
@@ -482,8 +481,8 @@ def with_projector(model: ResolvedModel) -> ResolvedModel:
     The engine takes a folder for the other kinds only, so the model in it is chosen here.
 
     Raises:
-        SDKException: the folder cannot be listed, or has several projectors that can belong to
-            the model.
+        SDKException: the folder cannot be listed, or has other models and no projector with the
+            name of this one.
     """
     if model.mmproj:
         return model

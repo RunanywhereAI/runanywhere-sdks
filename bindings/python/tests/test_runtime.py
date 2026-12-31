@@ -245,7 +245,8 @@ def test_unload_by_id_releases_a_model_with_two_categories(sdk, gguf, tmp_path) 
     ra.models.load("eyes")
     assert set(ra.models.state().loaded) == {ModelCategory.LANGUAGE, ModelCategory.VISION}
     other = tmp_path / "other.gguf"
-    other.write_bytes(b"gguf")
+    for name in ("other.gguf", "mmproj-other.gguf"):
+        (tmp_path / name).write_bytes(b"gguf")
 
     def load_another(_event) -> None:
         off()
@@ -595,11 +596,11 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
     ra.models.unregister("eyes")
 
     base = "https://example.com/"
-    names = ["mmproj-model.gguf", "model.gguf", "model-large.gguf"]
+    names = ["mmproj-model.gguf", "model.gguf", "model-q8_0.gguf"]
     for files, primary, expected in (
         (names, None, "model.gguf"),
         (names[1:] + names[:1], None, "model.gguf"),
-        (names, "model-large.gguf", "model-large.gguf"),
+        (names, "model-q8_0.gguf", "model-q8_0.gguf"),
         (["config.json", *names], None, "model.gguf"),
         ([names[0], "m-00002-of-00002.gguf", "m-00001-of-00002.gguf"], None, "m-00001-of-00002.gguf"),
     ):
@@ -651,21 +652,30 @@ def test_a_projector_belongs_to_the_model_with_its_name(model, projector, sdk, t
 @pytest.mark.parametrize(
     "others, taken",
     [
-        (["dog.gguf", "mmproj-dog.gguf"], None),
-        (["dog.gguf", "mmproj-dog.gguf", "mmproj-f16.gguf"], "mmproj-f16.gguf"),
-        (["dog.gguf", "mmproj-f16.gguf", "mmproj-q8_0.gguf"], "which projector belongs to cat"),
-        (["cat-f16.gguf", "mmproj-f16.gguf", "mmproj-q8_0.gguf"], "mmproj-q8_0.gguf"),
+        ([], None),
+        (["dog.gguf"], None),
         (["mmproj-dog.gguf"], "mmproj-dog.gguf"),
-        (["dog.gguf", "model.gguf", "mmproj-model-f16.gguf"], "mmproj-model-f16.gguf"),
+        (["cat-f16.gguf", "mmproj-f16.gguf", "mmproj-q8_0.gguf"], "mmproj-q8_0.gguf"),
+        (["dog.gguf", "mmproj-dog.gguf", "cat-mmproj.gguf"], "cat-mmproj.gguf"),
     ],
 )
-def test_a_projector_of_another_model_is_not_taken(others, taken) -> None:
-    files = ["cat-q4_0.gguf", *others]
-    if taken is None or taken in files:
-        assert projector_for("cat-q4_0.gguf", files) == taken
-        return
-    with pytest.raises(SDKException, match=taken):
-        projector_for("cat-q4_0.gguf", files)
+def test_the_projector_of_a_model(others, taken) -> None:
+    assert projector_for("cat-q4_0.gguf", ["cat-q4_0.gguf", *others]) == taken
+
+
+@pytest.mark.parametrize(
+    "others",
+    [
+        ["dog.gguf", "mmproj-dog.gguf"],
+        ["model.gguf", "mmproj-model-f16.gguf"],
+        ["q8_0.gguf", "mmproj-f16.gguf"],
+        ["dog.gguf", "mmproj-f16.gguf", "mmproj-q8_0.gguf"],
+    ],
+)
+def test_a_projector_that_can_be_for_another_model_is_refused(others) -> None:
+    with pytest.raises(SDKException, match="which projector belongs to cat-q4_0.gguf") as refused:
+        projector_for("cat-q4_0.gguf", ["cat-q4_0.gguf", *others])
+    assert refused.value.code == ErrorCode.INVALID_ARGUMENT
 
 
 def test_the_projector_is_looked_for_next_to_the_model_of_an_archive(sdk) -> None:

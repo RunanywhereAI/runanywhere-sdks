@@ -287,8 +287,8 @@ class ModelRegistration:
     Exactly one of ``url``, ``files`` or ``path`` describes where the weights come from. An
     embedding model that is a GGUF is named by its file, not by its folder. A vision model
     needs its projector too: name the ``mmproj`` GGUF in ``files``, or keep it in the folder of
-    ``path``. With several models there, the projector has the name of its model:
-    ``mmproj-<model>.gguf``, each with its own precision.
+    ``path``. With several models there, the projector needs the name of its model
+    (``mmproj-<model>.gguf``, each with its own precision).
     """
 
     id: str
