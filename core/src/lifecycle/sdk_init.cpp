@@ -641,11 +641,16 @@ rac_result_t rac_sdk_init_phase1_proto(const uint8_t* in_request_bytes, size_t i
         return refuse(start.state_result, "The SDK is shutting down. Start it again after that.");
     }
     rac::events::publish_initialization_started(start.run);
+    const auto fail = [out_RASdkInitResult, &start](rac_result_t code, const char* message) {
+        rac::events::publish_initialization_failed(start.run, code, message);
+        return phase1_failure(code, message, out_RASdkInitResult);
+    };
     if (start.config_result != RAC_VALIDATION_OK) {
-        const char* message = rac_validation_error_message(start.config_result);
-        rac::events::publish_initialization_failed(start.run, RAC_ERROR_INVALID_CONFIGURATION,
-                                                   message);
-        return phase1_failure(RAC_ERROR_INVALID_CONFIGURATION, message, out_RASdkInitResult);
+        return fail(RAC_ERROR_INVALID_CONFIGURATION,
+                    rac_validation_error_message(start.config_result));
+    }
+    if (!rac_state_is_initialized()) {  // an app can shut it down in the event above
+        return fail(RAC_ERROR_CANCELLED, "The SDK was shut down while it started.");
     }
 
     // Phase 1 complete. The INITIALIZATION_COMPLETED event still carries its
