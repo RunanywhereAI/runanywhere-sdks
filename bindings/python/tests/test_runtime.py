@@ -466,9 +466,12 @@ def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
         ("register_model", ("mine", path, int(onnx), int(category))),
         ("load_stt_model", (path, "mine", None)),
     ]
-    ra.models.unload("mine")
-    ra.models.register(ModelRegistration("mine", category, url=url))  # any engine now
-    assert sdk.args_of("remove_model") == ("mine",)
+    ra.reset()  # the core keeps the entry
+    ra.models.register(ModelRegistration("mine", category, url=url))
+    ra.initialize()
+    ra.models.load("mine")
+    registered = [args for name, args in sdk.calls if name == "register_model"]
+    assert registered[-1] == ("mine", path, int(InferenceFramework.SHERPA), int(category))
 
 
 def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:

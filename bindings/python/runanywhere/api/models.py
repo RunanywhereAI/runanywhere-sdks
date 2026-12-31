@@ -136,8 +136,6 @@ class Models:
         if entry.path is not None:
             resolved = resolve_local(model.id, entry.type, entry.path)
             runtime.register_native(resolved, model.category, entry.framework)
-        elif before is not None and not is_same and runtime.is_ready:
-            runtime.core().remove_model(model.id)  # it has the engine of the one before
         CATALOG[model.id] = entry
         return runtime.model_info(model.id)
 

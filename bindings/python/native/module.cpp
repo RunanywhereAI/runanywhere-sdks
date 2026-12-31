@@ -1076,10 +1076,9 @@ void unload_embedding_model(int32_t handle) {
 //
 // The RAG session ABI carries *model ids* (RAGConfiguration.embedding_model_id
 // / llm_model_id) and resolves them to on-disk paths through the GLOBAL model
-// registry (rac_get_model -> info->local_path). The Python SDK otherwise loads
-// models purely by path and never populates that registry, so create_rag first
-// registers each resolved model here. Not RAG-gated — it is generally useful
-// and links against core commons only.
+// registry (rac_get_model -> info->local_path), so rag.open registers both of its
+// models here. A load goes by path, and commons takes the engine for a path from the
+// same registry, so a model of the catalog is registered before its load too.
 // =============================================================================
 
 // Duplicate a std::string into a malloc'd C string owned by the rac_model_info
@@ -1177,7 +1176,7 @@ void remove_model(const std::string& model_id) {
         py::gil_scoped_release release;
         rc = rac_model_registry_remove(reg, model_id.c_str());
     }
-    // Most models are loaded by their path and never get here, so there may be nothing to remove.
+    // A model that was never loaded is not in the registry, so there may be nothing to remove.
     if (rc != RAC_SUCCESS && rc != RAC_ERROR_NOT_FOUND) raise_rac_error(rc, "remove_model");
 }
 

@@ -440,8 +440,8 @@ class Runtime:
     def resolve_for_load(self, model_id: str) -> ResolvedModel:
         """Resolve for a load, refusing a path that is not on disk.
 
-        The core takes the engine for a path from its registry, so the ``framework`` of a
-        registration goes there first.
+        The core takes the engine for a path from its registry, and keeps that over a reset. So
+        the engine that the catalog has now goes there first.
 
         ``resolve`` alone tolerates an absent local path, as ``models.register`` does for a
         model whose files arrive later; handing one to the engine would surface as an opaque
@@ -456,7 +456,7 @@ class Runtime:
                 f"{model_id}: no file at {resolved.primary}"
             )
         entry = CATALOG.get(model_id)
-        if entry is not None and entry.framework is not None:
+        if entry is not None:
             self.register_native(resolved, _CATEGORY_FOR_TYPE[entry.type], entry.framework)
         return resolved
 
