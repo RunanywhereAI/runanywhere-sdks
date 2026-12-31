@@ -1,6 +1,7 @@
 import { test, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
+import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
@@ -183,6 +184,19 @@ test('a shutdown waits for the last write, so the next download starts after it'
   await stopDownloads();
   assert.ok(isWritten);
   await ended;
+});
+
+test('a shutdown ends the check of a file, which then stays a partial one', async (t) => {
+  const dest = path.join(tmpDir, 'checked.gguf');
+  const sha256 = crypto.createHash('sha256').update(BODY).digest('hex');
+  const run = new AbortController();
+  const { createReadStream } = fs;
+  t.mock.method(fs, 'createReadStream', (...args: Parameters<typeof createReadStream>) => {
+    run.abort();
+    return createReadStream(...args);
+  });
+  await assert.rejects(downloadFile(url('/ok'), dest, undefined, { sha256, signal: run.signal }));
+  assert.deepEqual([fs.existsSync(dest), fs.existsSync(`${dest}.part`)], [false, true]);
 });
 
 test('a shutdown ends the search for the files of a repository', { timeout: 10000 }, async (t) => {

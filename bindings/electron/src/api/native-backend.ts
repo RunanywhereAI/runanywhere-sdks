@@ -270,7 +270,6 @@ export class NativeBackend implements RaBackend {
     if (this.downloadWatchDone) await this.downloadUnwatch();
     await stopDownloads();
     const openings = [...this.openings].map((entry) => this.endOpening(...entry));
-    this.openings.clear(); // one that does not end is not looked at again
     await Promise.allSettled(openings); // else a model stays loaded in the next run
     await this.cancelDownloads().catch(() => undefined);
     await this.addon.shutdown();
@@ -278,7 +277,7 @@ export class NativeBackend implements RaBackend {
 
   /**
    * Waits for `opening`. The core can download its model first, in a task of its own that may
-   * begin only now. That is cancelled. One that does not stop is not waited for: its load fails.
+   * begin only now. That is cancelled.
    */
   private async endOpening(opening: Promise<unknown>, modelId: string): Promise<void> {
     const isDone = opening.then(
@@ -286,7 +285,7 @@ export class NativeBackend implements RaBackend {
       () => true
     );
     while (modelId && !(await Promise.race([isDone, setTimeout(LOAD_CHECK_MS, false)]))) {
-      if (!(await this.cancelDownload({ modelId }))) return;
+      await this.cancelDownload({ modelId }).catch(() => undefined);
     }
     await isDone;
   }
@@ -303,20 +302,16 @@ export class NativeBackend implements RaBackend {
     await Promise.allSettled(taskIds.map((taskId) => this.cancelDownload({ taskId })));
   }
 
-  /**
-   * Waits until the download stopped, and answers whether it did. One that gets no data now only
-   * does so when that comes.
-   */
-  private async cancelDownload(which: { taskId: string } | { modelId: string }): Promise<boolean> {
+  /** Waits until the download stopped. */
+  private async cancelDownload(which: { taskId: string } | { modelId: string }): Promise<void> {
     const request = DownloadCancelRequest.encode(DownloadCancelRequest.fromPartial(which)).finish();
     for (let attempt = 0; attempt < DOWNLOAD_CANCEL_ATTEMPTS; attempt++) {
       const { wasRunning, error } = DownloadCancelResult.decode(
         await this.addon.downloadCancelProto(request)
       );
       const isStillRunning = wasRunning && error;
-      if (!isStillRunning) return true;
+      if (!isStillRunning) return;
     }
-    return false;
   }
 
   async memoryInfo(): Promise<MemoryInfo> {

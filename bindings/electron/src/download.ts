@@ -108,10 +108,10 @@ export function modelStatus(root: string = modelsRoot()): Record<string, { downl
  * a single Buffer would block the event loop for the whole read and can exceed
  * the maximum Buffer length outright.
  */
-export function sha256File(file: string): Promise<string> {
+export function sha256File(file: string, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
-    const rs = fs.createReadStream(file, { highWaterMark: 8 * 1024 * 1024 });
+    const rs = fs.createReadStream(file, { highWaterMark: 8 * 1024 * 1024, signal });
     rs.on('error', reject);
     rs.on('data', (chunk) => hash.update(chunk));
     rs.on('end', () => resolve(hash.digest('hex')));
@@ -193,7 +193,7 @@ export function downloadFile(
       catch (e) { reject(e as Error); }
     };
     if (!opts.sha256) { rename(); return; }
-    sha256File(tmp).then(
+    sha256File(tmp, opts.signal).then(
       (got) => {
         if (got.toLowerCase() !== (opts.sha256 as string).toLowerCase()) {
           try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }

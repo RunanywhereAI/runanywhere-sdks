@@ -624,9 +624,12 @@ test('a shutdown waits for a model that the core is loading', async () => {
   assert.deepEqual(calls, ['shutdown begins', 'shutdown ends']);
 });
 
-for (const stops of [true, false]) {
-  test(`a shutdown ends the download in a model load, ${stops ? 'also a late one' : 'or goes on without it'}`, async () => {
-    const answers = stops ? [NOT_FOUND, STILL_RUNNING, STOPPED] : [];
+for (const [name, answers] of [
+  ['also a late one', [NOT_FOUND, STILL_RUNNING, STOPPED]],
+  ['also after a try that fails', [new Error('no answer'), STOPPED]],
+] as const) {
+  test(`a shutdown ends the download in a model load, ${name}`, async () => {
+    const left = [...answers];
     let finish = () => {};
     const loaded = new Promise<void>((resolve) => (finish = resolve));
     const { backend, calls } = host({
@@ -636,8 +639,9 @@ for (const stops of [true, false]) {
           const { modelId, deletePartialBytes } = DownloadCancelRequest.decode(request);
           assert.equal(deletePartialBytes, false, 'the next load goes on from there');
           calls.push(`cancel ${modelId}`);
-          const answer = answers.shift() ?? STILL_RUNNING;
+          const answer = left.shift();
           if (answer === STOPPED) finish();
+          if (!answer || answer instanceof Error) throw answer;
           return DownloadCancelResult.encode(answer).finish();
         },
       },
@@ -645,13 +649,9 @@ for (const stops of [true, false]) {
     const request = ModelLoadRequest.fromPartial({ modelId: 'new', validateAvailability: true });
     const load = backend.modelLoad(ModelLoadRequest.encode(request).finish());
     await backend.shutdown();
-    const cancels = Array<string>(stops ? 3 : 5).fill('cancel new');
-    assert.deepEqual(calls, [...cancels, 'shutdown begins', 'shutdown ends']);
-    await backend.initialize();
-    await backend.shutdown();
-    assert.equal(calls.filter((call) => call.startsWith('cancel')).length, cancels.length);
-    finish();
     await load;
+    const cancels = answers.map(() => 'cancel new');
+    assert.deepEqual(calls, [...cancels, 'shutdown begins', 'shutdown ends']);
   });
 }
 

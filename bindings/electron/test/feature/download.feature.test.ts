@@ -55,7 +55,8 @@ interface ModelHost {
  * A model host that honours HEAD (commons probes Content-Length before it
  * plans), serves ranged GETs, and records what it was asked for so a resume can
  * be asserted from the wire rather than from a log line. With `stallsAt` it sends
- * nothing more after that many bytes; `everyMs` is the time between two chunks.
+ * nothing more after that many bytes, except to a request for the rest; `everyMs` is the time
+ * between two chunks.
  */
 function startServer({ stallsAt = Infinity, everyMs = 4 } = {}): Promise<ModelHost> {
   const requests: ModelHost['requests'] = [];
@@ -87,7 +88,7 @@ function startServer({ stallsAt = Infinity, everyMs = 4 } = {}): Promise<ModelHo
         res.end();
         return;
       }
-      if (offset >= stallsAt) return;
+      if (offset >= stallsAt && !match) return;
       res.write(body.subarray(offset, offset + CHUNK));
       offset += CHUNK;
       setTimeout(pump, everyMs);
@@ -330,7 +331,7 @@ test(
 // Four loads are as many as there are workers for the calls to the core.
 for (const [name, options, loads, seconds] of [
   ['a download that is under way', { everyMs: 60 }, 1, 3],
-  ['downloads that get no more data', { stallsAt: BODY.length / 2 }, 4, 20],
+  ['downloads that get no more data', { stallsAt: BODY.length / 2 }, 4, 5],
 ] as const) {
   test(`load: a reset does not wait for ${name}`, { timeout: 120000, ...SKIP }, async () => {
     const server = await startServer(options);
@@ -349,6 +350,8 @@ for (const [name, options, loads, seconds] of [
       for (const id of ids) {
         assert.ok(!(await ra.models.get(id))?.downloaded, 'the next start got no file of it');
       }
+      const events = await drain(ra.models.download(ids[0]));
+      assert.ok(events.some((e) => e.type === 'completed'), 'and can download it at once');
     } finally {
       await server.close();
     }

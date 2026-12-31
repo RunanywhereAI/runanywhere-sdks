@@ -342,13 +342,28 @@ Napi::Promise RunProtoCallOnThread(Napi::Env env, std::string context, ProtoCall
             delete call;
         });
 
-    call->runner = std::thread([call]() {
-        rac_proto_buffer_t out;
-        rac_proto_buffer_init(&out);
-        const rac_result_t status = call->work(&out);
-        call->outcome = Consume(&out, status, call->context);
+    // An exception would end the process on that thread, and leave the promise open on this one.
+    const auto fail = [call](const std::exception& error) {
+        call->outcome.code = RAC_ERROR_INTERNAL;
+        call->outcome.details = error.what();
         call->done.Release();
-    });
+    };
+    try {
+        call->runner = std::thread([call, fail]() {
+            rac_proto_buffer_t out;
+            rac_proto_buffer_init(&out);
+            try {
+                const rac_result_t status = call->work(&out);
+                call->outcome = Consume(&out, status, call->context);
+                call->done.Release();
+            } catch (const std::exception& error) {
+                rac_proto_buffer_free(&out);
+                fail(error);
+            }
+        });
+    } catch (const std::exception& error) {
+        fail(error);
+    }
 
     return promise;
 }
