@@ -287,6 +287,75 @@ def test_a_callback_does_not_wait_for_a_thread_that(other: str, tmp_path) -> Non
     run_python(USE_THE_RUNTIME_IN_THE_CALLBACK, other, home=tmp_path)
 
 
+DETECT_IN_THE_CALLBACK = (
+    START_A_FEED
+    + """
+import numpy as np
+
+recording = ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)
+
+
+def detect(event):
+    try:
+        ra.vad.detect(recording)
+    except ra.SDKException as error:
+        done.append(error.code.name)
+
+
+core.vad_set_stream_callback(detector, detect)
+core.vad_stream_feed(session, bytes(3200))
+assert done == ["INVALID_STATE"], done
+assert core.create_vad(0.01) == detector + 1, "a detector was left behind"
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_callback_cannot_look_for_speech_in_a_recording(tmp_path) -> None:
+    run_python(DETECT_IN_THE_CALLBACK, home=tmp_path)
+
+
+RESET_DURING_A_RECORDING = (
+    """
+import threading
+
+import numpy as np
+
+import runanywhere as ra
+
+ra.initialize()
+recording = ra.AudioInput.float32(np.zeros(16000 * 600, np.float32), 16000)
+done = []
+
+
+def detect():
+    try:
+        while True:
+            ra.vad.detect(recording)
+            done.append(None)
+    except Exception as error:
+        done.append(str(error))
+
+
+detecting = threading.Thread(target=detect)
+detecting.start()
+detecting.join(0.3)
+ra.reset()
+detecting.join(20)
+assert not detecting.is_alive() and done[-1], "it did not end with an error"
+ra.initialize()
+assert ra.vad.detect(ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)).segments == []
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_reset_ends_a_recording_with_an_error(tmp_path) -> None:
+    run_python(RESET_DURING_A_RECORDING, home=tmp_path)
+
+
 START_DURING_A_RESET = (
     START_A_FEED
     + """

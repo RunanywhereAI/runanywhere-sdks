@@ -1190,7 +1190,8 @@ void remove_model(const std::string& model_id) {
         py::gil_scoped_release release;
         rc = rac_model_registry_remove(reg, model_id.c_str());
     }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "remove_model");
+    // Most models are loaded by their path and never get here, so there may be nothing to remove.
+    if (rc != RAC_SUCCESS && rc != RAC_ERROR_NOT_FOUND) raise_rac_error(rc, "remove_model");
 }
 
 // Turn a returned rac_proto_buffer_t into py::bytes, or raise. Prefers the

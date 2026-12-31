@@ -45,10 +45,11 @@ class RagSession:
     once. Close it (or use it as a context manager) to release the native session.
     """
 
-    def __init__(self, core: Any, handle: int, model: str) -> None:
+    def __init__(self, core: Any, handle: int, model: str, model_ids: Sequence[str] = ()) -> None:
         self._core = core
         self._handle = handle
         self._model = model
+        self.model_ids = tuple(model_ids)  # what it keeps loaded
         self._closed = False
 
     def _live(self) -> Any:
@@ -176,6 +177,7 @@ class RagSession:
             return
         self._closed = True
         self._core.rag_session_destroy(self._handle)
+        self.model_ids = ()
 
     def __enter__(self) -> "RagSession":
         return self
@@ -220,7 +222,9 @@ class Rag:
             answer_id = answer.id
         payload = bridge.build_config(embedding.id, answer_id or None, config)
         handle = core.rag_session_create(payload)
-        return RagSession(core, handle, answer_id)
+        session = RagSession(core, handle, answer_id, (embedding.id, answer_id))
+        runtime.track_session(session)
+        return session
 
     async def aopen(
         self,

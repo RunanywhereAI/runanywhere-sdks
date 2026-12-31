@@ -230,14 +230,36 @@ def test_a_model_detector_starts_each_recording_afresh(sdk, sherpa_dir) -> None:
     assert ra.models.state().loaded == {}
 
 
+@pytest.mark.parametrize("fault", ["the engine refuses", "an extension from before"])
+def test_a_model_detector_that_does_not_load_is_freed(fault, sdk, sherpa_dir, monkeypatch) -> None:
+    def refuse(*_args: object) -> None:
+        raise SDKException.generation_failed("the engine refuses")
+
+    if fault == "the engine refuses":
+        monkeypatch.setattr(sdk, "load_vad_model", refuse)
+    else:
+        monkeypatch.delattr(type(sdk), "vad_get_threshold")
+        fault = "rebuild the native extension"
+    with pytest.raises(SDKException, match=fault):
+        ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir))
+    assert sdk.count("create_vad") == sdk.count("unload_vad") == 1
+    assert sdk.count("load_vad_model") == 0 and ra.models.state().loaded == {}
+
+
 def test_a_recording_that_fails_leaves_no_session(sdk, monkeypatch) -> None:
     def refuse(session_id: int, audio_bytes: bytes) -> None:
         raise SDKException.generation_failed("the engine refused")
 
+    def cancel(session_id: int) -> None:
+        cancelled.append(session_id)
+        raise SDKException.generation_failed("nothing to cancel")
+
+    cancelled: list = []
     monkeypatch.setattr(sdk, "vad_stream_feed", refuse)
+    monkeypatch.setattr(sdk, "vad_stream_cancel", cancel)
     with pytest.raises(SDKException, match="the engine refused"):
         ra.vad.detect(_wav(0.1))
-    assert sdk.count("vad_stream_cancel") == 1 and sdk.count("unload_vad") == 1
+    assert len(cancelled) == 1 and sdk.count("unload_vad") == 1
 
 
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
@@ -639,10 +661,14 @@ def test_lora_remove_does_not_touch_the_other_adapters(sdk, gguf, tmp_path) -> N
     assert len(set(ids)) == 3, "adapters with one file name need ids of their own"
     assert not any(str(tmp_path) in adapter_id for adapter_id in ids), "ids go into telemetry"
     ra.lora.remove(paths[0])
-    ra.lora.apply(paths[1], scale=0.25)
     ra.lora.remove(paths[2])
-    assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(paths[1], 0.25)]
-    assert sdk.count("lora_apply_proto") == 4, "a removal applied something"
+    assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(paths[1], 0.5)]
+    assert sdk.count("lora_apply_proto") == 3, "a removal applied something"
+    with pytest.raises(SDKException, match="already loaded"):
+        ra.lora.apply(paths[1], scale=0.25)
+    ra.lora.remove(paths[1])
+    ra.lora.apply(paths[1], scale=0.25)
+    assert [adapter.scale for adapter in ra.lora.list().applied] == [0.25]
 
 
 def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
@@ -658,8 +684,9 @@ def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
 def test_lora_list_reports_a_native_failure(sdk, gguf) -> None:
     ra.llm.generate("hi", LlmOptions(model=gguf))
     sdk.lora_list_error = "the core refused"
-    with pytest.raises(SDKException, match="the core refused"):
+    with pytest.raises(SDKException, match="the core refused") as refused:
         ra.lora.list()
+    assert refused.value.code == ErrorCode.NOT_SUPPORTED
 
 
 def test_lora_list_is_empty_without_a_resident_llm(sdk) -> None:
@@ -714,9 +741,9 @@ def test_a_model_of_a_voice_session_cannot_be_replaced(
     register(gguf)
     session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef("mine"), ModelRef(sherpa_dir))
     register(gguf)
-    with pytest.raises(SDKException, match="close the voice session"):
+    with pytest.raises(SDKException, match="close the voice or RAG session"):
         register(str(other))
-    with pytest.raises(SDKException, match="close the voice session"):
+    with pytest.raises(SDKException, match="close the voice or RAG session"):
         ra.models.unregister("mine")
     if end == "close":
         session.close()

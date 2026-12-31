@@ -451,10 +451,18 @@ def with_projector(model: ResolvedModel) -> ResolvedModel:
     """``model`` for a vision engine, which needs the ``mmproj`` GGUF from the same folder.
 
     The engine takes a folder for the other kinds only, so the model in it is chosen here.
+
+    Raises:
+        SDKException: the folder cannot be listed.
     """
     if model.mmproj:
         return model
-    files = sorted(os.listdir(model.dir or "."))
+    try:
+        files = sorted(os.listdir(model.dir or "."))
+    except OSError as error:
+        raise SDKException.storage_error(
+            f"could not look for the projector of {model.id} in {model.dir}: {error}"
+        ) from error
     mmproj, primary = _pick_mmproj(files), _pick_gguf(files)
     if not mmproj:
         return model

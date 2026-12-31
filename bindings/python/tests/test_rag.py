@@ -28,6 +28,7 @@ from runanywhere import (  # noqa: E402
     Match,
     ModelCategory,
     ModelRef,
+    ModelRegistration,
     RagConfig,
     RagDocument,
     RagQueryOptions,
@@ -463,6 +464,22 @@ def test_closed_session_rejects_operations(rag_core) -> None:
     with pytest.raises(SDKException) as error:
         session.query("x")
     assert error.value.code == ErrorCode.INVALID_STATE
+
+
+def test_a_model_of_an_open_session_cannot_be_replaced(rag_core) -> None:
+    def register(path: str) -> None:
+        ra.models.register(ModelRegistration("qwen", ModelCategory.LANGUAGE, path=path))
+
+    register("/tmp/qwen.gguf")
+    first, second = _open(rag_core), _open(rag_core)
+    first.close()
+    with pytest.raises(SDKException, match="RAG session"):
+        register("/tmp/other.gguf")
+    with pytest.raises(SDKException, match="RAG session"):
+        ra.models.unregister("qwen")
+    second.close()
+    register("/tmp/other.gguf")
+    ra.models.unregister("qwen")
 
 
 def test_context_manager_closes_the_session(rag_core) -> None:

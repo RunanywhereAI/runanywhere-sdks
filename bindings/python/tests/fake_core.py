@@ -182,13 +182,15 @@ class FakeCore:
             if self.__base_model_id() not in self._lora_catalog.get(adapter.adapter_id, []):
                 result.error.message = f"LoRA adapter '{adapter.adapter_id}' is not registered"
                 return result.SerializeToString()
+            if any(path == adapter.adapter_path for _id, path, _scale in self._lora_state):
+                result.error.message = "LoRA adapter already loaded"
+                return result.SerializeToString()
         if not req.keep_existing:
             self._lora_state = []
         for adapter in req.adapters:
             # Simulate commons resolve_effective_lora_scale for list/read-back only.
             resolved = float(adapter.scale) if adapter.HasField("scale") else 1.0
             result.adapters.add(adapter_path=adapter.adapter_path, scale=resolved, applied=True)
-            self._lora_state = [s for s in self._lora_state if s[1] != adapter.adapter_path]
             self._lora_state.append((adapter.adapter_id, adapter.adapter_path, resolved))
         return result.SerializeToString()
 
@@ -220,6 +222,7 @@ class FakeCore:
         state = lora_pb.LoraState()
         if self.lora_list_error:
             state.error.message = self.lora_list_error
+            state.error.code = 236  # NOT_SUPPORTED
         return self.__fill_lora_state(state)
 
     def lora_state_proto(self, state_bytes: bytes) -> bytes:

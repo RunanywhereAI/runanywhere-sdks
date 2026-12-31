@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Iterable, Iterator, List, Optional
 
 import numpy as np
@@ -191,14 +191,11 @@ def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
     if options.model is not None:
         yield _model_detector(options)
         return
-    detector = runtime.energy_detector(options.activation_threshold)
-    try:
+    with runtime.energy_detector(options.activation_threshold) as detector:
         start = np.resize(samples, (_NOISE_FRAMES, _FRAME_SAMPLES))  # repeats a short recording
         for frame in start:
             detector.process(frame)
         yield detector
-    finally:
-        detector.unload()
 
 
 def _run_session(
@@ -244,7 +241,8 @@ def _feed_session(
             for start in range(0, len(pcm16), _FRAME_BYTES):
                 core.vad_stream_feed(session_id, pcm16[start : start + _FRAME_BYTES])
         except Exception:
-            core.vad_stream_cancel(session_id)
+            with suppress(Exception):  # the failure of the feed says more
+                core.vad_stream_cancel(session_id)
             raise
         core.vad_stream_stop(session_id)
     finally:

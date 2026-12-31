@@ -16,6 +16,8 @@ if _PKG_PARENT not in sys.path:
 
 import pytest  # noqa: E402
 
+from conftest import requires_native, run_python  # noqa: E402
+
 import runanywhere as ra  # noqa: E402
 from runanywhere import (  # noqa: E402
     ErrorCode,
@@ -208,6 +210,19 @@ def test_unload_by_id_is_idempotent_and_scoped_to_that_model(sdk, gguf) -> None:
     ra.models.unload(gguf)  # already unloaded — must not raise
 
 
+def test_unload_by_id_releases_a_model_with_two_categories(sdk, gguf, tmp_path) -> None:
+    from runanywhere import ModelRegistration
+
+    (tmp_path / "mmproj-model.gguf").write_bytes(b"gguf")
+    ra.models.register(ModelRegistration("eyes", ModelCategory.VISION, path=gguf))
+    runtime.llm("eyes")
+    model = ra.models.load("eyes")
+    assert set(ra.models.state().loaded) == {ModelCategory.LANGUAGE, ModelCategory.VISION}
+    model.close()
+    assert ra.models.state().loaded == {}
+    ra.models.unregister("eyes")
+
+
 def test_load_options_are_rejected_until_the_bridge_carries_them(sdk, gguf) -> None:
     with pytest.raises(SDKException) as error:
         ra.models.load(gguf, LoadOptions(context_length=4096))
@@ -375,6 +390,23 @@ def test_a_registered_model_keeps_its_engine(category, chosen, expected, sdk, gg
     assert ra.models.load("mine").actual_backend == expected
 
 
+def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
+    from runanywhere import ModelRegistration
+
+    onnx, url = InferenceFramework.ONNX, "https://example.com/a.bin"
+    ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, url=url, framework=onnx))
+    path = os.path.join(models_root(), "mine", "a.bin")
+    os.makedirs(os.path.dirname(path))
+    open(path, "wb").close()
+    assert ra.models.load("mine").actual_backend == onnx
+    steps = [(name, args) for name, args in sdk.calls if name in ("register_model", "load_model")]
+    language = int(ModelCategory.LANGUAGE)
+    assert steps == [
+        ("register_model", ("mine", path, int(onnx), language)),
+        ("load_model", (path, "mine", None)),
+    ]
+
+
 def test_a_registered_path_loads_by_its_id_and_stays_on_disk(sdk, gguf) -> None:
     from runanywhere import ModelRegistration
 
@@ -428,6 +460,9 @@ def test_a_model_loads_from_a_folder_that_cannot_be_listed(sdk, gguf, monkeypatc
     monkeypatch.setattr("runanywhere.download.os.listdir", refuse)
     ra.models.load(gguf)
     assert sdk.args_of("load_model")[0] == gguf
+    with pytest.raises(SDKException, match="projector") as refused:  # which needs the list
+        runtime.vlm(gguf)
+    assert refused.value.code == ErrorCode.STORAGE_ERROR
 
 
 def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> None:
@@ -540,6 +575,33 @@ def test_register_without_a_source_is_rejected(fake_core) -> None:
     with pytest.raises(SDKException) as error:
         ra.models.register(ModelRegistration(id="x", category=ModelCategory.LANGUAGE))
     assert error.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+DELETE_WHAT_THE_CORE_DOES_NOT_KNOW = """
+import os
+
+import runanywhere as ra
+from runanywhere import ModelCategory, ModelRegistration
+from runanywhere.download import models_root
+
+ra.initialize()
+for is_downloaded in (True, False):
+    url = "https://example.com/model.gguf"
+    ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, url=url))
+    folder = os.path.join(models_root(), "mine")
+    if is_downloaded:
+        os.makedirs(folder)
+        open(os.path.join(folder, "model.gguf"), "w").close()
+        ra.models.delete("mine")
+    ra.models.unregister("mine")
+    assert ra.models.get("mine") is None and not os.path.exists(folder)
+ra.reset()
+"""
+
+
+@requires_native
+def test_a_download_that_was_never_loaded_can_be_deleted(tmp_path) -> None:
+    run_python(DELETE_WHAT_THE_CORE_DOES_NOT_KNOW, home=tmp_path)
 
 
 def test_delete_rejects_ids_escaping_the_models_root(fake_core) -> None:

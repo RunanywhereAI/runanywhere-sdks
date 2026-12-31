@@ -116,7 +116,7 @@ class Models:
         Raises:
             SDKException: the registration is incomplete, the category is unsupported, or
                 another model is loaded with this id; call :meth:`unload` or close the
-                voice session first.
+                session first.
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")
@@ -135,8 +135,8 @@ class Models:
     def _require_unloaded(id: str, action: str) -> None:
         if runtime.is_loaded(id):
             raise SDKException.invalid_state(
-                f"Model '{id}' is currently loaded. Call models.unload('{id}'), or close the voice "
-                f"session that uses it, before {action}."
+                f"Model '{id}' is currently loaded. Call models.unload('{id}'), or close the "
+                f"voice or RAG session that uses it, before {action}."
             )
 
     def download(self, id: str) -> Iterator[DownloadEvent]:
@@ -252,13 +252,12 @@ class Models:
         return await loop.run_in_executor(None, lambda: self.load(id, options))
 
     def unload(self, id: str) -> None:
-        """Release one resident model by ``id``. Idempotent — a no-op when ``id`` is not loaded.
+        """Release one resident model by ``id``, in every category that has it. Idempotent.
 
         Raises:
             SDKException: the unload fails.
         """
-        category = runtime.category_of_resident(id)
-        if category is not None:
+        for category in runtime.categories_of_resident(id):
             runtime.unload(category)
 
     async def aunload(self, id: str) -> None:

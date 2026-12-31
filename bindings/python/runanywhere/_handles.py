@@ -542,6 +542,8 @@ class Vad:
 
     def load_model(self, model_path: str, *, id: str | None = None, name: str | None = None) -> None:
         """Upgrade this detector to a model VAD (a directory of Silero/sherpa files)."""
+        if not hasattr(self._core, "vad_get_threshold"):
+            raise _rebuild_gap("vad.detect", "vad_get_threshold")
         self._core.load_vad_model(self._handle, model_path, id, name)
         self._model_threshold = self._core.vad_get_threshold(self._handle)
 

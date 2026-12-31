@@ -15,7 +15,7 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Protocol, Tuple
 
 from . import _native
 from ._handles import (
@@ -176,6 +176,12 @@ class _RuntimeLock:
         self._lock.release()
 
 
+class _Session(Protocol):
+    """What has models of its own: a voice agent or a RAG session."""
+
+    model_ids: Tuple[str, ...]  # none once it is closed
+
+
 class Runtime:
     """Owns the native core's lifecycle and the resident model per category."""
 
@@ -187,8 +193,7 @@ class Runtime:
         self._device_id: Optional[str] = None
         # category -> (model id, handle wrapper)
         self._resident: Dict[ModelCategory, Tuple[str, object]] = {}
-        # Their models are loaded too, but the session has them.
-        self._voice_agents: List[VoiceAgent] = []
+        self._sessions: List[_Session] = []
 
     # -- lifecycle -----------------------------------------------------------
     def initialize(
@@ -322,7 +327,7 @@ class Runtime:
                     return
                 resident = list(self._resident.values())
                 self._resident.clear()
-                self._voice_agents.clear()
+                self._sessions.clear()
                 self._core = None
                 self._is_resetting = True
             try:
@@ -415,6 +420,9 @@ class Runtime:
     def resolve_for_load(self, model_id: str) -> ResolvedModel:
         """Resolve for a load, refusing a path that is not on disk.
 
+        The core takes the engine for a path from its registry, so the ``framework`` of a
+        registration goes there first.
+
         ``resolve`` alone tolerates an absent local path, as ``models.register`` does for a
         model whose files arrive later; handing one to the engine would surface as an opaque
         native failure instead.
@@ -427,6 +435,9 @@ class Runtime:
             raise SDKException.model_not_found(
                 f"{model_id}: no file at {resolved.primary}"
             )
+        entry = CATALOG.get(model_id)
+        if entry is not None and entry.framework is not None:
+            self.register_native(resolved, _CATEGORY_FOR_TYPE[entry.type], entry.framework)
         return resolved
 
     def register_native(
@@ -461,18 +472,21 @@ class Runtime:
         )
 
     # -- resident models -----------------------------------------------------
-    def category_of_resident(self, model_id: str) -> Optional[ModelCategory]:
-        """The category in which ``model_id`` is loaded, or ``None``."""
-        for category, (resident_id, _handle) in list(self._resident.items()):
-            if resident_id == model_id:
-                return category
-        return None
+    def categories_of_resident(self, model_id: str) -> List[ModelCategory]:
+        """The categories in which ``model_id`` is loaded: a vision model can be the LLM too."""
+        resident = list(self._resident.items())
+        return [category for category, (resident_id, _handle) in resident if resident_id == model_id]
 
     def is_loaded(self, model_id: str) -> bool:
-        """Whether ``model_id`` is loaded, by itself or in an open voice session."""
-        return self.category_of_resident(model_id) is not None or any(
-            model_id in agent.model_ids for agent in self._voice_agents
+        """Whether ``model_id`` is loaded, by itself or in an open voice or RAG session."""
+        return bool(self.categories_of_resident(model_id)) or any(
+            model_id in session.model_ids for session in self._sessions
         )
+
+    def track_session(self, session: _Session) -> None:
+        """Count the models of ``session`` as loaded until it closes."""
+        with self._lock:
+            self._sessions = [s for s in self._sessions if s.model_ids] + [session]
 
     def resident_id(self, category: ModelCategory) -> Optional[str]:
         """The id of the model currently resident in ``category``, if any."""
@@ -651,9 +665,19 @@ class Runtime:
             self._put(ModelCategory.SPEECH_SYNTHESIS, model_id, voice)
             return voice
 
-    def energy_detector(self, threshold: Optional[float] = None) -> Vad:
-        """A new built-in detector, which belongs to the caller."""
+    def _new_detector(self, threshold: Optional[float]) -> Vad:
         return Vad(self.core(), self.core().create_vad(threshold))
+
+    @contextmanager
+    def energy_detector(self, threshold: Optional[float] = None) -> Iterator[Vad]:
+        """A built-in detector of the caller's own, freed at the end of the block."""
+        with self._lock.changing_a_detector():
+            detector = self._new_detector(threshold)
+        try:
+            yield detector
+        finally:
+            with self._lock.changing_a_detector():
+                detector.unload()
 
     def vad(self, model_id: Optional[str] = None, threshold: Optional[float] = None) -> Vad:
         """The resident detector: the built-in energy VAD, or a model VAD when ``model_id`` is set."""
@@ -666,10 +690,14 @@ class Runtime:
                 return handle  # type: ignore[return-value]
             with self._lock.changing_a_detector():
                 self.unload(ModelCategory.VOICE_ACTIVITY_DETECTION)
-                detector = self.energy_detector(threshold)
-                if model_id is not None:
-                    resolved = self.resolve_for_load(model_id)
-                    detector.load_model(resolved.primary, id=model_id)
+                resolved = None if model_id is None else self.resolve_for_load(model_id)
+                detector = self._new_detector(threshold)
+                if resolved is not None:
+                    try:
+                        detector.load_model(resolved.primary, id=model_id)
+                    except Exception:
+                        detector.unload()
+                        raise
                 self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
                 return detector
 
@@ -791,7 +819,7 @@ class Runtime:
                 core.destroy_voice_agent(handle_id)
                 raise
             agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id))
-            self._voice_agents = [a for a in self._voice_agents if a.model_ids] + [agent]
+            self.track_session(agent)
             return agent
 
     def llm_if_resident(self) -> Optional[LLMModel]:
