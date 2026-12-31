@@ -1831,11 +1831,6 @@ static ToolParseStatus parse_pythonic_format(const char* llm_output, char** out_
     if (!close) {
         return ToolParseStatus::kNoMatch;
     }
-    // `[name()](url)`, `[name()][ref]` and `[name()]: url` are Markdown links to a function's
-    // documentation, not calls.
-    if (*(close + 1) == '(' || *(close + 1) == '[' || *(close + 1) == ':') {
-        return ToolParseStatus::kNoMatch;
-    }
 
     const std::string content(open, static_cast<size_t>(close - open) + 1);
     const ToolParseStatus call_status =
@@ -2052,14 +2047,6 @@ static rac_result_t parse_tool_call_impl(const char* llm_output, rac_tool_call_f
             case RAC_TOOL_FORMAT_LFM2:
                 parse_status = parse_lfm2_format(llm_output, &parsed.tool_name,
                                                 &parsed.arguments_json, &parsed.clean_text);
-                // The two LFM2 tags are special tokens, and an engine that leaves special
-                // tokens out of its text (llama.cpp) hands over the bare `[name(args)]`. The
-                // strict check keeps ordinary text in brackets from being read as a call.
-                if (parse_status == ToolParseStatus::kNoMatch &&
-                    rac_tool_call_detect_format(llm_output) == RAC_TOOL_FORMAT_PYTHONIC) {
-                    parse_status = parse_pythonic_format(
-                        llm_output, &parsed.tool_name, &parsed.arguments_json, &parsed.clean_text);
-                }
                 // Small LFM2 models often ignore the <|tool_call_start|> dialect and emit the
                 // more common JSON <tool_call> envelope instead. parse_lfm2_format nulls its
                 // outputs and bails without allocating when the LFM2 tag is absent, so a
