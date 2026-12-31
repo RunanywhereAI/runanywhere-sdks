@@ -470,7 +470,12 @@ def test_the_core_knows_the_engine_of_a_download_before_it_loads(sdk) -> None:
     ra.models.register(ModelRegistration("mine", category, url=url))  # any engine now
     assert sdk.get_model("mine") is None
     ra.models.load("mine")
-    assert sdk.get_model("mine") is None  # the core can know more about it
+    assert sdk.get_model("mine") is None
+
+    sdk.register_model("mine", path, int(onnx), int(category))  # what the core found by itself
+    ra.models.unload("mine")
+    ra.models.register(ModelRegistration("mine", category, url=url + "?v=2"))
+    assert sdk.get_model("mine") is not None
 
 
 def test_a_reset_takes_the_chosen_engines_out_of_the_core(sdk, gguf) -> None:

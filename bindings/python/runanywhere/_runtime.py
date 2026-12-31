@@ -216,7 +216,7 @@ class Runtime:
         self._resident: Dict[ModelCategory, Tuple[str, object]] = {}
         self._sessions: List[_Session] = []
         # What this package put into the registry of the core, which outlives a shutdown.
-        self._registered: Set[str] = set()
+        self.registered_ids: Set[str] = set()
 
     # -- lifecycle -----------------------------------------------------------
     def initialize(
@@ -349,10 +349,10 @@ class Runtime:
                 if core is None:
                     return
                 resident = list(self._resident.values())
-                registered = list(self._registered)
+                registered = list(self.registered_ids)
                 self._resident.clear()
                 self._sessions.clear()
-                self._registered.clear()
+                self.registered_ids.clear()
                 self._core = None
                 self._is_resetting = True
             try:
@@ -478,7 +478,7 @@ class Runtime:
         if framework is None:
             framework = _default_framework(category, resolved.primary)
         core = self.core()
-        self._registered.add(resolved.id)
+        self.registered_ids.add(resolved.id)
         core.register_model(resolved.id, resolved.primary, int(framework), int(category))
 
     def unregister_native(self, model_id: str) -> None:
@@ -486,7 +486,7 @@ class Runtime:
         core = self._core
         if core is not None:
             core.remove_model(model_id)  # type: ignore[attr-defined]
-            self._registered.discard(model_id)
+            self.registered_ids.discard(model_id)
 
     def model_info(self, model_id: str) -> ModelInfo:
         """Describe a model from the catalog plus its on-disk state."""

@@ -221,14 +221,16 @@ class Rag:
         framework = runtime.model_info(embedding.id).framework
         runtime.register_native(embedding, ModelCategory.EMBEDDING, framework)
         answer_id = ""
+        in_use = [embedding_model.id, embedding.id]  # a Hugging Face repo gets an id of its own
         if llm_model is not None:
             answer = runtime.resolve(llm_model.id)
             framework = runtime.model_info(answer.id).framework
             runtime.register_native(answer, ModelCategory.LANGUAGE, framework)
             answer_id = answer.id
+            in_use += [llm_model.id, answer_id]
         payload = bridge.build_config(embedding.id, answer_id or None, config)
         handle = core.rag_session_create(payload)
-        session = RagSession(core, handle, answer_id, (embedding.id, answer_id))
+        session = RagSession(core, handle, answer_id, in_use)
         runtime.track_session(session)
         return session
 

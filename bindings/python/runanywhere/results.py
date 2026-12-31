@@ -371,7 +371,7 @@ class LoadedModel:
 
     ``close()`` releases the model that this load returned, also for others that loaded the same
     id meanwhile, and nothing that took its place since. ``models.unload(id)`` releases the id in
-    every category, whoever loaded it.
+    every category, whoever loaded it. A voice or RAG session keeps its own until it closes.
 
     ``requested_backend`` is the engine that the registration names. When that is not in this
     build or not for this category, the core takes another one and does not say so, so

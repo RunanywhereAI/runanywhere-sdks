@@ -136,7 +136,7 @@ class Models:
         if entry.path is not None:
             resolved = resolve_local(model.id, entry.type, entry.path)
             runtime.register_native(resolved, model.category, entry.framework)
-        elif before is not None and not is_same:
+        elif not is_same and model.id in runtime.registered_ids:
             runtime.unregister_native(model.id)  # it has the engine of the one before
         CATALOG[model.id] = entry
         return runtime.model_info(model.id)
@@ -261,6 +261,8 @@ class Models:
 
     def unload(self, id: str) -> None:
         """Release one resident model by ``id``, in every category that has it. Idempotent.
+
+        An open voice or RAG session has its models for itself, and keeps them until it closes.
 
         Raises:
             SDKException: the unload fails.
