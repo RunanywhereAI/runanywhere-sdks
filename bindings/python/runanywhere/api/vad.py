@@ -174,15 +174,15 @@ class _CommonsVadStream(VadStream):
 
 
 def _noise_in(samples: np.ndarray) -> np.ndarray:
-    """The frame of a recording that is louder than only a quarter of the others.
+    """The frame of a recording that is louder than only a tenth of the others.
 
-    That is the noise between the words, also when somebody speaks from the start. With the
-    quietest frame of all, more noise would count as speech.
+    That is the noise between the words, also when somebody speaks from the start. Up to a
+    second it is the quietest frame, because so short a recording can have one pause only.
     """
     count = -(-len(samples) // _FRAME_SAMPLES) or 1
     frames = np.resize(samples, (count, _FRAME_SAMPLES))  # fills the last one from the start
     loudness = np.einsum("ij,ij->i", frames, frames)  # the sum of the squares of each frame
-    return frames[np.argsort(loudness)[count // 4]]
+    return frames[np.argsort(loudness)[(count - 1) // 10]]
 
 
 @contextmanager
