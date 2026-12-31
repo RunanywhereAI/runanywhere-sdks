@@ -1814,6 +1814,43 @@ void run_switch_inside_a_start() {
           "only the new start is reported as completed");
 }
 
+/** An app that shuts the SDK down when it hears that it starts. */
+void run_shutdown_inside_a_start() {
+    std::fprintf(stdout, "-- a shutdown inside a start --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "");
+    rac_shutdown();
+    rac_sdk_event_clear_queue();
+    static bool is_waiting;
+    is_waiting = true;
+    const uint64_t subscription = rac_sdk_event_subscribe(
+        [](const uint8_t* bytes, size_t size, void*) {
+            ::runanywhere::v1::SDKEvent event;
+            if (is_waiting && event.ParseFromArray(bytes, static_cast<int>(size)) &&
+                event.initialization().stage() == ::runanywhere::v1::INITIALIZATION_STAGE_STARTED) {
+                is_waiting = false;
+                rac_shutdown();
+            }
+        },
+        nullptr);
+    rac_proto_buffer_t out =
+        session.run_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    rac_sdk_event_unsubscribe(subscription);
+    SdkInitResult result;
+    CHECK(result.ParseFromArray(out.data, static_cast<int>(out.size)), "the start answers");
+    rac_proto_buffer_free(&out);
+    CHECK(!is_waiting && !rac_state_is_initialized(), "the SDK is shut down in between");
+    CHECK(result.error().c_abi_code() == RAC_ERROR_CANCELLED, "and the start says so");
+    const std::vector<int> stages = poll_init_stages();
+    CHECK(!stages.empty() && stages.back() == ::runanywhere::v1::INITIALIZATION_STAGE_FAILED &&
+              std::count(stages.begin(), stages.end(),
+                         ::runanywhere::v1::INITIALIZATION_STAGE_COMPLETED) == 0,
+          "it is reported as failed");
+    session.start_phase_1(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(rac_state_is_initialized(), "the next one works");
+}
+
 /** Another start while rac_shutdown() runs, which clears what a start stores. */
 void run_start_during_the_whole_shutdown(const char* label, bool is_on_another_thread) {
     std::fprintf(stdout, "-- a start while everything shuts down, %s --\n", label);
@@ -2341,6 +2378,28 @@ void run_sign_out_before_the_files_are_looked_at() {
     CHECK(!refreshes_local_models() && g_on_log.hook == nullptr, "but not after the sign-out");
 }
 
+void run_sign_out_while_the_files_are_looked_at() {
+    std::fprintf(stdout, "-- a refresh: a sign-out while it looks at the files --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    const SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    const rac_platform_adapter_t* original = rac_get_platform_adapter();
+    static rac_platform_adapter_t with_files;
+    with_files = *original;
+    with_files.file_list_directory = [](const char*, rac_directory_entry_t*, size_t*, void*) {
+        return RAC_ERROR_FILE_NOT_FOUND;
+    };
+    rac_set_platform_adapter(&with_files);
+    CHECK(refresh_catalog(), "a refresh looks at the files");
+    g_on_log.text = "Refresh rescan";
+    g_on_log.hook = [] { rac_auth_clear(); };
+    const auto result = send_catalog_refresh();
+    CHECK(g_on_log.hook == nullptr && result.error().c_abi_code() == RAC_ERROR_CANCELLED &&
+              !result.has_models(),
+          "it says it was stopped, and gives no models");
+    rac_set_platform_adapter(original);
+}
+
 void run_keyless_session() {
     std::fprintf(stdout, "-- keyless development --\n");
     g_secure_storage.clear();
@@ -2798,6 +2857,7 @@ int main() {
     run_new_manager_during_a_start_and_a_shutdown();
     run_refused_start();
     run_switch_inside_a_start();
+    run_shutdown_inside_a_start();
     run_start_during_the_whole_shutdown("in the event handler", false);
     run_start_during_the_whole_shutdown("on another thread", true);
     run_starts_at_once();
@@ -2898,6 +2958,7 @@ int main() {
     run_sign_out_while_the_last_model_is_kept("a fetch", force_fetch);
     run_sign_out_while_the_last_model_is_kept("a refresh", refresh_assignments);
     run_sign_out_before_the_files_are_looked_at();
+    run_sign_out_while_the_files_are_looked_at();
     for (const auto& [label, send] : refreshes)
         run_switch_while_a_refresh_waits(label, send);
     for (const char* next_key : {"another-key", ""}) {
