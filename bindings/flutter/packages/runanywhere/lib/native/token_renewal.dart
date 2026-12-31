@@ -39,6 +39,13 @@ abstract interface class AuthAccount {
   T inSession<T>(int session, T Function() action);
 }
 
+/// Commons has another account than this isolate: that one signed out, or another
+/// isolate started the SDK.
+class OtherAccountException implements Exception {
+  @override
+  String toString() => 'Signed out, or started with another account';
+}
+
 /// Renews the access token without blocking the isolate.
 ///
 /// Commons renews it too, but its call returns only when the backend has
@@ -159,9 +166,7 @@ class TokenRenewal {
   }
 
   void _requireOurAccount(int session) {
-    if (!_isOurAccount(session)) {
-      throw StateError('Signed out, or started with another account');
-    }
+    if (!_isOurAccount(session)) throw OtherAccountException();
   }
 
   /// [body] is built before the check, so the credentials in it never go to the

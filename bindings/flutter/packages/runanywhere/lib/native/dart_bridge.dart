@@ -33,6 +33,7 @@ import 'package:runanywhere/native/dart_bridge_vlm.dart';
 import 'package:runanywhere/native/dart_bridge_voice_agent.dart';
 import 'package:runanywhere/native/native_functions.dart';
 import 'package:runanywhere/native/platform_loader.dart';
+import 'package:runanywhere/native/token_renewal.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
 
@@ -280,24 +281,49 @@ class DartBridge {
     await DartBridgePlatform.registerServices();
     _logger.debug('Platform services registered');
 
-    // Step 2: Install auth secure storage now that platform async caches are
-    // ready. Commons Phase 1 already owns rac_state_initialize with the
-    // resolved credentials/device ID.
-    await DartBridgeState.instance.initialize(environment: _environment);
+    // Another isolate can have started the SDK with another account while this
+    // one waited above. Commons keeps one account for the whole process, so that
+    // one stays: it is not signed out, and nothing is sent with its key.
+    SdkInitResult? phase2Result;
+    try {
+      phase2Result = await DartBridgeAuth.instance.whenNotRenewing(
+        () => _startAccountServices(buildToken ?? ''),
+      );
+    } on OtherAccountException {
+      _logger.warning('The SDK runs with the account of another isolate');
+      _servicesInitialized = _isInitialized; // false when a shutdown began
+      return null;
+    }
+
+    // Flutter-only async bridge: commons Phase 2 owns device registration,
+    // but the Dart FFI device http_post callback can only capture the request.
+    // Drain the captured POST after the C ABI returns.
+    await DartBridgeDevice.flushPendingRegistrationPost();
+
+    _servicesInitialized = true;
+    _logger.info('Phase 2 services initialization complete');
+    return phase2Result;
+  }
+
+  /// The part of Phase 2 that works with the account of commons. It does not
+  /// wait, so [DartBridgeAuth.whenNotRenewing] can run it for one account.
+  static SdkInitResult? _startAccountServices(String buildToken) {
+    // Install auth secure storage now that platform async caches are ready.
+    // Commons Phase 1 already owns rac_state_initialize with the resolved
+    // credentials/device ID.
+    DartBridgeState.instance.initialize(environment: _environment);
     _logger.debug('Auth secure storage initialized');
 
-    // Step 3: Drive the canonical Phase 2 step-list inside commons. HTTP and
-    // platform callbacks are configured, and model paths are set by
+    // Drive the canonical Phase 2 step-list inside commons. HTTP and platform
+    // callbacks are configured, and model paths are set by
     // RunAnywhere._runPhase2 before this call so commons can discover local
     // downloads through the global registry.
     // Soft failures (offline mode, missing creds) come back as
     // success=true + warning; hard failures throw.
-    SdkInitResult? phase2Result;
     try {
       final result = DartBridgeSdkInit.phase2(
-        SdkInitPhase2Request(buildToken: buildToken ?? ''),
+        SdkInitPhase2Request(buildToken: buildToken),
       );
-      phase2Result = result;
       // `http_configured`/`device_registered`/`discovered_orphans`/
       // `duration_ms` were all deleted outright (idl/sdk_init.proto) —
       // `has_completed_http_setup`/`http_applicable`/`linked_models_count`/
@@ -311,20 +337,13 @@ class DartBridge {
           'hasWarning': result.hasWarning(),
         },
       );
+      return result;
     } catch (_) {
       // Non-fatal: services init may still succeed via the per-bridge
-      // registrations below even when the C++ step-list reports an error.
+      // registrations even when the C++ step-list reports an error.
       _logger.warning('SDK Phase 2 proto failed');
+      return null;
     }
-
-    // Flutter-only async bridge: commons Phase 2 owns device registration,
-    // but the Dart FFI device http_post callback can only capture the request.
-    // Drain the captured POST after the C ABI returns.
-    await DartBridgeDevice.flushPendingRegistrationPost();
-
-    _servicesInitialized = true;
-    _logger.info('Phase 2 services initialization complete');
-    return phase2Result;
   }
 
   // -------------------------------------------------------------------------

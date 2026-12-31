@@ -49,8 +49,9 @@ class DartBridgeAuth {
   // Initialization
   // ============================================================================
 
-  /// Initialize auth manager with secure storage callbacks
-  static Future<void> initialize({required SDKEnvironment environment}) async {
+  /// Initialize auth manager with secure storage callbacks. Within
+  /// [whenNotRenewing] it leaves the account of another isolate signed in.
+  static void initialize({required SDKEnvironment environment}) {
     if (_isInitialized) return;
 
     try {
@@ -94,6 +95,9 @@ class DartBridgeAuth {
         'rac_auth_load_stored_tokens',
       );
       final loadResult = loadFn();
+      if (loadResult == RacResultCodes.errorCancelled) {
+        throw OtherAccountException();
+      }
       if (loadResult != RacResultCodes.success &&
           loadResult != RacResultCodes.errorFileNotFound) {
         SDKException.throwIfError(loadResult);

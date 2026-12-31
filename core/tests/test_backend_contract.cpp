@@ -104,6 +104,7 @@ std::vector<SentRequest> g_telemetry;  // handed to the binding's telemetry call
 bool g_callback_shuts_down = false;    // a second shutdown while the first one sends
 int g_token_lifetime_seconds = 3600;
 bool g_telemetry_fails = false;  // the binding cannot send a batch
+bool g_registration_fails = false;
 
 enum class Answer { kTokens, kRefused, kBusy, kMissing, kMalformed, kEmptyToken, kUnreachable };
 Answer g_authenticate_answer = Answer::kTokens;
@@ -279,6 +280,11 @@ rac_result_t fake_device_post(const char* endpoint, const char* json, rac_bool_t
     g_device.push_back(sent);
     if (const auto hook = std::exchange(g_on_device_post, nullptr))
         hook();
+    if (g_registration_fails) {
+        response->result = RAC_ERROR_SERVER_ERROR;
+        response->status_code = 500;
+        return RAC_SUCCESS;
+    }
     response->result = RAC_SUCCESS;
     response->status_code = 200;
     response->response_body = "{\"device_id\":\"backend-device\"}";
@@ -1057,6 +1063,29 @@ void run_renewal_sends_no_batch(const char* label, Answer answer, const char* ev
     g_token_lifetime_seconds = 3600;
 }
 
+/** The sign-in after a refused refresh can ask for a registration of the device as well. */
+void run_renewal_with_a_registration_sends_no_batch(const char* label, bool registration_fails,
+                                                    const char* event_type) {
+    std::fprintf(stdout, "-- nor does the registration it asks for: %s --\n", label);
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 1;  // also the new token has to be renewed for the next batch
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    CHECK(count_telemetry("device.registered") == 1, "the registration of the start does");
+    g_refresh_answer = Answer::kRefused;
+    g_backend_knows_device = false;
+    g_registration_fails = registration_fails;
+    g_device.clear();
+    g_telemetry.clear();
+
+    CHECK(rac_sdk_get_fresh_access_token() != nullptr, "it signs in with the key");
+    CHECK(g_device.size() == 1, "and registers the device");
+    CHECK(g_telemetry.empty(), "and sends nothing");
+    session.send_telemetry();
+    CHECK(count_telemetry(event_type) == 1, "its event goes with the next batch");
+    g_registration_fails = false;
+    g_token_lifetime_seconds = 3600;
+}
+
 /** Events that waited for the account when the SDK stopped. */
 void run_unsent_events_after_shutdown() {
     std::fprintf(stdout, "-- development with a key: unsent events after shutdown --\n");
@@ -1493,6 +1522,7 @@ void run_switch_while_the_app_is_told_of_an_event() {
     CHECK(count_telemetry("device.registered") == 0, "the event is not sent for the new run");
     rac_state_set_device_registered(false);
     rac_state_set_device_registered(true);
+    session.flush_telemetry();
     CHECK(count_telemetry("device.registered") == 1, "the next one is");
 }
 
@@ -2193,6 +2223,42 @@ void run_calls_bound_to_a_session() {
     }
 }
 
+/** One isolate of Dart installs its storage late, after another one started and signed in. */
+void run_storage_bound_to_a_session() {
+    std::fprintf(stdout, "-- a storage that is bound to a session --\n");
+    g_secure_storage.clear();
+    g_token_lifetime_seconds = 3600;
+    SdkSession session(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, kApiKey);
+    static int late_calls = 0;
+    late_calls = 0;
+    const rac_secure_storage_t late_storage = {
+        [](const char*, const char*, void*) { return ++late_calls, 0; },
+        [](const char*, char*, size_t, void*) { return ++late_calls, RAC_ERROR_FILE_NOT_FOUND; },
+        [](const char*, void*) { return ++late_calls, 0; }, nullptr};
+
+    rac_auth_bind_session(rac_auth_get_session_id());
+    rac_auth_init(&late_storage);
+    CHECK(!rac_auth_is_authenticated(), "it takes the place of the one before");
+    CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_FILE_NOT_FOUND && late_calls > 0,
+          "and is read");
+    CHECK(retry_http().has_completed_http_setup(), "the thread can sign in after that");
+    rac_auth_bind_session(0);
+
+    const uint64_t first = rac_auth_get_session_id();
+    session.start(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT, "another-key");
+    CHECK(rac_auth_is_authenticated(), "another account signs in");
+    late_calls = 0;
+    g_http.clear();
+    rac_auth_bind_session(first);
+    rac_auth_init(nullptr);
+    CHECK(rac_auth_is_authenticated(), "it stays signed in");
+    CHECK(rac_auth_load_stored_tokens() == RAC_ERROR_CANCELLED && late_calls == 0,
+          "and no token is loaded for the first one");
+    CHECK(!retry_http().has_completed_http_setup() && g_http.empty(), "which does not sign in");
+    rac_auth_bind_session(0);
+    CHECK(rac_auth_save_tokens() == RAC_SUCCESS && late_calls > 0, "and its storage is kept");
+}
+
 /** The same while the refresh waits for another one to end. */
 void run_switch_while_a_refresh_waits(const char* label, const std::function<bool()>& send) {
     std::fprintf(stdout, "-- %s waits for another refresh: another key --\n", label);
@@ -2708,6 +2774,8 @@ int main() {
     run_failed_batches_of_a_short_run();
     run_renewal_sends_no_batch("the refresh succeeds", Answer::kTokens, "auth.token_refreshed");
     run_renewal_sends_no_batch("the answers are malformed", Answer::kMalformed, "auth.failed");
+    run_renewal_with_a_registration_sends_no_batch("it fails", true, "device.registration.failed");
+    run_renewal_with_a_registration_sends_no_batch("it succeeds", false, "device.registered");
     run_unsent_events_after_shutdown();
     run_restart_with_the_same_manager();
     run_restart_in_another_environment_with_the_same_manager();
@@ -2781,6 +2849,7 @@ int main() {
     run_switch_during_a_catalog_refresh("another backend during the fetch", g_on_assignments,
                                         use_another_backend, 1);
     run_calls_bound_to_a_session();
+    run_storage_bound_to_a_session();
     run_keyless_session();
     run_keyless_session_after_an_account();
     run_start_with_another_account("another key", "another-api-key", kBaseUrl);

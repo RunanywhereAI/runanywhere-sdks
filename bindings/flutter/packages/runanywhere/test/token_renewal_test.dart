@@ -449,7 +449,10 @@ void main() {
       unawaited(renewal.freshToken());
       var ran = false;
       final action = renewal.whenIdle(() => ran = true);
-      final refused = expectLater(action, throwsStateError);
+      final refused = expectLater(
+        action,
+        throwsA(isA<OtherAccountException>()),
+      );
       await pumpEventQueue();
       change(account);
       held.single.complete(_response(200, 'new'));
@@ -476,7 +479,10 @@ void main() {
   test('commons does nothing for the account of another isolate', () async {
     account.apiKey = 'other-key';
     var ran = false;
-    await expectLater(renewal.whenIdle(() => ran = true), throwsStateError);
+    await expectLater(
+      renewal.whenIdle(() => ran = true),
+      throwsA(isA<OtherAccountException>()),
+    );
     expect(ran, isFalse);
   });
 
@@ -528,6 +534,22 @@ void main() {
       reason: 'and not in a shutdown that began during the wait',
     );
     expect('retryHTTP'.allMatches(publicApi), hasLength(1));
+
+    // The start waits for the device before it signs in, and another isolate can
+    // start meanwhile. What works with the account runs without a wait in between.
+    final bridge = withoutSpaces('lib/native/dart_bridge.dart');
+    expect(bridge, contains('whenNotRenewing(()=>_startAccountServices('));
+    expect('_startAccountServices('.allMatches(bridge), hasLength(2));
+    final signIn = bridge.substring(
+      bridge.indexOf('SdkInitResult?_startAccountServices('),
+    );
+    expect(signIn, contains('DartBridgeState.instance.initialize('));
+    expect(signIn, contains('DartBridgeSdkInit.phase2('));
+    expect(
+      'DartBridgeState.instance.initialize('.allMatches(bridge),
+      hasLength(1),
+    );
+    expect('DartBridgeSdkInit.phase2('.allMatches(bridge), hasLength(1));
 
     final registry = File(
       'lib/native/dart_bridge_model_registry.dart',

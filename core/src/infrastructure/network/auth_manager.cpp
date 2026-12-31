@@ -45,6 +45,11 @@ static std::string g_session_backend;  // what that session talks to, see curren
 static std::string g_account;          // whose tokens g_auth_state holds, see current_account()
 static thread_local uint64_t t_bound_session = 0;  // see rac_auth_bind_session()
 
+// Caller must hold g_auth_mutex. Whether the session this thread is bound to has ended.
+static bool bound_session_ended_locked() {
+    return t_bound_session != 0 && t_bound_session != g_session;
+}
+
 // =============================================================================
 // Helpers
 // =============================================================================
@@ -210,7 +215,13 @@ static rac_result_t delete_stored_auth_locked() {
 
 void rac_auth_init(const rac_secure_storage_t* storage) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (bound_session_ended_locked()) {
+        return;
+    }
     reset_auth_state_locked();
+    if (t_bound_session != 0) {
+        t_bound_session = g_session;
+    }
 
     if (storage && storage->store && storage->retrieve && storage->delete_key) {
         g_storage = *storage;
@@ -648,6 +659,9 @@ rac_result_t rac::auth::drop_tokens(const Session& session) {
 
 int rac_auth_load_stored_tokens(void) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (bound_session_ended_locked()) {
+        return RAC_ERROR_CANCELLED;
+    }
 
     // Platforms that restore after the state is set: a keyless development run
     // is anonymous, so an account from an earlier run must not come back.

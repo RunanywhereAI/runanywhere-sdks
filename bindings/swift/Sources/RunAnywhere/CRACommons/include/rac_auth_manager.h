@@ -100,6 +100,11 @@ typedef struct {
 
 /**
  * @brief Initialize auth manager
+ *
+ * It signs out in memory, which ends the session. On a thread that is bound to a session it does
+ * that only for this one, and the thread is bound to the new session after it. When the session
+ * has ended nothing changes. See rac_auth_bind_session().
+ *
  * @param storage Secure storage callbacks (can be NULL for in-memory only)
  */
 RAC_API void rac_auth_init(const rac_secure_storage_t* storage);
@@ -294,6 +299,7 @@ RAC_API rac_result_t rac_auth_clear_session(uint64_t session_id);
  * For a platform whose parts share the SDK without knowing of each other, like the isolates of
  * Dart: another one can start it with another account just before a call. A call that needs a
  * token then ends with RAC_ERROR_CANCELLED, and does not use or renew the token of the other one.
+ * rac_auth_init() and rac_auth_load_stored_tokens() leave the other one signed in as well.
  * Calls that only read or write the state here, like rac_auth_get_access_token() and
  * rac_auth_get_valid_token(), are not bound: they are about the account that is signed in now.
  *
@@ -316,7 +322,8 @@ RAC_API void rac_auth_bind_session(uint64_t session_id);
  * @return RAC_SUCCESS when tokens loaded, RAC_ERROR_FILE_NOT_FOUND when no
  * access token is stored, when the SDK runs keyless in development (which never
  * signs in) or with another backend or API key than the stored tokens belong to,
- * or the underlying storage error on a real failure
+ * RAC_ERROR_CANCELLED when the session this thread is bound to has ended, or the
+ * underlying storage error on a real failure
  */
 RAC_API int rac_auth_load_stored_tokens(void);
 
