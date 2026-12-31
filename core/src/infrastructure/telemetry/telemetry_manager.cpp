@@ -157,11 +157,12 @@ const HandedBatch& handed_batch() {
 }
 
 /**
- * Sending a batch can ask for a token, and that publishes these events. A batch
- * of their own would ask again, so they go with the next one.
+ * Sending a batch can ask for a token, and that publishes these events: the answer to a sign-in
+ * can ask for a registration of the device. A batch of their own would ask again, so they go with
+ * the next one. The end of a start sends one.
  */
 bool comes_from_token_request(const char* event_type) {
-    return std::strncmp(event_type, "auth.", 5) == 0;
+    return std::strncmp(event_type, "auth.", 5) == 0 || std::strncmp(event_type, "device", 6) == 0;
 }
 
 // Ids are unique across managers: a late outcome from a destroyed manager must
