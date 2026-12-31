@@ -160,7 +160,7 @@ from .results import (
     Word,
 )
 
-__version__ = "0.20.37"
+__version__ = "0.21.0"
 
 
 def initialize(
