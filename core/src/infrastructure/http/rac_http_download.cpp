@@ -709,12 +709,8 @@ rac_http_download_execute(const rac_http_download_request_t* req,
                 return RAC_HTTP_DL_FILE_ERROR;
             }
             src.seekg(static_cast<std::streamoff>(effective_resume_from));
-            CancelCheck check(ctx, ctx.bytes_written);
             std::vector<char> shift_buf(static_cast<size_t>(64) * 1024);
             while (src.good()) {
-                if (check.is_cancelled()) {
-                    return RAC_HTTP_DL_CANCELLED;  // what is copied is a partial file to go on from
-                }
                 src.read(shift_buf.data(), static_cast<std::streamsize>(shift_buf.size()));
                 std::streamsize n = src.gcount();
                 if (n <= 0)
