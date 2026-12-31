@@ -5,10 +5,11 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/generated/model_types.pb.dart' as model_pb;
 import 'package:runanywhere/generated/stt_options.pb.dart'
-    show STTTranscriptionRequest;
+    show STTPartialResult, STTTranscriptionRequest;
 import 'package:runanywhere/native/dart_bridge.dart';
 import 'package:runanywhere/native/dart_bridge_audio.dart';
 import 'package:runanywhere/native/dart_bridge_stt.dart';
@@ -19,6 +20,40 @@ import 'package:runanywhere/public/api/types/options.dart';
 import 'package:runanywhere/public/api/types/results.dart';
 import 'package:runanywhere/public/api/types/streams.dart';
 import 'package:runanywhere/public/capabilities/runanywhere_model_lifecycle.dart';
+
+/// Turn the results of a native session into public events.
+///
+/// The session sends one final result per phrase and stays open until the audio
+/// ends, so the stream completes with [partials] and not with the first final.
+/// A session that ends without a final result is reported as failed.
+@visibleForTesting
+Stream<TranscriptionEvent> sttSessionEvents(
+  Stream<STTPartialResult> partials,
+) async* {
+  var sawFinal = false;
+  try {
+    await for (final partial in partials) {
+      if (partial.isFinal) {
+        sawFinal = true;
+        yield TranscriptionFinal(Transcription(text: partial.text));
+      } else {
+        yield TranscriptionPartial(partial.text);
+      }
+    }
+  } catch (e) {
+    yield TranscriptionFailed(
+      e is SDKException ? e : SDKException.processingFailed('$e'),
+    );
+    return;
+  }
+  yield sawFinal
+      ? const TranscriptionCompleted()
+      : TranscriptionFailed(
+          SDKException.processingFailed(
+            'Transcription stream ended before a final result',
+          ),
+        );
+}
 
 /// Speech-to-text transcription.
 class SttApi {
@@ -121,47 +156,16 @@ class SttApi {
     }
 
     Future<void> runSession() async {
-      var sawTerminal = false;
-      try {
-        final partials = DartBridgeSTT.shared.transcribeSessionStream(
+      final events = sttSessionEvents(
+        DartBridgeSTT.shared.transcribeSessionStream(
           frameController.stream,
           (options ?? SttOptions()).toProto(),
-        );
-        await for (final partial in partials) {
+        ),
+      );
+      try {
+        await for (final event in events) {
           if (eventController.isClosed) return;
-          if (partial.isFinal) {
-            sawTerminal = true;
-            // `STTPartialResult.final_output` (a full `STTOutput`) was
-            // deleted outright, along with `segment_index`/`confidence`/
-            // `stability`/etc (idl/stt_options.proto) — `text` is the only
-            // content field left on a final partial.
-            eventController.add(
-              TranscriptionFinal(Transcription(text: partial.text)),
-            );
-            eventController.add(const TranscriptionCompleted());
-            break;
-          }
-          eventController.add(TranscriptionPartial(partial.text));
-        }
-        // Never fabricate a settled transcript: a session that ends
-        // without a final result reports it honestly instead of
-        // synthesizing an empty `TranscriptionFinal`.
-        if (!sawTerminal && !eventController.isClosed) {
-          eventController.add(
-            TranscriptionFailed(
-              SDKException.processingFailed(
-                'Transcription stream ended before a final result',
-              ),
-            ),
-          );
-        }
-      } catch (e) {
-        if (!eventController.isClosed) {
-          eventController.add(
-            TranscriptionFailed(
-              e is SDKException ? e : SDKException.processingFailed('$e'),
-            ),
-          );
+          eventController.add(event);
         }
       } finally {
         unawaited(eventController.close());
@@ -173,15 +177,28 @@ class SttApi {
     return SttStream(
       events: eventController.stream,
       pushHandler: (frame) {
-        if (closed || finished) return;
+        if (closed || finished || frame.samples.isEmpty) return;
         announceStarted();
         // The native session reads 16-bit samples.
         final pcm16 = format.encoding == AudioEncoding.float32
             ? DartBridgeAudio.float32ToPcm16(frame.samples, format.sampleRate)
             : frame.samples;
-        if (pcm16 != null && !frameController.isClosed) {
+        if (pcm16 != null) {
           frameController.add(pcm16);
+          return;
         }
+        finished = true;
+        if (!eventController.isClosed) {
+          eventController.add(
+            TranscriptionFailed(
+              SDKException.invalidInput(
+                'A float audio frame could not be converted to 16-bit samples',
+              ),
+            ),
+          );
+        }
+        unawaited(eventController.close());
+        unawaited(frameController.close());
       },
       flushHandler: () {
         // Frames are fed to the native session as they arrive.
@@ -201,7 +218,7 @@ class SttApi {
     );
   }
 
-  /// Transcribe a live [audio] chunk stream, emitting partials then a final.
+  /// Transcribe a live [audio] chunk stream, emitting partials and one final per phrase.
   ///
   /// Forwards into [openStream] when every chunk shares one
   /// [AudioFormatSpec]; a chunk with a different format ends the stream

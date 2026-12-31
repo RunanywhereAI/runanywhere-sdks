@@ -89,7 +89,7 @@ export const stt = {
   },
 
   /**
-   * Transcribe audio as it arrives, emitting partials then one final result.
+   * Transcribe audio as it arrives, emitting partials and one final result per phrase.
    *
    * @throws SDKException into the consumer when the session fails in flight.
    */
@@ -110,6 +110,7 @@ export const stt = {
         const iterator = partials[Symbol.asyncIterator]();
         inner = iterator;
         void (async () => {
+          let sawFinal = false;
           try {
             for (;;) {
               const step = await iterator.next();
@@ -129,9 +130,10 @@ export const stt = {
                       STTOutput.fromPartial({ text: partial.text })
                   ),
                 });
-                controller.push({ type: 'completed', requestId });
-                controller.finish();
-                return;
+                // The session sends one final per phrase and stays open until
+                // the audio ends.
+                sawFinal = true;
+                continue;
               }
               controller.push({
                 type: 'partial',
@@ -142,6 +144,7 @@ export const stt = {
                 alternatives: [{ text: partial.text }],
               });
             }
+            if (sawFinal) controller.push({ type: 'completed', requestId });
             controller.finish();
           } catch (error) {
             controller.fail(error);

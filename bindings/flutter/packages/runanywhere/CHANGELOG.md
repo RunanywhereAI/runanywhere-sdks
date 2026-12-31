@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The package on pub.dev contains the generated Dart and Kotlin code.
 - Minified Android apps keep the HTTP transport classes.
 - Speech to text converts float audio to the 16-bit samples the engines read. It returned noise or nothing.
+- Live speech to text goes on after a pause and returns the last sentence. It ended at the first pause, and a sentence that ended with the recording was lost. A failure is a `TranscriptionFailed` event; its message came as a transcript.
 - An OCR model registered by a direct file URL keeps its category. It was loaded as a language model.
 - Log level settings reach the native logger.
 - The caller's system prompt is kept during structured generation.
