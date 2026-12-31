@@ -51,7 +51,6 @@ public enum DeviceInfoFactory {
         let device = UIDevice.current
         let resolvedModel = getDeviceModelName(for: modelId)
         let deviceModel = resolvedModel ?? device.model
-        let deviceName = device.name
         let platform = "ios"
         let formFactor = device.userInterfaceIdiom == .pad ? "tablet" : "phone"
 
@@ -67,15 +66,14 @@ public enum DeviceInfoFactory {
             }
         }()
         #elseif os(macOS)
-        let deviceModel = getDeviceModelName(for: modelId) ?? Host.current().localizedName ?? "Mac"
-        let deviceName = Host.current().localizedName ?? "Mac"
+        // The identifier, never the computer's name: people put their own name in it.
+        let deviceModel = getDeviceModelName(for: modelId) ?? modelId
         let platform = "macos"
         let formFactor = modelId.contains("MacBook") ? "laptop" : "desktop"
         let (batteryLevel, batteryState) = getMacBatteryInfo()
         #elseif os(tvOS)
         let device = UIDevice.current
         let deviceModel = getDeviceModelName(for: modelId) ?? device.model
-        let deviceName = device.name
         let platform = "ios"
         let formFactor = "tv"
         let batteryLevel: Float? = nil
@@ -83,21 +81,18 @@ public enum DeviceInfoFactory {
         #elseif os(watchOS)
         let device = WKInterfaceDevice.current()
         let deviceModel = getDeviceModelName(for: modelId) ?? device.model
-        let deviceName = device.name
         let platform = "ios"
         let formFactor = "watch"
         let batteryLevel: Float? = nil
         let batteryState: String? = nil
         #elseif os(visionOS)
         let deviceModel = "Apple Vision Pro"
-        let deviceName = "Vision Pro"
         let platform = "ios"
         let formFactor = "headset"
         let batteryLevel: Float? = nil
         let batteryState: String? = nil
         #else
         let deviceModel = "Unknown"
-        let deviceName = "Unknown"
         let platform = "web"
         let formFactor = "unknown"
         let batteryLevel: Float? = nil
