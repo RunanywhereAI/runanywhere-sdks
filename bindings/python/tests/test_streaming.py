@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import threading
+import time
 from typing import Callable, Iterable, List
 
 import pytest
@@ -153,6 +154,20 @@ def test_a_reader_can_wait_for_the_end_of_the_native_call() -> None:
     first = next(stream)
     assert ended.wait(5), "the native call waits for its reader"
     assert [first, *stream] == tokens
+
+
+def test_a_stream_is_not_cancelled_after_the_end_of_its_native_call() -> None:
+    """The cancel of a session stops the query that runs, which can be a later one."""
+    ended, cancelled = threading.Event(), []
+    stream = iter_tokens(
+        _native_with_an_end(["a", "b"], ended), on_stop=lambda: cancelled.append(True)
+    )
+    next(stream)
+    assert ended.wait(5)
+    while any(thread.name == "ra-stream" for thread in threading.enumerate()):
+        time.sleep(0.01)
+    stream.close()
+    assert cancelled == []
 
 
 def test_an_async_reader_can_wait_for_the_end_of_the_native_call() -> None:

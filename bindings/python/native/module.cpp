@@ -244,9 +244,7 @@ struct OpScope {
 // Wait until handle `id` is idle, then remove and return it from `map` (nullptr if unknown).
 // The CALLER MUST release the GIL first: a streaming worker's token callback needs the GIL to
 // drive the native loop to completion so the in-flight count can drain. Generation is bounded
-// (max_tokens) and sync/async stream teardown stops the worker, so the wait is bounded in
-// normal use; a caller that abandons a paused stream without closing it is the only way to
-// block here, which is a caller-side leak, not a hang we can safely pre-empt.
+// (max_tokens) and never waits for its reader, so the wait is bounded.
 rac_handle_t take_handle_when_idle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id) {
     std::unique_lock<std::mutex> lock(g_handles_mutex);
     g_inflight_cv.wait(lock, [&] {
@@ -891,8 +889,9 @@ void unload_model(int32_t handle) {
 void cancel_generate(int32_t handle) {
     // Best-effort: invalid / already-unloaded handles are a no-op so stream teardown
     // can call cancel without racing unload.
-    rac_handle_t h = handle_for(g_llm_handles, handle);
+    rac_handle_t h = begin_op(g_llm_handles, handle);
     if (!h) return;
+    OpScope op(handle);
     rac_result_t rc = rac_llm_component_cancel(h);
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "cancel_generate");
 }
@@ -957,8 +956,9 @@ void generate_vlm(int32_t handle, const std::string& image_path, const std::stri
 }
 
 void cancel_generate_vlm(int32_t handle) {
-    rac_handle_t h = handle_for(g_vlm_handles, handle);
+    rac_handle_t h = begin_op(g_vlm_handles, handle);
     if (!h) return;
+    OpScope op(handle);
     rac_result_t rc = rac_vlm_component_cancel(h);
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "cancel_generate_vlm");
 }
@@ -1323,10 +1323,10 @@ void rag_query_stream(int32_t handle, const std::string& query_bytes, py::functi
 }
 
 void rag_cancel(int32_t handle) {
-    // Cancel must reach a session that already holds an in-flight lease (query/stream),
-    // so look up without taking another lease — destroy still waits for active ops.
-    rac_handle_t h = handle_for(g_rag_handles, handle);
+    // The query that it cancels has a lease of its own: a session can have several.
+    rac_handle_t h = begin_op(g_rag_handles, handle);
     if (!h) throw std::runtime_error("invalid rag handle");
+    OpScope op(handle);
     rac_result_t rc;
     {
         py::gil_scoped_release release;

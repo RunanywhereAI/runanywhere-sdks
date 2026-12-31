@@ -33,6 +33,7 @@ class _Bridge:
         self._on_stop = on_stop
         self._stop = threading.Event()
         self._error: BaseException | None = None
+        self._has_ended = False
         self._thread = threading.Thread(target=self._run, name="ra-stream", daemon=True)
 
     def start(self) -> None:
@@ -44,9 +45,8 @@ class _Bridge:
             self._native_call(self._on_token)
         except BaseException as exc:  # noqa: BLE001 — surfaced to the consumer verbatim
             self._error = exc
-            self._deliver(_ERROR)
-        else:
-            self._deliver(_DONE)
+        self._has_ended = True
+        self._deliver(_DONE if self._error is None else _ERROR)
 
     def _on_token(self, token: str) -> bool:
         """Called by the native loop per token. Return False once stop was requested."""
@@ -59,10 +59,11 @@ class _Bridge:
         """Signal the next ``on_token`` to return False so the C loop unwinds.
 
         Also invokes the optional ``on_stop`` hook (e.g. ``rac_*_component_cancel``)
-        so decode stops promptly rather than waiting for the next token callback.
+        so decode stops promptly rather than waiting for the next token callback. Not after
+        the end of the native call: the hook could cancel the next one of the same session.
         """
         self._stop.set()
-        if self._on_stop is not None:
+        if self._on_stop is not None and not self._has_ended:
             try:
                 self._on_stop()
             except Exception:  # noqa: BLE001 — teardown must not raise
