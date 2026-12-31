@@ -200,9 +200,9 @@ class RunAnywhereLoRACapability {
 
   /// Register both the LoRA catalog entry and its caller-supplied
   /// downloadable artifact record. The entry gets the tag
-  /// `artifact-id:<id of [artifact]>`. Does not fetch bytes, and a file that
-  /// is already downloaded stays known. Mirrors Swift
-  /// `lora.registerArtifact(_:artifact:)`.
+  /// `artifact-id:<id of [artifact]>`. Does not fetch bytes. A file that is
+  /// already downloaded is kept, unless [artifact] has another checksum.
+  /// Mirrors Swift `lora.registerArtifact(_:artifact:)`.
   Future<model_pb.ModelInfo> registerArtifact(
     LoraAdapterCatalogEntry entry,
     model_pb.ModelInfo artifact,
@@ -231,8 +231,9 @@ class RunAnywhereLoRACapability {
     }
     // Saving clears the path of a downloaded file; an update keeps it.
     final registry = DartBridgeModelRegistry.instance;
-    final isKnown = await registry.getProtoModel(tagged.id) != null;
-    final saved = isKnown
+    final known = await registry.getProtoModel(tagged.id);
+    if (known != null) await _deleteOldWeights(known, tagged);
+    final saved = known != null
         ? await registry.updateProtoModel(tagged)
         : await registry.saveProtoModel(tagged);
     if (!saved) {
@@ -241,6 +242,32 @@ class RunAnywhereLoRACapability {
       );
     }
     return tagged;
+  }
+
+  /// Delete the downloaded file of [known] when it does not have the checksum
+  /// of [next]. Without this it would be applied, and a download would keep it
+  /// when the new weights have the same size.
+  Future<void> _deleteOldWeights(
+    model_pb.ModelInfo known,
+    model_pb.ModelInfo next,
+  ) async {
+    final checksum = next.checksumSha256;
+    // A path in [next] is a file of the app itself.
+    if (checksum.isEmpty ||
+        checksum == known.checksumSha256 ||
+        known.localPath.isEmpty ||
+        next.localPath.isNotEmpty) {
+      return;
+    }
+    // After a restart the record has no checksum, so the file has to tell.
+    final expected = known.deepCopy()..checksumSha256 = checksum;
+    if (await DartBridge.modelPaths.resolveModelFilePath(expected) != null) {
+      return;
+    }
+    final result = await RunAnywhereDownloads.shared.delete(known.id);
+    if (result.hasError()) {
+      throw SDKException.storageError(result.error.message);
+    }
   }
 
   /// Download a LoRA adapter through the canonical model-download pipeline.

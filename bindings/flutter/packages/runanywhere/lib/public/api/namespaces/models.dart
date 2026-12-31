@@ -489,6 +489,10 @@ class LoraApi {
   /// caller supplies the [artifact] describing where/how to fetch the
   /// adapter bytes. `RunAnywhere.models.download(artifact.id)` works too.
   ///
+  /// An app can register at every start: a downloaded file is kept. New
+  /// weights need another `checksumSha256` or another id, then they have to be
+  /// downloaded again.
+  ///
   /// Throws [SDKException] when registration fails.
   Future<void> register(
     LoraAdapterCatalogEntry adapter,
