@@ -429,8 +429,8 @@ def handle_vad(args: argparse.Namespace) -> int:
 def handle_voice(args: argparse.Namespace) -> int:
     """One voice turn over a WAV file: stt -> llm -> tts.
 
-    ``voice.create_session`` needs a microphone and the native voice agent, neither of which
-    this SDK has, so the CLI composes the three namespaces for this file-in / file-out demo.
+    ``voice.create_session`` is for live audio, so the CLI composes the three namespaces for this
+    file-in / file-out demo.
     """
     try:
         with _Sdk():

@@ -114,6 +114,10 @@ _CATEGORY_FOR_TYPE = {
     "diarization": ModelCategory.SPEAKER_DIARIZATION,
     "segmentation": ModelCategory.SEMANTIC_SEGMENTATION,
     "diffusion": ModelCategory.IMAGE_GENERATION,
+    # These can be registered and listed, but ``Runtime.load`` has no loader for them.
+    "multimodal": ModelCategory.MULTIMODAL,
+    "audio": ModelCategory.AUDIO,
+    "unknown": ModelCategory.UNKNOWN,
 }
 
 _FRAMEWORK_FOR_CATEGORY = {

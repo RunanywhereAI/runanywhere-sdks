@@ -33,9 +33,7 @@ def _basename(url: str) -> str:
 
 def _entry(registration: ModelRegistration) -> CatalogEntry:
     """Build the catalog entry a registration describes."""
-    kind = _TYPE_FOR_CATEGORY.get(registration.category)
-    if kind is None:
-        raise SDKException.not_implemented(f"registering a {registration.category.name} model")
+    kind = _TYPE_FOR_CATEGORY[registration.category]
     if registration.path:
         return CatalogEntry(
             type=kind,
@@ -118,9 +116,8 @@ class Models:
         id. The catalog itself lives in this process only.
 
         Raises:
-            SDKException: the registration is incomplete, the category is unsupported, or
-                another model is loaded with this id; call :meth:`unload` or close the
-                session first.
+            SDKException: the registration is incomplete, or another model is loaded with this
+                id; call :meth:`unload` or close the session first.
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")

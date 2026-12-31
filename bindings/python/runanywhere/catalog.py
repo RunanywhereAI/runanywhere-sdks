@@ -33,7 +33,18 @@ from typing import Literal
 from .inputs import InferenceFramework
 
 ModelType = Literal[
-    "llm", "vlm", "embedder", "stt", "tts", "vad", "diarization", "segmentation", "diffusion"
+    "llm",
+    "vlm",
+    "embedder",
+    "stt",
+    "tts",
+    "vad",
+    "diarization",
+    "segmentation",
+    "diffusion",
+    "multimodal",
+    "audio",
+    "unknown",
 ]
 
 _HF = "https://huggingface.co"

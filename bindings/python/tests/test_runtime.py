@@ -599,6 +599,46 @@ def test_a_registered_vision_model_finds_its_projector(sdk, gguf, tmp_path) -> N
         ra.models.unregister("eyes")
 
 
+def test_the_projector_is_looked_for_next_to_the_model_of_an_archive(sdk) -> None:
+    from runanywhere import ModelRegistration
+
+    bundle = os.path.join(models_root(), "eyes", "bundle")
+    os.makedirs(bundle)
+    model, projector = (os.path.join(bundle, name) for name in ("model.gguf", "mmproj-model.gguf"))
+    for path in (model, projector):
+        with open(path, "wb") as file:
+            file.write(b"gguf")
+    ra.models.register(
+        ModelRegistration(
+            id="eyes",
+            category=ModelCategory.VISION,
+            url="https://example.com/eyes.tar.bz2",
+            archive=True,
+            primary="bundle/model.gguf",
+        )
+    )
+    ra.models.load("eyes")
+    assert sdk.args_of("load_vlm_model")[:2] == (model, projector)
+    ra.models.unload("eyes")
+    ra.models.delete("eyes")
+    ra.models.unregister("eyes")
+
+
+@pytest.mark.parametrize(
+    "category", [ModelCategory.MULTIMODAL, ModelCategory.AUDIO, ModelCategory.UNKNOWN]
+)
+def test_a_model_without_a_loader_can_be_registered(sdk, gguf, category) -> None:
+    from runanywhere import ModelRegistration
+
+    info = ra.models.register(ModelRegistration(id="both", category=category, path=gguf))
+    assert info.category == category
+    assert sdk.args_of("register_model")[3] == int(category)
+    with pytest.raises(SDKException, match=category.name) as refused:
+        ra.models.load("both")
+    assert refused.value.code == ErrorCode.NOT_IMPLEMENTED
+    ra.models.unregister("both")
+
+
 def test_only_a_vision_model_looks_for_its_gguf_in_the_files(fake_core) -> None:
     from runanywhere import ModelRegistration
 

@@ -448,7 +448,7 @@ def resolve_local(id: str, type: str, path: str) -> ResolvedModel:
 
 
 def with_projector(model: ResolvedModel) -> ResolvedModel:
-    """``model`` for a vision engine, which needs the ``mmproj`` GGUF from the same folder.
+    """``model`` for a vision engine, which needs the ``mmproj`` GGUF next to it.
 
     The engine takes a folder for the other kinds only, so the model in it is chosen here.
 
@@ -457,18 +457,20 @@ def with_projector(model: ResolvedModel) -> ResolvedModel:
     """
     if model.mmproj:
         return model
+    # Not ``model.dir``: an archive can have its model in a folder of its own.
+    folder = model.primary if os.path.isdir(model.primary) else os.path.dirname(model.primary)
     try:
-        files = sorted(os.listdir(model.dir or "."))
+        files = sorted(os.listdir(folder or "."))
     except OSError as error:
         raise SDKException.storage_error(
-            f"could not look for the projector of {model.id} in {model.dir}: {error}"
+            f"could not look for the projector of {model.id} in {folder}: {error}"
         ) from error
     mmproj, primary = _pick_mmproj(files), _pick_gguf(files)
     if not mmproj:
         return model
     if primary and os.path.isdir(model.primary):
-        model = replace(model, primary=os.path.join(model.dir, primary))
-    return replace(model, mmproj=os.path.join(model.dir, mmproj))
+        model = replace(model, primary=os.path.join(folder, primary))
+    return replace(model, mmproj=os.path.join(folder, mmproj))
 
 
 def resolve_model(
