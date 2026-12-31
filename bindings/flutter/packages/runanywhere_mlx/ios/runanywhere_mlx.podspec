@@ -8,10 +8,10 @@
 #
 
 mlx_checksums = {
-  'RABackendMLX' => '22fdca00edc3f0fbd5970189ffd329d30719a63b071e4db0e00dd29bf9cf1124',
-  'RunAnywhereMLXRuntime' => 'b95695111bfaa5f6b7fc73a003c2bd5bec1565a60e2b8e85820f1250952fb8f2',
-  'RunAnywhereMLXMetal' => '17a2f8c4ce09ef691cde5e7d04171ce749fca89315205f90eb2eed5a76b682b1',
-  'RunAnywhereMLXResources' => 'ace624c5cffa32f789cd3beee8d140740daadd793b1315c3583ab670410b3ca3'
+  'RABackendMLX' => 'a561ca1982c98d2e2ef1177fc668784829a389bbd52af954710dd72587741888',
+  'RunAnywhereMLXRuntime' => '98a9d63252875a070c8fd0e341d87ae3772eb3c4d50e9a625285152bae68cb44',
+  'RunAnywhereMLXMetal' => '1b2f9f95f6b725b8eba4e17233f094b03a506186b46a0b4a8a2bc32af961a873',
+  'RunAnywhereMLXResources' => '9fa4736516c4a1d05d526dc9b8fd42565790b2decabfed4d8a3b2e499a8b47e4'
 }.freeze
 
 checksum_for = lambda do |name|
