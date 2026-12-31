@@ -322,8 +322,9 @@ RAC_API void rac_auth_bind_session(uint64_t session_id);
  * @return RAC_SUCCESS when tokens loaded, RAC_ERROR_FILE_NOT_FOUND when no
  * access token is stored, when the SDK runs keyless in development (which never
  * signs in) or with another backend or API key than the stored tokens belong to,
- * RAC_ERROR_CANCELLED when the session this thread is bound to has ended, or the
- * underlying storage error on a real failure
+ * RAC_ERROR_CANCELLED when the session this thread is bound to has ended,
+ * RAC_ERROR_NOT_SUPPORTED without secure storage callbacks, or the underlying
+ * storage error on a real failure
  */
 RAC_API int rac_auth_load_stored_tokens(void);
 
