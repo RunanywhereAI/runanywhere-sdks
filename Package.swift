@@ -572,12 +572,12 @@ func binaryTargets() -> [Target] {
             .binaryTarget(
                 name: "RACommonsBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RACommons-ios-v\(sdkVersion).zip",
-                checksum: "a28977880c7286463b2c85ba2ef53a8956bdfbb40bf7937d05a326530c3bcfe4"
+                checksum: "8f46c3f07d04c6b3e18e7f2a68f0424148f0bdd43dc45c3709dfa5e16a87f6db"
             ),
             .binaryTarget(
                 name: "RABackendLlamaCPPBinary",
                 url: "https://github.com/RunanywhereAI/runanywhere-sdks/releases/download/v\(sdkVersion)/RABackendLLAMACPP-ios-v\(sdkVersion).zip",
-                checksum: "c2a7b2b413532a96164645d0ea6e04802129d92810ced03609a9aa54d13cb016"
+                checksum: "ef7b0285ab5f016cb26af51e31b5ab91030f52cdb8adbb4060215652df05afb5"
             ),
             .binaryTarget(
                 name: "RABackendONNXBinary",

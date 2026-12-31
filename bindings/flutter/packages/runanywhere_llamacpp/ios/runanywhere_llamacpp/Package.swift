@@ -23,7 +23,7 @@ func runAnywhereBinaryTarget(name: String, checksum: String) -> Target {
 
 let llamaTarget = runAnywhereBinaryTarget(
     name: "RABackendLLAMACPP",
-    checksum: "c2a7b2b413532a96164645d0ea6e04802129d92810ced03609a9aa54d13cb016"
+    checksum: "ef7b0285ab5f016cb26af51e31b5ab91030f52cdb8adbb4060215652df05afb5"
 )
 
 let package = Package(
