@@ -17,6 +17,9 @@ rng = np.random.default_rng(1)
 room = rng.normal(0, 0.002, 16000).astype(np.float32)
 speech = room.copy()
 speech[6400:11200] += 0.1 * np.sin(np.arange(4800) * 0.1).astype(np.float32)
+quiet = room.copy()  # two quiet words, the first one from the first sample
+for start in (0, 8000):
+    quiet[start : start + 4800] += 0.017 * np.sin(np.arange(4800) * 0.1).astype(np.float32)
 
 
 def segments(samples, **options):
@@ -30,6 +33,7 @@ for _ in range(2):
     assert segments(room) == [], "a quiet room"
     assert segments(speech) == [(300, 1000)], segments(speech)
     assert segments(speech[6400:11200]) == [(0, 300)], "speech from the first sample to the last"
+    assert segments(quiet) == [(0, 1000)], "quiet speech from the first sample"
     assert segments(speech, activation_threshold=0.5) == [], "louder than this recording"
     assert segments(np.zeros(0, np.float32)) == []
 kinds = [event.kind.name for event in ra.vad.detect_stream([AudioInput.float32(speech, 16000)])]

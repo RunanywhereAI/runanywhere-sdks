@@ -173,20 +173,32 @@ class _CommonsVadStream(VadStream):
             pass
 
 
+def _noise_in(samples: np.ndarray) -> np.ndarray:
+    """The frame of a recording that is louder than only a quarter of the others.
+
+    That is the noise between the words, also when somebody speaks from the start. With the
+    quietest frame of all, more noise would count as speech.
+    """
+    count = -(-len(samples) // _FRAME_SAMPLES) or 1
+    frames = np.resize(samples, (count, _FRAME_SAMPLES))  # fills the last one from the start
+    loudness = np.einsum("ij,ij->i", frames, frames)  # the sum of the squares of each frame
+    return frames[np.argsort(loudness)[count // 4]]
+
+
 @contextmanager
 def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
     """The detector for one whole recording.
 
     The built-in one calls every frame silent while it measures the noise. So each recording gets
-    its own, which hears the start of the recording before the session does.
+    its own, which hears the noise of the recording before the session starts.
     """
     if options.model is not None:
         yield runtime.model_detector(options.model, options.activation_threshold)
         return
     with runtime.energy_detector(options.activation_threshold) as detector:
-        start = np.resize(samples, (_NOISE_FRAMES, _FRAME_SAMPLES))  # repeats a short recording
-        for frame in start:
-            detector.process(frame)
+        noise = _noise_in(samples)
+        for _ in range(_NOISE_FRAMES):
+            detector.process(noise)
         yield detector
 
 
