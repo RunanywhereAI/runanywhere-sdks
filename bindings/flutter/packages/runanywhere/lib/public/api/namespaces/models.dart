@@ -403,7 +403,7 @@ class LoraApi {
     );
     if (path == null) {
       throw SDKException.modelNotDownloaded(
-        'LoRA adapter is not on disk: $adapterId',
+        'LoRA adapter is not on disk or has another checksum: $adapterId',
       );
     }
     final result = await RunAnywhereLoRACapability.shared.apply(
@@ -489,9 +489,10 @@ class LoraApi {
   /// caller supplies the [artifact] describing where/how to fetch the
   /// adapter bytes. `RunAnywhere.models.download(artifact.id)` works too.
   ///
-  /// An app can register at every start: a downloaded file is kept. New
-  /// weights need another `checksumSha256` or another id, then they have to be
-  /// downloaded again.
+  /// An app can register at every start: a downloaded file stays in use. New
+  /// weights need another artifact id. With a new `checksumSha256` under the old
+  /// id the old file is not applied any more, and has to be deleted with
+  /// `RunAnywhere.models.delete` before the new one can be downloaded.
   ///
   /// Throws [SDKException] when registration fails.
   Future<void> register(

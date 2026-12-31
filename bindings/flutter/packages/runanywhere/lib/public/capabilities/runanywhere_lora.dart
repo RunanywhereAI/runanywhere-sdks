@@ -9,8 +9,6 @@
 //   registerArtifact / download / importAdapter / adaptersForModel /
 //   allRegistered
 
-import 'dart:io';
-
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/generated/download_service.pbenum.dart'
     show DownloadState;
@@ -182,26 +180,31 @@ class RunAnywhereLoRACapability {
   static const _artifactIdTag = 'artifact-id:';
 
   /// Where the file of the catalog entry [entry] is, or null when it is not
-  /// downloaded. Commons keeps no path in the entry; the model record has it.
+  /// downloaded or has another checksum than its model record. Commons keeps no
+  /// path in the entry; the model record has it.
   Future<String?> localPathOf(LoraAdapterCatalogEntry entry) async {
     for (final tag in entry.tags) {
       if (!tag.startsWith(_artifactIdTag)) continue;
       final artifact = await DartBridgeModelRegistry.instance.getProtoModel(
         tag.substring(_artifactIdTag.length),
       );
-      if (artifact == null || artifact.localPath.isEmpty) return null;
-      // After a restart the record has the folder of the file.
-      return FileSystemEntity.isDirectorySync(artifact.localPath)
-          ? DartBridge.modelPaths.resolveModelFilePath(artifact)
-          : artifact.localPath;
+      return artifact == null ? null : _fileOf(artifact);
     }
     return null;
   }
 
+  /// The file of [artifact] when it is on disk and has its checksum. The path in
+  /// the record is the folder of the file after a restart.
+  Future<String?> _fileOf(model_pb.ModelInfo artifact) async =>
+      artifact.localPath.isEmpty
+      ? null
+      : DartBridge.modelPaths.resolveModelFilePath(artifact);
+
   /// Register both the LoRA catalog entry and its caller-supplied
   /// downloadable artifact record. The entry gets the tag
-  /// `artifact-id:<id of [artifact]>`. Does not fetch bytes. A file that is
-  /// already downloaded is kept, unless [artifact] has another checksum.
+  /// `artifact-id:<id of [artifact]>`. Does not fetch or delete bytes. A file
+  /// that is already downloaded stays in use, unless [artifact] has another
+  /// checksum.
   /// Mirrors Swift `lora.registerArtifact(_:artifact:)`.
   Future<model_pb.ModelInfo> registerArtifact(
     LoraAdapterCatalogEntry entry,
@@ -229,11 +232,13 @@ class RunAnywhereLoRACapability {
     if (!tags.contains(_loraArtifactTag)) {
       tags.add(_loraArtifactTag);
     }
-    // Saving clears the path of a downloaded file; an update keeps it.
     final registry = DartBridgeModelRegistry.instance;
     final known = await registry.getProtoModel(tagged.id);
-    if (known != null) await _deleteOldWeights(known, tagged);
-    final saved = known != null
+    final hasFile =
+        known != null &&
+        await _fileOf(tagged.deepCopy()..localPath = known.localPath) != null;
+    // An update keeps the path of a downloaded file; saving clears it.
+    final saved = hasFile
         ? await registry.updateProtoModel(tagged)
         : await registry.saveProtoModel(tagged);
     if (!saved) {
@@ -242,32 +247,6 @@ class RunAnywhereLoRACapability {
       );
     }
     return tagged;
-  }
-
-  /// Delete the downloaded file of [known] when it does not have the checksum
-  /// of [next]. Without this it would be applied, and a download would keep it
-  /// when the new weights have the same size.
-  Future<void> _deleteOldWeights(
-    model_pb.ModelInfo known,
-    model_pb.ModelInfo next,
-  ) async {
-    final checksum = next.checksumSha256;
-    // A path in [next] is a file of the app itself.
-    if (checksum.isEmpty ||
-        checksum == known.checksumSha256 ||
-        known.localPath.isEmpty ||
-        next.localPath.isNotEmpty) {
-      return;
-    }
-    // After a restart the record has no checksum, so the file has to tell.
-    final expected = known.deepCopy()..checksumSha256 = checksum;
-    if (await DartBridge.modelPaths.resolveModelFilePath(expected) != null) {
-      return;
-    }
-    final result = await RunAnywhereDownloads.shared.delete(known.id);
-    if (result.hasError()) {
-      throw SDKException.storageError(result.error.message);
-    }
   }
 
   /// Download a LoRA adapter through the canonical model-download pipeline.
