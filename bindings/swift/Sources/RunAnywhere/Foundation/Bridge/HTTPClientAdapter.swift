@@ -221,20 +221,24 @@ public actor HTTPClientAdapter {
     }
 
     /// Join `base` + `path`, preserving any query string on `path`. Returns
-    /// `path` as-is when it is already absolute.
-    private static func buildURL(base: URL, path: String) -> URL {
+    /// `path` as-is when it is already absolute. Joins like `rac_build_url()`:
+    /// trailing slashes on `base` are dropped and `path` gets one leading slash.
+    static func buildURL(base: URL, path: String) -> URL {
         if path.hasPrefix("http://") || path.hasPrefix("https://") {
             return URL(string: path) ?? base.appendingPathComponent(path)
         }
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: true) else {
             return base.appendingPathComponent(path)
         }
-        if let qIdx = path.firstIndex(of: "?") {
-            components.path += String(path[..<qIdx])
-            components.query = String(path[path.index(after: qIdx)...])
-        } else {
-            components.path += path
+        while components.path.hasSuffix("/") {
+            components.path.removeLast()
         }
+        var route = path
+        if let qIdx = path.firstIndex(of: "?") {
+            route = String(path[..<qIdx])
+            components.query = String(path[path.index(after: qIdx)...])
+        }
+        components.path += route.hasPrefix("/") ? route : "/" + route
         return components.url ?? base.appendingPathComponent(path)
     }
 
