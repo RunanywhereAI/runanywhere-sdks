@@ -25,8 +25,6 @@
  *     see streaming partials as expected.
  */
 
-#include "rac/features/stt/rac_stt_stream.h"
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -47,6 +45,7 @@
 #include "rac/core/rac_audio_utils.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/stt/rac_stt_component.h"
+#include "rac/features/stt/rac_stt_stream.h"
 #include "rac/features/stt/rac_stt_types.h"
 #include "rac/foundation/rac_proto_adapters.h"
 
@@ -1588,16 +1587,17 @@ rac_result_t rac_stt_stream_feed_audio_proto(uint64_t session_id, const uint8_t*
         audio_bytes = nullptr;
         audio_size = 0;
 
+        // A cancel, or a stop from inside the callback, wants nothing more.
+        {
+            std::lock_guard<std::mutex> operation_lock(operation_state->mutex);
+            if (operation_state->drop_events) {
+                return RAC_SUCCESS;
+            }
+        }
         const rac_result_t rc =
             transcribe_fallback_utterance(component_handle, session_id, utterance, options);
         if (rc != RAC_SUCCESS) {
             return rc;
-        }
-
-        // A cancel, or a stop from inside the callback, wants nothing more.
-        std::lock_guard<std::mutex> operation_lock(operation_state->mutex);
-        if (operation_state->drop_events) {
-            return RAC_SUCCESS;
         }
     }
 #endif

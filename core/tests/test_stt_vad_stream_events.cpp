@@ -407,68 +407,6 @@ int test_stt_one_shot_fallback_endpoint_and_final_flush() {
     return 0;
 }
 
-// A caller may hand over a recording in large pieces. Every phrase in one piece
-// has to be transcribed, until the app stops the session from its callback.
-int test_stt_fallback_feed_with_several_phrases() {
-    install_mock_stt_plugin();
-    (void)rac_plugin_unregister("cpp-persistent-stream-stt");
-
-    rac_handle_t stt = nullptr;
-    CHECK(rac_stt_component_create(&stt) == RAC_SUCCESS, "several-phrases STT component creates");
-    CHECK(rac_stt_component_load_model(stt, "fallback-stt", "fallback-stt", "Fallback STT") ==
-              RAC_SUCCESS,
-          "several-phrases STT model loads");
-
-    struct CallbackState {
-        uint64_t session_id = 0;
-        bool stop_on_final = false;
-        int finals = 0;
-    } state;
-    auto callback = [](const uint8_t* data, size_t size, void* user_data) {
-        auto* out = static_cast<CallbackState*>(user_data);
-        runanywhere::v1::STTStreamEvent event;
-        if (event.ParseFromArray(data, static_cast<int>(size)) &&
-            event.kind() == runanywhere::v1::STT_STREAM_EVENT_KIND_FINAL) {
-            ++out->finals;
-            if (out->stop_on_final) {
-                (void)rac_stt_stream_stop_proto(out->session_id);
-            }
-        }
-    };
-    CHECK(rac_stt_set_stream_proto_callback(stt, callback, &state) == RAC_SUCCESS,
-          "several-phrases stream callback registers");
-
-    std::vector<int16_t> recording(kFallbackWarmupFramesToFeed * kFallbackFrameSamples,
-                                   kRoomToneAmplitude);
-    for (int phrase = 0; phrase < 2; ++phrase) {
-        recording.insert(recording.end(), 5 * kFallbackFrameSamples, kSpeechAmplitude);
-        recording.insert(recording.end(), 10 * kFallbackFrameSamples, kRoomToneAmplitude);
-    }
-
-    for (const bool stop_on_final : {false, true}) {
-        g_fallback_transcribe_count = 0;
-        state.finals = 0;
-        state.stop_on_final = stop_on_final;
-        CHECK(rac_stt_stream_start_proto(stt, nullptr, 0, &state.session_id) == RAC_SUCCESS,
-              "several-phrases session starts");
-        CHECK(rac_stt_stream_feed_audio_proto(state.session_id,
-                                              reinterpret_cast<const uint8_t*>(recording.data()),
-                                              recording.size() * sizeof(int16_t)) == RAC_SUCCESS,
-              "one feed with two phrases succeeds");
-        const int expected = stop_on_final ? 1 : 2;
-        CHECK(g_fallback_transcribe_count == expected && state.finals == expected,
-              stop_on_final ? "a stop from the callback ends the feed after that phrase"
-                            : "one feed transcribes both of its phrases");
-        if (!stop_on_final) {
-            CHECK(rac_stt_stream_stop_proto(state.session_id) == RAC_SUCCESS,
-                  "several-phrases session stops");
-        }
-    }
-
-    rac_stt_component_destroy(stt);
-    return 0;
-}
-
 int test_stt_fallback_reload_cancels_buffered_session() {
     install_mock_stt_plugin();
     (void)rac_plugin_unregister("cpp-persistent-stream-stt");
@@ -533,6 +471,68 @@ int test_stt_fallback_reload_cancels_buffered_session() {
 
     rac_stt_component_destroy(stt);
     (void)rac_plugin_unregister("cpp-stream-event-stt");
+    return 0;
+}
+
+// A caller may hand over a recording in large pieces. Every phrase in one piece
+// has to be transcribed, until the app stops the session from its callback.
+int test_stt_fallback_feed_with_several_phrases() {
+    install_mock_stt_plugin();
+    (void)rac_plugin_unregister("cpp-persistent-stream-stt");
+
+    rac_handle_t stt = nullptr;
+    CHECK(rac_stt_component_create(&stt) == RAC_SUCCESS, "several-phrases STT component creates");
+    CHECK(rac_stt_component_load_model(stt, "fallback-stt", "fallback-stt", "Fallback STT") ==
+              RAC_SUCCESS,
+          "several-phrases STT model loads");
+
+    struct CallbackState {
+        uint64_t session_id = 0;
+        bool stop_on_final = false;
+        int finals = 0;
+    } state;
+    auto callback = [](const uint8_t* data, size_t size, void* user_data) {
+        auto* out = static_cast<CallbackState*>(user_data);
+        runanywhere::v1::STTStreamEvent event;
+        if (event.ParseFromArray(data, static_cast<int>(size)) &&
+            event.kind() == runanywhere::v1::STT_STREAM_EVENT_KIND_FINAL) {
+            ++out->finals;
+            if (out->stop_on_final) {
+                (void)rac_stt_stream_stop_proto(out->session_id);
+            }
+        }
+    };
+    CHECK(rac_stt_set_stream_proto_callback(stt, callback, &state) == RAC_SUCCESS,
+          "several-phrases stream callback registers");
+
+    std::vector<int16_t> recording(kFallbackWarmupFramesToFeed * kFallbackFrameSamples,
+                                   kRoomToneAmplitude);
+    for (int phrase = 0; phrase < 2; ++phrase) {
+        recording.insert(recording.end(), 5 * kFallbackFrameSamples, kSpeechAmplitude);
+        recording.insert(recording.end(), 10 * kFallbackFrameSamples, kRoomToneAmplitude);
+    }
+
+    for (const bool stop_on_final : {false, true}) {
+        g_fallback_transcribe_count = 0;
+        state.finals = 0;
+        state.stop_on_final = stop_on_final;
+        CHECK(rac_stt_stream_start_proto(stt, nullptr, 0, &state.session_id) == RAC_SUCCESS,
+              "several-phrases session starts");
+        CHECK(rac_stt_stream_feed_audio_proto(state.session_id,
+                                              reinterpret_cast<const uint8_t*>(recording.data()),
+                                              recording.size() * sizeof(int16_t)) == RAC_SUCCESS,
+              "one feed with two phrases succeeds");
+        const int expected = stop_on_final ? 1 : 2;
+        CHECK(g_fallback_transcribe_count == expected && state.finals == expected,
+              stop_on_final ? "a stop from the callback ends the feed after that phrase"
+                            : "one feed transcribes both of its phrases");
+        if (!stop_on_final) {
+            CHECK(rac_stt_stream_stop_proto(state.session_id) == RAC_SUCCESS,
+                  "several-phrases session stops");
+        }
+    }
+
+    rac_stt_component_destroy(stt);
     return 0;
 }
 
@@ -1404,8 +1404,8 @@ int main() {
     try {
         test_stt_stream_events();
         test_stt_one_shot_fallback_endpoint_and_final_flush();
-        test_stt_fallback_feed_with_several_phrases();
         test_stt_fallback_reload_cancels_buffered_session();
+        test_stt_fallback_feed_with_several_phrases();
         test_stt_persistent_stream_handle();
         test_stt_persistent_stream_termination_races();
         test_stt_component_owns_stream_lifecycle();
