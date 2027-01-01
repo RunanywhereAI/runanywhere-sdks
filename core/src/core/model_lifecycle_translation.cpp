@@ -49,22 +49,17 @@ rac_result_t copy_proto(const google::protobuf::MessageLite& message, rac_proto_
     return rac::proto::copy_message(message, out, "failed to serialize proto result");
 }
 
-// NOTE on MODEL_CATEGORY coverage: this switch is deliberately NOT exhaustive.
-// `MODEL_CATEGORY_RERANK` has no arm because there is no rerank COMPONENT — a
-// rerank model is created straight from a path by `rac_rerank_create`, so
-// `rac_model_lifecycle_load_proto` (which resolves a component from
-// `ModelLoadRequest.category`) structurally cannot load one. That is expected,
-// not a missing `case`; do not add an arm without a component layer behind it,
-// or a clean UNSPECIFIED becomes a component that resolves to nothing.
+// NOTE on MODEL_CATEGORY coverage: a category gets an arm here only when a
+// component layer stands behind it. Without one it must stay UNSPECIFIED, or a
+// clean "not supported" becomes a component that resolves to nothing.
 //
-// OCR is the counter-example, and the reason this note is worth reading: it
-// started in that same shape and it was WRONG for it to stay there. Every
-// platform SDK reaches a modality through the lifecycle proto ABI, so a
-// modality with no component is a modality no SDK can call — reachable from C
-// and from nothing else. OCR therefore has the full stack (SDK_COMPONENT_OCR,
-// ocr_ops on LoadedModel, acquire_lifecycle_ocr, ocr_module.cpp) and belongs in
-// this switch. `rac_ocr_create` taking a path does not distinguish it;
-// `rac_segmentation_create` takes a path too.
+// OCR and rerank both started without an arm, and both were wrong to stay that
+// way. The platform SDKs find a loaded model through the lifecycle, so a
+// category with no arm is a model they cannot load. `RunAnywhere.rerank` in
+// Swift and Kotlin reads the SDK_COMPONENT_RERANK snapshot, and before this arm
+// nothing in those SDKs could fill it. A create function that takes a path
+// (`rac_rerank_create`, `rac_ocr_create`, `rac_segmentation_create`) does not
+// make a modality path-only.
 runanywhere::v1::SDKComponent component_for_category(runanywhere::v1::ModelCategory category) {
     switch (category) {
         case runanywhere::v1::MODEL_CATEGORY_LANGUAGE:
@@ -87,6 +82,8 @@ runanywhere::v1::SDKComponent component_for_category(runanywhere::v1::ModelCateg
             return runanywhere::v1::SDK_COMPONENT_SPEAKER_DIARIZATION;
         case runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION:
             return runanywhere::v1::SDK_COMPONENT_SEMANTIC_SEGMENTATION;
+        case runanywhere::v1::MODEL_CATEGORY_RERANK:
+            return runanywhere::v1::SDK_COMPONENT_RERANK;
         case runanywhere::v1::MODEL_CATEGORY_OCR:
             return runanywhere::v1::SDK_COMPONENT_OCR;
         case runanywhere::v1::MODEL_CATEGORY_DECISION:
@@ -237,6 +234,8 @@ rac_model_category_t c_category_from_proto(runanywhere::v1::ModelCategory catego
             return RAC_MODEL_CATEGORY_SPEAKER_DIARIZATION;
         case runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION:
             return RAC_MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
+        case runanywhere::v1::MODEL_CATEGORY_RERANK:
+            return RAC_MODEL_CATEGORY_RERANK;
         case runanywhere::v1::MODEL_CATEGORY_OCR:
             return RAC_MODEL_CATEGORY_OCR;
         case runanywhere::v1::MODEL_CATEGORY_DECISION:

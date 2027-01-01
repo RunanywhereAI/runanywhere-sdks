@@ -129,7 +129,10 @@ extension CppBridge {
                 )
             }
             let componentHandle = try getHandle()
-            if loadedModelID == modelID {
+            // An unload or a reload of the same id frees the component's copy,
+            // so the id alone does not say the model is still in the handle.
+            if loadedModelID == modelID,
+               RerankComponentABI.isLoaded?(componentHandle) == RAC_TRUE {
                 return componentHandle
             }
             let loadModel = try NativeProtoABI.require(

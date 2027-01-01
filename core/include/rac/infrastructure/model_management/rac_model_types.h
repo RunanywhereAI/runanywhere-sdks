@@ -195,6 +195,7 @@ typedef enum rac_model_category {
     RAC_MODEL_CATEGORY_SEMANTIC_SEGMENTATION = 10,   /**< Semantic image segmentation */
     RAC_MODEL_CATEGORY_OCR = 11,                     /**< Full-page optical character recognition */
     RAC_MODEL_CATEGORY_DECISION = 12,                /**< Joint decision scoring (choice/noul/score) */
+    RAC_MODEL_CATEGORY_RERANK = 13,                  /**< Cross-encoder relevance reranking */
     RAC_MODEL_CATEGORY_UNKNOWN = 99                  /**< Unknown category */
 } rac_model_category_t;
 
@@ -393,8 +394,10 @@ RAC_API rac_model_category_t rac_model_category_from_framework(rac_inference_fra
  * (e.g. a pending UI selection that has not yet matched a catalogued model).
  *
  * @param category Model category
- * @return RAC_FRAMEWORK_LLAMACPP for language/multimodal, RAC_FRAMEWORK_ONNX
- *         for speech recognition / synthesis / embedding / VAD, otherwise
+ * @return RAC_FRAMEWORK_LLAMACPP for language / multimodal / rerank,
+ *         RAC_FRAMEWORK_SHERPA for speech recognition / synthesis / VAD,
+ *         RAC_FRAMEWORK_ONNX for embedding / speaker diarization / semantic
+ *         segmentation, RAC_FRAMEWORK_COREML for OCR, otherwise
  *         RAC_FRAMEWORK_UNKNOWN.
  */
 RAC_API rac_inference_framework_t

@@ -87,9 +87,9 @@ rac_result_t copy_proto(const google::protobuf::MessageLite& message, rac_proto_
 }
 
 // ---------------------------------------------------------------------------
-// Enum converters (mirrors model_registry.cpp static helpers — duplicated
-// here to keep this TU self-contained and avoid touching model_registry.cpp
-// while another agent is working on it).
+// Enum converters. Category uses the shared mappers; format and framework
+// mirror model_registry.cpp's static helpers, duplicated to keep this TU
+// self-contained.
 // ---------------------------------------------------------------------------
 
 runanywhere::v1::ModelCategory model_category_to_proto(rac_model_category_t category) {
