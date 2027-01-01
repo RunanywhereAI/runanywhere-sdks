@@ -9,7 +9,7 @@
 
 mlx_checksums = {
   'RABackendMLX' => 'a561ca1982c98d2e2ef1177fc668784829a389bbd52af954710dd72587741888',
-  'RunAnywhereMLXRuntime' => '0bd6269379dd2706852ef43e574acbc50644089f0bc9fcc534003d8720ea53df',
+  'RunAnywhereMLXRuntime' => '624175de2b122dac3db85eda5fd9d7d4cbb63358dbe0fb46c55afa586430e6a8',
   'RunAnywhereMLXMetal' => '1b2f9f95f6b725b8eba4e17233f094b03a506186b46a0b4a8a2bc32af961a873',
   'RunAnywhereMLXResources' => '9fa4736516c4a1d05d526dc9b8fd42565790b2decabfed4d8a3b2e499a8b47e4'
 }.freeze
