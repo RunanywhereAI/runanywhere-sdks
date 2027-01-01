@@ -25,6 +25,7 @@
 #include "rac/core/rac_core.h"
 #include "rac/foundation/rac_sha256.h"
 #include "rac/infrastructure/download/rac_download_orchestrator.h"
+#include "../src/infrastructure/download/download_progress_internal.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/model_management/rac_model_paths.h"
 #include "rac/infrastructure/model_management/rac_model_types.h"
@@ -477,6 +478,20 @@ struct FakeTransport {
     int sleep_ms_per_chunk = 0;
     std::atomic<int> active_streams{0};
     std::atomic<int> max_active_streams{0};
+    // Optional gate for "/fail" streams so a test can keep the worker from
+    // delivering its terminal failure before startup progress is emitted.
+    std::mutex fail_gate_mutex;
+    std::condition_variable fail_gate_cv;
+    bool gate_fail_streams = false;
+    bool fail_gate_open = false;
+    // Optional success-path gate: a matching URL delivers one chunk, signals
+    // success_gate_waiting, then blocks until the test opens the gate.
+    std::mutex success_gate_mutex;
+    std::condition_variable success_gate_cv;
+    std::string success_gate_url;
+    bool success_gate_enabled = false;
+    bool success_gate_open = false;
+    bool success_gate_waiting = false;
     // Flaky-mode accounting for "/flaky" URLs (transient-retry coverage). Each
     // distinct URL fails its FIRST fresh-stream attempt with a mid-transfer
     // network drop (after flushing a prefix to the ".part" sidecar), then every
@@ -562,6 +577,12 @@ rac_result_t fake_request_stream(void* user_data, const rac_http_request_t* req,
         return RAC_ERROR_NETWORK_ERROR;
     }
     if (url.find("/fail") != std::string::npos) {
+        {
+            std::unique_lock<std::mutex> lock(fake->fail_gate_mutex);
+            if (fake->gate_fail_streams) {
+                fake->fail_gate_cv.wait(lock, [&] { return fake->fail_gate_open; });
+            }
+        }
         out_resp_meta->status = 500;
         return RAC_SUCCESS;
     }
@@ -594,6 +615,22 @@ rac_result_t fake_request_stream(void* user_data, const rac_http_request_t* req,
                    : RAC_ERROR_CANCELLED;
     }
     out_resp_meta->status = 200;
+    if (fake->success_gate_enabled &&
+        url.find(fake->success_gate_url) != std::string::npos) {
+        if (!fake_send_prefix(cb, cb_user_data, fake->payload, 0, 8192, 8192)) {
+            return RAC_ERROR_CANCELLED;
+        }
+        {
+            std::unique_lock<std::mutex> lock(fake->success_gate_mutex);
+            fake->success_gate_waiting = true;
+            fake->success_gate_cv.notify_all();
+            fake->success_gate_cv.wait(lock, [&] { return fake->success_gate_open; });
+        }
+        return fake_send_chunk(cb, cb_user_data, fake->payload, 8192, 8192,
+                               fake->sleep_ms_per_chunk) == RAC_TRUE
+                   ? RAC_SUCCESS
+                   : RAC_ERROR_CANCELLED;
+    }
     return fake_send_chunk(cb, cb_user_data, fake->payload, 0, 8192, fake->sleep_ms_per_chunk) ==
                    RAC_TRUE
                ? RAC_SUCCESS
@@ -613,6 +650,16 @@ rac_result_t fake_request_resume(void* user_data, const rac_http_request_t* req,
     }
     out_resp_meta->status = 206;
     size_t start = std::min<size_t>(static_cast<size_t>(resume_from_byte), fake->payload.size());
+    std::string url(req->url);
+    if (fake->success_gate_enabled &&
+        url.find(fake->success_gate_url) != std::string::npos) {
+        {
+            std::unique_lock<std::mutex> lock(fake->success_gate_mutex);
+            fake->success_gate_waiting = true;
+            fake->success_gate_cv.notify_all();
+            fake->success_gate_cv.wait(lock, [&] { return fake->success_gate_open; });
+        }
+    }
     return fake_send_chunk(cb, cb_user_data, fake->payload, start, 8192,
                            fake->sleep_ms_per_chunk) == RAC_TRUE
                ? RAC_SUCCESS
@@ -811,6 +858,40 @@ bool wait_for_any_progress(ProgressCapture* capture) {
                                 [&] { return !capture->events.empty(); });
 }
 
+bool wait_for_success_gate(FakeTransport* fake) {
+    std::unique_lock<std::mutex> lock(fake->success_gate_mutex);
+    return fake->success_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&] { return fake->success_gate_waiting; });
+}
+
+void open_success_gate(FakeTransport* fake) {
+    std::lock_guard<std::mutex> lock(fake->success_gate_mutex);
+    fake->success_gate_open = true;
+    fake->success_gate_cv.notify_all();
+}
+
+struct ActiveDownloadCleanup {
+    FakeTransport* fake;
+    std::string task_id;
+    ~ActiveDownloadCleanup() {
+        open_success_gate(fake);
+        if (task_id.empty()) {
+            return;
+        }
+        rav1::DownloadCancelRequest request;
+        request.set_task_id(task_id);
+        request.set_delete_partial_bytes(false);
+        const std::string bytes = serialize_msg(request);
+        rac_proto_buffer_t buffer;
+        rac_proto_buffer_init(&buffer);
+        (void)rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                        bytes.size(), &buffer);
+        rac_proto_buffer_free(&buffer);
+        rav1::DownloadProgress terminal;
+        (void)wait_for_terminal(task_id, &terminal);
+    }
+};
+
 bool wait_for_downloaded_progress(ProgressCapture* capture) {
     std::unique_lock<std::mutex> lock(capture->mutex);
     return capture->cv.wait_for(lock, std::chrono::seconds(2), [&] {
@@ -822,6 +903,262 @@ bool wait_for_downloaded_progress(ProgressCapture* capture) {
         return false;
     });
 }
+
+struct ScopedRawProgressCallback {
+    ScopedRawProgressCallback(rac_download_proto_progress_callback_fn callback, void* user_data) {
+        rac_download_set_progress_proto_callback(callback, user_data);
+    }
+    ~ScopedRawProgressCallback() { rac_download_set_progress_proto_callback(nullptr, nullptr); }
+};
+
+struct ReentrantStartState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    const rav1::DownloadPlanResult* next_plan = nullptr;
+    bool start_attempted = false;
+    bool start_returned = false;
+    bool next_accepted = false;
+    std::string next_task_id;
+};
+
+void reentrant_start_cb(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* state = static_cast<ReentrantStartState*>(user_data);
+    rav1::DownloadProgress progress;
+    if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->start_attempted) {
+            return;
+        }
+        state->start_attempted = true;
+    }
+
+    rav1::DownloadStartResult next;
+    const bool ok = state->next_plan != nullptr && start_from_plan(*state->next_plan, &next);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->start_returned = true;
+        state->next_accepted = ok && next.accepted();
+        state->next_task_id = next.task_id();
+    }
+    state->cv.notify_all();
+}
+
+struct CancelOnFailureState {
+    std::atomic<bool> cancel_attempted{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool cancel_returned = false;
+    bool cancel_ok = false;
+    bool cancel_was_running = true;
+    bool saw_cancelled_event = false;
+};
+
+void cancel_on_failure_cb(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* state = static_cast<CancelOnFailureState*>(user_data);
+    rav1::DownloadProgress progress;
+    if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
+        return;
+    }
+    if (progress.state() == rav1::DOWNLOAD_STATE_CANCELLED) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->saw_cancelled_event = true;
+        state->cv.notify_all();
+        return;
+    }
+    if (progress.state() != rav1::DOWNLOAD_STATE_FAILED ||
+        state->cancel_attempted.exchange(true)) {
+        return;
+    }
+
+    rav1::DownloadCancelRequest request;
+    request.set_task_id(progress.task_id());
+    request.set_delete_partial_bytes(true);
+    std::string cancel_bytes = serialize_msg(request);
+    rac_proto_buffer_t cancel_buffer;
+    rac_proto_buffer_init(&cancel_buffer);
+    const rac_result_t rc = rac_download_cancel_proto(
+        reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+        &cancel_buffer);
+    rav1::DownloadCancelResult cancel_result;
+    const bool parsed = parse_cancel(cancel_buffer, &cancel_result);
+    rac_proto_buffer_free(&cancel_buffer);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->cancel_returned = true;
+        state->cancel_ok = rc == RAC_SUCCESS && parsed && !cancel_result.has_error();
+        state->cancel_was_running = cancel_result.was_running();
+    }
+    state->cv.notify_all();
+}
+
+struct CancelRunningState {
+    std::atomic<bool> cancel_attempted{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool cancel_returned = false;
+    bool cancel_ok = false;
+    bool cancel_was_running = false;
+};
+
+void cancel_running_cb(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* state = static_cast<CancelRunningState*>(user_data);
+    rav1::DownloadProgress progress;
+    if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
+        return;
+    }
+    if (progress.state() != rav1::DOWNLOAD_STATE_DOWNLOADING ||
+        progress.bytes_downloaded() <= 0 || state->cancel_attempted.exchange(true)) {
+        return;
+    }
+
+    rav1::DownloadCancelRequest request;
+    request.set_task_id(progress.task_id());
+    request.set_delete_partial_bytes(false);
+    std::string cancel_bytes = serialize_msg(request);
+    rac_proto_buffer_t cancel_buffer;
+    rac_proto_buffer_init(&cancel_buffer);
+    const rac_result_t rc = rac_download_cancel_proto(
+        reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+        &cancel_buffer);
+    rav1::DownloadCancelResult cancel_result;
+    const bool parsed = parse_cancel(cancel_buffer, &cancel_result);
+    rac_proto_buffer_free(&cancel_buffer);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->cancel_returned = true;
+        state->cancel_ok = rc == RAC_SUCCESS && parsed && !cancel_result.has_error();
+        state->cancel_was_running = cancel_result.was_running();
+    }
+    state->cv.notify_all();
+}
+
+struct CancelEveryEventState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int cancel_calls = 0;
+    int cancelled_events = 0;
+    bool cancel_ok = true;
+};
+
+void cancel_every_event_cb(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* state = static_cast<CancelEveryEventState*>(user_data);
+    rav1::DownloadProgress progress;
+    if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
+        return;
+    }
+    if (progress.state() != rav1::DOWNLOAD_STATE_FAILED &&
+        progress.state() != rav1::DOWNLOAD_STATE_CANCELLED) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (progress.state() == rav1::DOWNLOAD_STATE_CANCELLED) {
+            ++state->cancelled_events;
+        }
+        // Cap the calls so a pre-fix feedback loop ends and fails on counts
+        // instead of hanging the test.
+        if (state->cancel_calls >= 3) {
+            state->cv.notify_all();
+            return;
+        }
+    }
+
+    rav1::DownloadCancelRequest request;
+    request.set_task_id(progress.task_id());
+    request.set_delete_partial_bytes(false);
+    std::string cancel_bytes = serialize_msg(request);
+    rac_proto_buffer_t cancel_buffer;
+    rac_proto_buffer_init(&cancel_buffer);
+    const rac_result_t rc = rac_download_cancel_proto(
+        reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+        &cancel_buffer);
+    rav1::DownloadCancelResult cancel_result;
+    const bool parsed = parse_cancel(cancel_buffer, &cancel_result);
+    rac_proto_buffer_free(&cancel_buffer);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        ++state->cancel_calls;
+        state->cancel_ok = state->cancel_ok && rc == RAC_SUCCESS && parsed &&
+                           !cancel_result.has_error();
+        state->cv.notify_all();
+    }
+}
+
+struct BlockingProgressState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<bool> block_next{true};
+    std::atomic<bool> clear_returned{false};
+    bool entered = false;
+    bool release = false;
+    bool clear_started = false;
+    bool start_ok = false;
+    std::string task_id;
+};
+
+void blocking_progress_cb(const uint8_t* bytes, size_t size, void* user_data) {
+    auto* state = static_cast<BlockingProgressState*>(user_data);
+    rav1::DownloadProgress progress;
+    if (!state || !bytes || !progress.ParseFromArray(bytes, static_cast<int>(size))) {
+        return;
+    }
+    if (progress.state() != rav1::DOWNLOAD_STATE_DOWNLOADING &&
+        progress.bytes_downloaded() <= 0) {
+        return;
+    }
+    if (!state->block_next.exchange(false)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->entered = true;
+    state->cv.notify_all();
+    state->cv.wait(lock, [&] { return state->release; });
+}
+
+struct BlockingProgressCleanup {
+    BlockingProgressState* state;
+    std::thread* starter;
+    std::thread* clearer;
+    ~BlockingProgressCleanup() {
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->release = true;
+        }
+        state->cv.notify_all();
+        if (clearer != nullptr && clearer->joinable()) {
+            clearer->join();
+        }
+        if (starter != nullptr && starter->joinable()) {
+            starter->join();
+        }
+
+        bool started = false;
+        std::string task_id;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            started = state->start_ok;
+            task_id = state->task_id;
+        }
+        if (started && !task_id.empty()) {
+            rav1::DownloadCancelRequest request;
+            request.set_task_id(task_id);
+            request.set_delete_partial_bytes(false);
+            std::string cancel_bytes = serialize_msg(request);
+            rac_proto_buffer_t cancel_buffer;
+            rac_proto_buffer_init(&cancel_buffer);
+            (void)rac_download_cancel_proto(
+                reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+                &cancel_buffer);
+            rac_proto_buffer_free(&cancel_buffer);
+            rav1::DownloadProgress terminal;
+            (void)wait_for_terminal_ms(task_id, 5000, &terminal);
+        }
+        rac_download_set_progress_proto_callback(nullptr, nullptr);
+    }
+};
 
 }  // namespace
 
@@ -1284,6 +1621,830 @@ static TestResult test_proto_start_progress_callback_complete() {
     std::vector<uint8_t> downloaded((std::istreambuf_iterator<char>(in)),
                                     std::istreambuf_iterator<char>());
     ASSERT_TRUE(downloaded == fake.payload, "Downloaded file should match streamed payload");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_start_from_progress_callback() {
+    TestResult r;
+    r.test_name = "proto_start_from_progress_callback";
+
+    FakeTransport fake;
+    ScopedFakeTransport scoped(&fake);
+
+    std::string base_dir = create_temp_dir("proto_reentrant_start");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult first_plan;
+    ASSERT_TRUE(make_plan("proto-model-reentrant-a", "http://fake/success/model-a.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &first_plan),
+                "First plan should succeed");
+    rav1::DownloadPlanResult second_plan;
+    ASSERT_TRUE(make_plan("proto-model-reentrant-b", "http://fake/success/model-b.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &second_plan),
+                "Second plan should succeed");
+
+    ReentrantStartState state;
+    state.next_plan = &second_plan;
+    {
+        ScopedRawProgressCallback progress_scope(reentrant_start_cb, &state);
+
+        rav1::DownloadStartResult first_start;
+        ASSERT_TRUE(start_from_plan(first_plan, &first_start),
+                    "Starting a download from the progress callback must not hang");
+        ASSERT_TRUE(first_start.accepted(), "First start should be accepted");
+
+        bool start_returned = false;
+        bool next_accepted = false;
+        std::string next_task_id;
+        {
+            std::unique_lock<std::mutex> lock(state.mutex);
+            start_returned = state.cv.wait_for(lock, std::chrono::seconds(5),
+                                               [&] { return state.start_returned; });
+            if (start_returned) {
+                next_accepted = state.next_accepted;
+                next_task_id = state.next_task_id;
+            }
+        }
+        ASSERT_TRUE(start_returned, "Second start should return from inside the callback");
+        ASSERT_TRUE(next_accepted, "Second start should be accepted");
+        ASSERT_TRUE(!next_task_id.empty(), "Second start should return a task id");
+
+        rav1::DownloadProgress first_terminal;
+        ASSERT_TRUE(wait_for_terminal(first_start.task_id(), &first_terminal),
+                    "First download should finish");
+        ASSERT_TRUE(first_terminal.state() == rav1::DOWNLOAD_STATE_COMPLETED,
+                    "First download should complete");
+
+        rav1::DownloadProgress second_terminal;
+        ASSERT_TRUE(wait_for_terminal(next_task_id, &second_terminal),
+                    "Second download should finish");
+        ASSERT_TRUE(second_terminal.state() == rav1::DOWNLOAD_STATE_COMPLETED,
+                    "Second download should complete");
+    }
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_cancel_failed_from_progress_callback() {
+    TestResult r;
+    r.test_name = "proto_cancel_failed_from_progress_callback";
+
+    FakeTransport fake;
+    ScopedFakeTransport scoped(&fake);
+
+    std::string base_dir = create_temp_dir("proto_reentrant_cancel");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-cancel-cb", "http://fake/fail/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+
+    CancelOnFailureState state;
+    {
+        ScopedRawProgressCallback progress_scope(cancel_on_failure_cb, &state);
+
+        rav1::DownloadStartResult start;
+        ASSERT_TRUE(start_from_plan(plan, &start), "Start should return result");
+        ASSERT_TRUE(start.accepted(), "Start should be accepted");
+
+        bool observed = false;
+        bool cancel_ok = false;
+        bool cancel_was_running = true;
+        {
+            std::unique_lock<std::mutex> lock(state.mutex);
+            observed = state.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return state.cancel_returned && state.saw_cancelled_event;
+            });
+            cancel_ok = state.cancel_ok;
+            cancel_was_running = state.cancel_was_running;
+        }
+        ASSERT_TRUE(observed, "Cancelling from the failure progress callback must not hang");
+        ASSERT_TRUE(cancel_ok, "Cancel should succeed for the stopped failed task");
+        ASSERT_TRUE(!cancel_was_running, "Cancel should observe the task already stopped");
+
+        rav1::DownloadProgress terminal;
+        ASSERT_TRUE(wait_for_terminal(start.task_id(), &terminal), "Task should terminal");
+        ASSERT_TRUE(terminal.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                    "Task should end in CANCELLED");
+    }
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_cancel_every_event_stops_drain() {
+    TestResult r;
+    r.test_name = "proto_cancel_every_event_stops_drain";
+
+    FakeTransport fake;
+    ScopedFakeTransport scoped(&fake);
+
+    std::string base_dir = create_temp_dir("proto_cancel_every_event");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-cancel-every-event", "http://fake/fail/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+
+    CancelEveryEventState state;
+    {
+        ScopedRawProgressCallback progress_scope(cancel_every_event_cb, &state);
+
+        fake.gate_fail_streams = true;
+        rav1::DownloadStartResult start;
+        const bool start_returned = start_from_plan(plan, &start);
+        {
+            std::lock_guard<std::mutex> lock(fake.fail_gate_mutex);
+            fake.fail_gate_open = true;
+        }
+        fake.fail_gate_cv.notify_all();
+        ASSERT_TRUE(start_returned, "Start should return result");
+        ASSERT_TRUE(start.accepted(), "Start should be accepted");
+
+        bool observed = false;
+        {
+            std::unique_lock<std::mutex> lock(state.mutex);
+            observed = state.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return state.cancelled_events >= 1 && state.cancel_calls >= 2;
+            });
+        }
+        ASSERT_TRUE(observed,
+                    "Cancelling FAILED and CANCELLED progress must reach the CANCELLED event");
+
+        // Clearing waits for the sink lock, so once it returns the queued
+        // drain has finished or reached the callback's call cap.
+        rac_download_set_progress_proto_callback(nullptr, nullptr);
+
+        int cancel_calls = 0;
+        int cancelled_events = 0;
+        bool cancel_ok = false;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            cancel_calls = state.cancel_calls;
+            cancelled_events = state.cancelled_events;
+            cancel_ok = state.cancel_ok;
+        }
+        ASSERT_TRUE(cancel_ok, "Cancelling an already-cancelled task should still succeed");
+        ASSERT_TRUE(cancelled_events == 1,
+                    "Repeated cancellation must not queue another CANCELLED event");
+        ASSERT_TRUE(cancel_calls == 2,
+                    "Callback should cancel once for FAILED and once for CANCELLED");
+
+        rav1::DownloadProgress terminal;
+        ASSERT_TRUE(wait_for_terminal(start.task_id(), &terminal), "Task should terminal");
+        ASSERT_TRUE(terminal.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                    "Task should end in CANCELLED");
+    }
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_repeated_cancel_refreshes_stored_progress() {
+    TestResult r;
+    r.test_name = "proto_repeated_cancel_refreshes_stored_progress";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 100;
+    ScopedFakeTransport scoped(&fake);
+    ProgressCapture capture;
+    ScopedProgressCallback progress_scope(&capture);
+
+    std::string base_dir = create_temp_dir("proto_repeated_cancel_progress");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-repeated-cancel", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+
+    rav1::DownloadStartResult start;
+    ASSERT_TRUE(start_from_plan(plan, &start), "Start should succeed");
+    ASSERT_TRUE(start.accepted(), "Start should be accepted");
+    ASSERT_TRUE(wait_for_downloaded_progress(&capture),
+                "Downloaded progress should arrive before cancel");
+
+    rav1::DownloadCancelRequest first_cancel;
+    first_cancel.set_task_id(start.task_id());
+    first_cancel.set_delete_partial_bytes(false);
+    std::string first_bytes = serialize_msg(first_cancel);
+    rac_proto_buffer_t first_buffer;
+    rac_proto_buffer_init(&first_buffer);
+    ASSERT_TRUE(rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(first_bytes.data()),
+                                          first_bytes.size(), &first_buffer) == RAC_SUCCESS,
+                "First cancel should succeed");
+    rav1::DownloadCancelResult first_result;
+    ASSERT_TRUE(parse_cancel(first_buffer, &first_result), "First cancel result should parse");
+    ASSERT_TRUE(first_result.partial_bytes_preserved(),
+                "First cancel should preserve partial bytes");
+    rac_proto_buffer_free(&first_buffer);
+
+    rav1::DownloadProgress cancelled;
+    ASSERT_TRUE(wait_for_terminal(start.task_id(), &cancelled), "Cancelled task should terminal");
+    ASSERT_TRUE(cancelled.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Task should be cancelled");
+    ASSERT_TRUE(cancelled.bytes_downloaded() > 0,
+                "Cancelled progress should preserve partial byte count");
+
+    rav1::DownloadCancelRequest second_cancel;
+    second_cancel.set_task_id(start.task_id());
+    second_cancel.set_delete_partial_bytes(true);
+    std::string second_bytes = serialize_msg(second_cancel);
+    rac_proto_buffer_t second_buffer;
+    rac_proto_buffer_init(&second_buffer);
+    ASSERT_TRUE(rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(second_bytes.data()),
+                                          second_bytes.size(), &second_buffer) == RAC_SUCCESS,
+                "Second cancel should succeed");
+    rav1::DownloadCancelResult second_result;
+    ASSERT_TRUE(parse_cancel(second_buffer, &second_result), "Second cancel result should parse");
+    ASSERT_TRUE(second_result.has_error() == false, "Repeated cancel should report success");
+    ASSERT_TRUE(second_result.partial_bytes_deleted() > 0,
+                "Repeated cancel should delete preserved partial bytes");
+    ASSERT_TRUE(!second_result.partial_bytes_preserved(),
+                "Repeated cancel should report no preserved bytes");
+    rac_proto_buffer_free(&second_buffer);
+
+    rav1::DownloadProgress refreshed;
+    ASSERT_TRUE(poll_progress(start.task_id(), &refreshed), "Stored progress should be readable");
+    ASSERT_TRUE(refreshed.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Repeated cancel should keep CANCELLED state");
+    ASSERT_TRUE(refreshed.bytes_downloaded() == 0,
+                "Stored progress should report zero retained bytes after deletion");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_repeated_cancel_keeps_progress_when_delete_fails() {
+    TestResult r;
+    r.test_name = "proto_repeated_cancel_keeps_progress_when_delete_fails";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 50;
+    ScopedFakeTransport scoped(&fake);
+    ProgressCapture capture;
+    ScopedProgressCallback progress_scope(&capture);
+
+    std::string base_dir = create_temp_dir("proto_repeated_cancel_delete_fail");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-delete-fail", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+    const std::string part_path = plan.files(0).destination_path() + ".part";
+
+    rav1::DownloadStartResult start;
+    ASSERT_TRUE(start_from_plan(plan, &start), "Start should succeed");
+    ASSERT_TRUE(start.accepted(), "Start should be accepted");
+    ASSERT_TRUE(wait_for_downloaded_progress(&capture),
+                "Downloaded progress should arrive before cancel");
+
+    rav1::DownloadCancelRequest first_cancel;
+    first_cancel.set_task_id(start.task_id());
+    first_cancel.set_delete_partial_bytes(false);
+    std::string first_bytes = serialize_msg(first_cancel);
+    rac_proto_buffer_t first_buffer;
+    rac_proto_buffer_init(&first_buffer);
+    ASSERT_TRUE(rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(first_bytes.data()),
+                                          first_bytes.size(), &first_buffer) == RAC_SUCCESS,
+                "First cancel should succeed");
+    rac_proto_buffer_free(&first_buffer);
+
+    rav1::DownloadProgress cancelled;
+    ASSERT_TRUE(wait_for_terminal(start.task_id(), &cancelled), "Cancelled task should terminal");
+    ASSERT_TRUE(cancelled.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Task should be cancelled");
+    const int64_t preserved_bytes = cancelled.bytes_downloaded();
+    ASSERT_TRUE(preserved_bytes > 0, "Cancelled progress should preserve partial byte count");
+
+    rav1::DownloadCancelRequest second_cancel;
+    second_cancel.set_task_id(start.task_id());
+    second_cancel.set_delete_partial_bytes(true);
+    std::string second_bytes = serialize_msg(second_cancel);
+    rac_proto_buffer_t second_buffer;
+    rac_proto_buffer_init(&second_buffer);
+    rac::download::set_partial_delete_failure_for_test(true);
+    const rac_result_t second_rc = rac_download_cancel_proto(
+        reinterpret_cast<const uint8_t*>(second_bytes.data()), second_bytes.size(),
+        &second_buffer);
+    rac::download::set_partial_delete_failure_for_test(false);
+    ASSERT_TRUE(second_rc == RAC_SUCCESS, "Second cancel should succeed");
+    rav1::DownloadCancelResult second_result;
+    ASSERT_TRUE(parse_cancel(second_buffer, &second_result), "Second cancel result should parse");
+    ASSERT_TRUE(second_result.has_error() == false, "Repeated cancel should report success");
+    ASSERT_TRUE(second_result.partial_bytes_deleted() == 0,
+                "Failed removal should report zero deleted bytes");
+    rac_proto_buffer_free(&second_buffer);
+    ASSERT_TRUE(std::ifstream(part_path).good(), "Failed removal should keep the partial file");
+
+    rav1::DownloadProgress refreshed;
+    ASSERT_TRUE(poll_progress(start.task_id(), &refreshed), "Stored progress should be readable");
+    ASSERT_TRUE(refreshed.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Repeated cancel should keep CANCELLED state");
+    ASSERT_TRUE(refreshed.bytes_downloaded() == preserved_bytes,
+                "Failed removal should retain the accounted partial bytes");
+
+    rav1::DownloadCancelRequest third_cancel;
+    third_cancel.set_task_id(start.task_id());
+    third_cancel.set_delete_partial_bytes(true);
+    std::string third_bytes = serialize_msg(third_cancel);
+    rac_proto_buffer_t third_buffer;
+    rac_proto_buffer_init(&third_buffer);
+    ASSERT_TRUE(rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(third_bytes.data()),
+                                          third_bytes.size(), &third_buffer) == RAC_SUCCESS,
+                "Third cancel should succeed");
+    rav1::DownloadCancelResult third_result;
+    ASSERT_TRUE(parse_cancel(third_buffer, &third_result), "Third cancel result should parse");
+    ASSERT_TRUE(third_result.has_error() == false, "Third cancel should report success");
+    ASSERT_TRUE(third_result.partial_bytes_deleted() > 0,
+                "Third cancel should delete the retained partial");
+    rac_proto_buffer_free(&third_buffer);
+    ASSERT_TRUE(poll_progress(start.task_id(), &refreshed), "Stored progress should be readable");
+    ASSERT_TRUE(refreshed.bytes_downloaded() == 0,
+                "Stored progress should report zero retained bytes after deletion");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_repeated_cancel_preserves_multifile_progress() {
+    TestResult r;
+    r.test_name = "proto_repeated_cancel_preserves_multifile_progress";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 50;
+    fake.success_gate_url = "part1.bin";
+    fake.success_gate_enabled = true;
+    ScopedFakeTransport scoped(&fake);
+
+    struct ScopedWorkerCleanup {
+        explicit ScopedWorkerCleanup(FakeTransport* transport) : fake(transport) {}
+        FakeTransport* fake = nullptr;
+        std::string task_id;
+        bool armed = true;
+        ~ScopedWorkerCleanup() {
+            if (!armed) {
+                return;
+            }
+            if (fake) {
+                std::lock_guard<std::mutex> lock(fake->success_gate_mutex);
+                fake->success_gate_open = true;
+                fake->success_gate_cv.notify_all();
+            }
+            if (task_id.empty()) {
+                return;
+            }
+            rav1::DownloadCancelRequest cancel;
+            cancel.set_task_id(task_id);
+            cancel.set_delete_partial_bytes(true);
+            const std::string cancel_bytes = serialize_msg(cancel);
+            rac_proto_buffer_t buffer;
+            rac_proto_buffer_init(&buffer);
+            (void)rac_download_cancel_proto(
+                reinterpret_cast<const uint8_t*>(cancel_bytes.data()), cancel_bytes.size(),
+                &buffer);
+            rac_proto_buffer_free(&buffer);
+            rav1::DownloadProgress terminal;
+            (void)wait_for_terminal(task_id, &terminal);
+        }
+    } worker_cleanup(&fake);
+
+    std::string base_dir = create_temp_dir("proto_repeated_cancel_multifile");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    char models_dir[4096];
+    ASSERT_TRUE(rac_model_paths_get_models_directory(models_dir, sizeof(models_dir)) ==
+                    RAC_SUCCESS,
+                "Models directory should resolve");
+    const std::string model_dir =
+        std::string(models_dir) + "/proto-multifile-repeat-cancel";
+    const int64_t file_bytes = static_cast<int64_t>(fake.payload.size());
+
+    rav1::DownloadPlanResult plan;
+    plan.set_can_start(true);
+    plan.set_model_id("proto-multifile-repeat-cancel");
+    plan.set_total_bytes(file_bytes * 2);
+    auto add_plan_file = [&](const char* name, const char* storage_key, bool extraction) {
+        rav1::DownloadFilePlan* file = plan.add_files();
+        file->mutable_file()->set_url(std::string("http://fake/success/") + name);
+        file->mutable_file()->set_filename(name);
+        file->set_storage_key(storage_key);
+        file->set_destination_path(model_dir + "/" + name);
+        file->set_expected_bytes(file_bytes);
+        file->set_requires_extraction(extraction);
+    };
+    add_plan_file("part0.bin", "key-0", false);
+    // Extraction disables the parallel worker so the first file completes
+    // before the second one starts.
+    add_plan_file("part1.bin", "key-1", true);
+
+    rav1::DownloadStartResult start;
+    ASSERT_TRUE(start_from_plan(plan, &start), "Start should succeed");
+    worker_cleanup.task_id = start.task_id();
+    ASSERT_TRUE(start.accepted(), "Start should be accepted");
+
+    bool second_file_blocked = false;
+    {
+        std::unique_lock<std::mutex> lock(fake.success_gate_mutex);
+        second_file_blocked = fake.success_gate_cv.wait_for(
+            lock, std::chrono::seconds(5), [&] { return fake.success_gate_waiting; });
+    }
+    if (!second_file_blocked) {
+        {
+            std::lock_guard<std::mutex> lock(fake.success_gate_mutex);
+            fake.success_gate_open = true;
+            fake.success_gate_cv.notify_all();
+        }
+        // The worker is detached; stop it and wait for a terminal state before
+        // returning so ScopedFakeTransport and fake outlive the worker.
+        rav1::DownloadCancelRequest cleanup_cancel;
+        cleanup_cancel.set_task_id(start.task_id());
+        cleanup_cancel.set_delete_partial_bytes(true);
+        std::string cleanup_bytes = serialize_msg(cleanup_cancel);
+        rac_proto_buffer_t cleanup_buffer;
+        rac_proto_buffer_init(&cleanup_buffer);
+        (void)rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(cleanup_bytes.data()),
+                                        cleanup_bytes.size(), &cleanup_buffer);
+        rac_proto_buffer_free(&cleanup_buffer);
+        rav1::DownloadProgress cleanup_progress;
+        (void)wait_for_terminal(start.task_id(), &cleanup_progress);
+    }
+    ASSERT_TRUE(second_file_blocked, "Second file should block at the transfer gate");
+    rav1::DownloadProgress partial;
+    ASSERT_TRUE(poll_progress(start.task_id(), &partial), "Partial progress should be readable");
+    ASSERT_TRUE(partial.current_file_index() == 1 && partial.bytes_downloaded() > file_bytes &&
+                    partial.bytes_downloaded() < file_bytes * 2,
+                "Second file should be partially downloaded before cancel");
+
+    rav1::DownloadCancelRequest first_cancel;
+    first_cancel.set_task_id(start.task_id());
+    first_cancel.set_delete_partial_bytes(false);
+    rav1::DownloadCancelResult first_result;
+    rac_result_t first_rc = RAC_ERROR_UNKNOWN;
+    bool first_parsed = false;
+    std::atomic<bool> cancel_started{false};
+    std::thread cancel_thread([&] {
+        cancel_started.store(true, std::memory_order_release);
+        std::string first_bytes = serialize_msg(first_cancel);
+        rac_proto_buffer_t first_buffer;
+        rac_proto_buffer_init(&first_buffer);
+        first_rc = rac_download_cancel_proto(
+            reinterpret_cast<const uint8_t*>(first_bytes.data()), first_bytes.size(),
+            &first_buffer);
+        if (first_rc == RAC_SUCCESS) {
+            first_parsed = parse_cancel(first_buffer, &first_result);
+        }
+        rac_proto_buffer_free(&first_buffer);
+    });
+    while (!cancel_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    // Give the cancel call time to set cancel_requested before the worker
+    // resumes; the per-chunk delay keeps the file from finishing first.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        std::lock_guard<std::mutex> lock(fake.success_gate_mutex);
+        fake.success_gate_open = true;
+        fake.success_gate_cv.notify_all();
+    }
+    cancel_thread.join();
+    ASSERT_TRUE(first_rc == RAC_SUCCESS, "First cancel should succeed");
+    ASSERT_TRUE(first_parsed, "First cancel result should parse");
+    ASSERT_TRUE(first_result.partial_bytes_preserved(),
+                "First cancel should preserve the second file partial");
+
+    rav1::DownloadProgress cancelled;
+    ASSERT_TRUE(wait_for_terminal(start.task_id(), &cancelled), "Cancelled task should terminal");
+    ASSERT_TRUE(cancelled.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Task should be cancelled");
+    ASSERT_TRUE(cancelled.current_file_index() == 1,
+                "Cancelled progress should point at the second file");
+    ASSERT_TRUE(cancelled.storage_key() == "key-1",
+                "Cancelled progress should keep the second file storage key");
+    ASSERT_TRUE(cancelled.current_file_name() == "part1.bin",
+                "Cancelled progress should keep the second file name");
+    ASSERT_TRUE(cancelled.bytes_downloaded() > file_bytes,
+                "Cancelled progress should include the second file partial");
+    ASSERT_TRUE(cancelled.bytes_downloaded() < file_bytes * 2,
+                "Cancelled progress should stay below the full plan size");
+
+    rav1::DownloadCancelRequest second_cancel;
+    second_cancel.set_task_id(start.task_id());
+    second_cancel.set_delete_partial_bytes(true);
+    std::string second_bytes = serialize_msg(second_cancel);
+    rac_proto_buffer_t second_buffer;
+    rac_proto_buffer_init(&second_buffer);
+    ASSERT_TRUE(rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(second_bytes.data()),
+                                          second_bytes.size(), &second_buffer) == RAC_SUCCESS,
+                "Second cancel should succeed");
+    rav1::DownloadCancelResult second_result;
+    ASSERT_TRUE(parse_cancel(second_buffer, &second_result), "Second cancel result should parse");
+    ASSERT_TRUE(second_result.has_error() == false, "Repeated cancel should report success");
+    ASSERT_TRUE(second_result.partial_bytes_deleted() > 0,
+                "Repeated cancel should delete the second file partial");
+    ASSERT_TRUE(!second_result.partial_bytes_preserved(),
+                "Repeated cancel should report no preserved bytes");
+    rac_proto_buffer_free(&second_buffer);
+
+    rav1::DownloadProgress refreshed;
+    ASSERT_TRUE(poll_progress(start.task_id(), &refreshed), "Stored progress should be readable");
+    ASSERT_TRUE(refreshed.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "Repeated cancel should keep CANCELLED state");
+    ASSERT_TRUE(refreshed.bytes_downloaded() == file_bytes,
+                "Repeated cancel should keep completed-file bytes");
+    ASSERT_TRUE(refreshed.current_file_index() == cancelled.current_file_index(),
+                "Repeated cancel should preserve current file index");
+    ASSERT_TRUE(refreshed.storage_key() == cancelled.storage_key(),
+                "Repeated cancel should preserve storage key");
+    ASSERT_TRUE(refreshed.current_file_name() == cancelled.current_file_name(),
+                "Repeated cancel should preserve current file name");
+    ASSERT_TRUE(refreshed.total_bytes() == cancelled.total_bytes(),
+                "Repeated cancel should preserve total bytes");
+
+    worker_cleanup.armed = false;
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_cancel_stopped_task_keeps_restarted_sidecar() {
+    TestResult r;
+    r.test_name = "proto_cancel_stopped_task_keeps_restarted_sidecar";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 50;
+    fake.success_gate_url = "model.gguf";
+    fake.success_gate_enabled = true;
+    ScopedFakeTransport scoped(&fake);
+    ActiveDownloadCleanup cleanup{&fake, ""};
+
+    std::string base_dir = create_temp_dir("proto_restarted_sidecar");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-restarted-sidecar", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+    const std::string part_path = plan.files(0).destination_path() + ".part";
+
+    rav1::DownloadStartResult first_start;
+    ASSERT_TRUE(start_from_plan(plan, &first_start), "First start should succeed");
+    cleanup.task_id = first_start.task_id();
+    ASSERT_TRUE(first_start.accepted(), "First start should be accepted");
+    bool reached_gate = false;
+    {
+        std::unique_lock<std::mutex> lock(fake.success_gate_mutex);
+        reached_gate = fake.success_gate_cv.wait_for(
+            lock, std::chrono::seconds(5), [&] { return fake.success_gate_waiting; });
+    }
+    rac_result_t first_rc = RAC_ERROR_UNKNOWN;
+    if (reached_gate) {
+        std::atomic<bool> cancel_started{false};
+        std::thread cancel_thread([&] {
+            cancel_started.store(true, std::memory_order_release);
+            rav1::DownloadCancelRequest first_cancel;
+            first_cancel.set_task_id(first_start.task_id());
+            first_cancel.set_delete_partial_bytes(false);
+            const std::string first_bytes = serialize_msg(first_cancel);
+            rac_proto_buffer_t first_buffer;
+            rac_proto_buffer_init(&first_buffer);
+            first_rc = rac_download_cancel_proto(
+                reinterpret_cast<const uint8_t*>(first_bytes.data()), first_bytes.size(),
+                &first_buffer);
+            rac_proto_buffer_free(&first_buffer);
+        });
+        while (!cancel_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        {
+            std::lock_guard<std::mutex> lock(fake.success_gate_mutex);
+            fake.success_gate_open = true;
+            fake.success_gate_cv.notify_all();
+        }
+        cancel_thread.join();
+    } else {
+        std::lock_guard<std::mutex> lock(fake.success_gate_mutex);
+        fake.success_gate_open = true;
+        fake.success_gate_cv.notify_all();
+    }
+    ASSERT_TRUE(reached_gate, "First task should block at the transfer gate");
+    ASSERT_TRUE(first_rc == RAC_SUCCESS, "First cancel should succeed");
+    rav1::DownloadProgress first_terminal;
+    ASSERT_TRUE(wait_for_terminal(first_start.task_id(), &first_terminal),
+                "First task should terminal");
+    ASSERT_TRUE(first_terminal.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "First task should be cancelled");
+    ASSERT_TRUE(std::ifstream(part_path).good(), "First cancel should preserve the sidecar");
+    cleanup.task_id.clear();
+    {
+        std::lock_guard<std::mutex> lock(fake.success_gate_mutex);
+        fake.success_gate_open = false;
+        fake.success_gate_waiting = false;
+    }
+
+    rav1::DownloadStartResult second_start;
+    ASSERT_TRUE(start_from_plan(plan, &second_start), "Restarted start should succeed");
+    cleanup.task_id = second_start.task_id();
+    ASSERT_TRUE(second_start.accepted(), "Restarted start should be accepted");
+    ASSERT_TRUE(second_start.task_id() != first_start.task_id(),
+                "Restarted start should create a new task");
+    ASSERT_TRUE(wait_for_success_gate(&fake),
+                "Restarted transfer should block at the gate before repeated cancel");
+
+    rav1::DownloadCancelRequest repeat_cancel;
+    repeat_cancel.set_task_id(first_start.task_id());
+    repeat_cancel.set_delete_partial_bytes(true);
+    std::string repeat_bytes = serialize_msg(repeat_cancel);
+    rac_proto_buffer_t repeat_buffer;
+    rac_proto_buffer_init(&repeat_buffer);
+    ASSERT_TRUE(rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(repeat_bytes.data()),
+                                          repeat_bytes.size(), &repeat_buffer) == RAC_SUCCESS,
+                "Repeated cancel of stopped task should succeed");
+    rav1::DownloadCancelResult repeat_result;
+    ASSERT_TRUE(parse_cancel(repeat_buffer, &repeat_result),
+                "Repeated cancel result should parse");
+    ASSERT_TRUE(repeat_result.partial_bytes_deleted() == 0,
+                "Repeated cancel must not delete a sidecar owned by the restarted task");
+    rac_proto_buffer_free(&repeat_buffer);
+    ASSERT_TRUE(std::ifstream(part_path).good(),
+                "Restarted task's sidecar should survive the stopped task's cancel");
+    open_success_gate(&fake);
+
+    rav1::DownloadProgress second_terminal;
+    ASSERT_TRUE(wait_for_terminal(second_start.task_id(), &second_terminal),
+                "Restarted task should terminal");
+    ASSERT_TRUE(second_terminal.state() == rav1::DOWNLOAD_STATE_COMPLETED,
+                "Restarted task should complete using its sidecar");
+    ASSERT_TRUE(second_terminal.bytes_downloaded() ==
+                    static_cast<int64_t>(fake.payload.size()),
+                "Restarted task should report the full payload");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_cancel_running_from_progress_callback() {
+    TestResult r;
+    r.test_name = "proto_cancel_running_from_progress_callback";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 5;
+    ScopedFakeTransport scoped(&fake);
+
+    std::string base_dir = create_temp_dir("proto_reentrant_cancel_running");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-cancel-running", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+
+    CancelRunningState state;
+    {
+        ScopedRawProgressCallback progress_scope(cancel_running_cb, &state);
+
+        rav1::DownloadStartResult start;
+        ASSERT_TRUE(start_from_plan(plan, &start), "Start should return result");
+        ASSERT_TRUE(start.accepted(), "Start should be accepted");
+
+        bool returned = false;
+        bool cancel_ok = false;
+        bool cancel_was_running = false;
+        {
+            std::unique_lock<std::mutex> lock(state.mutex);
+            returned = state.cv.wait_for(lock, std::chrono::seconds(5),
+                                         [&] { return state.cancel_returned; });
+            cancel_ok = state.cancel_ok;
+            cancel_was_running = state.cancel_was_running;
+        }
+        ASSERT_TRUE(returned, "Cancelling a running task from its progress callback must return");
+        ASSERT_TRUE(cancel_ok,
+                    "Cancel from the progress callback should succeed without timing out");
+        ASSERT_TRUE(cancel_was_running, "Cancel should observe the running task");
+
+        rav1::DownloadProgress terminal;
+        ASSERT_TRUE(wait_for_terminal(start.task_id(), &terminal), "Task should terminal");
+        ASSERT_TRUE(terminal.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                    "Task should end in CANCELLED");
+        ASSERT_TRUE(terminal.bytes_downloaded() <
+                        static_cast<int64_t>(fake.payload.size()),
+                    "Cancelled task should stop before downloading the whole payload");
+    }
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+static TestResult test_proto_clear_progress_callback_waits_for_inflight() {
+    TestResult r;
+    r.test_name = "proto_clear_progress_callback_waits_for_inflight";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 1;
+    ScopedFakeTransport scoped(&fake);
+
+    std::string base_dir = create_temp_dir("proto_clear_waits");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-clear-waits", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+
+    BlockingProgressState state;
+    ScopedRawProgressCallback progress_scope(blocking_progress_cb, &state);
+    std::thread starter;
+    std::thread clearer;
+    BlockingProgressCleanup cleanup{&state, &starter, &clearer};
+
+    // Start on a helper thread: the worker can enter the blocking callback
+    // before the start call's own emit_progress runs, which would otherwise
+    // leave the test thread waiting on the sink lock held by the callback.
+    starter = std::thread([&] {
+        rav1::DownloadStartResult start;
+        const bool ok = start_from_plan(plan, &start);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.start_ok = ok && start.accepted();
+        state.task_id = start.task_id();
+        state.cv.notify_all();
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                      [&] { return state.entered; }),
+                    "Worker should enter the blocking progress callback");
+    }
+
+    clearer = std::thread([&] {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.clear_started = true;
+        }
+        state.cv.notify_all();
+        rac_download_set_progress_proto_callback(nullptr, nullptr);
+        state.clear_returned.store(true);
+    });
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                      [&] { return state.clear_started; }),
+                    "Clear thread should start");
+    }
+    for (int i = 0; i < 5000 &&
+                    rac::download::progress_callback_setter_waiters_for_test() == 0;
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool setter_reached = rac::download::progress_callback_setter_waiters_for_test() > 0;
+    const bool returned_while_blocked = state.clear_returned.load();
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+    clearer.join();
+    starter.join();
+
+    ASSERT_TRUE(setter_reached, "Clear thread should be blocked inside the setter");
+    ASSERT_TRUE(!returned_while_blocked,
+                "Clearing the callback must wait for an in-flight callback on another thread");
+    ASSERT_TRUE(state.clear_returned.load(), "Clearing should return after the callback finishes");
+
+    std::string task_id;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ASSERT_TRUE(state.start_ok, "Start should be accepted");
+        task_id = state.task_id;
+    }
+    rav1::DownloadProgress terminal;
+    ASSERT_TRUE(wait_for_terminal(task_id, &terminal), "Download should finish");
+    ASSERT_TRUE(terminal.state() == rav1::DOWNLOAD_STATE_COMPLETED,
+                "Download should complete after the callback is cleared");
 
     remove_dir(base_dir);
     r.passed = true;
@@ -1781,6 +2942,24 @@ int main(int argc, char** argv) {
         suite.add("proto_start_no_adapter", test_proto_start_no_adapter);
         suite.add("proto_start_progress_callback_complete",
                   test_proto_start_progress_callback_complete);
+        suite.add("proto_start_from_progress_callback",
+                  test_proto_start_from_progress_callback);
+        suite.add("proto_cancel_failed_from_progress_callback",
+                  test_proto_cancel_failed_from_progress_callback);
+        suite.add("proto_cancel_every_event_stops_drain",
+                  test_proto_cancel_every_event_stops_drain);
+        suite.add("proto_repeated_cancel_refreshes_stored_progress",
+                  test_proto_repeated_cancel_refreshes_stored_progress);
+        suite.add("proto_repeated_cancel_keeps_progress_when_delete_fails",
+                  test_proto_repeated_cancel_keeps_progress_when_delete_fails);
+        suite.add("proto_repeated_cancel_preserves_multifile_progress",
+                  test_proto_repeated_cancel_preserves_multifile_progress);
+        suite.add("proto_cancel_stopped_task_keeps_restarted_sidecar",
+                  test_proto_cancel_stopped_task_keeps_restarted_sidecar);
+        suite.add("proto_cancel_running_from_progress_callback",
+                  test_proto_cancel_running_from_progress_callback);
+        suite.add("proto_clear_progress_callback_waits_for_inflight",
+                  test_proto_clear_progress_callback_waits_for_inflight);
         suite.add("proto_nested_multifile_reports_model_root",
                   test_proto_nested_multifile_reports_model_root);
         // #4 parallel download retry-with-resume (shared execute_stream_with_retry).
