@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "features/common/utf8_stream_boundary.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/embeddings/rac_embeddings_service.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -175,6 +176,7 @@ struct LLMStreamCtx {
     const RAGTokenSink* on_token;
     const std::atomic<bool>* cancel_requested;
     std::atomic<bool>* consumer_stop_requested;
+    rac::tokens::Utf8Assembler utf8;
 };
 
 rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
@@ -184,8 +186,10 @@ rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
     if (!ctx)
         return RAC_TRUE;
 
-    // Ignore empty finals / terminal signals — only accumulate non-final tokens.
+    // Terminal signal: nothing more is coming to finish a character the
+    // assembler is still holding, so drop the unfinished tail.
     if (is_final) {
+        ctx->utf8.flush();
         return RAC_TRUE;
     }
     if (!token)
@@ -199,7 +203,14 @@ rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
         return RAC_FALSE;
     }
 
-    const std::string s(token);
+    // Rejoin characters split across chunks and replace invalid bytes before
+    // the text reaches the answer or the token sink: both become proto string
+    // fields, which must hold valid UTF-8. An empty result means the chunk's
+    // bytes are held for the next one.
+    const std::string s = rac::tokens::feed_valid_utf8(ctx->utf8, token);
+    if (s.empty()) {
+        return RAC_TRUE;
+    }
     ctx->accumulated_answer->append(s);
 
     if (ctx->on_token && *ctx->on_token) {
