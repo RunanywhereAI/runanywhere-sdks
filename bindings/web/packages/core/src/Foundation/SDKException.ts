@@ -20,6 +20,7 @@ import {
   SDKError as SDKErrorCodec,
   type SDKError as ProtoSDKError,
 } from '@runanywhere/proto-ts/errors';
+import type { ToolCallingResult } from '@runanywhere/proto-ts/tool_calling';
 import { categoryForCode } from '@runanywhere/proto-ts/convenience/errors_category';
 import { ProtoWasmBridge, type ProtoWasmModule } from '../runtime/ProtoWasm.js';
 import { SDKLogger } from './SDKLogger.js';
@@ -73,7 +74,19 @@ function componentForCode(code: number): string {
 export class SDKException extends Error {
   readonly proto: ProtoSDKError;
 
-  constructor(codeOrProto: number | ProtoSDKError, message?: string, details?: string) {
+  /**
+   * Failed tool-calling result carrying the calls and results that completed
+   * before the session stopped (e.g. a queued batch call was rejected). Set
+   * by {@link SDKException.fromToolCallingResult}; undefined otherwise.
+   */
+  readonly partialResult?: ToolCallingResult;
+
+  constructor(
+    codeOrProto: number | ProtoSDKError,
+    message?: string,
+    details?: string,
+    partialResult?: ToolCallingResult,
+  ) {
     if (typeof codeOrProto === 'number') {
       const code = codeOrProto;
       const msg = message ?? `SDK error: ${code}`;
@@ -97,6 +110,7 @@ export class SDKException extends Error {
       this.name = 'SDKException';
       this.proto = codeOrProto;
     }
+    this.partialResult = partialResult;
   }
 
   /** The positive proto ErrorCode value. Mirrors Swift `SDKException.code`
@@ -238,6 +252,19 @@ export class SDKException extends Error {
    * Web-platform-specific WASM bridge primitive — no Swift counterpart by design. */
   static fromCode(code: number, message: string, details?: string): SDKException {
     return new SDKException(code, message, details);
+  }
+
+  /**
+   * Build an SDKException from a failed tool-calling result (`errorCode !== 0`),
+   * keeping the calls and results completed before the failure on
+   * {@link partialResult}. Mirrors the run loop's `ToolCallingResult` error shape.
+   */
+  static fromToolCallingResult(result: ToolCallingResult): SDKException {
+    const code = result.errorCode !== 0
+      ? result.errorCode
+      : -ProtoErrorCode.ERROR_CODE_BACKEND_ERROR;
+    const message = result.errorMessage || 'Tool-calling session failed';
+    return new SDKException(code, message, undefined, result);
   }
 
   /**

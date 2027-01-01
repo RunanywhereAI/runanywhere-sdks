@@ -372,7 +372,11 @@ void emit_error_event(ToolCallingSession& session, int32_t c_abi_code, const std
     emit_event(session, std::move(event));
 }
 
-void emit_final_event(ToolCallingSession& session, bool is_complete) {
+// Emits the terminal ToolCallingResult. A non-zero error_code marks a failed
+// session whose result still carries every call/result recorded so far, the
+// same shape the run loop returns for policy, validation and budget failures.
+void emit_final_event(ToolCallingSession& session, bool is_complete, int32_t error_code = 0,
+                      const std::string& error_message = {}) {
     runanywhere::v1::ToolCallingSessionEvent event;
     auto* final_result = event.mutable_final_result();
     final_result->set_text(session.final_text);
@@ -387,6 +391,10 @@ void emit_final_event(ToolCallingSession& session, bool is_complete) {
     }
     final_result->set_is_complete(is_complete);
     final_result->set_iterations_used(static_cast<int32_t>(session.iteration));
+    if (error_code != 0) {
+        final_result->set_error_code(error_code);
+        final_result->set_error_message(error_message);
+    }
     // Propagate the last producer/commons reason. Never invent TOOL_CALLS /
     // STOP from the call-list size.
     final_result->set_finish_reason(session.last_finish_reason);
@@ -631,10 +639,11 @@ validate_tool_call(const ToolCallingSession& session, const runanywhere::v1::Too
 }
 
 // Records a call rejected by tool-choice policy or schema validation: the call
-// and a failed ToolResult stay in the transcript, the error is published, and
-// the session becomes terminal.
+// stays in the transcript, a failed ToolResult is recorded in auto-execution
+// mode only, the error is published, and the session becomes terminal.
 void fail_tool_call(ToolCallingSession& session, const runanywhere::v1::ToolCall& tool_call,
                     const std::string& message) {
+    const bool had_prior_calls = !session.all_tool_calls.empty();
     runanywhere::v1::ToolResult failed;
     failed.set_tool_call_id(tool_call.id());
     failed.set_name(tool_call.name());
@@ -643,9 +652,17 @@ void fail_tool_call(ToolCallingSession& session, const runanywhere::v1::ToolCall
     failed.set_started_at_ms(now_ms());
     failed.set_completed_at_ms(now_ms());
     session.all_tool_calls.push_back(tool_call);
-    session.all_tool_results.push_back(failed);
+    if (session.auto_execute) {
+        session.all_tool_results.push_back(failed);
+    }
 
-    emit_error_event(session, RAC_ERROR_VALIDATION_FAILED, message);
+    if (had_prior_calls) {
+        // Partway through a batch or a later turn: report the completed calls
+        // and results with the error instead of dropping them.
+        emit_final_event(session, false, RAC_ERROR_VALIDATION_FAILED, message);
+    } else {
+        emit_error_event(session, RAC_ERROR_VALIDATION_FAILED, message);
+    }
     session.pending_tool_calls.clear();
     session.pending_tool_call_id.clear();
     session.pending_tool_name.clear();
@@ -661,7 +678,9 @@ bool check_tool_call_budget(ToolCallingSession& session) {
     if (session.all_tool_calls.size() < session.max_tool_calls) {
         return true;
     }
-    emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
+    // The budget can only be exceeded after at least one call was admitted, so
+    // report the calls and results recorded so far with the error.
+    emit_final_event(session, false, RAC_ERROR_VALIDATION_FAILED,
                      "model requested another tool after max_tool_calls was reached");
     session.pending_tool_calls.clear();
     session.pending_tool_call_id.clear();
@@ -845,7 +864,7 @@ void run_generate_loop(ToolCallingSession& session) {
     // Cross-turn constraint: every call parsed from this generation is one
     // batch, so the check keys off the count recorded before the batch.
     if (!session.all_tool_calls.empty() && !session.keep_tools_available) {
-        emit_error_event(session, RAC_ERROR_VALIDATION_FAILED,
+        emit_final_event(session, false, RAC_ERROR_VALIDATION_FAILED,
                          "model requested another tool after tools were removed");
         session.pending_tool_calls.clear();
         session.state = SessionState::kFailed;

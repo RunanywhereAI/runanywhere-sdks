@@ -14,6 +14,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:protobuf/protobuf.dart' show GeneratedMessageGenericExtensions;
+import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/convenience/ra_convenience.dart';
 import 'package:runanywhere/generated/finish_reason.pbenum.dart'
@@ -346,8 +347,15 @@ class RunAnywhereTools {
             }
             break;
           case ToolCallingSessionEvent_Kind.finalResult:
+            final result = event.finalResult;
             if (!completer.isCompleted) {
-              completer.complete(event.finalResult);
+              if (result.errorCode != 0) {
+                completer.completeError(
+                  SDKException.fromToolCallingResult(result),
+                );
+              } else {
+                completer.complete(result);
+              }
             }
             await sub.cancel();
             break;

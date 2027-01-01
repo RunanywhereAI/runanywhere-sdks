@@ -38,6 +38,7 @@ import {
   ToolCallingSessionStepWithResultRequest,
   ToolChoiceMode,
   ToolDefinition,
+  ToolResult,
   ToolValue,
   ToolValueJSON,
   type ToolCall as ProtoToolCall,
@@ -380,6 +381,39 @@ function errorEvent(): ToolCallingSessionEvent {
   });
 }
 
+// #1572: a session that fails partway through a batch emits final_result with
+// error_code/error_message set plus the calls and results recorded so far.
+function failedBatchFinalResultEvent(): ToolCallingSessionEvent {
+  return ToolCallingSessionEvent.fromPartial({
+    seq: 4,
+    finalResult: ToolCallingResult.fromPartial({
+      text: '',
+      toolCalls: [
+        ToolCall.fromPartial({ id: 'call-first', name: 'first', argumentsJson: '{}' }),
+        ToolCall.fromPartial({ id: 'call-second', name: 'second', argumentsJson: '{}' }),
+      ],
+      toolResults: [
+        ToolResult.fromPartial({
+          toolCallId: 'call-first',
+          name: 'first',
+          resultJson: '{"ok":true}',
+          isError: false,
+        }),
+        ToolResult.fromPartial({
+          toolCallId: 'call-second',
+          name: 'second',
+          isError: true,
+          error: 'second failed validation',
+        }),
+      ],
+      isComplete: false,
+      iterationsUsed: 1,
+      errorCode: -250,
+      errorMessage: 'second failed validation',
+    }),
+  });
+}
+
 // `ToolDefinition.parameters` is now ONE JSON-Schema string (not a structured
 // array); `ToolParameterType` and `.examples` were deleted outright
 // (idl/tool_calling.proto).
@@ -569,6 +603,41 @@ describe('ToolCalling decode/encode (via generateWithTools wire round-trip)', ()
     // returns a ToolResult with success=false + an error message; the
     // generator pipes that into step_with_result's `error` field.
     expect(module.capturedStepRequests[0]!.error).toBe('tool blew up');
+  });
+
+  it('throws SDKException carrying the completed calls and results when a batch fails partway', async () => {
+    const module = makeFakeModule({
+      onCreate: [toolCallEvent('echo', { value: 'x' })],
+      onStep: [[failedBatchFinalResultEvent()]],
+    });
+    registerWasmModule(['tool-calling'], module);
+
+    ToolCalling.registerTool(
+      ToolDefinition.fromPartial({ name: 'echo', description: '', parameters: '' }),
+      async (args) => ({ echoed: args['value']! }),
+    );
+
+    let captured: unknown;
+    try {
+      await ToolCalling.generateWithTools('use echo', {
+        tools: [ToolDefinition.fromPartial({ name: 'echo' })],
+      });
+    } catch (err) {
+      captured = err;
+    }
+
+    expect(captured).toBeInstanceOf(SDKException);
+    const sdkErr = captured as SDKException;
+    expect(sdkErr.code).toBe(ProtoErrorCode.ERROR_CODE_VALIDATION_FAILED);
+    expect(sdkErr.cAbiCode).toBe(-ProtoErrorCode.ERROR_CODE_VALIDATION_FAILED);
+    expect(sdkErr.message).toBe('second failed validation');
+    expect(sdkErr.partialResult?.toolCalls).toHaveLength(2);
+    expect(sdkErr.partialResult?.toolResults).toHaveLength(2);
+    expect(sdkErr.partialResult?.toolResults[0]?.resultJson).toBe('{"ok":true}');
+    expect(sdkErr.partialResult?.toolResults[1]?.isError).toBe(true);
+    expect(sdkErr.partialResult?.isComplete).toBe(false);
+    expect(module.activeCallbackIds.size).toBe(0);
+    expect(module.destroyHandles).toHaveLength(1);
   });
 });
 
