@@ -105,7 +105,7 @@ final class HandleStreamAdapterTests: XCTestCase {
         )
 
         let consumer = Task {
-            for await _ in adapter.stream() {
+            for try await _ in adapter.stream() {
                 // No events are delivered; we drive teardown via cancel().
             }
         }
@@ -150,10 +150,10 @@ final class HandleStreamAdapterTests: XCTestCase {
         )
 
         let consumerCount = 10
-        var consumers: [Task<Void, Never>] = []
+        var consumers: [Task<Void, Error>] = []
         for _ in 0..<consumerCount {
             consumers.append(Task {
-                for await _ in adapter.stream() {
+                for try await _ in adapter.stream() {
                     // never delivered
                 }
             })
@@ -213,10 +213,18 @@ final class HandleStreamAdapterTests: XCTestCase {
         // iterations because the rollback finishes every pending
         // continuation (including this one) before stream() returns.
         var deliveredEventCount = 0
-        for await _ in adapter.stream() {
-            deliveredEventCount += 1
+        var refusal: Error?
+        do {
+            for try await _ in adapter.stream() {
+                deliveredEventCount += 1
+            }
+        } catch {
+            refusal = error
         }
 
+        let sdkRefusal = refusal as? SDKException
+        XCTAssertNotNil(sdkRefusal, "failed install must fail the pending stream with SDKException")
+        XCTAssertEqual(sdkRefusal?.code, .invalidState, "refused registration must report invalidState")
         XCTAssertEqual(
             deliveredEventCount,
             0,
@@ -236,7 +244,7 @@ final class HandleStreamAdapterTests: XCTestCase {
         // A second subscriber must reach register() — proving the state
         // machine rolled back to `.notInstalled`.
         let secondConsumer = Task {
-            for await _ in adapter.stream() {
+            for try await _ in adapter.stream() {
                 // never delivered
             }
         }
@@ -309,12 +317,12 @@ final class HandleStreamAdapterTests: XCTestCase {
         let receivedB = OSAllocatedUnfairLock<[String]>(initialState: [])
 
         let consumerA = Task {
-            for await event in adapterA.stream() {
+            for try await event in adapterA.stream() {
                 receivedA.withLock { $0.append(event.id) }
             }
         }
         let consumerB = Task {
-            for await event in adapterB.stream() {
+            for try await event in adapterB.stream() {
                 receivedB.withLock { $0.append(event.id) }
             }
         }
@@ -407,7 +415,7 @@ final class HandleStreamAdapterTests: XCTestCase {
         )
 
         let consumer = Task {
-            for await _ in adapter.stream() {
+            for try await _ in adapter.stream() {
                 // Drain. The synchronous final byte will fan out here
                 // before the consumer is torn down.
             }
@@ -481,7 +489,7 @@ final class HandleStreamAdapterTests: XCTestCase {
         )
 
         let consumerCount = 5
-        var consumers: [Task<Void, Never>] = []
+        var consumers: [Task<Void, Error>] = []
         for _ in 0..<consumerCount {
             // Construct the stream synchronously so every subscriber is
             // attached before cancellation begins. Starting the Task first
@@ -490,7 +498,7 @@ final class HandleStreamAdapterTests: XCTestCase {
             // create a second, unrelated registration.
             let stream = adapter.stream()
             consumers.append(Task {
-                for await _ in stream {
+                for try await _ in stream {
                     // No events; we cancel below.
                 }
             })

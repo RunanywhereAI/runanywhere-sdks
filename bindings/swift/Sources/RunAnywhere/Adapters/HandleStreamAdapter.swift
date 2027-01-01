@@ -122,7 +122,7 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
             self.isTerminalEvent = isTerminalEvent
         }
 
-        func attach(_ continuation: AsyncStream<Event>.Continuation) -> UUID? {
+        func attach(_ continuation: AsyncThrowingStream<Event, Error>.Continuation) -> UUID? {
             // Insert the continuation BEFORE the C registration runs.
             // The C callback may fire synchronously during register(...)
             // on some platforms; if the continuations dict is empty at
@@ -210,16 +210,21 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
                 // voice path is indistinguishable from a session that simply
                 // never spoke — the failure mode that made a dead voice panel
                 // take an audio recording to diagnose.
-                SDKLogger(category: "HandleStreamAdapter").error(
-                    "Native \(storeKey.streamKey) stream callback registration was refused (rc=\(result)); "
-                        + "subscribers will receive no events"
+                let message =
+                    "Native \(storeKey.streamKey) stream callback registration was refused " +
+                    "(rc=\(result))"
+                SDKLogger(category: "HandleStreamAdapter").error(message)
+                let refusal = SDKException(
+                    code: .invalidState,
+                    message: message,
+                    category: .component
                 )
                 // Roll back: drop every continuation that joined the
                 // in-flight install (so their AsyncStreams finish),
                 // reset the installation flag so a fresh first
                 // subscriber can retry, and release the retain we
                 // optimistically took above.
-                let pending: [AsyncStream<Event>.Continuation] = state.withLock { lockedState in
+                let pending: [AsyncThrowingStream<Event, Error>.Continuation] = state.withLock { lockedState in
                     let values = Array(lockedState.continuations.values)
                     lockedState.continuations.removeAll()
                     lockedState.installation = .notInstalled
@@ -227,7 +232,7 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
                     return values
                 }
                 for continuation in pending {
-                    continuation.finish()
+                    continuation.finish(throwing: refusal)
                 }
                 Unmanaged<HandleFanOut>.fromOpaque(userPtr.rawValue).release()
                 return false
@@ -254,8 +259,18 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
         func deliverBytes(_ bytesPtr: UnsafePointer<UInt8>?, _ bytesLen: Int) {
             guard let bytesPtr = bytesPtr else { return }
             let data = Data(bytes: bytesPtr, count: bytesLen)
-            guard let event = try? Event(serializedBytes: data) else {
-                finishAll()
+            let event: Event
+            do {
+                event = try Event(serializedBytes: data)
+            } catch {
+                finishAll(
+                    throwing: SDKException(
+                        code: .internal,
+                        message: "Native \(streamKey) stream delivered an undecodable event",
+                        category: .component,
+                        underlying: error
+                    )
+                )
                 return
             }
             broadcast(event)
@@ -264,7 +279,7 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
         private func broadcast(_ event: Event) {
             let isFinal = isTerminalEvent?(event) ?? false
 
-            let snapshot: [AsyncStream<Event>.Continuation] = state.withLock { lockedState in
+            let snapshot: [AsyncThrowingStream<Event, Error>.Continuation] = state.withLock { lockedState in
                 let values = Array(lockedState.continuations.values)
                 if isFinal {
                     lockedState.continuations.removeAll()
@@ -284,15 +299,19 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
             }
         }
 
-        private func finishAll() {
-            let snapshot: [AsyncStream<Event>.Continuation] = state.withLock { lockedState in
+        private func finishAll(throwing error: Error? = nil) {
+            let snapshot: [AsyncThrowingStream<Event, Error>.Continuation] = state.withLock { lockedState in
                 let values = Array(lockedState.continuations.values)
                 lockedState.continuations.removeAll()
                 return values
             }
 
             for continuation in snapshot {
-                continuation.finish()
+                if let error {
+                    continuation.finish(throwing: error)
+                } else {
+                    continuation.finish()
+                }
             }
             tearDown()
         }
@@ -317,7 +336,7 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
             // `forceTearDown`, which closes every snapshotted collector.
             let teardown: (
                 ptr: HandleStreamContextPointer?,
-                continuations: [AsyncStream<Event>.Continuation]
+                continuations: [AsyncThrowingStream<Event, Error>.Continuation]
             ) =
                 state.withLock { lockedState in
                     let continuations = Array(lockedState.continuations.values)
@@ -480,8 +499,8 @@ public final class HandleStreamAdapter<Handle: Hashable, Event: Message>: @unche
     ///
     /// Calling `stream()` twice attaches two collectors to the same
     /// per-handle native callback registration.
-    public func stream() -> AsyncStream<Event> {
-        AsyncStream { continuation in
+    public func stream() -> AsyncThrowingStream<Event, Error> {
+        AsyncThrowingStream { continuation in
             let fanOut = Self.fanOut(
                 for: handle,
                 streamKey: streamKey,
@@ -569,7 +588,7 @@ private enum HandleFanOutAttachRole {
 /// context is a retained `Unmanaged` token whose release is serialized with C
 /// callback quiescence.
 private struct HandleFanOutState<Event: Message>: @unchecked Sendable {
-    var continuations: [UUID: AsyncStream<Event>.Continuation] = [:]
+    var continuations: [UUID: AsyncThrowingStream<Event, Error>.Continuation] = [:]
     var userPtr: HandleStreamContextPointer?
     var installation: HandleFanOutInstallation = .notInstalled
 }
