@@ -1094,6 +1094,7 @@ if(TARGET rac_backend_rag)
             RAC_TEST_HAVE_SOLUTIONS=1)
     endif()
     add_test(NAME advanced_modality_proto_abi_tests COMMAND test_advanced_modality_proto_abi)
+    set_tests_properties(advanced_modality_proto_abi_tests PROPERTIES TIMEOUT 90)
 endif()
 
 # --- Lifecycle-aware LoRA proto ABI tests -----------------------------
