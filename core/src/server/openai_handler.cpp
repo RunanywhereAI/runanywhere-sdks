@@ -52,6 +52,7 @@ void eraseNullNestedFields(Json& request) {
         for (auto& message : request["messages"]) {
             eraseNull(message, "name");
             eraseNull(message, "tool_calls");
+            eraseNull(message, "tool_call_id");
         }
     }
     if (request.contains("stream_options"))
