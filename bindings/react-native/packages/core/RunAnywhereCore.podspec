@@ -12,7 +12,8 @@ Pod::Spec.new do |s|
   s.authors      = "RunAnywhere AI"
 
   s.platforms    = { :ios => "17.5" }
-  s.swift_version = "6.2"
+  # The Swift code of this pod does not compile in Swift 6 mode, which "6.2" stands for.
+  s.swift_version = "5.0"
   # TEMP: the source tag is pinned to the last release that was actually
   # tagged, not to s.version. s.version tracks package.json and leads the
   # published release whenever a release republishes only some packages, and
@@ -56,6 +57,9 @@ Pod::Spec.new do |s|
     "cpp/HybridVoiceAgent.hpp",
     "cpp/bridges/**/*.{cpp,hpp}",
   ]
+  # HybridAudioCapture.swift calls this class. add_nitrogen_files below names the public headers,
+  # and a header that is not public is missing in the pod's module, so Swift does not see it.
+  s.public_header_files = ["ios/AudioCaptureLevel.h"]
   s.preserve_paths = [
     "ios/URLSessionHttpTransport/URLSessionHttpTransportImpl.inc.mm",
   ]
@@ -125,10 +129,16 @@ Pod::Spec.new do |s|
   #        table so dlsym(RTLD_DEFAULT, ...) can still find them at runtime.
   #   DEAD_CODE_STRIPPING=NO  belt-and-suspenders: don't let the app target drop
   #        the now-linked-but-unreferenced proto objects.
+  #   _DISCOVER_COMMAND_LINE_LINKER_INPUTS=NO  Xcode takes the path behind
+  #        -force_load as a build input and stops with "Build input file cannot
+  #        be found", because CocoaPods declares RACommons.framework as the
+  #        output of its copy phase and not librac_commons.a
+  #        (https://github.com/CocoaPods/CocoaPods/issues/12090).
   # ---------------------------------------------------------------------------
   s.user_target_xcconfig = {
     "OTHER_LDFLAGS" => '$(inherited) -force_load "${PODS_XCFRAMEWORKS_BUILD_DIR}/RunAnywhereCore/librac_commons.a" -Wl,-export_dynamic',
     "DEAD_CODE_STRIPPING" => "NO",
+    "_DISCOVER_COMMAND_LINE_LINKER_INPUTS" => "NO",
   }
 
   s.libraries = "c++", "archive", "bz2", "z"
