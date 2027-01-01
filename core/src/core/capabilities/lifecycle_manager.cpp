@@ -39,6 +39,8 @@
 #include "rac/core/capabilities/rac_lifecycle.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
+#include "plugin/plugin_registry_internal.h"
+#include "rac/plugin/rac_plugin_entry.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include <map>
@@ -235,6 +237,82 @@ void decompose_service(SDKComponent component, rac_handle_t service, detail::Loa
     }
 }
 
+const void* service_ops_for_primitive(const detail::LoadedModel& entry) {
+    switch (entry.primitive) {
+        case RAC_PRIMITIVE_GENERATE_TEXT:
+            return entry.llm_ops;
+        case RAC_PRIMITIVE_TRANSCRIBE:
+            return entry.stt_ops;
+        case RAC_PRIMITIVE_SYNTHESIZE:
+            return entry.tts_ops;
+        case RAC_PRIMITIVE_DETECT_VOICE:
+            return entry.vad_ops;
+        case RAC_PRIMITIVE_EMBED:
+            return entry.embeddings_ops;
+        case RAC_PRIMITIVE_VLM:
+            return entry.vlm_ops;
+        case RAC_PRIMITIVE_DIFFUSION:
+            return entry.diffusion_ops;
+        case RAC_PRIMITIVE_DIARIZE:
+            return entry.diarization_ops;
+        case RAC_PRIMITIVE_SEGMENT:
+            return entry.segmentation_ops;
+        case RAC_PRIMITIVE_OCR:
+            return entry.ocr_ops;
+        case RAC_PRIMITIVE_DECIDE:
+            return entry.decision_ops;
+        default:
+            return nullptr;
+    }
+}
+
+// Component-loaded services bypass the registry load path that records engine
+// identity, so resolve it from the registered vtable whose ops pointer matches
+// the service's own ops. Lease each candidate before dereferencing it so a
+// concurrent plugin unload cannot unmap the vtable mid-scan. Leave identity
+// empty when no registered vtable matches.
+void record_component_engine_identity(detail::LoadedModel* entry) {
+    const void* ops = service_ops_for_primitive(*entry);
+    if (ops == nullptr) {
+        return;
+    }
+    const rac_engine_vtable_t* plugins[64];
+    size_t count = 0;
+    if (rac_plugin_list(entry->primitive, plugins, 64, &count) != RAC_SUCCESS) {
+        return;
+    }
+    struct LeaseGuard {
+        const rac_engine_vtable_t* vtable;
+        ~LeaseGuard() { rac_plugin_registry_release(vtable); }
+    };
+    for (size_t i = 0; i < count; ++i) {
+        const rac_engine_vtable_t* vt = plugins[i];
+        if (vt == nullptr) {
+            continue;
+        }
+        const rac_engine_manifest_t* manifest = nullptr;
+        if (rac_plugin_registry_acquire(vt, &manifest) != RAC_SUCCESS) {
+            continue;
+        }
+        (void)manifest;
+        LeaseGuard lease{vt};
+        if (rac_engine_vtable_slot(vt, entry->primitive) == ops) {
+            const char* engine_name = vt->metadata.name ? vt->metadata.name : "";
+            entry->actual_device_id = engine_name;
+            entry->actual_device_name =
+                vt->metadata.display_name ? vt->metadata.display_name : engine_name;
+            entry->actual_device_kind = detail::device_kind_for_vtable(vt);
+            entry->runtime_version =
+                vt->metadata.engine_version ? vt->metadata.engine_version : "";
+            entry->abi_version = std::to_string(vt->metadata.abi_version);
+            entry->framework = detail::framework_for_engine_name(engine_name);
+            entry->framework_name =
+                runanywhere::v1::InferenceFramework_Name(entry->framework);
+            return;
+        }
+    }
+}
+
 // Erase the current occupant of g_loaded[component] (if any) and install
 // `entry`. Returns the displaced occupant (if any) so the caller can drain +
 // destroy it OUTSIDE g_lifecycle_mutex.
@@ -369,6 +447,7 @@ rac_result_t rac_lifecycle_load(rac_handle_t handle, const char* model_path, con
         entry->owner_lifecycle = mgr;
         entry->service_handle = service;
         decompose_service(mgr->component, service, entry.get());
+        record_component_engine_identity(entry.get());
         if (entry->impl != nullptr) {
             if (entry->primitive == RAC_PRIMITIVE_GENERATE_TEXT && entry->llm_ops &&
                 entry->llm_ops->get_info) {
