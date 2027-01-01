@@ -11,6 +11,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:runanywhere/core/native/rac_native.dart';
+import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
 import 'package:runanywhere/generated/stt_options.pb.dart'
@@ -25,6 +26,7 @@ import 'package:runanywhere/generated/stt_options.pb.dart'
         STTStreamEventKind,
         STTTranscriptionRequest;
 import 'package:runanywhere/native/dart_bridge_proto_utils.dart';
+import 'package:runanywhere/native/native_event_port.dart';
 import 'package:runanywhere/native/native_functions.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
 
@@ -272,7 +274,8 @@ class DartBridgeSTT {
   ///
   /// Consumes a `Stream<Uint8List>` of PCM audio chunks and yields
   /// `STTPartialResult` events as the native session emits them. Closing the
-  /// input stream stops the session, which flushes the final result. Mirrors
+  /// input stream stops the session, which flushes the final result. A failure
+  /// is a stream error. Mirrors
   /// Swift `CppBridge.STT.transcribeSessionStream` over the
   /// `rac_stt_stream_*_proto` ABI (rac_stt_stream.h).
   ///
@@ -285,13 +288,13 @@ class DartBridgeSTT {
     STTOptions options,
   ) {
     final controller = StreamController<STTPartialResult>();
-    ReceivePort? nativePortEvents;
+    NativeEventPort? nativePortEvents;
     var cancelled = false;
     var sessionId = 0;
 
     void emitFailure(String message) {
       if (controller.isClosed) return;
-      controller.add(STTPartialResult(text: message, isFinal: true));
+      controller.addError(SDKException.processingFailed(message));
     }
 
     controller
@@ -359,15 +362,10 @@ class DartBridgeSTT {
             }
           }
 
-          nativePortEvents = ReceivePort();
-          nativePortEvents!.listen((Object? message) {
-            if (message is Uint8List) {
-              dispatchEventBytes(message);
-            }
-          });
+          nativePortEvents = NativeEventPort(dispatchEventBytes);
           final registerCode = setNativePortCallback(
             handle,
-            nativePortEvents!.sendPort.nativePort,
+            nativePortEvents!.nativePort,
             NativeApi.postCObject,
           );
           if (registerCode != RAC_SUCCESS) {
@@ -428,7 +426,7 @@ class DartBridgeSTT {
           if (handle != null) {
             unsetNativePortCallback(handle);
           }
-          nativePortEvents?.close();
+          await nativePortEvents?.drainAndClose();
           nativePortEvents = null;
           unawaited(controller.close());
         }

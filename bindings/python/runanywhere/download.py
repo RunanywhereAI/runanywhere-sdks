@@ -10,9 +10,10 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from typing import Callable
 
-from .catalog import CATALOG, is_catalog_id
+from .catalog import CATALOG, CatalogEntry, is_catalog_id
 from .errors import ErrorCode, SDKException
 from .results import DownloadProgress, ModelStatus, ResolvedModel
 
@@ -27,9 +28,16 @@ _USER_AGENT = "runanywhere-python"
 _CHUNK = 64 * 1024
 
 
+def home_dir() -> str:
+    """The RunAnywhere home directory, overridable with ``RUNANYWHERE_HOME``."""
+    return os.environ.get("RUNANYWHERE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".runanywhere"
+    )
+
+
 def models_root() -> str:
-    """~/.runanywhere/models."""
-    return os.path.join(os.path.expanduser("~"), ".runanywhere", "models")
+    """The folder that downloaded models go to: ``models`` in the home directory."""
+    return os.path.join(home_dir(), "models")
 
 
 def path_exists(p: str) -> bool:
@@ -61,22 +69,30 @@ def _dir_size(directory: str, depth: int = 0) -> int:
     return total
 
 
-def model_status(root: str | None = None) -> dict[str, ModelStatus]:
-    """Downloaded state + on-disk size for every catalog model."""
-    base = root if root is not None else models_root()
-    out: dict[str, ModelStatus] = {}
-    for model_id, entry in CATALOG.items():
-        directory = os.path.join(base, model_id)
-        # Archives: the extracted primary is the completeness signal (the .tar.bz2 is
-        # removed after extract). Everything else: EVERY file must be present — a VLM
-        # missing its mmproj, or an embedder missing vocab.txt, is not loadable, so a
-        # primary-only check would wrongly report it downloaded.
-        if entry.archive:
-            downloaded = path_exists(os.path.join(directory, entry.primary))
-        else:
-            downloaded = all(path_exists(os.path.join(directory, f.name)) for f in entry.files)
-        out[model_id] = ModelStatus(downloaded=downloaded, size_bytes=_dir_size(directory))
-    return out
+def _path_size(path: str) -> int:
+    """Size of a file, or of a folder with all its files. 0 when there is none."""
+    if os.path.isdir(path):
+        return _dir_size(path)
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def model_status(model_id: str, entry: CatalogEntry) -> ModelStatus:
+    """Downloaded state + on-disk size of one catalog model."""
+    if entry.path is not None:
+        return ModelStatus(downloaded=path_exists(entry.path), size_bytes=_path_size(entry.path))
+    directory = os.path.join(models_root(), model_id)
+    # Archives: the extracted primary is the completeness signal (the .tar.bz2 is
+    # removed after extract). Everything else: EVERY file must be present — a VLM
+    # missing its mmproj, or an embedder missing vocab.txt, is not loadable, so a
+    # primary-only check would wrongly report it downloaded.
+    if entry.archive:
+        downloaded = path_exists(os.path.join(directory, entry.primary))
+    else:
+        downloaded = all(path_exists(os.path.join(directory, f.name)) for f in entry.files)
+    return ModelStatus(downloaded=downloaded, size_bytes=_dir_size(directory))
 
 
 def _open(url: str, headers: dict[str, str], timeout: float):
@@ -329,7 +345,7 @@ _REMOTE_UNSUPPORTED_KINDS: dict[str, str] = {
 
 def assert_remote_supported(id_or_path: str, kind: str) -> None:
     label = _REMOTE_UNSUPPORTED_KINDS.get(kind)
-    if label and is_remote_source(id_or_path):
+    if label and not is_catalog_id(id_or_path) and is_remote_source(id_or_path):
         raise SDKException.invalid_input(
             f"loading a {label} model from a URL or HuggingFace repo is not supported yet — "
             "use a built-in catalog id or a local path"
@@ -399,12 +415,47 @@ def _pick_gguf(files: list[str]) -> str | None:
     return g[0] if g else None
 
 
+def _projectors(files: list[str]) -> list[str]:
+    return [f for f in files if re.search(r"mmproj", f, re.I) and re.search(r"\.gguf$", f, re.I)]
+
+
 def _pick_mmproj(files: list[str]) -> str | None:
-    m = [f for f in files if re.search(r"mmproj", f, re.I) and re.search(r"\.gguf$", f, re.I)]
+    m = _projectors(files)
     for f in m:
         if re.search(r"q8_0", f, re.I):
             return f
     return m[0] if m else None
+
+
+def _model_name(file: str) -> str:
+    """What the names of a model and its projector share: no folder, part, precision or ``mmproj``."""
+    stem = os.path.splitext(os.path.basename(file).lower())[0]
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", stem)
+    stem = "-".join(part.strip("-._") for part in stem.split("mmproj")).strip("-")
+    return re.sub(r"(^|[-._])(ud[-._])?(i?q\d\w*|b?f\d+|fp\d+)$", "", stem)
+
+
+def projector_for(model: str, files: list[str]) -> str | None:
+    """The projector in ``files`` that belongs to ``model``.
+
+    That is the one with its name. One with another name counts only when ``files`` have no other
+    model.
+
+    Raises:
+        SDKException: there are other models, and no projector has the name of this one.
+    """
+    name = _model_name(model)
+    projectors = _projectors(files)
+    own = [f for f in projectors if _model_name(f) == name]
+    has_other_models = any(_pick_gguf([f]) and _model_name(f) != name for f in files)
+    if projectors and not own and has_other_models:
+        raise SDKException.validation_failed(
+            field_path="mmproj",
+            message=f"which projector belongs to {os.path.basename(model)}? "
+            f"{', '.join(projectors)} can be for another model. Give its projector its name "
+            "(mmproj-<model>.gguf), or keep the two apart from other models",
+        )
+    return _pick_mmproj(own or projectors)
 
 
 def _gguf_shard_set(picked: str, files: list[str]) -> list[str]:
@@ -416,6 +467,39 @@ def _gguf_shard_set(picked: str, files: list[str]) -> list[str]:
     rx = re.compile(r"^" + stem + r"-\d{5}-of-\d{5}\.gguf$", re.I)
     shard_set = sorted(f for f in files if rx.match(f))
     return shard_set if shard_set else [picked]
+
+
+def resolve_local(id: str, type: str, path: str) -> ResolvedModel:
+    """A model that is already on this machine. ``path`` is its file or its folder."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    return ResolvedModel(id=id, type=type, dir=folder, primary=path)
+
+
+def with_projector(model: ResolvedModel) -> ResolvedModel:
+    """``model`` for a vision engine, which needs the ``mmproj`` GGUF next to it.
+
+    The engine takes a folder for the other kinds only, so the model in it is chosen here.
+
+    Raises:
+        SDKException: the folder cannot be listed, or has other models and no projector with the
+            name of this one.
+    """
+    if model.mmproj:
+        return model
+    # Not ``model.dir``: an archive can have its model in a folder of its own.
+    folder = model.primary if os.path.isdir(model.primary) else os.path.dirname(model.primary)
+    try:
+        files = sorted(os.listdir(folder or "."))
+    except OSError as error:
+        raise SDKException.storage_error(
+            f"could not look for the projector of {model.id} in {folder}: {error}"
+        ) from error
+    in_folder = _pick_gguf(files) if os.path.isdir(model.primary) else None
+    primary = os.path.join(folder, in_folder) if in_folder else model.primary
+    mmproj = projector_for(primary, files)
+    if not mmproj:
+        return model
+    return replace(model, primary=primary, mmproj=os.path.join(folder, mmproj))
 
 
 def resolve_model(
@@ -492,11 +576,11 @@ def resolve_model(
             )
 
         # Local path (existing or to-be-created).
-        return ResolvedModel(
-            id=id_or_path, type="path", dir=os.path.dirname(id_or_path), primary=id_or_path
-        )
+        return resolve_local(id_or_path, "path", id_or_path)
 
     entry = CATALOG[id_or_path]
+    if entry.path is not None:
+        return resolve_local(id_or_path, entry.type, entry.path)
     model_dir = os.path.join(root, id_or_path)
     os.makedirs(model_dir, exist_ok=True)
     for f in entry.files:

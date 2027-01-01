@@ -2,7 +2,7 @@
  * @file rac_modality_proto_abi.h
  * @brief Optional generated-proto modality ABI declarations.
  *
- * Swift resolves optional modality capabilities with dlsym so unavailable
+ * Swift looks optional modality capabilities up by name, so unavailable
  * features report an explicit unsupported-symbol error.
  */
 

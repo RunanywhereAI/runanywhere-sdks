@@ -65,6 +65,9 @@ class DartBridgeAudio {
         Pointer<Size>,
       )>('rac_audio_int16_to_wav');
 
+  /// Header length of the WAV files the core writes (`rac_audio_utils.h`).
+  static const int _wavHeaderSize = 44;
+
   static final void Function(Pointer<Void>) _racFree = _lib.lookupFunction<
       Void Function(Pointer<Void>),
       void Function(Pointer<Void>)>('rac_free');
@@ -73,6 +76,14 @@ class DartBridgeAudio {
   /// container via `rac_audio_float32_to_wav`. Returns null on failure.
   static Uint8List? float32ToWav(Uint8List pcmBytes, int sampleRate) {
     return _toWav(_float32ToWav, 'rac_audio_float32_to_wav', pcmBytes, sampleRate);
+  }
+
+  /// Quantize Float32 PCM samples (`[-1.0, 1.0]`, little-endian bytes) to Int16
+  /// PCM: the samples of [float32ToWav] without its header. Returns null on
+  /// failure.
+  static Uint8List? float32ToPcm16(Uint8List pcmBytes, int sampleRate) {
+    final wav = float32ToWav(pcmBytes, sampleRate);
+    return wav == null ? null : Uint8List.sublistView(wav, _wavHeaderSize);
   }
 
   /// Wrap Int16 PCM samples (little-endian bytes) in a WAV container via

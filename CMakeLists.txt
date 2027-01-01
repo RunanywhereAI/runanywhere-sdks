@@ -368,6 +368,7 @@ if(RAC_BUILD_TESTS)
         rac_add_llamacpp_unit_test(llamacpp_decision_prompt)
         rac_add_llamacpp_unit_test(llamacpp_embedding_prefix engines/llamacpp/embedding_windows.cpp)
         rac_add_llamacpp_unit_test(llamacpp_sampling_options)
+        rac_add_llamacpp_unit_test(llamacpp_token_text)
         # pplx-decider-joint: the request text helpers always; real decisions
         # when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF.
         rac_add_llamacpp_unit_test(decision_pplx)

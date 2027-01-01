@@ -92,19 +92,16 @@ rac_result_t copy_proto(const google::protobuf::MessageLite& message, rac_proto_
 // self-contained.
 // ---------------------------------------------------------------------------
 
-// The category goes through the shared mappers (model_types_mappers.cpp), so
-// every category the registry knows survives this factory, not just the ones a
-// local copy of the switch listed.
-runanywhere::v1::ModelCategory model_category_to_proto(rac_model_category_t c) {
-    int32_t v = 0;
-    (void)rac_model_category_to_proto(c, &v);
-    return static_cast<runanywhere::v1::ModelCategory>(v);
+runanywhere::v1::ModelCategory model_category_to_proto(rac_model_category_t category) {
+    int32_t value = 0;
+    (void)rac_model_category_to_proto(category, &value);
+    return static_cast<runanywhere::v1::ModelCategory>(value);
 }
 
-rac_model_category_t model_category_from_proto(runanywhere::v1::ModelCategory c) {
-    rac_model_category_t out = RAC_MODEL_CATEGORY_UNKNOWN;
-    (void)rac_model_category_from_proto(static_cast<int32_t>(c), &out);
-    return out;
+rac_model_category_t model_category_from_proto(runanywhere::v1::ModelCategory category) {
+    rac_model_category_t value = RAC_MODEL_CATEGORY_UNKNOWN;
+    (void)rac_model_category_from_proto(static_cast<int32_t>(category), &value);
+    return value;
 }
 
 runanywhere::v1::ModelFormat model_format_to_proto(rac_model_format_t f) {

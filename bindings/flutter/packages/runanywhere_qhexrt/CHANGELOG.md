@@ -5,7 +5,7 @@ All notable changes to the RunAnywhere QHexRT Backend will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.21.0] - 2026-12-31
 
 ### Removed
 
@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required HF-auth preflight are now the application's responsibility. Probe
   device capabilities with `QHexRT.probeNpu()` and register eligible rows via
   `RunAnywhere.models.register()`.
+
+### Fixed
+
+- A bundle pinned to another architecture is refused.
+- The registration state is kept when the runtime is still in use.
 
 ## [0.20.40] - 2026-10-17
 

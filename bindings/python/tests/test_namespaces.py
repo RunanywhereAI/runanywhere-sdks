@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -15,7 +18,9 @@ import pytest  # noqa: E402
 
 import runanywhere as ra  # noqa: E402
 from runanywhere import (  # noqa: E402
+    AudioEncoding,
     AudioFormat,
+    AudioFormatSpec,
     AudioInput,
     DiarizationOptions,
     EmbedOptions,
@@ -23,9 +28,12 @@ from runanywhere import (  # noqa: E402
     ImageInput,
     ImageOptions,
     LlmOptions,
+    ModelCategory,
     ModelRef,
+    ModelRegistration,
     PoolingMode,
     SDKException,
+    SdkEventKind,
     SegmentationOptions,
     SttOptions,
     TtsOptions,
@@ -172,13 +180,32 @@ def test_voices_lists_loadable_banks(fake_core) -> None:
 
 # --------------------------------------------------------------------------- vad
 def test_detect_finds_speech_segments(sdk) -> None:
-    # 16 frames of 512 samples: silence, then speech, then silence.
-    sdk.vad_decisions = [False] * 4 + [True] * 6 + [False] * 20
-    result = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64))
+    # 6 frames of 100 ms: silence, then speech, then silence.
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
+    options = VadOptions(min_speech_ms=100, min_silence_ms=100, prefix_padding_ms=100)
+    result = ra.vad.detect(_wav(0.6), options)
     assert result.is_speech is True
     assert result.probability == 1.0
-    assert result.segments and result.segments[0].start_ms >= 0
-    assert result.segments[0].end_ms > result.segments[0].start_ms
+    assert [(segment.start_ms, segment.end_ms) for segment in result.segments] == [(100, 500)]
+
+
+def test_detect_measures_the_noise_of_each_recording(sdk) -> None:
+    for _ in range(2):
+        ra.vad.detect(_wav(0.3))
+    calls = [name for name, _args in sdk.calls]
+    steps = ("create_vad", "vad_process", "vad_stream_start", "unload_vad")
+    # One detector is the check before the audio is read. The next one hears 20 frames for the
+    # noise and then the recording from its start.
+    check = ["create_vad", "unload_vad"]
+    recording = ["create_vad", *["vad_process"] * 20, "vad_stream_start", "unload_vad"]
+    assert [name for name in calls if name in steps] == (check + recording) * 2
+    assert ra.models.state().loaded == {}
+
+
+def test_detect_feeds_the_last_part_of_a_frame_too(sdk) -> None:
+    ra.vad.detect(_wav(0.25))
+    fed = [call[1][1] for call in sdk.calls if call[0] == "vad_stream_feed"]
+    assert fed == [3200, 3200, 1600]
 
 
 def test_detect_reports_silence(sdk) -> None:
@@ -193,9 +220,67 @@ def test_activation_threshold_reaches_the_detector(sdk) -> None:
     assert sdk.args_of("create_vad") == (0.7,)
 
 
+def test_a_model_detector_starts_each_recording_afresh(sdk, sherpa_dir) -> None:
+    # The core swaps the threshold for each frame when the detector has another one, and that
+    # makes the engine forget what it heard. So it is set before the stream.
+    ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir, activation_threshold=0.7))
+    ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir))
+    ra.vad.open_stream(
+        AudioFormatSpec(AudioEncoding.PCM16, 16000), VadOptions(model=sherpa_dir)
+    ).close()
+    fresh = ["vad_set_threshold", "vad_reset"]
+    steps = ("load_vad_model", *fresh, "vad_stream_start")
+    calls = [(name, args) for name, args in sdk.calls if name in steps]
+    detect = [*fresh, *fresh, "vad_stream_start"]  # the first time before the audio is read
+    stream = [*fresh, "vad_stream_start"]
+    assert [name for name, _args in calls] == ["load_vad_model", *detect, *detect, *stream]
+    thresholds = [args[1] for name, args in calls if name == "vad_set_threshold"]
+    assert thresholds == [0.7, 0.7, 0.5, 0.5, 0.5]
+    ra.models.unload(sherpa_dir)
+    assert ra.models.state().loaded == {}
+
+
+@pytest.mark.parametrize("fault", ["the engine refuses", "an extension from before"])
+def test_a_model_detector_that_does_not_load_is_freed(fault, sdk, sherpa_dir, monkeypatch) -> None:
+    def refuse(*_args: object) -> None:
+        raise SDKException.generation_failed("the engine refuses")
+
+    if fault == "the engine refuses":
+        monkeypatch.setattr(sdk, "load_vad_model", refuse)
+    else:
+        monkeypatch.delattr(type(sdk), "vad_get_threshold")
+        fault = "rebuild the native extension"
+    with pytest.raises(SDKException, match=fault):
+        ra.vad.detect(_wav(0.1), VadOptions(model=sherpa_dir))
+    assert sdk.count("create_vad") == sdk.count("unload_vad") == 1
+    assert sdk.count("load_vad_model") == 0 and ra.models.state().loaded == {}
+
+
+@pytest.mark.parametrize(
+    "fault", [SDKException.generation_failed("the engine refused"), KeyboardInterrupt()]
+)
+def test_a_recording_that_fails_leaves_no_session(fault, sdk, monkeypatch) -> None:
+    def refuse(session_id: int, audio_bytes: bytes) -> None:
+        raise fault
+
+    def cancel(session_id: int) -> None:
+        cancelled.append(session_id)
+        raise SDKException.generation_failed("nothing to cancel")
+
+    cancelled: list = []
+    monkeypatch.setattr(sdk, "vad_stream_feed", refuse)
+    monkeypatch.setattr(sdk, "vad_stream_cancel", cancel)
+    with pytest.raises(type(fault)) as raised:
+        ra.vad.detect(_wav(0.1))
+    assert raised.value is fault
+    assert len(cancelled) == 1 and sdk.count("unload_vad") == sdk.count("create_vad")
+
+
 def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
-    sdk.vad_decisions = [False] * 4 + [True] * 8 + [False] * 20
-    plain = ra.vad.detect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64))
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
+    plain = ra.vad.detect(
+        _wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64, prefix_padding_ms=32)
+    )
     padded = ra.vad.detect(
         _wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64, prefix_padding_ms=64)
     )
@@ -203,13 +288,13 @@ def test_prefix_padding_moves_the_segment_start_earlier(sdk) -> None:
 
 
 def test_adetect(sdk) -> None:
-    sdk.vad_decisions = [False] * 4 + [True] * 6 + [False] * 20
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
     result = asyncio.run(ra.vad.adetect(_wav(0.6), VadOptions(min_speech_ms=32, min_silence_ms=64)))
     assert result.is_speech is True and result.segments
 
 
 def test_detect_stream_emits_boundaries(sdk) -> None:
-    sdk.vad_decisions = [False] * 2 + [True] * 6 + [False] * 20
+    sdk.vad_decisions = [False] * 2 + [True] * 2 + [False] * 2
     events = list(
         ra.vad.detect_stream(
             [_wav(0.3), _wav(0.3)], VadOptions(min_speech_ms=32, min_silence_ms=64)
@@ -217,6 +302,33 @@ def test_detect_stream_emits_boundaries(sdk) -> None:
     )
     kinds = [event.kind.name for event in events]
     assert "SPEECH_STARTED" in kinds and "SPEECH_ENDED" in kinds
+
+
+def test_detect_stream_fails_before_it_reads_the_audio(sdk, tmp_path) -> None:
+    read = []
+    live = (read.append(chunk) or chunk for chunk in [_wav(0.1)])
+    with pytest.raises(SDKException):
+        list(ra.vad.detect_stream(live, VadOptions(model=str(tmp_path / "gone.onnx"))))
+    ra.reset()
+    with pytest.raises(SDKException) as refused:
+        list(ra.vad.detect_stream(live))
+    assert refused.value.code == ErrorCode.NOT_INITIALIZED
+    assert read == []
+
+
+def test_a_refused_threshold_is_told_before_the_audio_is_read(sdk, sherpa_dir, monkeypatch) -> None:
+    def refuse(*args: object) -> None:
+        if args[-1] == 2.0:
+            raise SDKException.invalid_input("a threshold is from 0 to 1")
+
+    read = []
+    live = (read.append(chunk) or chunk for chunk in [_wav(0.1)])
+    for native_call, model in (("create_vad", None), ("vad_set_threshold", sherpa_dir)):
+        options = VadOptions(model=model, activation_threshold=2.0)
+        with monkeypatch.context() as patched, pytest.raises(SDKException, match="from 0 to 1"):
+            patched.setattr(sdk, native_call, refuse)
+            list(ra.vad.detect_stream(live, options))
+    assert read == []
 
 
 # --------------------------------------------------------------------------- embeddings
@@ -365,6 +477,7 @@ def test_segmentation_preserves_positional_model(sdk, tmp_path) -> None:
 
     result = ra.segmentation.segment(ImageInput.raw_rgb(bytes(2 * 3 * 3), 2, 3), options)
     assert result.width == 2 and result.height == 3
+    assert sdk.args_of("segment")[4] == 2 * 3  # commons refuses a stride of 0
     assert sdk.args_of("load_segmentation_model")[0] == str(model_dir)
     assert result.confidence_mask is None
 
@@ -564,25 +677,131 @@ def test_lora_apply_remove_and_list_round_trip(sdk, gguf) -> None:
     assert state.applied[0].id == "adapter.gguf" and state.applied[0].scale == 0.5
     _nbytes, recorded, keep_existing = sdk.args_of("lora_apply_proto")
     assert keep_existing is True
-    assert recorded == (("adapter.gguf", "adapter.gguf", True, 0.5),)
+    assert recorded == (("adapter", "adapter.gguf", True, 0.5),)
 
     ra.lora.remove("adapter.gguf")
     assert ra.lora.list().applied == []
-    _nbytes, adapter_ids, clear_all = sdk.args_of("lora_remove_proto")
-    assert adapter_ids == ["adapter.gguf"] and clear_all is False
+    with pytest.raises(SDKException, match="not applied"):
+        ra.lora.remove("adapter.gguf")
 
-    ra.lora.apply("a.gguf")
-    ra.lora.apply("b.gguf")
+    ra.lora.apply("adapter.gguf")
     # Unset scale must reach commons without a host-side 1.0 default.
     _nbytes, recorded, _keep = [
         args for name, args in sdk.calls if name == "lora_apply_proto"
     ][-1]
-    assert recorded == (("b.gguf", "b.gguf", False, None),)
+    assert recorded == (("adapter", "adapter.gguf", False, None),)
     ra.lora.remove_all()
     assert ra.lora.list().applied == []
-    assert any(
-        name == "lora_remove_proto" and args[2] is True for name, args in sdk.calls
-    )
+
+
+def test_lora_remove_does_not_touch_the_other_adapters(sdk, gguf, tmp_path) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    # The files are not there: an adapter that is applied needs its file no longer.
+    paths = [str(tmp_path / folder / "style.gguf") for folder in ("a", "b", "c")]
+    for path in paths:
+        ra.lora.apply(path, scale=0.5)
+    ids = [args[0] for name, args in sdk.calls if name == "lora_register_proto"]
+    assert ids == ["style", "style-2", "style-3"], "ids are unique, and never have the folder"
+    ra.lora.remove(paths[0])
+    ra.lora.remove(paths[2])
+    assert [(adapter.id, adapter.scale) for adapter in ra.lora.list().applied] == [(paths[1], 0.5)]
+    assert sdk.count("lora_apply_proto") == 3, "a removal applied something"
+    with pytest.raises(SDKException, match="already loaded"):
+        ra.lora.apply(paths[1], scale=0.25)
+    ra.lora.remove(paths[1])
+    ra.lora.apply(paths[1], scale=0.25)
+    assert [adapter.scale for adapter in ra.lora.list().applied] == [0.25]
+
+
+def test_a_lora_id_is_not_the_file_name_of_another_adapter(sdk, gguf, tmp_path) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    paths = [str(tmp_path / name) for name in ("style-2.gguf", "a/style.gguf", "b/style.gguf")]
+    for path in paths:
+        ra.lora.apply(path)
+    ra.lora.remove(paths[2])
+    assert [adapter.id for adapter in ra.lora.list().applied] == paths[:2]
+
+
+def test_lora_adapters_applied_at_the_same_time_get_ids_of_their_own(
+    sdk, gguf, tmp_path, monkeypatch
+) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    both_have_an_id = threading.Barrier(2)
+    register = sdk.lora_register_proto
+
+    def slow_register(entry: bytes) -> bytes:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_have_an_id.wait(timeout=0.3)
+        return register(entry)
+
+    monkeypatch.setattr(sdk, "lora_register_proto", slow_register)
+    paths = [str(tmp_path / folder / "style.gguf") for folder in ("a", "b")]
+    threads = [threading.Thread(target=ra.lora.apply, args=(path,)) for path in paths]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for path in paths:
+        ra.lora.remove(path)
+    assert ra.lora.list().applied == []
+
+
+def test_a_late_lora_removal_leaves_the_next_adapter_alone(
+    sdk, gguf, tmp_path, monkeypatch
+) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    old, new = (str(tmp_path / folder / "style.gguf") for folder in ("a", "b"))
+    ra.lora.apply(old)
+    replaced = threading.Event()
+
+    def replace() -> None:
+        with contextlib.suppress(SDKException):
+            ra.lora.remove(old)
+        ra.lora.apply(new)
+        replaced.set()
+
+    remove = sdk.lora_remove_proto
+    replacing = threading.Thread(target=replace)
+
+    def late_remove(request: bytes) -> bytes:
+        monkeypatch.setattr(sdk, "lora_remove_proto", remove)
+        replacing.start()
+        replaced.wait(0.3)
+        return remove(request)
+
+    monkeypatch.setattr(sdk, "lora_remove_proto", late_remove)
+    ra.lora.remove(old)
+    replacing.join()
+    assert [adapter.id for adapter in ra.lora.list().applied] == [new]
+
+
+def test_a_model_that_is_loaded_again_has_no_adapters(sdk, gguf) -> None:
+    ra.models.load(gguf)
+    ra.models.unload(gguf)
+    assert sdk.count("lora_remove_proto") == 0
+    ra.models.load(gguf)
+    ra.lora.apply("adapter.gguf")
+    ra.models.unload(gguf)
+    ra.models.load(gguf)
+    assert ra.lora.list().applied == []
+
+
+def test_lora_remove_all_reports_a_native_failure(sdk, gguf) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    ra.lora.apply("adapter.gguf")
+    sdk.lora_clear_error = "the engine refused"
+    with pytest.raises(SDKException, match="the engine refused") as refused:
+        ra.lora.remove_all()
+    assert refused.value.code == ErrorCode.NOT_SUPPORTED
+    assert len(ra.lora.list().applied) == 1
+
+
+def test_lora_list_reports_a_native_failure(sdk, gguf) -> None:
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    sdk.lora_list_error = "the core refused"
+    with pytest.raises(SDKException, match="the core refused") as refused:
+        ra.lora.list()
+    assert refused.value.code == ErrorCode.NOT_SUPPORTED
 
 
 def test_lora_list_is_empty_without_a_resident_llm(sdk) -> None:
@@ -608,11 +827,100 @@ def test_voice_session_process_turn(sdk, sherpa_dir, gguf, tmp_path) -> None:
         assert result.transcription == "hello there"
         assert result.response == "hi from the agent"
         assert result.speech_detected is True
-        assert result.audio.data[:4] == b"RIFF"
+        assert result.audio.data[:4] == b"RIFF" and result.audio.sample_rate == 22050
         assert sdk.count("process_voice_turn") == 1
     finally:
         session.close()
     assert sdk.count("destroy_voice_agent") == 1
+
+
+def test_a_voice_session_takes_over_from_the_loaded_models(sdk, sherpa_dir, gguf, tmp_path) -> None:
+    ra.stt.transcribe(_wav(0.2), SttOptions(model=sherpa_dir))
+    ra.llm.generate("hi", LlmOptions(model=gguf))
+    session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef(gguf), ModelRef(str(tmp_path)))
+    session.close()
+    assert ra.models.state().loaded == {}
+    ra.stt.transcribe(_wav(0.2), SttOptions(model=sherpa_dir))
+    assert sdk.count("load_stt_model") == 2
+
+
+@pytest.mark.parametrize(
+    "fault", [None, SDKException.generation_failed("the engine refuses"), KeyboardInterrupt()]
+)
+def test_the_unloads_of_a_voice_session_are_told_when_it_is_gone(
+    fault, sdk, sherpa_dir, gguf, tmp_path, monkeypatch
+) -> None:
+    from runanywhere._runtime import runtime
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise fault
+
+    def listen(event) -> None:
+        if event.kind == SdkEventKind.MODEL_UNLOADED:
+            heard.append((event.model_id, sdk.count("destroy_voice_agent")))
+            others.submit(ra.models.load, "mine").result(timeout=5)
+
+    if fault is not None:
+        monkeypatch.setattr(sdk, "initialize_voice_agent", refuse)
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+    heard: list = []
+    others = ThreadPoolExecutor(1)  # a listener can wait for another thread
+    ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=gguf))
+    ra.models.load("mine")
+    off = ra.events.on(listen)
+    try:
+        session = ra.voice.create_session(
+            ModelRef(sherpa_dir), ModelRef(str(other)), ModelRef(sherpa_dir)
+        )
+        assert fault is None and heard == []
+        assert runtime.resident_id(ModelCategory.LANGUAGE) is None
+        session.close()
+        session.close()
+    except (SDKException, KeyboardInterrupt) as error:
+        assert error is fault
+    finally:
+        off()
+    others.shutdown()
+    assert heard == [("mine", 1)]
+    assert runtime.resident_id(ModelCategory.LANGUAGE) == "mine"
+
+
+def test_a_session_from_before_a_reset_tells_no_unload(sdk, sherpa_dir, gguf) -> None:
+    ra.models.load(gguf)
+    session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef(gguf), ModelRef(sherpa_dir))
+    ra.reset()
+    ra.initialize()
+    heard: list = []
+    off = ra.events.on(heard.append)
+    session.close()
+    off()
+    assert heard == []
+
+
+@pytest.mark.parametrize("end", ["close", "reset"])
+def test_a_model_of_a_voice_session_cannot_be_replaced(
+    end: str, sdk, sherpa_dir, gguf, tmp_path
+) -> None:
+    def register(path: str) -> None:
+        ra.models.register(ModelRegistration("mine", ModelCategory.LANGUAGE, path=path))
+
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"gguf")
+    register(gguf)
+    session = ra.voice.create_session(ModelRef(sherpa_dir), ModelRef("mine"), ModelRef(sherpa_dir))
+    register(gguf)
+    with pytest.raises(SDKException, match="close the voice or RAG session"):
+        register(str(other))
+    with pytest.raises(SDKException, match="close the voice or RAG session"):
+        ra.models.unregister("mine")
+    if end == "close":
+        session.close()
+    else:
+        ra.reset()
+        ra.initialize()
+    register(str(other))
+    ra.models.unregister("mine")
 
 
 def test_voice_session_reports_unavailable_when_symbols_missing(sdk, monkeypatch) -> None:
