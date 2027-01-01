@@ -100,29 +100,29 @@ import os
 
 /// Simple logger for SDK components with category-based filtering.
 /// Thread-safe and easy to use. Supports forwarding to TypeScript.
-@objc public final class SDKLogger: NSObject {
+@objc public final class SDKLogger: NSObject, Sendable {
 
     // MARK: - Properties
 
     /// Logger category (e.g., "LLM", "Download", "Models")
     public let category: String
 
+    // The settings below are not locked: set them at startup, before other threads log.
+
     /// Minimum log level (logs below this level are ignored)
-    private static var minLogLevel: RNLogLevel = .debug
+    nonisolated(unsafe) private static var minLogLevel: RNLogLevel = .debug
 
     /// Whether local console logging is enabled
-    private static var localLoggingEnabled = true
+    nonisolated(unsafe) private static var localLoggingEnabled = true
 
     /// Whether to forward logs to TypeScript
-    private static var forwardingEnabled = true
+    nonisolated(unsafe) private static var forwardingEnabled = true
 
     /// Log forwarder for TypeScript bridge
-    private static var logForwarder: NativeLogForwarder?
+    nonisolated(unsafe) private static var logForwarder: NativeLogForwarder?
 
     /// OSLog instance for this category
-    private lazy var osLog: OSLog = {
-        OSLog(subsystem: "com.runanywhere.reactnative", category: category)
-    }()
+    private let osLog: OSLog
 
     // MARK: - Initialization
 
@@ -130,6 +130,7 @@ import os
     /// - Parameter category: Category name for log filtering
     @objc public init(category: String = "SDK") {
         self.category = category
+        self.osLog = OSLog(subsystem: "com.runanywhere.reactnative", category: category)
         super.init()
     }
 

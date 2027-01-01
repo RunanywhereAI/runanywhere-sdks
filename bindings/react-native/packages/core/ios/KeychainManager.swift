@@ -29,7 +29,7 @@ import Foundation
 import Security
 
 /// Keychain manager for secure storage used by the RN core pod (singleton).
-@objc public class KeychainManager: NSObject {
+@objc public final class KeychainManager: NSObject, Sendable {
 
     // MARK: - Singleton
 
