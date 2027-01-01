@@ -118,8 +118,8 @@ enum class SessionTermination {
 //
 //   - the estimate is built from the loudest of the first kFallbackFloorWarmupFrames
 //     frames and the gate stays shut until then, so it is never relative to a
-//     room nobody has measured. The pre-roll keeps that window's audio, so a
-//     phrase beginning inside it is not lost.
+//     room nobody has measured. When that window turns out to have been speech,
+//     the phrase is kept from its start; see open_phrase_from_warmup.
 //   - while the gate is shut it tracks two-sided (down faster than up), so a
 //     room that is merely quiet-to-normal is learned within a second and its
 //     silence becomes detectable, which is what makes the endpoint fire.
@@ -127,13 +127,11 @@ enum class SessionTermination {
 //     loud syllable nor an inter-word pause — can move the bar their own phrase
 //     is being judged against.
 //
-// REMAINING WEAKNESS, narrower than before but real: a speaker already talking
-// through the whole warm-up window trains the estimate on their own voice, and
-// the gate then stays shut until the fall tracker walks it back down across the
-// first pauses. It costs the head of the first phrase rather than the session,
-// and the pre-roll covers part of even that — but the fully general fix is a
-// minimum-over-window tracker, which needs measurement against real noisy
-// captures rather than a guess.
+// REMAINING WEAKNESS: a speaker already talking through the warm-up trains the
+// estimate on their own voice. That is noticed by the first gap between their
+// words, so it still costs the head of the phrase when none comes within
+// kFallbackHoldStartMs, or when the voice is less than kFallbackWarmupSpeechRatio
+// above the room.
 // ---------------------------------------------------------------------------
 constexpr int kFallbackFrameMs = 100;
 // Speech evidence required before a closed window is worth an inference.
@@ -197,6 +195,12 @@ constexpr size_t kFallbackPreRollFrames = 5;
 // same measured reason as kFloorWarmupFrames in
 // features/voice_agent/voice_agent_feed_abi.cpp.
 constexpr int kFallbackFloorWarmupFrames = 8;
+// How long the audio is kept from the start of the session while the warm-up may
+// still turn out to have been speech.
+constexpr int kFallbackHoldStartMs = 5000;
+// How far above the gaps between them most frames must be to count as speech.
+// Well above kFallbackAmbientMultiplier, so an uneven room does not.
+constexpr float kFallbackWarmupSpeechRatio = 4.0f;
 // How long the gate may stay shut before the session says what it is measuring.
 //
 // "Live transcription produced nothing" is the single most reported failure of
@@ -270,6 +274,10 @@ struct StreamSession {
     // stays shut — a threshold relative to a room nobody has measured yet is
     // not a threshold.
     int fallback_warmup_frames = 0;
+    // Levels of all frames since the start, and whether fallback_utterance still
+    // holds those frames; see open_phrase_from_warmup.
+    std::vector<float> fallback_start_levels;
+    bool fallback_holding_start = true;
     // How long the gate has been shut, and the loudest frame seen during that
     // stretch, so the "heard nothing" report carries a measurement rather than
     // an adjective. Reported at most once per shut stretch.
@@ -462,6 +470,46 @@ void update_fallback_ambient(StreamSession& session, float level) {
     session.fallback_ambient_rms += (level - session.fallback_ambient_rms) * rate;
 }
 
+// Open the utterance from the start of the session when the warm-up measured a
+// speaker instead of the room. The gaps between their words show the real room.
+// Only frames after the loudest one are looked at, so a capture that is silent
+// before it comes up is not taken for a gap, and one quiet frame is not enough.
+bool open_phrase_from_warmup(StreamSession& session) {
+    const std::vector<float>& levels = session.fallback_start_levels;
+    if (levels.size() < static_cast<size_t>(kFallbackFloorWarmupFrames)) {
+        return false;
+    }
+    const auto warmup_end = levels.begin() + kFallbackFloorWarmupFrames;
+    std::vector<float> after(std::max_element(levels.begin(), warmup_end), levels.end());
+    if (after.size() < 3) {
+        return false;
+    }
+    std::nth_element(after.begin(), after.begin() + 1, after.end());
+    const float room = after[1];
+
+    const auto frames_above = [&](float gate) {
+        return static_cast<int>(std::count_if(levels.begin(), levels.end(),
+                                              [gate](float level) { return level >= gate; }));
+    };
+    const float speech_level = std::max(kFallbackNoiseFloorRms, room * kFallbackWarmupSpeechRatio);
+    // Speech fills most of the time, a click or an uneven room only some of it.
+    if (static_cast<size_t>(frames_above(speech_level)) * 2 < levels.size()) {
+        return false;
+    }
+
+    session.fallback_ambient_rms = room;
+    const float gate = fallback_speech_threshold(session);
+    const auto last_speech =
+        std::find_if(levels.rbegin(), levels.rend(), [gate](float level) { return level >= gate; });
+    session.fallback_in_speech = true;
+    session.fallback_speech_ms = frames_above(gate) * kFallbackFrameMs;
+    session.fallback_silence_ms =
+        static_cast<int>(last_speech - levels.rbegin()) * kFallbackFrameMs;
+    session.fallback_gate_shut_ms = 0;
+    session.fallback_gate_shut_peak = 0.0f;
+    return true;
+}
+
 // Move the buffered utterance out to @p out_audio and rearm for the next one.
 void take_fallback_utterance(StreamSession& session, std::string* out_audio) {
     out_audio->assign(reinterpret_cast<const char*>(session.fallback_utterance.data()),
@@ -487,7 +535,7 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
         // Learn the room before judging it. During the warm-up the estimate is
         // the loudest frame seen so far and nothing may read as speech; see
         // kFallbackFloorWarmupFrames. The frames themselves are still buffered
-        // below, so the pre-roll covers an onset that lands in this window.
+        // below, so an onset that lands in this window is not lost.
         const bool warming_up = session.fallback_warmup_frames < kFallbackFloorWarmupFrames;
         if (warming_up) {
             ++session.fallback_warmup_frames;
@@ -507,8 +555,21 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
                                            session.fallback_frame_accum.begin() +
                                                static_cast<std::ptrdiff_t>(frame_bytes));
 
+        if (session.fallback_holding_start) {
+            session.fallback_start_levels.push_back(level);
+            const bool from_warmup = !warming_up && open_phrase_from_warmup(session);
+            session.fallback_holding_start =
+                !from_warmup && !is_speech &&
+                fallback_duration_ms(session, session.fallback_utterance.size()) <
+                    kFallbackHoldStartMs;
+            if (from_warmup) {
+                continue;
+            }
+        }
+
         if (!session.fallback_in_speech) {
-            if (session.fallback_utterance.size() > pre_roll_bytes) {
+            if (!session.fallback_holding_start &&
+                session.fallback_utterance.size() > pre_roll_bytes) {
                 const size_t excess = session.fallback_utterance.size() - pre_roll_bytes;
                 session.fallback_utterance.erase(session.fallback_utterance.begin(),
                                                  session.fallback_utterance.begin() +
@@ -594,11 +655,10 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
         // with nothing and no explanation. Whether it contained words is the
         // recognizer's call, and a non-speech answer is already suppressed.
         //
-        // A gate that never opened has nothing to hand over: while it is shut
-        // the buffer is trimmed to the pre-roll every frame, so all that survives
-        // is a fraction of a second of the ambient we already judged silent.
-        // Transcribing that would spend a multi-second inference on every stop
-        // to produce a marker we would then discard.
+        // A gate that never opened has nothing to hand over: all the buffer has
+        // is ambient we already judged silent. Transcribing that would spend a
+        // multi-second inference on every stop to produce a marker we would then
+        // discard.
         if (session.fallback_in_speech && !session.fallback_utterance.empty()) {
             take_fallback_utterance(session, out_audio);
             return true;
