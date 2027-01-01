@@ -493,9 +493,10 @@ jobs:
           if (-not (Test-Path $tar)) { throw "missing $tar" }
           python scripts/ci/verify_cpp_desktop_kit.py $tar --source-root . --windows --forbid-private-engines
           if ($LASTEXITCODE -ne 0) { throw "kit tarball contents check failed" }
+          # LF only: `shasum -c` on macOS reads a CR as part of the file name.
           Get-FileHash $tar -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
-            Set-Content "$tar.sha256"
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" } |
+            Set-Content -NoNewline "$tar.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: cpp-desktop-windows
@@ -544,9 +545,10 @@ jobs:
           }
           python scripts/ci/verify_cpp_desktop_kit.py $tar --source-root . --windows --allow-missing-onnxruntime --forbid-private-engines
           if ($LASTEXITCODE -ne 0) { throw "kit tarball contents check failed" }
+          # LF only: `shasum -c` on macOS reads a CR as part of the file name.
           Get-FileHash $tar -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
-            Set-Content "$tar.sha256"
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" } |
+            Set-Content -NoNewline "$tar.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: cpp-desktop-windows-arm64
@@ -2315,6 +2317,16 @@ jobs:
             fail=1
           else
             echo "  OK: private QHexRT artifacts absent"
+          fi
+          # `sha256sum --check` below accepts a CRLF sidecar, but `shasum -c` on
+          # macOS reads the CR as part of the file name and fails.
+          crlf_checksums="$(grep -l $'\r' release-flat/*.sha256 || true)"
+          if [ -n "$crlf_checksums" ]; then
+            echo "::error::Checksum files must end with LF, not CRLF"
+            printf '%s\n' "$crlf_checksums" | sed 's/^/  /'
+            fail=1
+          else
+            echo "  OK: checksum files have no carriage return"
           fi
           if [ "$fail" -ne 0 ]; then
             echo "::error::Release manifest assertion failed — aborting before publish."
