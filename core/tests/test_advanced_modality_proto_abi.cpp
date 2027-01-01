@@ -141,7 +141,7 @@ std::atomic<bool> g_dummy_capture_rag_text{false};
 std::string g_dummy_llm_generate_last_prompt;
 std::string g_dummy_llm_stream_last_prompt;
 std::vector<std::string> g_dummy_embeddings_last_texts;
-std::string g_dummy_llm_stream_response;
+std::vector<std::string> g_dummy_llm_stream_chunks;
 
 bool serialize(const google::protobuf::MessageLite& message, std::vector<uint8_t>* out) {
     out->resize(message.ByteSizeLong());
@@ -645,16 +645,17 @@ rac_result_t dummy_llm_stream(void* impl, const char* prompt, const rac_llm_opti
         return static_cast<rac_result_t>(
             g_dummy_llm_post_cancel_result.load(std::memory_order_acquire));
     }
-    if (!g_dummy_llm_stream_response.empty()) {
-        if (callback(g_dummy_llm_stream_response.c_str(), RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) ==
-            RAC_TRUE) {
-            return RAC_SUCCESS;
+    if (!g_dummy_llm_stream_chunks.empty()) {
+        for (const auto& chunk : g_dummy_llm_stream_chunks) {
+            if (callback(chunk.c_str(), RAC_FALSE, nullptr, 1, user_data) == RAC_TRUE)
+                continue;
+            if (g_dummy_llm_callback_after_consumer_stop.load(std::memory_order_acquire)) {
+                (void)callback("provider-late-token", RAC_FALSE, nullptr, 1, user_data);
+            }
+            return static_cast<rac_result_t>(
+                g_dummy_llm_consumer_stop_result.load(std::memory_order_acquire));
         }
-        if (g_dummy_llm_callback_after_consumer_stop.load(std::memory_order_acquire)) {
-            (void)callback("provider-late-token", RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data);
-        }
-        return static_cast<rac_result_t>(
-            g_dummy_llm_consumer_stop_result.load(std::memory_order_acquire));
+        return RAC_SUCCESS;
     }
     if (callback("mock ", RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) != RAC_TRUE)
         return RAC_ERROR_CANCELLED;
@@ -1967,7 +1968,7 @@ int test_rag_ingest_query_mocked_path() {
     // A token-limited thinking phase may omit its closing tag. The RAG result
     // must keep that private content out of answer while retaining typed
     // thinking_content for non-UI consumers.
-    g_dummy_llm_stream_response = "Visible answer. <think>unfinished private reasoning";
+    g_dummy_llm_stream_chunks = {"Visible answer. <think>unfinished private reasoning"};
     rac_proto_buffer_init(&out);
     rc = rac_rag_query_proto(session, query_bytes.data(), query_bytes.size(), &out);
     result.Clear();
@@ -1977,7 +1978,34 @@ int test_rag_ingest_query_mocked_path() {
     CHECK(result.thinking_content() == "unfinished private reasoning",
           "RAG result retains typed truncated thinking");
     rac_proto_buffer_free(&out);
-    g_dummy_llm_stream_response.clear();
+    g_dummy_llm_stream_chunks.clear();
+
+    // Split a euro sign, then emit an invalid byte and stop partway through a character.
+    g_dummy_llm_stream_chunks = {"\xE2", "\x82\xAC", "\xFF!", "end\xF0\x9F"};
+    struct RagStream {
+        std::vector<std::string> tokens;
+        std::string answer;
+    } stream;
+    auto collect = [](const uint8_t* bytes, size_t size, void* data) -> rac_bool_t {
+        auto& received = *static_cast<RagStream*>(data);
+        runanywhere::v1::RAGStreamEvent event;
+        const bool parsed = event.ParseFromArray(bytes, static_cast<int>(size));
+        CHECK(parsed, "Each RAG stream event parses as protobuf");
+        if (!parsed)
+            return RAC_TRUE;
+        if (event.kind() == runanywhere::v1::RAG_STREAM_EVENT_KIND_TOKEN)
+            received.tokens.push_back(event.token());
+        if (event.kind() == runanywhere::v1::RAG_STREAM_EVENT_KIND_COMPLETED)
+            received.answer = event.result().answer();
+        return RAC_TRUE;
+    };
+    rc = rac_rag_query_stream_proto(session, query_bytes.data(), query_bytes.size(), collect,
+                                    &stream);
+    g_dummy_llm_stream_chunks.clear();
+    CHECK(rc == RAC_SUCCESS, "RAG query streams across UTF-8 boundaries");
+    CHECK((stream.tokens == std::vector<std::string>{"\u20AC", "\uFFFD!", "end"}),
+          "RAG emits complete characters, replaces invalid bytes and drops the unfinished tail");
+    CHECK(stream.answer == "\u20AC\uFFFD!end", "RAG result matches the streamed text");
 
     // A RAGTokenSink returning false is itself a cancellation request. Backend
     // providers do not agree on which status to return after their callback
@@ -2015,7 +2043,7 @@ int test_rag_ingest_query_mocked_path() {
         CHECK(sink_backend.add_document(
                   "A consumer may stop streamed RAG generation after any delivered token."),
               "RAG sink-cancel corpus indexes");
-        g_dummy_llm_stream_response = "first-token";
+        g_dummy_llm_stream_chunks = {"first-token"};
         g_dummy_llm_callback_after_consumer_stop.store(true, std::memory_order_release);
         for (const rac_result_t provider_rc : {RAC_SUCCESS, RAC_ERROR_INFERENCE_FAILED}) {
             g_dummy_llm_consumer_stop_result.store(provider_rc, std::memory_order_release);
@@ -2036,7 +2064,7 @@ int test_rag_ingest_query_mocked_path() {
                       : "RAG maps provider failure after sink stop to cancelled");
             rac_llm_result_free(&sink_result);
         }
-        g_dummy_llm_stream_response.clear();
+        g_dummy_llm_stream_chunks.clear();
         g_dummy_llm_callback_after_consumer_stop.store(false, std::memory_order_release);
         g_dummy_llm_consumer_stop_result.store(RAC_ERROR_CANCELLED, std::memory_order_release);
     } else {

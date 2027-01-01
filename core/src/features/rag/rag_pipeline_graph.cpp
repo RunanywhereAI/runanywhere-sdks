@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "features/common/utf8_stream_boundary.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/embeddings/rac_embeddings_service.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -175,6 +176,8 @@ struct LLMStreamCtx {
     const RAGTokenSink* on_token;
     const std::atomic<bool>* cancel_requested;
     std::atomic<bool>* consumer_stop_requested;
+    // Per query: an unfinished character is discarded when generation stops.
+    rac::tokens::Utf8Assembler utf8{};
 };
 
 rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
@@ -199,7 +202,10 @@ rac_bool_t llm_stream_trampoline(const char* token, rac_bool_t is_final,
         return RAC_FALSE;
     }
 
-    const std::string s(token);
+    const std::string s = rac::tokens::feed_valid_utf8(ctx->utf8, token);
+    if (s.empty())
+        return RAC_TRUE;
+
     ctx->accumulated_answer->append(s);
 
     if (ctx->on_token && *ctx->on_token) {
