@@ -56,6 +56,9 @@ Pod::Spec.new do |s|
     "cpp/HybridVoiceAgent.hpp",
     "cpp/bridges/**/*.{cpp,hpp}",
   ]
+  # HybridAudioCapture.swift calls this class. add_nitrogen_files below names the public headers,
+  # and a header that is not public is missing in the pod's module, so Swift does not see it.
+  s.public_header_files = ["ios/AudioCaptureLevel.h"]
   s.preserve_paths = [
     "ios/URLSessionHttpTransport/URLSessionHttpTransportImpl.inc.mm",
   ]
