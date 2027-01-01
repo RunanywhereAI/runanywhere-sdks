@@ -87,21 +87,27 @@ char* copy_string_required(const ::std::string& s) {
     return rac_strdup(s.c_str());
 }
 
-::std::string encode_base64(const ::std::string& bytes) {
+// Null when the allocation fails, like the copy helpers around it.
+char* encode_base64(const ::std::string& bytes, size_t* out_size) {
     static constexpr char kAlphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    ::std::string out;
-    out.reserve((bytes.size() + 2) / 3 * 4);
+    const size_t size = (bytes.size() + 2) / 3 * 4;
+    auto* out = static_cast<char*>(rac_alloc(size + 1));
+    if (!out)
+        return nullptr;
+    char* at = out;
     for (size_t i = 0; i < bytes.size(); i += 3) {
         const auto byte = [&](size_t offset) -> uint32_t {
             return i + offset < bytes.size() ? static_cast<uint8_t>(bytes[i + offset]) : 0;
         };
         const uint32_t group = byte(0) << 16 | byte(1) << 8 | byte(2);
-        out += kAlphabet[group >> 18];
-        out += kAlphabet[group >> 12 & 63];
-        out += i + 1 < bytes.size() ? kAlphabet[group >> 6 & 63] : '=';
-        out += i + 2 < bytes.size() ? kAlphabet[group & 63] : '=';
+        *at++ = kAlphabet[group >> 18];
+        *at++ = kAlphabet[group >> 12 & 63];
+        *at++ = i + 1 < bytes.size() ? kAlphabet[group >> 6 & 63] : '=';
+        *at++ = i + 2 < bytes.size() ? kAlphabet[group & 63] : '=';
     }
+    *at = '\0';
+    *out_size = size;
     return out;
 }
 
@@ -737,14 +743,12 @@ rac_result_t rac_vlm_image_from_proto(const ::runanywhere::v1::VLMImage& in,
             return set_vlm_image_error(out_error, RAC_ERROR_INVALID_ARGUMENT,
                                        "VLMImage.data is empty");
         }
-        const ::std::string encoded = encode_base64(in.data());
         out->format = RAC_VLM_IMAGE_FORMAT_BASE64;
-        out->base64_data = copy_string_required(encoded);
+        out->base64_data = encode_base64(in.data(), &out->data_size);
         if (!out->base64_data) {
             return set_vlm_image_error(out_error, RAC_ERROR_OUT_OF_MEMORY,
                                        "failed to allocate VLMImage.data");
         }
-        out->data_size = encoded.size();
     } else {
         // No source set — leave pointers NULL and pick FILE_PATH as the
         // safest default (matches RAC_VLM_IMAGE_FORMAT_FILE_PATH = 0).
