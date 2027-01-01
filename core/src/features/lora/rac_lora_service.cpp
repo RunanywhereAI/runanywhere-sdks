@@ -517,11 +517,10 @@ extern "C" {
 
 void rac_lora_forget_component_state(rac_handle_t llm_component) {
 #if defined(RAC_HAVE_PROTOBUF)
-    // Legacy entry point: best-effort cleanup of tracked LoRA state keyed by
-    // the supplied handle. After the lifecycle refactor the proto ABIs key
-    // state on the lifecycle backend impl pointer, so this only fires for
-    // legacy llm_component callers whose handles still happen to match a
-    // tracked entry. Safe to call unconditionally.
+    // The proto ABIs key state on the lifecycle backend impl pointer, which the
+    // lifecycle passes here before it frees the model. Legacy llm_component
+    // callers pass their own handle, which matches no entry. Safe to call
+    // unconditionally.
     forget_tracked_lora_state(llm_component);
 #else
     (void)llm_component;
