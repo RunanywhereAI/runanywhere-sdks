@@ -316,6 +316,64 @@ int test_prepare_prompt_proto_preserves_constraints() {
     return 0;
 }
 
+int test_prepare_prompt_proto_skips_schema_compile_in_validation_only() {
+    const char* rejected_schema = R"({"type":["string","null"]})";
+    const char* compile_message =
+        "unsupported schema value type: [json.exception.type_error.302] type must be string, but "
+        "is array";
+
+    {
+        runanywhere::v1::StructuredOutputParseRequest request;
+        request.set_text("Return a value");
+        auto* options = request.mutable_options();
+        options->set_include_schema_in_prompt(true);
+        options->set_schema(rejected_schema);
+        options->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
+        const std::string bytes = request.SerializeAsString();
+        rac_proto_buffer_t result_bytes{};
+        ASSERT_EQ_INT(
+            rac_structured_output_prepare_prompt_proto(
+                reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &result_bytes),
+            RAC_SUCCESS);
+        ASSERT_EQ_INT(result_bytes.status, RAC_SUCCESS);
+        runanywhere::v1::StructuredOutputPromptResult result;
+        ASSERT_TRUE(result.ParseFromArray(result_bytes.data, static_cast<int>(result_bytes.size)));
+        ASSERT_TRUE(!result.has_error());
+        ASSERT_SUBSTR(result.prepared_prompt().c_str(), "Return a value");
+        ASSERT_SUBSTR(result.prepared_prompt().c_str(), "\"string\"");
+        ASSERT_TRUE(result.has_system_prompt());
+        ASSERT_TRUE(result.has_json_schema());
+        ASSERT_TRUE(!result.has_grammar());
+        rac_proto_buffer_free(&result_bytes);
+    }
+
+    for (auto mode : {runanywhere::v1::STRUCTURED_OUTPUT_MODE_UNSPECIFIED,
+                      runanywhere::v1::STRUCTURED_OUTPUT_MODE_CONSTRAINED,
+                      runanywhere::v1::STRUCTURED_OUTPUT_MODE_REPAIR}) {
+        runanywhere::v1::StructuredOutputParseRequest request;
+        request.set_text("Return a value");
+        auto* options = request.mutable_options();
+        options->set_schema(rejected_schema);
+        if (mode != runanywhere::v1::STRUCTURED_OUTPUT_MODE_UNSPECIFIED) {
+            options->set_mode(mode);
+        }
+        const std::string bytes = request.SerializeAsString();
+        rac_proto_buffer_t result_bytes{};
+        ASSERT_EQ_INT(
+            rac_structured_output_prepare_prompt_proto(
+                reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &result_bytes),
+            RAC_SUCCESS);
+        runanywhere::v1::StructuredOutputPromptResult result;
+        ASSERT_TRUE(result.ParseFromArray(result_bytes.data, static_cast<int>(result_bytes.size)));
+        ASSERT_TRUE(result.has_error());
+        ASSERT_EQ_INT(result.error().c_abi_code(), RAC_ERROR_INVALID_ARGUMENT);
+        ASSERT_EQ_STR(result.error().message().c_str(), compile_message);
+        ASSERT_TRUE(!result.has_grammar());
+        rac_proto_buffer_free(&result_bytes);
+    }
+    return 0;
+}
+
 int test_validate_proto_uses_generated_contract() {
     // StructuredOutputValidationRequest was deleted outright — the sole
     // request envelope shared by parse/validate/prepare-prompt is now
@@ -397,6 +455,8 @@ int main() {
          .fn = test_prepare_prompt_proto_rejects_invalid_transport},
         {.name = "prepare_prompt_proto_preserves_constraints",
          .fn = test_prepare_prompt_proto_preserves_constraints},
+        {.name = "prepare_prompt_proto_skips_schema_compile_in_validation_only",
+         .fn = test_prepare_prompt_proto_skips_schema_compile_in_validation_only},
         {.name = "validate_proto_uses_generated_contract",
          .fn = test_validate_proto_uses_generated_contract},
     };
