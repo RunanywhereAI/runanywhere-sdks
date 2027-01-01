@@ -52,6 +52,7 @@ private val LOADABLE_CATEGORIES =
         ModelCategory.MODEL_CATEGORY_IMAGE_GENERATION,
         ModelCategory.MODEL_CATEGORY_SPEAKER_DIARIZATION,
         ModelCategory.MODEL_CATEGORY_SEMANTIC_SEGMENTATION,
+        ModelCategory.MODEL_CATEGORY_RERANK,
     )
 
 /** True when [id] is resident under any tracked category right now. */

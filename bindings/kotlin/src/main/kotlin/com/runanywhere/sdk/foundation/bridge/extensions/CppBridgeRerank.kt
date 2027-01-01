@@ -141,7 +141,10 @@ object CppBridgeRerank {
             return
         }
 
-        inner.loadModel(path = modelPath, id = modelId, name = modelName)
+        // The native load reads the weights; keep it off the caller's dispatcher.
+        withContext(Dispatchers.IO) {
+            inner.loadModel(path = modelPath, id = modelId, name = modelName)
+        }
         logger.info("Rerank model loaded: $modelId")
     }
 }

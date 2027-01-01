@@ -354,8 +354,12 @@ void test_lifecycle_load() {
                                               loaded.model().name().c_str()) == RAC_SUCCESS,
               "the component loads the snapshot's model");
         check(g_fake_live == live_before + 1, "one rerank instance is resident, not two");
-        check(rerank_snapshot().model_id() == "lifecycle.rerank",
+        const runanywhere::v1::ComponentLifecycleSnapshot held = rerank_snapshot();
+        check(held.model_id() == "lifecycle.rerank",
               "the snapshot still names the model while the component holds it");
+        check(held.model().id() == "lifecycle.rerank" &&
+                  held.model().category() == runanywhere::v1::MODEL_CATEGORY_RERANK,
+              "the snapshot keeps the registry model info while the component holds it");
         {
             runanywhere::v1::CurrentModelRequest current_request;
             current_request.set_category(runanywhere::v1::MODEL_CATEGORY_RERANK);
@@ -367,8 +371,9 @@ void test_lifecycle_load() {
                       reinterpret_cast<const uint8_t*>(current_bytes.data()), current_bytes.size(),
                       &current_out) == RAC_SUCCESS &&
                       take_proto(&current_out, &current) && current.found() &&
-                      current.model_id() == "lifecycle.rerank",
-                  "the component's model is the current model for the rerank category");
+                      current.model_id() == "lifecycle.rerank" &&
+                      current.model().id() == "lifecycle.rerank",
+                  "the component's model is the current rerank model, with its model info");
             rac_proto_buffer_free(&current_out);
         }
         const std::string request_bytes =
@@ -386,6 +391,16 @@ void test_lifecycle_load() {
               "the longer document ranks first");
         check(result.model_id() == "lifecycle.rerank", "the result names the lifecycle model");
         rac_proto_buffer_free(&out);
+
+        // A different model in the same slot does not inherit the old one's info.
+        const auto other_path = model_root / "other-reranker.gguf";
+        std::ofstream(other_path, std::ios::binary).put('\0');
+        check(rac_rerank_component_load_model(component, other_path.string().c_str(),
+                                              "other.rerank", "other.rerank") == RAC_SUCCESS,
+              "the component loads a different model");
+        const runanywhere::v1::ComponentLifecycleSnapshot other = rerank_snapshot();
+        check(other.model_id() == "other.rerank" && other.model().id().empty(),
+              "a different model does not inherit the previous model info");
         rac_rerank_component_destroy(component);
         check(g_fake_live == live_before, "destroying the component frees the instance");
     }

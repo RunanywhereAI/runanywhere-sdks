@@ -333,6 +333,12 @@ rac_result_t rac_lifecycle_load(rac_handle_t handle, const char* model_path, con
     //    this handle had successfully loaded.
     std::shared_ptr<detail::LoadedModel> previous;
     bool evicted_mine_loaded = false;
+    // Loading the model that already occupies the slot (same id, same path),
+    // e.g. a component taking over a registry-lifecycle load, keeps the
+    // registry ModelInfo so snapshots and current-model queries still
+    // describe it. The framework is not carried over: create_fn picks its
+    // own engine, and this facade cannot see which one.
+    runanywhere::v1::ModelInfo inherited_model;
     {
         std::lock_guard<std::mutex> g(detail::g_lifecycle_mutex);
         auto it = detail::g_loaded.find(mgr->component);
@@ -340,6 +346,10 @@ rac_result_t rac_lifecycle_load(rac_handle_t handle, const char* model_path, con
             evicted_mine_loaded =
                 it->second->owner_lifecycle == mgr &&
                 it->second->state == runanywhere::v1::COMPONENT_LIFECYCLE_STATE_READY;
+            if (it->second->state == runanywhere::v1::COMPONENT_LIFECYCLE_STATE_READY &&
+                it->second->model_id == model_id && it->second->resolved_path == model_path) {
+                inherited_model = it->second->model;
+            }
             previous = it->second;
             detail::g_loaded.erase(it);
         }
@@ -374,6 +384,7 @@ rac_result_t rac_lifecycle_load(rac_handle_t handle, const char* model_path, con
         entry->resolved_path = model_path;
         entry->category = category_for_component(mgr->component);
         entry->primitive = detail::primitive_for_component(mgr->component);
+        entry->model = std::move(inherited_model);
         entry->owner_lifecycle = mgr;
         entry->service_handle = service;
         decompose_service(mgr->component, service, entry.get());
