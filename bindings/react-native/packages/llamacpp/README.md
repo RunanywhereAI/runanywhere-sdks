@@ -24,7 +24,7 @@ import { LlamaCPP } from '@runanywhere/llamacpp';
 await RunAnywhere.initialize();
 await LlamaCPP.register();
 
-const result = await RunAnywhere.generate('Write one sentence about local AI.');
+const result = await RunAnywhere.llm.generate('Write one sentence about local AI.');
 console.log(result.text);
 ```
 
