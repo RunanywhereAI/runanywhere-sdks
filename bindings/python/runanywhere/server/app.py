@@ -41,7 +41,7 @@ from ..options import (
     ToolChoiceMode,
     TtsOptions,
 )
-from ..results import ToolCall
+from ..results import FinishReason, GenerationResult, ToolCall
 from .errors import http_status_for, install_error_handlers, openai_error_body
 from .manager import ModelManager
 from .schemas import ChatMessage, ChatRequest, CompletionRequest, EmbeddingsRequest, SpeechRequest
@@ -68,6 +68,17 @@ def _token_usage(*, input_tokens: int = 0, output_tokens: int = 0) -> dict:
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
     }
+
+
+def _finish_reason(result: GenerationResult) -> str:
+    """OpenAI's ``finish_reason`` for a finished text reply.
+
+    ``length`` tells the client that the reply was cut off: it hit ``max_tokens`` or filled the
+    context window.
+    """
+    if result.finish_reason in (FinishReason.LENGTH, FinishReason.CONTEXT_OVERFLOW):
+        return "length"
+    return "stop"
 
 
 def _gen_opts(req: Any, model: str) -> LlmOptions:
@@ -418,11 +429,15 @@ def _encode_embedding(vec: Any, encoding_format: str) -> Any:
 
 
 # --------------------------------------------------------------------------- SSE generators
-async def _atext(events) -> AsyncIterator[str]:
-    """Yield answer text from a generation event stream."""
+async def _adeltas(events) -> AsyncIterator[tuple]:
+    """Yield ``(text, None)`` for each answer token, then one ``("", finish_reason)``."""
+    finish = "stop"
     async for event in events:
         if event.is_token and not event.is_thought:
-            yield event.text
+            yield event.text, None
+        elif event.result is not None:
+            finish = _finish_reason(event.result)
+    yield "", finish
 
 
 async def _chat_text_sse(factory, lock, cid: str, model: str) -> AsyncIterator[str]:
@@ -430,13 +445,14 @@ async def _chat_text_sse(factory, lock, cid: str, model: str) -> AsyncIterator[s
     async with lock:
         yield _chat_chunk(cid, model, {"role": "assistant", "content": ""}, None)
         try:
-            async for text in _atext(factory()):
-                yield _chat_chunk(cid, model, {"content": text}, None)
+            async for text, finish in _adeltas(factory()):
+                if text:
+                    yield _chat_chunk(cid, model, {"content": text}, None)
         except Exception as exc:  # noqa: BLE001 — headers already sent (200)
             yield _error_line(exc)
             yield _DONE
             return
-        yield _chat_chunk(cid, model, {}, "stop")
+        yield _chat_chunk(cid, model, {}, finish)
         yield _DONE
 
 
@@ -456,7 +472,9 @@ async def _final_sse(cid: str, model: str, message: dict, finish: str) -> AsyncI
 async def _completions_sse(factory, lock, cid: str, model: str) -> AsyncIterator[str]:
     async with lock:
         try:
-            async for text in _atext(factory()):
+            async for text, finish in _adeltas(factory()):
+                if not text:
+                    continue
                 payload = {
                     "id": cid, "object": "text_completion", "created": int(time.time()),
                     "model": model,
@@ -469,7 +487,7 @@ async def _completions_sse(factory, lock, cid: str, model: str) -> AsyncIterator
             return
         final = {
             "id": cid, "object": "text_completion", "created": int(time.time()), "model": model,
-            "choices": [{"index": 0, "text": "", "finish_reason": "stop", "logprobs": None}],
+            "choices": [{"index": 0, "text": "", "finish_reason": finish, "logprobs": None}],
         }
         yield f"data: {json.dumps(final)}\n\n"
         yield _DONE
@@ -662,7 +680,7 @@ def create_app(
             cid,
             model,
             {"role": "assistant", "content": result.text},
-            "stop",
+            _finish_reason(result),
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
         )
@@ -675,7 +693,7 @@ def create_app(
             finish = "tool_calls"
         else:
             message = {"role": "assistant", "content": result.text}
-            finish = "stop"
+            finish = _finish_reason(result)
         if req.stream:
             return StreamingResponse(
                 _final_sse(cid, model, message, finish), media_type="text/event-stream"
@@ -704,13 +722,14 @@ def create_app(
                         yield _chat_chunk(cid, model, {"role": "assistant", "content": ""}, None)
                         try:
                             events = ra.vlm.agenerate_stream(ImageInput.file(path), prompt, options)
-                            async for text in _atext(events):
-                                yield _chat_chunk(cid, model, {"content": text}, None)
+                            async for text, finish in _adeltas(events):
+                                if text:
+                                    yield _chat_chunk(cid, model, {"content": text}, None)
                         except Exception as exc:  # noqa: BLE001
                             yield _error_line(exc)
                             yield _DONE
                             return
-                        yield _chat_chunk(cid, model, {}, "stop")
+                        yield _chat_chunk(cid, model, {}, finish)
                         yield _DONE
                 finally:
                     if is_temp:
@@ -728,7 +747,7 @@ def create_app(
             cid,
             model,
             {"role": "assistant", "content": result.text},
-            "stop",
+            _finish_reason(result),
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
         )
@@ -752,7 +771,14 @@ def create_app(
             result = await ra.llm.agenerate(prompt, options)
         return {
             "id": cid, "object": "text_completion", "created": int(time.time()), "model": model,
-            "choices": [{"index": 0, "text": result.text, "finish_reason": "stop", "logprobs": None}],
+            "choices": [
+                {
+                    "index": 0,
+                    "text": result.text,
+                    "finish_reason": _finish_reason(result),
+                    "logprobs": None,
+                }
+            ],
             "usage": _token_usage(
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,

@@ -45,12 +45,14 @@ class FakeLlm:
         tool_call=None,
         raise_exc=None,
         raise_mid_stream=False,
+        finish_reason=FinishReason.STOP,
     ) -> None:
         self._tokens = list(tokens)
         self._text = text
         self._tool_call = tool_call
         self._raise = raise_exc
         self._raise_mid = raise_mid_stream
+        self._finish_reason = finish_reason
         self.last_prompt = None
         self.last_options = None
 
@@ -72,7 +74,11 @@ class FakeLlm:
             return GenerationResult(
                 tool_calls=[self._tool_call], finish_reason=FinishReason.TOOL_CALLS
             )
-        return GenerationResult(text=self._answer(), output_tokens=len(self._tokens))
+        return GenerationResult(
+            text=self._answer(),
+            finish_reason=self._finish_reason,
+            output_tokens=len(self._tokens),
+        )
 
     async def agenerate_stream(self, prompt, options=None):
         self.last_prompt, self.last_options = prompt, options
@@ -84,14 +90,18 @@ class FakeLlm:
             if self._raise_mid and index == 0:
                 raise self._raise or SDKException.generation_failed("boom")
         yield GenerationEvent(
-            kind=GenerationEventKind.COMPLETED, result=GenerationResult(text=self._answer())
+            kind=GenerationEventKind.COMPLETED,
+            result=GenerationResult(text=self._answer(), finish_reason=self._finish_reason),
         )
 
 
 class FakeVlm:
-    def __init__(self, tokens=("a", " cat"), *, text=None) -> None:
+    def __init__(
+        self, tokens=("a", " cat"), *, text=None, finish_reason=FinishReason.UNSPECIFIED
+    ) -> None:
         self._tokens = list(tokens)
         self._text = text
+        self._finish_reason = finish_reason
         self.captured_path = None
 
     def _capture(self, image) -> None:
@@ -100,7 +110,10 @@ class FakeVlm:
 
     async def agenerate(self, image, prompt, options=None):
         self._capture(image)
-        return GenerationResult(text=self._text if self._text is not None else "".join(self._tokens))
+        return GenerationResult(
+            text=self._text if self._text is not None else "".join(self._tokens),
+            finish_reason=self._finish_reason,
+        )
 
     async def agenerate_stream(self, image, prompt, options=None):
         self._capture(image)
@@ -108,7 +121,10 @@ class FakeVlm:
         for token in self._tokens:
             yield GenerationEvent(kind=GenerationEventKind.TOKEN, text=token)
         yield GenerationEvent(
-            kind=GenerationEventKind.COMPLETED, result=GenerationResult(text="".join(self._tokens))
+            kind=GenerationEventKind.COMPLETED,
+            result=GenerationResult(
+                text="".join(self._tokens), finish_reason=self._finish_reason
+            ),
         )
 
 
@@ -292,6 +308,52 @@ def test_chat_stream_mid_stream_error_is_terminal(namespaces) -> None:
         assert response.status_code == 200  # headers already sent
         assert '"error"' in response.text
         assert response.text.rstrip().endswith("data: [DONE]")
+
+
+_IMAGE_MESSAGE = {
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "what is this?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+    ],
+}
+_TOOL = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}], "tools": [_TOOL]},
+        ),
+        ("/v1/chat/completions", {"messages": [_IMAGE_MESSAGE]}),
+        ("/v1/completions", {"prompt": "hi"}),
+    ],
+    ids=["chat", "chat-tools", "chat-vision", "completions"],
+)
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (FinishReason.LENGTH, "length"),
+        (FinishReason.CONTEXT_OVERFLOW, "length"),
+        (FinishReason.STOP, "stop"),
+        (FinishReason.STOP_SEQUENCE, "stop"),
+        (FinishReason.UNSPECIFIED, "stop"),
+    ],
+)
+def test_finish_reason_says_when_a_reply_was_cut_off(
+    namespaces, reason, expected, path, body, stream
+) -> None:
+    namespaces["llm"] = FakeLlm(finish_reason=reason)
+    namespaces["vlm"] = FakeVlm(finish_reason=reason)
+    with _client() as client:
+        response = client.post(path, json={"model": "m", "stream": stream, **body})
+        assert response.status_code == 200
+        last = _sse_events(response.text)[-1] if stream else response.json()
+        assert last["choices"][0]["finish_reason"] == expected
 
 
 def test_sampling_fields_reach_the_sdk_options(namespaces) -> None:
