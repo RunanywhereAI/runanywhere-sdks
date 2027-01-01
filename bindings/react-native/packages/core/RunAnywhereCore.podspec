@@ -129,10 +129,16 @@ Pod::Spec.new do |s|
   #        table so dlsym(RTLD_DEFAULT, ...) can still find them at runtime.
   #   DEAD_CODE_STRIPPING=NO  belt-and-suspenders: don't let the app target drop
   #        the now-linked-but-unreferenced proto objects.
+  #   _DISCOVER_COMMAND_LINE_LINKER_INPUTS=NO  Xcode takes the path behind
+  #        -force_load as a build input and stops with "Build input file cannot
+  #        be found", because CocoaPods declares RACommons.framework as the
+  #        output of its copy phase and not librac_commons.a
+  #        (https://github.com/CocoaPods/CocoaPods/issues/12090).
   # ---------------------------------------------------------------------------
   s.user_target_xcconfig = {
     "OTHER_LDFLAGS" => '$(inherited) -force_load "${PODS_XCFRAMEWORKS_BUILD_DIR}/RunAnywhereCore/librac_commons.a" -Wl,-export_dynamic',
     "DEAD_CODE_STRIPPING" => "NO",
+    "_DISCOVER_COMMAND_LINE_LINKER_INPUTS" => "NO",
   }
 
   s.libraries = "c++", "archive", "bz2", "z"
