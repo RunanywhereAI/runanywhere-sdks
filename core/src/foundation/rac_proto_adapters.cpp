@@ -16,8 +16,11 @@
  *     adapter uses rac_alloc / rac_strdup so the caller can release with the
  *     matching `_free` helper (or rac_free + rac_free per element).
  *   - A NULL pointer for a required input or destination fails the call. On
- *     failure, partial allocations are released, and other fields are
- *     unspecified unless the adapter says otherwise.
+ *     failure, partial allocations are released and owned pointers in a
+ *     non-NULL destination are left NULL, so calling a matching free helper is
+ *     still safe when the destination's allocation matches what that helper
+ *     expects (e.g. `rac_lora_entry_free` also frees the struct itself); other
+ *     fields are unspecified unless the adapter says otherwise.
  */
 
 // Pull in <cstddef> (and friends) BEFORE the protobuf-bearing header so newer
@@ -752,8 +755,10 @@ rac_diffusion_scheduler_t diffusion_scheduler_from_proto(::runanywhere::v1::Diff
         case ::runanywhere::v1::DIFFUSION_SCHEDULER_LMS:
             return RAC_DIFFUSION_SCHEDULER_LMS;
         // DDPM and LCM were deleted from the proto enum outright (no C
-        // carrier existed for either); DPMPP_2M_SDE has no C carrier either
-        // and falls through to the default below, same as UNSPECIFIED.
+        // carrier existed for either). C defines
+        // RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_SDE, but proto DPMPP_2M_SDE is
+        // currently left unmapped and falls through to the default below,
+        // same as UNSPECIFIED.
         default:
             return RAC_DIFFUSION_SCHEDULER_DPM_PP_2M_KARRAS;
     }
