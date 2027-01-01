@@ -413,11 +413,6 @@ bool validate_rag_configuration(const runanywhere::v1::RAGConfiguration& proto,
                                 std::string* out_message) {
     const RAGBackendConfig defaults;
 
-    if (check_vector_store(proto.has_vector_store(), proto.vector_store(), out_message) !=
-        RAC_SUCCESS) {
-        return false;
-    }
-
     if (proto.has_embedding_dimension() && proto.embedding_dimension() < 1) {
         if (out_message)
             *out_message = "RAGConfiguration.embedding_dimension must be >= 1 when set";
@@ -935,6 +930,12 @@ rac_result_t rac_rag_session_create_proto(const uint8_t* config_proto_bytes,
     }
 
     std::string validation_message;
+    const rac_result_t vector_store_rc =
+        check_vector_store(proto.has_vector_store(), proto.vector_store(), &validation_message);
+    if (vector_store_rc != RAC_SUCCESS) {
+        publish_failure(vector_store_rc, "rag.sessionCreate", validation_message.c_str());
+        return vector_store_rc;
+    }
     if (!validate_rag_configuration(proto, &validation_message)) {
         publish_failure(RAC_ERROR_INVALID_ARGUMENT, "rag.sessionCreate",
                         validation_message.c_str());
