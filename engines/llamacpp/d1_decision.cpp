@@ -128,6 +128,9 @@ float entropy_confidence(const std::vector<float>& probs) {
 
 float confidence_of(rac_llamacpp_d1_kind kind, rac_decision_question_type_t type,
                     const std::vector<float>& probs) {
+    if (kind == rac_llamacpp_d1_kind::lfm3) {
+        return probs.empty() ? 1.0f : *std::max_element(probs.begin(), probs.end());
+    }
     const bool is_d3 = kind == rac_llamacpp_d1_kind::d3;
     if (type == RAC_DECISION_QUESTION_NOUL && (is_d3 || kind == rac_llamacpp_d1_kind::kev)) {
         return 1.0f;  // their references give no confidence for a yes/no question
@@ -243,9 +246,39 @@ void decode_all(llama_context* ctx, const std::vector<llama_token>& tokens) {
     }
 }
 
+std::vector<std::string> control_token_spellings(const llama_vocab* vocab) {
+    std::vector<std::string> spellings;
+    const llama_token count = llama_vocab_n_tokens(vocab);
+    for (llama_token id = 0; id < count; ++id) {
+        if ((llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_CONTROL) == 0) {
+            continue;
+        }
+        const char* text = llama_vocab_get_text(vocab, id);
+        if (text == nullptr) {
+            continue;
+        }
+        std::string spelling(text);
+        if (spelling.size() >= 2) {
+            spellings.push_back(std::move(spelling));
+        }
+    }
+    std::stable_sort(spellings.begin(), spellings.end(),
+                     [](const std::string& a, const std::string& b) {
+                         return a.size() > b.size();
+                     });
+    return spellings;
+}
+
 std::vector<float> score_lfm2(llama_model* model, llama_context* ctx, const llama_vocab* vocab,
-                              const char* state, const rac_decision_question_t& question, float temperature,
+                              const char* state, const rac_decision_question_t& question,
+                              float temperature, bool break_control_tokens,
                               int32_t* token_count) {
+    const std::vector<std::string> control_spellings =
+        break_control_tokens ? control_token_spellings(vocab) : std::vector<std::string>{};
+    const auto escape_text = [&](const std::string& text) {
+        return break_control_tokens ? rac_llamacpp_d1_break(text, control_spellings) : text;
+    };
+
     const bool true_first = question.type == RAC_DECISION_QUESTION_NOUL;
     std::vector<size_t> order(question.option_count);
     for (size_t i = 0; i < order.size(); ++i) {
@@ -263,22 +296,27 @@ std::vector<float> score_lfm2(llama_model* model, llama_context* ctx, const llam
     for (size_t slot = 0; slot < order.size(); ++slot) {
         const rac_decision_option_t& option = question.options[order[slot]];
         const std::string key = option.key != nullptr ? option.key : "";
+        const std::string label_key =
+            rac_llamacpp_d1_option_key(question.type, key, order[slot]);
         const std::string code = choice_label(key, slot, question.option_count);
         common_json row = common_json::object();
-        row["key"] = key;
-        row["description"] = option.description != nullptr ? option.description : nullptr;
+        row["key"] = escape_text(label_key);
+        row["description"] = option.description != nullptr
+                                 ? common_json(escape_text(option.description))
+                                 : common_json(nullptr);
         if (question.type == RAC_DECISION_QUESTION_CHOICE) {
             row["label"] = code;
         }
         options.push_back(row);
-        groups.push_back(label_group(vocab, question.type, key, code));
+        groups.push_back(label_group(vocab, question.type, label_key, code));
     }
 
     common_json input = common_json::object();
-    input["id"] = question.id != nullptr ? question.id : "";
+    input["id"] = escape_text(question.id != nullptr ? question.id : "");
     input["type"] = type_name(question.type);
-    input["instructions"] = question.instructions != nullptr ? question.instructions : "";
-    input["state"] = state != nullptr ? state : "";
+    input["instructions"] =
+        escape_text(question.instructions != nullptr ? question.instructions : "");
+    input["state"] = escape_text(state != nullptr ? state : "");
     input["options"] = std::move(options);
 
     const std::vector<llama_token> tokens =
@@ -892,6 +930,53 @@ score_pplx(llama_model* model, llama_context* ctx, const llama_vocab* vocab, con
 
 }  // namespace
 
+std::string rac_llamacpp_d1_break(const std::string& text,
+                                  const std::vector<std::string>& spellings) {
+    if (text.empty() || spellings.empty()) {
+        return text;
+    }
+    std::string first_bytes;
+    for (const std::string& spelling : spellings) {
+        if (!spelling.empty() && first_bytes.find(spelling[0]) == std::string::npos) {
+            first_bytes += spelling[0];
+        }
+    }
+    static const std::string zwsp = "\xE2\x80\x8B";
+    std::string cur = text;
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::string out;
+        for (size_t i = 0; i < cur.size();) {
+            const std::string* hit = nullptr;
+            if (first_bytes.find(cur[i]) != std::string::npos) {
+                for (const std::string& spelling : spellings) {
+                    if (!spelling.empty() &&
+                        cur.compare(i, spelling.size(), spelling) == 0) {
+                        hit = &spelling;
+                        break;
+                    }
+                }
+            }
+            if (hit == nullptr) {
+                out += cur[i++];
+                continue;
+            }
+            const unsigned char c = static_cast<unsigned char>((*hit)[0]);
+            const size_t first_len = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            out += hit->substr(0, first_len) + zwsp + hit->substr(first_len);
+            i += hit->size();
+            changed = true;
+        }
+        cur = std::move(out);
+    }
+    return cur;
+}
+
+std::string rac_llamacpp_d1_option_key(rac_decision_question_type_t type,
+                                       const std::string& key, size_t index) {
+    return type == RAC_DECISION_QUESTION_SCORE ? std::to_string(index) : key;
+}
+
 std::string rac_llamacpp_pplx_escape(const std::string& text,
                                      const std::vector<std::string>& escapes) {
     std::string out = text;
@@ -972,6 +1057,9 @@ rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
     if (type == "lfm2-d1") {
         return rac_llamacpp_d1_kind::lfm2;
     }
+    if (type == "lfm3-d1" || type == "lfm3-d1-omni") {
+        return rac_llamacpp_d1_kind::lfm3;
+    }
     if (type == "lfm2-d1-omni") {
         return rac_llamacpp_d1_kind::omni;
     }
@@ -991,8 +1079,8 @@ rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
 }
 
 bool rac_llamacpp_d1_reads_logits(rac_llamacpp_d1_kind kind) {
-    return kind == rac_llamacpp_d1_kind::lfm2 || kind == rac_llamacpp_d1_kind::d3 ||
-           kind == rac_llamacpp_d1_kind::pplx_joint;
+    return kind == rac_llamacpp_d1_kind::lfm2 || kind == rac_llamacpp_d1_kind::lfm3 ||
+           kind == rac_llamacpp_d1_kind::d3 || kind == rac_llamacpp_d1_kind::pplx_joint;
 }
 
 rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_llamacpp_d1_kind kind,
@@ -1061,8 +1149,12 @@ rac_result_t rac_llamacpp_d1_decide(llama_model* model, llama_context* ctx, rac_
                 probs = score_d3(model, ctx, vocab, state, question, temperature, &n_tokens);
             } else if (kind == rac_llamacpp_d1_kind::kev) {
                 probs = score_kev(model, ctx, vocab, state, question, temperature, &n_tokens);
+            } else if (kind == rac_llamacpp_d1_kind::lfm3) {
+                probs = score_lfm2(model, ctx, vocab, state, question, temperature, true,
+                                   &n_tokens);
             } else {
-                probs = score_lfm2(model, ctx, vocab, state, question, temperature, &n_tokens);
+                probs = score_lfm2(model, ctx, vocab, state, question, temperature, false,
+                                   &n_tokens);
             }
             if (!std::all_of(probs.begin(), probs.end(), [](float p) { return std::isfinite(p); })) {
                 throw std::runtime_error("the model returned a score that is not a number");

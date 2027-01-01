@@ -8,13 +8,13 @@
 
 #include "rac/features/decision/rac_decision_types.h"
 
-// lfm2-d1 reads vocab logits. lfm2-d1-omni reads an embedding column at a mask
-// token. GLiNER reads one score at each [L] marker. d3 reads the logit of one
-// label code per option. Kev compares the hidden state of the question with the
-// one at the end of each option. pplx-decider-joint reads the answer-code logits
-// at a marker after each question, one question per sequence unless joint
-// grouping is asked for. None of them use Clef spans.
-enum class rac_llamacpp_d1_kind { none, lfm2, omni, gliner, d3, kev, pplx_joint };
+// lfm2-d1 and lfm3-d1 read vocab logits. lfm2-d1-omni reads an embedding column
+// at a mask token. GLiNER reads one score at each [L] marker. d3 reads the
+// logit of one label code per option. Kev compares the hidden state of the
+// question with the one at the end of each option. pplx-decider-joint reads the
+// answer-code logits at a marker after each question, one question per sequence
+// unless joint grouping is asked for. None of them use Clef spans.
+enum class rac_llamacpp_d1_kind { none, lfm2, lfm3, omni, gliner, d3, kev, pplx_joint };
 
 // pplx-decider-joint reads one row of logits per question marker. The context
 // reserves full-vocab logits for this many outputs, not for every token.
@@ -24,6 +24,17 @@ rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model);
 
 // True when the scores are read from logits rather than from embeddings.
 bool rac_llamacpp_d1_reads_logits(rac_llamacpp_d1_kind kind);
+
+// lfm3-d1: breaks control-token spellings in request text with a zero-width
+// space after the first character, so the tokenizer cannot parse user text as
+// a control token. Mirrors llama.cpp's d1_break.
+std::string rac_llamacpp_d1_break(const std::string& text,
+                                  const std::vector<std::string>& spellings);
+
+// Score questions use the option's position as both the prompt key and the
+// label, so caller keys such as "very_low" never have to be one token.
+std::string rac_llamacpp_d1_option_key(rac_decision_question_type_t type,
+                                       const std::string& key, size_t index);
 
 // pplx-decider-joint: rewrites each escape token in user text with fullwidth
 // angle brackets, longest first as listed, so it cannot forge a marker or a
