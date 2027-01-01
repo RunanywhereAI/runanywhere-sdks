@@ -58,6 +58,15 @@ requires_native = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _same_catalog_after_each_test():
+    """A test that fails must not leave its models to the next one."""
+    before = dict(CATALOG)
+    yield
+    CATALOG.clear()
+    CATALOG.update(before)
+
+
 def run_python(code: str, *args: str, home: Path) -> None:
     """Run ``code`` in a process of its own, with the package that this one uses.
 

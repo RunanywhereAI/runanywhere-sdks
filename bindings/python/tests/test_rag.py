@@ -28,6 +28,7 @@ from runanywhere import (  # noqa: E402
     Match,
     ModelCategory,
     ModelRef,
+    ModelRegistration,
     RagConfig,
     RagDocument,
     RagQueryOptions,
@@ -442,6 +443,32 @@ def test_aopen_aingest_and_asearch(rag_core) -> None:
     assert all(isinstance(match, Match) for match in asyncio.run(run()))
 
 
+def test_a_session_whose_caller_went_away_is_closed(rag_core, monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    create = rag_core.rag_session_create
+    is_opening, go_on = threading.Event(), threading.Event()
+
+    def create_later(config_bytes):
+        is_opening.set()
+        go_on.wait(5)
+        return create(config_bytes)
+
+    async def run():
+        opening = asyncio.ensure_future(ra.rag.aopen(ModelRef("minilm"), ModelRef("qwen")))
+        assert await asyncio.to_thread(is_opening.wait, 5)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        go_on.set()
+
+    monkeypatch.setattr(rag_core, "rag_session_create", create_later)
+    asyncio.run(run())
+    assert rag_core.destroyed is True
+    assert not runtime.is_loaded("minilm")
+
+
 # --------------------------------------------------------------------------- lifecycle
 def test_stats_clear_cancel_close(rag_core) -> None:
     session = _open(rag_core)
@@ -463,6 +490,36 @@ def test_closed_session_rejects_operations(rag_core) -> None:
     with pytest.raises(SDKException) as error:
         session.query("x")
     assert error.value.code == ErrorCode.INVALID_STATE
+
+
+def test_a_model_of_an_open_session_cannot_be_replaced(rag_core) -> None:
+    def register(path: str) -> None:
+        ra.models.register(ModelRegistration("qwen", ModelCategory.LANGUAGE, path=path))
+
+    register("/tmp/qwen.gguf")
+    first, second = _open(rag_core), _open(rag_core)
+    first.close()
+    with pytest.raises(SDKException, match="RAG session"):
+        register("/tmp/other.gguf")
+    with pytest.raises(SDKException, match="RAG session"):
+        ra.models.unregister("qwen")
+    second.close()
+    register("/tmp/other.gguf")
+    ra.models.unregister("qwen")
+
+
+def test_an_open_session_holds_the_name_of_a_repository_too(rag_core, monkeypatch) -> None:
+    repo = "owner/repo"
+    cached = ResolvedModel(id="hf-owner-repo", type="llm", dir="/tmp", primary="/tmp/a.gguf")
+    monkeypatch.setattr(
+        runtime, "resolve", lambda id, on_progress=None: cached if id == repo else _resolved(id)
+    )
+    session = _open(rag_core, llm=repo)
+    assert runtime.is_loaded(repo) and runtime.is_loaded(cached.id)
+    ra.models.unload(repo)
+    assert runtime.is_loaded(repo)  # the session keeps it
+    session.close()
+    assert not runtime.is_loaded(repo) and not runtime.is_loaded(cached.id)
 
 
 def test_context_manager_closes_the_session(rag_core) -> None:

@@ -146,6 +146,7 @@ def test_thoughts_are_only_streamed_when_requested(sdk, gguf) -> None:
 
 def test_breaking_a_stream_cancels_and_releases(sdk, gguf) -> None:
     sdk.tokens = [str(i) for i in range(1000)]
+    sdk.generates_until_stopped = True
     seen = []
     stream = ra.llm.generate_stream("hi", _opts(gguf))
     for event in stream:
@@ -158,6 +159,7 @@ def test_breaking_a_stream_cancels_and_releases(sdk, gguf) -> None:
     assert sdk.stopped is True
     assert not any(t.name == "ra-stream" and t.is_alive() for t in threading.enumerate())
     # The model is free again.
+    sdk.generates_until_stopped = False
     assert ra.llm.generate("hi", _opts(gguf)).text
 
 
@@ -360,6 +362,7 @@ def test_agenerate_stream_events(sdk, gguf) -> None:
 
 def test_async_early_stop_joins_the_worker_and_frees_the_guard(sdk, gguf) -> None:
     sdk.tokens = [str(i) for i in range(1000)]
+    sdk.generates_until_stopped = True
     observed = {}
 
     async def run():
