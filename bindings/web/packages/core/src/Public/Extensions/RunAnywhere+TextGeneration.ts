@@ -388,6 +388,12 @@ export function extractStructuredOutput(
   text: string,
   schema: JSONSchemaDescriptor,
 ): StructuredOutputResult {
+  if (!text) {
+    throw SDKException.validationFailed({
+      fieldPath: 'StructuredOutputParseRequest.text',
+      message: 'StructuredOutputParseRequest.text is required',
+    });
+  }
   // This facade is synchronous, whereas BackendWorker RPC is intentionally
   // asynchronous. Do not invoke the main-thread structured-output ABI when
   // the LLM (and therefore its commons heap) belongs to the Llama worker.
@@ -399,19 +405,22 @@ export function extractStructuredOutput(
     );
   }
   const adapter = StructuredOutputProtoAdapter.tryDefault();
-  if (adapter?.supportsProtoParse()) {
-    const result = adapter.parse({
-      requestId: '',
-      text,
-      options: structuredOutputOptionsFromSchema(schema),
-      metadata: {},
-    });
-    if (result) return result;
+  if (!adapter?.supportsProtoParse()) {
+    throw SDKException.backendNotAvailable(
+      'extractStructuredOutput',
+      'This Web WASM build does not export rac_structured_output_parse_proto.',
+    );
   }
-  throw SDKException.backendNotAvailable(
-    'extractStructuredOutput',
-    'This Web WASM build does not export rac_structured_output_parse_proto.',
-  );
+  const result = adapter.parse({
+    requestId: '',
+    text,
+    options: structuredOutputOptionsFromSchema(schema),
+    metadata: {},
+  });
+  if (!result) {
+    throw SDKException.processingFailed('Structured-output parsing returned no result.');
+  }
+  return result;
 }
 
 /**
@@ -424,20 +433,29 @@ export async function extractStructuredOutputAsync(
   text: string,
   schema: JSONSchemaDescriptor,
 ): Promise<StructuredOutputResult> {
-  const adapter = StructuredOutputProtoAdapter.tryDefault();
-  if (adapter?.supportsProtoParse()) {
-    const result = await adapter.parseAsync({
-      requestId: '',
-      text,
-      options: structuredOutputOptionsFromSchema(schema),
-      metadata: {},
+  if (!text) {
+    throw SDKException.validationFailed({
+      fieldPath: 'StructuredOutputParseRequest.text',
+      message: 'StructuredOutputParseRequest.text is required',
     });
-    if (result) return result;
   }
-  throw SDKException.backendNotAvailable(
-    'extractStructuredOutputAsync',
-    'This Web WASM build does not export rac_structured_output_parse_proto.',
-  );
+  const adapter = StructuredOutputProtoAdapter.tryDefault();
+  if (!adapter?.supportsProtoParse()) {
+    throw SDKException.backendNotAvailable(
+      'extractStructuredOutputAsync',
+      'This Web WASM build does not export rac_structured_output_parse_proto.',
+    );
+  }
+  const result = await adapter.parseAsync({
+    requestId: '',
+    text,
+    options: structuredOutputOptionsFromSchema(schema),
+    metadata: {},
+  });
+  if (!result) {
+    throw SDKException.processingFailed('Structured-output parsing returned no result.');
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------

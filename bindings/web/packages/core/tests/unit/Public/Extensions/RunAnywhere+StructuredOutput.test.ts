@@ -40,7 +40,11 @@ import {
   StructuredOutput,
   type StructuredOutputStreamEvent,
 } from '../../../../src/Public/Extensions/RunAnywhere+StructuredOutput';
-import { extractStructuredOutput, generateStructuredStream } from '../../../../src/Public/Extensions/RunAnywhere+TextGeneration';
+import {
+  extractStructuredOutput,
+  extractStructuredOutputAsync,
+  generateStructuredStream,
+} from '../../../../src/Public/Extensions/RunAnywhere+TextGeneration';
 import { installCurrentModelRegistryExports } from '../../helpers/CurrentModelRegistryModule.js';
 
 const PROTO_BUFFER_SIZE = 16;
@@ -281,7 +285,77 @@ describe('extractStructuredOutput', () => {
 
   it('does not fall back to a TypeScript parser when the proto export is absent', () => {
     expect(() => extractStructuredOutput('{"city":"San Francisco"}', { jsonSchema: '{}' }))
-      .toThrow(/Backend not available for: extractStructuredOutput/);
+      .toThrow(expect.objectContaining({
+        proto: expect.objectContaining({
+          nestedMessage: expect.stringContaining(
+            'This Web WASM build does not export rac_structured_output_parse_proto',
+          ),
+        }),
+      }));
+  });
+
+  it('throws a validation error for empty text before any missing-export fallback', () => {
+    expect(() => extractStructuredOutput('', { jsonSchema: '{}' }))
+      .toThrow(expect.objectContaining({
+        fieldPath: 'StructuredOutputParseRequest.text',
+        message: 'StructuredOutputParseRequest.text is required',
+      }));
+  });
+
+  it('throws a validation error for empty text in extractStructuredOutputAsync', async () => {
+    await expect(extractStructuredOutputAsync('', { jsonSchema: '{}' }))
+      .rejects.toMatchObject({
+        fieldPath: 'StructuredOutputParseRequest.text',
+        message: 'StructuredOutputParseRequest.text is required',
+      });
+  });
+
+  it('reports processing failure instead of missing export when parse returns null', () => {
+    const module = makeStructuredOutputModule(() => ({
+      json: '',
+      rawText: '',
+      validation: {
+        isValid: false,
+        containsJson: false,
+        validationErrors: [],
+        validationTimeMs: 0,
+        repairAttempted: false,
+        repairAttempts: 0,
+      },
+    }));
+    const originalParse = module._rac_structured_output_parse_proto!;
+    module._rac_structured_output_parse_proto = (reqPtr, reqSize, outResult) => {
+      originalParse(reqPtr, reqSize, outResult);
+      return -259; // RAC_ERROR_INVALID_ARGUMENT -> bridge returns null
+    };
+    ModalityProtoAdapter.registerModuleCapabilities(['llm', 'structured-output'], module);
+
+    expect(() => extractStructuredOutput('{"city":"San Francisco"}', { jsonSchema: '{}' }))
+      .toThrow(/Structured-output parsing returned no result/);
+  });
+
+  it('reports processing failure instead of missing export when parseAsync returns null', async () => {
+    const module = makeStructuredOutputModule(() => ({
+      json: '',
+      rawText: '',
+      validation: {
+        isValid: false,
+        containsJson: false,
+        validationErrors: [],
+        validationTimeMs: 0,
+        repairAttempted: false,
+        repairAttempts: 0,
+      },
+    }));
+    const originalParse = module._rac_structured_output_parse_proto!;
+    module._rac_structured_output_parse_proto = (reqPtr, reqSize, outResult) => {
+      originalParse(reqPtr, reqSize, outResult);
+      return -259; // RAC_ERROR_INVALID_ARGUMENT -> bridge returns null
+    };
+    ModalityProtoAdapter.registerModuleCapabilities(['llm', 'structured-output'], module);
+
+    await expect(extractStructuredOutputAsync('{"city":"San Francisco"}', { jsonSchema: '{}' }))
+      .rejects.toThrow(/Structured-output parsing returned no result/);
   });
 });
 

@@ -56,4 +56,12 @@ describe('llm.extractStructured with a worker-owned model', () => {
     expect(request.options?.schema).toBe(schema.json);
     expect(result).toEqual({ value: { city: 'Paris' }, raw: '{"city":"Paris"}', valid: true });
   });
+
+  it('rejects empty text with a validation error before calling the worker', async () => {
+    await expect(llm.extractStructured('', schema)).rejects.toMatchObject({
+      fieldPath: 'StructuredOutputParseRequest.text',
+      message: 'StructuredOutputParseRequest.text is required',
+    });
+    expect(infer).not.toHaveBeenCalled();
+  });
 });

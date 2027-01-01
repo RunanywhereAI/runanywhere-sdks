@@ -342,11 +342,16 @@ export function toStructuredExtraction(
   parse?: (text: string) => unknown,
 ): StructuredExtraction {
   const raw = parsed.rawText ?? fallbackText;
+  const candidate = parsed.json || raw;
   let value: unknown;
-  try {
-    value = parse ? parse(raw) : JSON.parse(parsed.json || raw);
-  } catch {
-    value = undefined;
+  if (parse) {
+    value = parse(candidate);
+  } else {
+    try {
+      value = JSON.parse(candidate);
+    } catch {
+      value = undefined;
+    }
   }
   return {
     value,

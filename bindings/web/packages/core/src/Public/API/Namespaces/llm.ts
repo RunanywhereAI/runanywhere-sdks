@@ -307,6 +307,12 @@ export const llm = {
   ): Promise<StructuredResult> {
     const structuredOutput = toProtoStructuredOutputOptions(schema.json, mode);
     const generation = await generateCore(prompt, options, structuredOutput);
+    if (!generation.text) {
+      throw SDKException.validationFailed({
+        fieldPath: 'StructuredOutputParseRequest.text',
+        message: 'StructuredOutputParseRequest.text is required',
+      });
+    }
     const adapter = StructuredOutputProtoAdapter.tryDefault();
     if (!adapter?.supportsProtoParse()) {
       throw SDKException.backendNotAvailable(
