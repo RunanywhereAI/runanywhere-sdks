@@ -9,7 +9,7 @@
 import Foundation
 
 /// Provides the package-owned model directory to the Objective-C C bridge.
-@objc public final class PlatformAdapter: NSObject, Sendable {
+@objc public class PlatformAdapter: NSObject {
 
     // MARK: - Singleton
 

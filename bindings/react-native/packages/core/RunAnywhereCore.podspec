@@ -12,7 +12,8 @@ Pod::Spec.new do |s|
   s.authors      = "RunAnywhere AI"
 
   s.platforms    = { :ios => "17.5" }
-  s.swift_version = "6.2"
+  # The Swift code of this pod does not compile in Swift 6 mode, which "6.2" stands for.
+  s.swift_version = "5.0"
   # TEMP: the source tag is pinned to the last release that was actually
   # tagged, not to s.version. s.version tracks package.json and leads the
   # published release whenever a release republishes only some packages, and
