@@ -189,13 +189,17 @@ tasks.register("downloadJniLibs") {
     outputs.dir(outputDir)
 
     doLast {
-        val existingLibs = outputDir.walkTopDown().filter { it.extension == "so" }.count()
-        if (existingLibs > 0) return@doLast
+        // Reuse only a complete set: a partial one means an earlier download failed.
+        val complete = targetAbis.all { abi -> llamacppLibs.all { file("$outputDir/$abi/$it").isFile } }
+        if (complete) return@doLast
 
         outputDir.deleteRecursively()
         tempDir.deleteRecursively()
         outputDir.mkdirs()
         tempDir.mkdirs()
+
+        @Suppress("UNCHECKED_CAST")
+        val downloadWithTimeouts = rootProject.extra["downloadWithTimeouts"] as (String, File) -> Unit
 
         var totalDownloaded = 0
 
@@ -208,9 +212,7 @@ tasks.register("downloadJniLibs") {
             val tempZip = file("$tempDir/$packageName")
 
             try {
-                ant.withGroovyBuilder {
-                    "get"("src" to zipUrl, "dest" to tempZip, "verbose" to false)
-                }
+                downloadWithTimeouts(zipUrl, tempZip)
 
                 val extractDir = file("$tempDir/extracted-${packageName.replace(".zip", "")}")
                 extractDir.mkdirs()
@@ -229,7 +231,7 @@ tasks.register("downloadJniLibs") {
 
                 tempZip.delete()
             } catch (e: Exception) {
-                logger.warn("Failed to download $packageName: ${e.message}")
+                throw GradleException("Failed to download $packageName", e)
             }
         }
 
