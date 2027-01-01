@@ -2506,7 +2506,9 @@ py::object secure_get(const std::string& key) {
 
 void secure_delete(const std::string& key) {
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
-    if (g_adapter.secure_delete) g_adapter.secure_delete(key.c_str(), g_adapter.user_data);
+    if (!g_adapter.secure_delete) return;
+    rac_result_t rc = g_adapter.secure_delete(key.c_str(), g_adapter.user_data);
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "secure_delete");
 }
 
 // =============================================================================
