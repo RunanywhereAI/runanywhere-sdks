@@ -198,7 +198,7 @@ constexpr int kFallbackFloorWarmupFrames = 8;
 // How long the audio is kept from the start of the session while the warm-up may
 // still turn out to have been speech.
 constexpr int kFallbackHoldStartMs = 5000;
-// How far above the gaps between them most frames must be to count as speech.
+// How far above the gaps that follow it the start must be to count as speech.
 // Well above kFallbackAmbientMultiplier, so an uneven room does not.
 constexpr float kFallbackWarmupSpeechRatio = 4.0f;
 // How long the gate may stay shut before the session says what it is measuring.
@@ -278,6 +278,8 @@ struct StreamSession {
     // holds those frames; see open_phrase_from_warmup.
     std::vector<float> fallback_start_levels;
     bool fallback_holding_start = true;
+    // The room estimate came from gaps and no pause has confirmed it yet.
+    bool fallback_room_from_gaps = false;
     // How long the gate has been shut, and the loudest frame seen during that
     // stretch, so the "heard nothing" report carries a measurement rather than
     // an adjective. Reported at most once per shut stretch.
@@ -470,39 +472,57 @@ void update_fallback_ambient(StreamSession& session, float level) {
     session.fallback_ambient_rms += (level - session.fallback_ambient_rms) * rate;
 }
 
+// Level of the gaps between words: the second quietest frame, since one quiet
+// frame alone can be a dropout.
+float gap_level(std::vector<float> levels) {
+    std::nth_element(levels.begin(), levels.begin() + 1, levels.end());
+    return levels[1];
+}
+
 // Open the utterance from the start of the session when the warm-up measured a
 // speaker instead of the room. The gaps between their words show the real room.
 // Only frames after the loudest one are looked at, so a capture that is silent
-// before it comes up is not taken for a gap, and one quiet frame is not enough.
+// before it comes up is not taken for a gap.
 bool open_phrase_from_warmup(StreamSession& session) {
     const std::vector<float>& levels = session.fallback_start_levels;
     if (levels.size() < static_cast<size_t>(kFallbackFloorWarmupFrames)) {
         return false;
     }
     const auto warmup_end = levels.begin() + kFallbackFloorWarmupFrames;
-    std::vector<float> after(std::max_element(levels.begin(), warmup_end), levels.end());
+    const std::vector<float> after(std::max_element(levels.begin(), warmup_end), levels.end());
     if (after.size() < 3) {
         return false;
     }
-    std::nth_element(after.begin(), after.begin() + 1, after.end());
-    const float room = after[1];
+    const float room = gap_level(after);
 
-    const auto frames_above = [&](float gate) {
-        return static_cast<int>(std::count_if(levels.begin(), levels.end(),
-                                              [gate](float level) { return level >= gate; }));
-    };
     const float speech_level = std::max(kFallbackNoiseFloorRms, room * kFallbackWarmupSpeechRatio);
-    // Speech fills most of the time, a click or an uneven room only some of it.
-    if (static_cast<size_t>(frames_above(speech_level)) * 2 < levels.size()) {
+    // Speech is loud most of the time, or, for a single word before a pause,
+    // without a break for as long as any phrase has to be. A click is shorter,
+    // and an uneven room only spikes.
+    int loud_frames = 0;
+    int run = 0;
+    int longest_run = 0;
+    for (const float level : levels) {
+        run = level >= speech_level ? run + 1 : 0;
+        loud_frames += run > 0 ? 1 : 0;
+        longest_run = std::max(longest_run, run);
+    }
+    const bool started_in_warmup = *std::max_element(levels.begin(), warmup_end) >= speech_level;
+    if (!started_in_warmup || (static_cast<size_t>(loud_frames) * 2 < levels.size() &&
+                               longest_run * kFallbackFrameMs < kFallbackMinSpeechMs)) {
         return false;
     }
 
     session.fallback_ambient_rms = room;
+    session.fallback_room_from_gaps = true;
     const float gate = fallback_speech_threshold(session);
     const auto last_speech =
         std::find_if(levels.rbegin(), levels.rend(), [gate](float level) { return level >= gate; });
     session.fallback_in_speech = true;
-    session.fallback_speech_ms = frames_above(gate) * kFallbackFrameMs;
+    session.fallback_speech_ms =
+        static_cast<int>(std::count_if(levels.begin(), levels.end(),
+                                       [gate](float level) { return level >= gate; })) *
+        kFallbackFrameMs;
     session.fallback_silence_ms =
         static_cast<int>(last_speech - levels.rbegin()) * kFallbackFrameMs;
     session.fallback_gate_shut_ms = 0;
@@ -555,16 +575,14 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
                                            session.fallback_frame_accum.begin() +
                                                static_cast<std::ptrdiff_t>(frame_bytes));
 
+        bool from_warmup = false;
         if (session.fallback_holding_start) {
             session.fallback_start_levels.push_back(level);
-            const bool from_warmup = !warming_up && open_phrase_from_warmup(session);
+            from_warmup = !warming_up && open_phrase_from_warmup(session);
             session.fallback_holding_start =
                 !from_warmup && !is_speech &&
                 fallback_duration_ms(session, session.fallback_utterance.size()) <
                     kFallbackHoldStartMs;
-            if (from_warmup) {
-                continue;
-            }
         }
 
         if (!session.fallback_in_speech) {
@@ -603,7 +621,9 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
             continue;
         }
 
-        if (is_speech) {
+        if (from_warmup) {
+            // open_phrase_from_warmup has counted this frame already.
+        } else if (is_speech) {
             session.fallback_speech_ms += kFallbackFrameMs;
             session.fallback_silence_ms = 0;
         } else {
@@ -627,6 +647,22 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
                              ? "silence"
                              : "duration-cap",
                          session.fallback_speech_ms >= kFallbackMinSpeechMs ? 1 : 0);
+            // A phrase that never paused may have been the room itself, above an
+            // estimate that came from a short dip. Measure it over this window.
+            if (session.fallback_room_from_gaps &&
+                session.fallback_silence_ms < session.fallback_endpoint_silence_ms) {
+                std::vector<float> levels;
+                for (size_t at = 0; at + frame_bytes <= session.fallback_utterance.size();
+                     at += frame_bytes) {
+                    levels.push_back(
+                        fallback_frame_rms(session.fallback_utterance.data() + at, frame_bytes));
+                }
+                const size_t recent = kFallbackHoldStartMs / kFallbackFrameMs;
+                session.fallback_ambient_rms = gap_level(
+                    {levels.end() - static_cast<std::ptrdiff_t>(std::min(levels.size(), recent)),
+                     levels.end()});
+            }
+            session.fallback_room_from_gaps = false;
             if (session.fallback_speech_ms >= kFallbackMinSpeechMs) {
                 take_fallback_utterance(session, out_audio);
                 // Do not retain mic frames captured behind an expensive
