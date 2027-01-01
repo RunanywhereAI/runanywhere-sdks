@@ -205,10 +205,11 @@ runanywhere::v1::ComponentLifecycleSnapshot rerank_snapshot() {
     runanywhere::v1::ComponentLifecycleSnapshot snapshot;
     rac_proto_buffer_t out = {};
     rac_proto_buffer_init(&out);
-    if (rac_component_lifecycle_snapshot_proto(
-            static_cast<uint32_t>(runanywhere::v1::SDK_COMPONENT_RERANK), &out) == RAC_SUCCESS) {
-        (void)take_proto(&out, &snapshot);
-    }
+    // An empty slot is still a successful query; only a failed query or parse fails.
+    check(rac_component_lifecycle_snapshot_proto(
+              static_cast<uint32_t>(runanywhere::v1::SDK_COMPONENT_RERANK), &out) == RAC_SUCCESS &&
+              take_proto(&out, &snapshot),
+          "the rerank snapshot query succeeds");
     rac_proto_buffer_free(&out);
     return snapshot;
 }

@@ -135,16 +135,17 @@ object CppBridgeRerank {
             )
         }
 
-        // An unload or a reload of the same id frees the component's copy,
-        // so the id alone does not say the model is still in the handle.
-        if (currentModelId == modelId && inner.isLoaded) {
-            return
-        }
-
-        // The native load reads the weights; keep it off the caller's dispatcher.
+        // The native load reads the weights, and the loaded check waits on the
+        // component mutex an in-flight load holds: keep both off the caller's
+        // dispatcher.
         withContext(Dispatchers.IO) {
+            // An unload or a reload of the same id frees the component's copy,
+            // so the id alone does not say the model is still in the handle.
+            if (currentModelId == modelId && inner.isLoaded) {
+                return@withContext
+            }
             inner.loadModel(path = modelPath, id = modelId, name = modelName)
+            logger.info("Rerank model loaded: $modelId")
         }
-        logger.info("Rerank model loaded: $modelId")
     }
 }
