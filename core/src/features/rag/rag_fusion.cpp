@@ -31,29 +31,28 @@ std::vector<SearchResult> fuse_rankings(const std::vector<std::vector<std::strin
     std::sort(sorted_ids.begin(), sorted_ids.end(), [](const auto& a, const auto& b) {
         return a.second != b.second ? a.second > b.second : a.first < b.first;
     });
-    if (sorted_ids.size() > top_k)
-        sorted_ids.resize(top_k);
-
     // Best achievable score: rank-1 in every ranking. Normalizes into [0,1] so
     // the reported similarity is comparable regardless of fan-out.
     const double max_possible =
         rankings.empty() ? 1.0 : static_cast<double>(rankings.size()) / (kRRFConstant + 1.0);
 
     std::vector<SearchResult> fused;
-    fused.reserve(sorted_ids.size());
+    fused.reserve(std::min(sorted_ids.size(), top_k));
     for (const auto& [id, rrf_score] : sorted_ids) {
-        double normalized = max_possible > 0.0 ? rrf_score / max_possible : rrf_score;
-        normalized = std::min(1.0, std::max(0.0, normalized));
+        if (fused.size() >= top_k)
+            break;
         SearchResult result;
-        result.id = id;
-        result.score = static_cast<float>(normalized);
         if (vector_store) {
             auto chunk = vector_store->get_chunk(id);
-            if (chunk) {
-                result.text = chunk->text;
-                result.metadata = chunk->metadata;
-            }
+            if (!chunk)
+                continue;
+            result.text = chunk->text;
+            result.metadata = chunk->metadata;
         }
+        double normalized = max_possible > 0.0 ? rrf_score / max_possible : rrf_score;
+        normalized = std::min(1.0, std::max(0.0, normalized));
+        result.id = id;
+        result.score = static_cast<float>(normalized);
         fused.push_back(std::move(result));
     }
     return fused;

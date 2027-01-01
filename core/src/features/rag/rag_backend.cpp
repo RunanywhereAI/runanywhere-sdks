@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <unordered_set>
 
 #include "rac/core/rac_logger.h"
@@ -443,21 +444,36 @@ bool RAGBackend::add_document(const std::string& text, const nlohmann::json& met
         }
     }
 
-    if (!doc_chunks.empty() && !vector_store_->add_chunks_batch(doc_chunks)) {
-        LOGE("Failed to add chunks batch to vector store");
-        set_error(out_error, "The document index rejected this document's passages.");
-        return false;
-    }
+    auto rollback_bm25 = [&]() {
+        if (!bm25_index_)
+            return;
+        for (const auto& chunk : doc_chunks) {
+            bm25_index_->remove_chunk(chunk.id);
+        }
+    };
 
     if (bm25_index_ && !bm25_chunks.empty()) {
         try {
             bm25_index_->add_chunks_batch(bm25_chunks);
         } catch (...) {
-            for (const auto& chunk : doc_chunks) {
-                bm25_index_->remove_chunk(chunk.id);
-                vector_store_->remove_chunk(chunk.id);
-            }
+            rollback_bm25();
             throw;
+        }
+    }
+
+    if (!doc_chunks.empty()) {
+        bool stored = false;
+        try {
+            stored = vector_store_->add_chunks_batch(doc_chunks);
+        } catch (...) {
+            rollback_bm25();
+            throw;
+        }
+        if (!stored) {
+            rollback_bm25();
+            LOGE("Failed to add chunks batch to vector store");
+            set_error(out_error, "The document index rejected this document's passages.");
+            return false;
         }
     }
 
@@ -511,9 +527,19 @@ std::vector<SearchResult> RAGBackend::search_with_embedding(const std::string& q
 
         // BM25 keyword search
         std::vector<std::pair<std::string, float>> bm25_results;
-        if (bm25_index_) {
+        if (bm25_index_ && top_k > 0) {
             // Same session tuning the query path uses, so this route cannot silently diverge.
-            bm25_results = bm25_index_->search(query_text, top_k, config_.bm25_k1, config_.bm25_b);
+            // Score and sort once, then skip uncommitted BM25-only hits before taking top_k.
+            const auto all_bm25 = bm25_index_->search(
+                query_text, std::numeric_limits<size_t>::max(), config_.bm25_k1, config_.bm25_b);
+            bm25_results.reserve(std::min(all_bm25.size(), top_k));
+            for (const auto& [id, score] : all_bm25) {
+                if (vector_store_ && !vector_store_->get_chunk(id))
+                    continue;
+                bm25_results.emplace_back(id, score);
+                if (bm25_results.size() >= top_k)
+                    break;
+            }
         }
 
         auto fused = fuse_results(dense_results, bm25_results, top_k, config_.rrf_k);
@@ -596,14 +622,13 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
         return a.second != b.second ? a.second > b.second : a.first < b.first;
     });
 
-    if (sorted_ids.size() > top_k) {
-        sorted_ids.resize(top_k);
-    }
-
     std::vector<SearchResult> fused;
-    fused.reserve(sorted_ids.size());
+    fused.reserve(std::min(sorted_ids.size(), top_k));
 
     for (const auto& [id, rrf_score] : sorted_ids) {
+        if (fused.size() >= top_k)
+            break;
+
         const double normalized = std::min(1.0, std::max(0.0, rrf_score / kMaxRRFScore));
 
         auto dense_it = dense_map.find(id);
@@ -618,10 +643,10 @@ RAGBackend::fuse_results(const std::vector<SearchResult>& dense_results,
 
             if (vector_store_) {
                 auto chunk = vector_store_->get_chunk(id);
-                if (chunk) {
-                    result.text = chunk->text;
-                    result.metadata = chunk->metadata;
-                }
+                if (!chunk)
+                    continue;
+                result.text = chunk->text;
+                result.metadata = chunk->metadata;
             }
 
             fused.push_back(std::move(result));

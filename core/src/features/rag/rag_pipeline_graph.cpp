@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <exception>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -323,13 +324,25 @@ rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_
             if (!dense_ids.empty())
                 rankings.push_back(std::move(dense_ids));
 
-            if (bm25) {
-                const auto bm = bm25->search(q, fetch_k, inputs.bm25_k1, inputs.bm25_b);
+            if (bm25 && fetch_k > 0) {
+                // Score and sort once against a single BM25 snapshot (avoids
+                // repeated full sorts and stale size() cutoffs under concurrent
+                // BM25-first ingest), then filter in rank order up to fetch_k.
+                const auto bm = bm25->search(q, std::numeric_limits<size_t>::max(),
+                                             inputs.bm25_k1, inputs.bm25_b);
                 std::vector<std::string> bm_ids;
+                bm_ids.reserve(std::min(bm.size(), fetch_k));
                 for (const auto& [id, score] : bm) {
                     (void)score;
-                    if (!scoped || chunk_matches_scope(vstore, id, inputs.scope_prefix))
-                        bm_ids.push_back(id);
+                    if (scoped) {
+                        if (!chunk_matches_scope(vstore, id, inputs.scope_prefix))
+                            continue;
+                    } else if (vstore && !vstore->get_chunk(id)) {
+                        continue;
+                    }
+                    bm_ids.push_back(id);
+                    if (bm_ids.size() >= fetch_k)
+                        break;
                 }
                 if (!bm_ids.empty())
                     rankings.push_back(std::move(bm_ids));
