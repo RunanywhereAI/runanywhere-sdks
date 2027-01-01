@@ -4,10 +4,7 @@
 //
 //  Joint decision scoring bridge over the generated proto-byte ABI.
 //
-//  Mirrors CppBridge+Rerank: the component-handle verb
-//  `rac_decision_component_decide_proto` is resolved lazily via dlsym so the
-//  SDK still compiles against a prebuilt RACommons that predates the ABI-v13
-//  decision export set. This bridge owns a component handle, loads the
+//  Mirrors CppBridge+Rerank: this bridge owns a component handle, loads the
 //  lifecycle-resolved model into it, then scores.
 //
 

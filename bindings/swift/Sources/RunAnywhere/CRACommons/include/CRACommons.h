@@ -15,6 +15,7 @@
 // CORE - Types, Error, Logging, Platform, State
 // =============================================================================
 
+#include "ra_native_symbols.h"
 #include "rac_audio_utils.h"
 #include "rac/core/rac_benchmark.h"
 #include "rac_component_types.h"

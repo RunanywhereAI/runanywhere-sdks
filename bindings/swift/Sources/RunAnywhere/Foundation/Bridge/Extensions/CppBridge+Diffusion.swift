@@ -26,8 +26,7 @@
 import CRACommons
 import Foundation
 
-// C symbol table (dlsym'd at runtime, like every other modality proto binding;
-// the symbol is exported by RACommons via exports/RACommons.exports).
+// C symbol table (looked up at runtime, like every other modality proto binding).
 private enum DiffusionLifecycleProtoABI {
     typealias GenerateLifecycle = NativeProtoABI.ProtoRequest
 

@@ -25,6 +25,7 @@
 #   bindings/web/packages/*/package.json            (each package version)
 #   bindings/web/.../Version.ts                     (web SDK_VERSION constant)
 #   bindings/electron/package.json + package-lock.json  (Electron/Node package version)
+#   bindings/electron/packages/*/package.json       (each package version + core peer range)
 #   bindings/react-native/package.json              (root)
 #   bindings/react-native/packages/*/package.json   (each package + first-party deps)
 #   bindings/react-native backend Gradle fallbacks  (native archive version)
@@ -270,14 +271,14 @@ bump_npm_core_dep() {
         "\"@runanywhere/core\": \">=${NEW_VERSION}\""
 }
 
-# Web backend packages publish against the same core build. Preserve the open
-# upper bound while advancing the minimum to this train's exact version.
-bump_npm_web_core_dep() {
-    local file="$1"
-    grep -Eq '"@runanywhere/web": ">=[0-9]' "$file" || return 0
+# Web and Electron backend packages publish against the same core build. Preserve
+# the open upper bound while advancing the minimum to this train's exact version.
+bump_npm_backend_peer() {
+    local file="$1" core="$2"
+    grep -Eq "\"${core}\": \">=[0-9]" "$file" || return 0
     bump_line "$file" \
-        '"@runanywhere/web": ">=[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)? <1"' \
-        "\"@runanywhere/web\": \">=${NEW_VERSION} <1\""
+        "\"${core}\": \">=[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)? <1\"" \
+        "\"${core}\": \">=${NEW_VERSION} <1\""
 }
 
 # Update the first-party `@runanywhere/proto-ts` pin inside
@@ -393,7 +394,7 @@ for pkg in \
     "${REPO_ROOT}/bindings/web/packages/onnx/package.json"; do
     bump_json_version "$pkg"
     bump_npm_proto_ts_dep "$pkg"
-    bump_npm_web_core_dep "$pkg"
+    bump_npm_backend_peer "$pkg" "@runanywhere/web"
 done
 # Web SDK public `RunAnywhere.version` surface — keeps the TS constant in
 # sync with the commons VERSION file and the package.json versions above.
@@ -423,6 +424,7 @@ for pkg in \
     "${REPO_ROOT}/bindings/electron/packages/neurt/package.json"; do
     bump_json_version "$pkg"
     bump_npm_proto_ts_dep "$pkg"
+    bump_npm_backend_peer "$pkg" "@runanywhere/electron"
 done
 bump_npm_lock_root_version "${REPO_ROOT}/bindings/electron/package-lock.json"
 

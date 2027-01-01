@@ -156,6 +156,26 @@ def test_every_rn_podspec_is_covered(tmp_path):
         assert podspec in gate, f"{podspec} is not covered by {GATE}"
 
 
+def test_electron_backend_that_refuses_this_core_is_rejected(tmp_path):
+    # `^0.20.15` allowed every 0.20 core and no 0.21 one, so npm could not install
+    # the backend next to its own core. Every backend on disk has to be checked.
+    core = '"@runanywhere/electron": '
+    manifests = sorted((REPO_ROOT / "bindings/electron/packages").glob("*/package.json"))
+    assert manifests
+    for index, manifest in enumerate(manifests):
+        relative = str(manifest.relative_to(REPO_ROOT))
+        sandbox = _mirror(tmp_path, writable={relative}, case=f"case{index}")
+        text = (sandbox / relative).read_text(encoding="utf-8")
+        current = f'{core}">={_core_version()} <1"'
+        assert current in text, relative
+        (sandbox / relative).write_text(
+            text.replace(current, f'{core}"^0.0.1"'), encoding="utf-8"
+        )
+        result = _run(sandbox)
+        assert result.returncode == 1, relative
+        assert relative in result.stderr
+
+
 def test_one_stale_readme_pin_is_rejected(tmp_path):
     # The case expect_literal misses: every other pin still names the current
     # version, so the version string is present and only a per-pin check fails.

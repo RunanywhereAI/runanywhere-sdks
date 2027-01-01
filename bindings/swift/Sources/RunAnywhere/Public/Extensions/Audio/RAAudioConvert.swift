@@ -56,6 +56,7 @@ public extension RunAnywhere {
     /// - Returns: Raw little-endian Int16 PCM bytes, or empty `Data` when the
     ///   input is empty / not a whole number of floats.
     static func float32ToPcm16(_ float32Data: Data) -> Data {
+        guard float32Data.count.isMultiple(of: MemoryLayout<Float>.size) else { return Data() }
         let floatCount = float32Data.count / MemoryLayout<Float>.size
         guard floatCount > 0 else { return Data() }
 

@@ -20,7 +20,7 @@ import SwiftProtobuf
 
 // MARK: - C symbol tables (custom methods only)
 //
-// Tables below own ONLY the dlsym entries for the still-custom methods. The
+// Tables below own ONLY the symbol entries for the still-custom methods. The
 // codegen-eligible C symbols (incl. all Phase C migrations) live in the
 // generated file's tables.
 
