@@ -1214,10 +1214,14 @@ int test_parse_proto_round_trip() {
 
 #if defined(RAC_HAVE_PROTOBUF)
 static bool parse_proto_text(const char* text, bool parallel, int32_t max_tool_calls,
-                             runanywhere::v1::ToolParseResult* out) {
+                             runanywhere::v1::ToolParseResult* out,
+                             runanywhere::v1::ToolCallFormatName format =
+                                 runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON) {
     runanywhere::v1::ToolParseRequest request;
     request.set_text(text);
-    request.mutable_options()->set_format(runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON);
+    if (format != runanywhere::v1::TOOL_CALL_FORMAT_NAME_UNSPECIFIED) {
+        request.mutable_options()->set_format(format);
+    }
     request.mutable_options()->set_parallel_tool_calls(parallel);
     if (max_tool_calls > 0) {
         request.mutable_options()->set_max_tool_calls(max_tool_calls);
@@ -1310,6 +1314,96 @@ int test_parse_proto_multi_element_tool_calls() {
         ASSERT_TRUE(parse_proto_text(two_calls, false, 0, &result));
         ASSERT_EQ_INT(result.tool_calls_size(), 1);
         ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "tool_calls");
+    }
+    return 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 13c. proto ABI: every call in a bracketed Pythonic call list
+// ---------------------------------------------------------------------------
+int test_parse_proto_pythonic_call_list() {
+#if !defined(RAC_HAVE_PROTOBUF)
+    return 0;
+#else
+    const char* bare_list = R"([get_weather(location="Tokyo"), calculate(expression="6*7")])";
+    const std::string tagged_list =
+        std::string("<|tool_call_start|>") + bare_list + "<|tool_call_end|>";
+    for (const auto format : {runanywhere::v1::TOOL_CALL_FORMAT_NAME_UNSPECIFIED,
+                              runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2}) {
+        const bool tagged = format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2;
+        const char* text = tagged ? tagged_list.c_str() : bare_list;
+        // parallel_tool_calls: both calls, in order, each with its own arguments
+        {
+            runanywhere::v1::ToolParseResult result;
+            ASSERT_TRUE(parse_proto_text(text, true, 0, &result, format));
+            ASSERT_EQ_INT(result.has_tool_call(), true);
+            ASSERT_EQ_INT(result.tool_calls_size(), 2);
+            ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "get_weather");
+            ASSERT_EQ_STR(result.tool_calls(0).arguments_json().c_str(),
+                          R"({"location":"Tokyo"})");
+            ASSERT_EQ_STR(result.tool_calls(1).name().c_str(), "calculate");
+            ASSERT_EQ_STR(result.tool_calls(1).arguments_json().c_str(),
+                          R"({"expression":"6*7"})");
+        }
+        // without parallel_tool_calls only the first call is returned, with clean arguments
+        {
+            runanywhere::v1::ToolParseResult result;
+            ASSERT_TRUE(parse_proto_text(text, false, 0, &result, format));
+            ASSERT_EQ_INT(result.has_tool_call(), true);
+            ASSERT_EQ_INT(result.tool_calls_size(), 1);
+            ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "get_weather");
+            ASSERT_EQ_STR(result.tool_calls(0).arguments_json().c_str(),
+                          R"({"location":"Tokyo"})");
+        }
+    }
+
+    // parentheses and commas inside quoted or nested arguments stay with their own call
+    const char* nested_list =
+        R"j([search(filters={"city": "Paris, France (FR)", "tags": ["a", "b"]}), )j"
+        R"j(calculate(expression="(6+7)*2")])j";
+    for (const auto format : {runanywhere::v1::TOOL_CALL_FORMAT_NAME_UNSPECIFIED,
+                              runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2}) {
+        std::string text = nested_list;
+        if (format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2) {
+            text = "<|tool_call_start|>" + text + "<|tool_call_end|>";
+        }
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(text.c_str(), true, 0, &result, format));
+        ASSERT_EQ_INT(result.tool_calls_size(), 2);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "search");
+        ASSERT_EQ_STR(result.tool_calls(0).arguments_json().c_str(),
+                      R"j({"filters":{"city":"Paris, France (FR)","tags":["a","b"]}})j");
+        ASSERT_EQ_STR(result.tool_calls(1).name().c_str(), "calculate");
+        ASSERT_EQ_STR(result.tool_calls(1).arguments_json().c_str(),
+                      R"({"expression":"(6+7)*2"})");
+    }
+
+    // the max_tool_calls budget bounds the list
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(R"([a(x="1"), b(y="2"), c(z="3")])", true, 2, &result,
+                                     runanywhere::v1::TOOL_CALL_FORMAT_NAME_UNSPECIFIED));
+        ASSERT_EQ_INT(result.tool_calls_size(), 2);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "a");
+        ASSERT_EQ_STR(result.tool_calls(1).name().c_str(), "b");
+    }
+    // a repeated call stops the list, like it does for JSON arrays
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(R"([a(x="1"), a(x="1"), b(y="2")])", true, 0, &result,
+                                     runanywhere::v1::TOOL_CALL_FORMAT_NAME_UNSPECIFIED));
+        ASSERT_EQ_INT(result.tool_calls_size(), 1);
+        ASSERT_EQ_STR(result.tool_calls(0).name().c_str(), "a");
+    }
+    // an element that does not resolve rejects the whole list instead of silently
+    // dropping the calls after it
+    {
+        runanywhere::v1::ToolParseResult result;
+        ASSERT_TRUE(parse_proto_text(R"([a(x="1"), b(x={"k":1,"k":2})])", true, 0, &result,
+                                     runanywhere::v1::TOOL_CALL_FORMAT_NAME_UNSPECIFIED));
+        ASSERT_EQ_INT(result.has_tool_call(), false);
+        ASSERT_EQ_INT(result.tool_calls_size(), 0);
     }
     return 0;
 #endif
@@ -1695,6 +1789,7 @@ int main(int argc, char** argv) {
         {.name = "parse_proto_round_trip", .fn = test_parse_proto_round_trip},
         {.name = "parse_proto_multi_element_tool_calls",
          .fn = test_parse_proto_multi_element_tool_calls},
+        {.name = "parse_proto_pythonic_call_list", .fn = test_parse_proto_pythonic_call_list},
         {.name = "format_prompt_proto_round_trip", .fn = test_format_prompt_proto_round_trip},
         {.name = "format_specific_zero_parameter_prompt",
          .fn = test_format_specific_zero_parameter_prompt},
