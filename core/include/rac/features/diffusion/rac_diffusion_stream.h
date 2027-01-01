@@ -131,6 +131,11 @@ RAC_API rac_result_t rac_diffusion_stream_stop_proto(uint64_t session_id);
  *
  * Aborts the in-flight generation, frees the handle for reuse right away, and
  * delivers a terminal ERROR (cancelled) event to the registered callback.
+ * A STARTED or PROGRESS event already in flight may arrive after that ERROR.
+ *
+ * Once the worker claims the terminal event, cancel and stop return
+ * RAC_ERROR_INVALID_ARGUMENT and the handle stays busy until the terminal
+ * callback returns.
  */
 RAC_API rac_result_t rac_diffusion_stream_cancel_proto(uint64_t session_id);
 
