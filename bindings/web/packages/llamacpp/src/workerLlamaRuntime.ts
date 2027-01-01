@@ -113,6 +113,7 @@ export class WorkerLlamaRuntime {
   private platformAdapter: PlatformAdapter | null = null;
   private accelerationMode: AccelerationMode = 'cpu';
   private loaded = false;
+  private aborted = false;
   private logLevel = 2;
   /** Recent WASM print/printErr/onAbort lines for diagnosing worker aborts. */
   private readonly diagnosticsLog: string[] = [];
@@ -124,7 +125,7 @@ export class WorkerLlamaRuntime {
   }
 
   get isLoaded(): boolean {
-    return this.loaded && this.module !== null;
+    return this.loaded && this.module !== null && !this.aborted;
   }
 
   get acceleration(): AccelerationMode {
@@ -163,7 +164,8 @@ export class WorkerLlamaRuntime {
   }
 
   async ensureLoaded(acceleration: 'auto' | 'webgpu' | 'cpu' = 'auto'): Promise<void> {
-    if (this.loaded) return;
+    if (this.loaded && !this.aborted) return;
+    if (this.aborted) await this.teardown();
     await this.doLoad(acceleration);
   }
 
@@ -187,10 +189,12 @@ export class WorkerLlamaRuntime {
     }
     this.module = null;
     this.loaded = false;
+    this.aborted = false;
     this.accelerationMode = 'cpu';
   }
 
   private async doLoad(acceleration: 'auto' | 'webgpu' | 'cpu'): Promise<void> {
+    this.aborted = false;
     const webgpuAvailable = acceleration !== 'cpu' ? await detectWebGPU() : false;
     // CPU only when WebGPU capability is missing. If WebGPU exists, init/runtime
     // failures must surface — do not silently downgrade to CPU.
@@ -224,11 +228,16 @@ export class WorkerLlamaRuntime {
       this.module = await glue.default({
         print: (text) => this.pushDiag('out', text),
         printErr: (text) => this.pushDiag('err', text),
-        onAbort: (what) => this.pushDiag('abort', String(what ?? '<empty>')),
+        onAbort: (what) => {
+          this.aborted = true;
+          this.loaded = false;
+          this.pushDiag('abort', String(what ?? '<empty>'));
+        },
         locateFile: (path) => baseUrl + path,
         mainScriptUrlOrBlob: moduleUrl,
       });
 
+      if (this.aborted) throw new Error('Worker WASM aborted during init');
       const ping = this.module._rac_wasm_ping?.();
       const pingValue = typeof ping === 'object' && ping !== null && 'then' in ping
         ? await (ping as Promise<number>)
@@ -242,6 +251,7 @@ export class WorkerLlamaRuntime {
       );
       this.platformAdapter.register();
       await this.initRACommons(this.platformAdapter.getAdapterPtr());
+      if (this.aborted) throw new Error('Worker WASM aborted during init');
       this.loaded = true;
       await this.registerBackend();
       logger.info(`Worker LlamaCpp WASM ready (${this.accelerationMode})`);
