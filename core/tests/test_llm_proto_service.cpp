@@ -139,6 +139,9 @@ rac_result_t mock_generate_stream(void* impl, const char* prompt, const rac_llm_
     if (!impl || !prompt || !callback)
         return RAC_ERROR_NULL_POINTER;
     auto* mock = static_cast<MockLlm*>(impl);
+    if (std::strstr(prompt, "engine-failure-stream") != nullptr) {
+        return RAC_ERROR_GENERATION_FAILED;
+    }
     if (std::strstr(prompt, "hidden-thinking-stream") != nullptr) {
         for (const char* token : {"<think>alpha", "beta", "gamma"}) {
             if (callback(token, RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) != RAC_TRUE) {
@@ -796,6 +799,7 @@ int test_structured_stream_proto_reports_removed() {
 // Collects the generation lifecycle events published while a request runs.
 struct CapturedGenerationEvents {
     std::vector<runanywhere::v1::GenerationEventKind> kinds;
+    size_t streaming_count = 0;
     std::string failed_error;
 };
 
@@ -806,9 +810,43 @@ void generation_event_callback(const uint8_t* bytes, size_t size, void* user_dat
         return;
     }
     capture->kinds.push_back(event.generation().kind());
+    if (event.generation().is_streaming()) {
+        ++capture->streaming_count;
+    }
     if (event.generation().kind() == runanywhere::v1::GENERATION_EVENT_KIND_FAILED) {
         capture->failed_error = event.generation().error();
     }
+}
+
+int test_stream_generation_events(rac_model_registry_handle_t registry) {
+    for (bool fail : {false, true}) {
+        CHECK(load_mock_model(registry), "mock lifecycle LLM loads for stream events");
+        const auto bytes = generate_request_bytes(fail ? "engine-failure-stream" : "stream please");
+        CapturedGenerationEvents events;
+        const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
+        CapturedStream capture;
+        const rac_result_t rc =
+            rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
+        rac_sdk_event_unsubscribe(subscription);
+        CHECK(rc == (fail ? RAC_ERROR_GENERATION_FAILED : RAC_SUCCESS),
+              "stream returns engine status");
+        std::vector<runanywhere::v1::GenerationEventKind> expected = {
+            runanywhere::v1::GENERATION_EVENT_KIND_STARTED};
+        if (fail) {
+            expected.push_back(runanywhere::v1::GENERATION_EVENT_KIND_FAILED);
+        } else {
+            expected.push_back(runanywhere::v1::GENERATION_EVENT_KIND_FIRST_TOKEN_GENERATED);
+            expected.push_back(runanywhere::v1::GENERATION_EVENT_KIND_TOKEN_GENERATED);
+            expected.push_back(runanywhere::v1::GENERATION_EVENT_KIND_TOKEN_GENERATED);
+            expected.push_back(runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED);
+        }
+        CHECK(events.kinds == expected, "stream publishes the expected generation events");
+        CHECK(events.streaming_count == expected.size(),
+              fail ? "all failed stream events are streaming"
+                   : "all completed stream events are streaming");
+        cleanup_environment();
+    }
+    return 0;
 }
 
 int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) {
@@ -841,6 +879,7 @@ int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) 
         CHECK(!compile_error.empty(), "rejected schema returns the compile message");
         CHECK(events.kinds == started_then_failed,
               "rejected schema ends the started event with one failed event");
+        CHECK(events.streaming_count == 0, "rejected unary schema events are not streaming");
         CHECK(events.failed_error == compile_error, "failed event carries the compile message");
         rac_proto_buffer_free(&out);
         cleanup_environment();
@@ -857,6 +896,8 @@ int test_rejected_schema_publishes_failed(rac_model_registry_handle_t registry) 
     CHECK(rc == RAC_ERROR_INVALID_ARGUMENT, "rejected stream schema returns invalid argument");
     CHECK(events.kinds == started_then_failed,
           "rejected stream schema ends the started event with one failed event");
+    CHECK(events.streaming_count == started_then_failed.size(),
+          "rejected stream schema events are streaming");
     CHECK(events.failed_error == compile_error,
           "failed event of the stream carries the compile message");
     runanywhere::v1::LLMStreamEvent terminal;
@@ -888,6 +929,8 @@ int test_cancel_stream(rac_model_registry_handle_t registry) {
 
     std::vector<uint8_t> bytes = generate_request_bytes("stream and cancel");
     CapturedStream capture;
+    CapturedGenerationEvents events;
+    const uint64_t subscription = rac_sdk_event_subscribe(generation_event_callback, &events);
     rac_result_t stream_rc = RAC_ERROR_UNKNOWN;
     std::thread worker([&] {
         stream_rc =
@@ -911,6 +954,11 @@ int test_cancel_stream(rac_model_registry_handle_t registry) {
     rac_proto_buffer_free(&cancel_event);
 
     worker.join();
+    rac_sdk_event_unsubscribe(subscription);
+    CHECK(!events.kinds.empty() &&
+              events.kinds.back() == runanywhere::v1::GENERATION_EVENT_KIND_CANCELLED &&
+              events.streaming_count == events.kinds.size(),
+          "all cancelled stream events are streaming");
 
     runanywhere::v1::FinishReason finish = runanywhere::v1::FINISH_REASON_UNSPECIFIED;
     CHECK(stream_rc == RAC_SUCCESS, "cancelled stream returns success transport status");
@@ -952,6 +1000,7 @@ int main() {
         test_hidden_thinking_counts_toward_length(registry);
         test_structured_generate_proto_reports_removed();
         test_structured_stream_proto_reports_removed();
+        test_stream_generation_events(registry);
         test_rejected_schema_publishes_failed(registry);
         test_cancel_stream(registry);
 
