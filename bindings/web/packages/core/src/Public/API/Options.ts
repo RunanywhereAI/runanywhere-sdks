@@ -106,6 +106,8 @@ export interface LlmOptions {
   tools?: ToolDefinition[];
   toolChoice?: ToolChoice;
   maxToolCalls?: number;
+  /** Let one model turn request several tools before the follow-up turn. */
+  parallelToolCalls?: boolean;
   /**
    * Whether the SDK should run a requested tool call itself and feed the
    * result back into the loop. `false` returns the parsed call to the
