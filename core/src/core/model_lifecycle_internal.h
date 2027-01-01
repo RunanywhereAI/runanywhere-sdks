@@ -43,6 +43,7 @@
 // are part of the C ABI surface and already widely included by the
 // service layer; the internal header is private to the lifecycle TUs.
 #include "features/segmentation/segmentation_service_internal.h"
+#include "features/vad/vad_lifecycle_threshold.h"
 #include "rac/features/decision/rac_decision_service.h"
 #include "rac/features/diarization/rac_diarization_service.h"
 #include "rac/features/diffusion/rac_diffusion_service.h"
@@ -140,6 +141,8 @@ struct LoadedModel {
     const rac_decision_service_ops_t* decision_ops{nullptr};
     void* impl{nullptr};
     int active_refs{0};
+    // Guarded by rac::lifecycle::lifecycle_vad_mutex(), not g_lifecycle_mutex.
+    rac::lifecycle::VadThresholdState vad_threshold;
     std::atomic<bool> cancel_requested{false};
     std::function<void()> destroy;
 };

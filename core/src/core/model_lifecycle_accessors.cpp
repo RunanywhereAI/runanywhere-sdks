@@ -387,6 +387,18 @@ void release_lifecycle_vad(LifecycleVadRef* ref) {
 #endif
 }
 
+VadThresholdState* lifecycle_vad_threshold_state(const LifecycleVadRef& ref) {
+#if defined(RAC_HAVE_PROTOBUF)
+    if (!ref.opaque) {
+        return nullptr;
+    }
+    return &(*static_cast<const std::shared_ptr<LoadedModel>*>(ref.opaque))->vad_threshold;
+#else
+    (void)ref;
+    return nullptr;
+#endif
+}
+
 rac_result_t acquire_lifecycle_embeddings(LifecycleEmbeddingsRef* out_ref) {
 #if !defined(RAC_HAVE_PROTOBUF)
     if (out_ref)

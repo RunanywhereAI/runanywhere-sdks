@@ -14,6 +14,7 @@
  */
 
 #include "rac_vad_service_internal.h"
+#include "vad_lifecycle_threshold.h"
 #include "vad_threshold_registry.h"
 
 #include <algorithm>
@@ -61,7 +62,7 @@
 // INTERNAL STRUCTURES
 // =============================================================================
 
-static constexpr float kDefaultModelVadThreshold = 0.5f;
+using rac::lifecycle::kDefaultModelVadThreshold;
 
 static bool is_valid_vad_threshold(float threshold) {
     return std::isfinite(threshold) && threshold >= 0.0f && threshold <= 1.0f;
@@ -1428,9 +1429,80 @@ extern "C" rac_result_t rac_vad_component_set_activity_proto_callback(
 // configure=load.
 // =============================================================================
 
+namespace rac::lifecycle {
+
+namespace {
+
+// Puts ref's detector at @p threshold, skipping set_threshold (and the
+// detector rebuild it can cause) when it is already there.
+rac_result_t apply_vad_threshold(const LifecycleVadRef& ref, VadThresholdState& state,
+                                 float threshold) {
+    using Applied = VadThresholdState::Applied;
+    if (state.status == Applied::kKnown && state.applied == threshold) {
+        return RAC_SUCCESS;
+    }
+    const rac_result_t rc = ref.ops && ref.ops->set_threshold
+                                ? ref.ops->set_threshold(ref.impl, threshold)
+                                : RAC_ERROR_NOT_SUPPORTED;
+    state.applied = threshold;
+    state.status = rc == RAC_SUCCESS ? Applied::kKnown : Applied::kUnknown;
+    return rc;
+}
+
+}  // namespace
+
+std::mutex& lifecycle_vad_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+rac_result_t lifecycle_vad_settle_threshold(const LifecycleVadRef& ref) {
+    VadThresholdState* state = lifecycle_vad_threshold_state(ref);
+    if (!state) {
+        return RAC_ERROR_INVALID_HANDLE;
+    }
+    if (state->status == VadThresholdState::Applied::kUntouched) {
+        // Nothing has moved the detector off its starting value, so there is
+        // nothing to put back (and nothing is required of the backend).
+        return RAC_SUCCESS;
+    }
+    return apply_vad_threshold(ref, *state, state->configured);
+}
+
+}  // namespace rac::lifecycle
+
 namespace {
 
 #if defined(RAC_HAVE_PROTOBUF)
+
+// With lifecycle_vad_mutex() held: put ref's detector at a request's
+// activation_threshold override. It stays there until a request that needs a
+// different value (see VadThresholdState).
+rac_result_t apply_lifecycle_vad_override(const rac::lifecycle::LifecycleVadRef& ref,
+                                          float threshold) {
+    auto* state = rac::lifecycle::lifecycle_vad_threshold_state(ref);
+    return state ? rac::lifecycle::apply_vad_threshold(ref, *state, threshold)
+                 : RAC_ERROR_INVALID_HANDLE;
+}
+
+// With lifecycle_vad_mutex() held: configure called set_threshold(@p threshold)
+// on ref's detector with result @p rc. On success it becomes the value requests
+// without an override run at; on failure the detector's value is unknown.
+void record_lifecycle_vad_configure(const rac::lifecycle::LifecycleVadRef& ref, float threshold,
+                                    rac_result_t rc) {
+    auto* state = rac::lifecycle::lifecycle_vad_threshold_state(ref);
+    if (!state) {
+        return;
+    }
+    using Applied = rac::lifecycle::VadThresholdState::Applied;
+    if (rc == RAC_SUCCESS) {
+        state->configured = threshold;
+        state->applied = threshold;
+        state->status = Applied::kKnown;
+    } else {
+        state->status = Applied::kUnknown;
+    }
+}
 
 // Shared anon-ns helpers carried from rac_nonllm_lifecycle_proto_abi.cpp.
 // Internal linkage; distinct from the component-section helpers above
@@ -1453,11 +1525,6 @@ namespace {
 // its own mutex because the lifecycle entry points take no handle and therefore
 // carry no other serialization.
 std::mutex& fallback_vad_mutex() {
-    static std::mutex m;
-    return m;
-}
-
-std::mutex& lifecycle_threshold_mutex() {
     static std::mutex m;
     return m;
 }
@@ -1682,28 +1749,36 @@ rac_result_t rac_vad_process_lifecycle_proto(const uint8_t* request_proto_bytes,
     rac_bool_t is_speech = RAC_FALSE;
 
     if (have_model) {
-        std::unique_lock<std::mutex> threshold_lock;
-        if (request.has_options() && request.options().has_activation_threshold()) {
-            threshold_lock = std::unique_lock<std::mutex>(lifecycle_threshold_mutex());
-            if (!ref.ops->set_threshold) {
-                rac::lifecycle::release_lifecycle_vad(&ref);
-                return rac_proto_buffer_set_error(
-                    out_result, RAC_ERROR_NOT_SUPPORTED,
-                    "VAD backend cannot apply activation_threshold");
-            }
-            rc = ref.ops->set_threshold(ref.impl, threshold);
-            if (rc != RAC_SUCCESS) {
-                publish_vad_pipeline_event(false, 0.0f, 0.0f, 0, rc);
-                rac::lifecycle::release_lifecycle_vad(&ref);
-                return rac_proto_buffer_set_error(out_result, rc, rac_error_message(rc));
-            }
-        }
         if (!ref.ops->process) {
             rac::lifecycle::release_lifecycle_vad(&ref);
             return rac_proto_buffer_set_error(out_result, RAC_ERROR_NOT_SUPPORTED,
                                               "VAD backend does not implement process");
         }
-        rc = ref.ops->process(ref.impl, samples.data(), samples.size(), &is_speech);
+        const bool override_threshold =
+            request.has_options() && request.options().has_activation_threshold();
+        if (override_threshold && !ref.ops->set_threshold) {
+            rac::lifecycle::release_lifecycle_vad(&ref);
+            return rac_proto_buffer_set_error(out_result, RAC_ERROR_NOT_SUPPORTED,
+                                              "VAD backend cannot apply activation_threshold");
+        }
+        {
+            // Taken with or without an override, so a request that omits
+            // activation_threshold cannot run inside another one's override
+            // window. Nothing that can call back out (event publishing) runs
+            // under it: a synchronous subscriber re-entering lifecycle VAD
+            // would deadlock on this non-recursive mutex.
+            std::lock_guard<std::mutex> threshold_lock(rac::lifecycle::lifecycle_vad_mutex());
+            // The override applies to this request only: a request without one
+            // first puts the detector back at its configured value, since
+            // running anyway would silently use an earlier request's override.
+            // Either call is a no-op when the detector is already there, so
+            // consecutive requests at the same value keep its speech state.
+            rc = override_threshold ? apply_lifecycle_vad_override(ref, threshold)
+                                    : rac::lifecycle::lifecycle_vad_settle_threshold(ref);
+            if (rc == RAC_SUCCESS) {
+                rc = ref.ops->process(ref.impl, samples.data(), samples.size(), &is_speech);
+            }
+        }
         if (rc != RAC_SUCCESS) {
             // Record the failure to telemetry — the handle-less path otherwise
             // dropped failures silently (publish_vad_pipeline_event marks the
@@ -1799,7 +1874,11 @@ rac_result_t rac_vad_configure_lifecycle_proto(const uint8_t* request_proto_byte
     rac_result_t op_rc = RAC_SUCCESS;
     if (have_model) {
         if (ref.ops && ref.ops->set_threshold) {
+            // Under the same lock as process, so the recorded threshold always
+            // matches what the detector was last set to.
+            std::lock_guard<std::mutex> threshold_lock(rac::lifecycle::lifecycle_vad_mutex());
             op_rc = ref.ops->set_threshold(ref.impl, threshold);
+            record_lifecycle_vad_configure(ref, threshold, op_rc);
         }
     } else {
         // Configuring with no model loaded arms the built-in energy detector at
