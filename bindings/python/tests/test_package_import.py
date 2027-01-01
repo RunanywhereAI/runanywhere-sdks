@@ -98,6 +98,7 @@ _EXPECTED = [
     "ChatMessage",
     "ImageInput",
     "ModelCategory",
+    "ModelSource",
     "ModelFilter",
     "ModelRef",
     "ModelRegistration",
