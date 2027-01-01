@@ -329,6 +329,39 @@ int test_register_archive_round_trip() {
     return 0;
 }
 
+// Categories past SEMANTIC_SEGMENTATION used to fall out of this factory as
+// UNSPECIFIED, so a rerank model registered by URL could not be loaded into
+// the rerank slot.
+int test_register_keeps_later_categories() {
+    install_noop_adapter();
+
+    const runanywhere::v1::ModelCategory categories[] = {
+        runanywhere::v1::MODEL_CATEGORY_RERANK,
+        runanywhere::v1::MODEL_CATEGORY_OCR,
+        runanywhere::v1::MODEL_CATEGORY_DECISION,
+    };
+    for (const auto category : categories) {
+        RegisterArgs args;
+        args.url =
+            "https://example.test/category-" + std::to_string(static_cast<int>(category)) + ".gguf";
+        args.name = "Category " + std::to_string(static_cast<int>(category));
+        args.has_category = true;
+        args.category = category;
+
+        runanywhere::v1::ModelInfo saved;
+        ASSERT_TRUE(register_proto(args, &saved));
+        ASSERT_EQ(saved.category(), category);
+
+        runanywhere::v1::ModelInfo retrieved;
+        ASSERT_TRUE(read_back_by_id(saved.id(), &retrieved));
+        ASSERT_EQ(retrieved.category(), category);
+        remove_by_id(saved.id());
+    }
+
+    clear_adapter();
+    return 0;
+}
+
 int test_register_with_source_override() {
     install_noop_adapter();
 
@@ -633,6 +666,7 @@ int main(int /*argc*/, char** /*argv*/) {
     static const TestCase kTests[] = {
         {"register_gguf_round_trip", test_register_gguf_round_trip},
         {"register_archive_round_trip", test_register_archive_round_trip},
+        {"register_keeps_later_categories", test_register_keeps_later_categories},
         {"register_with_source_override", test_register_with_source_override},
         {"register_mlx_repo_root_uses_folder_bundle_policy",
          test_register_mlx_repo_root_uses_folder_bundle_policy},

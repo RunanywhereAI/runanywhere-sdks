@@ -120,7 +120,8 @@ object CppBridgeRerank {
     /**
      * Load the lifecycle-resolved rerank model into the component handle. The
      * snapshot is produced by [componentLifecycleSnapshot] keyed by
-     * `SDK_COMPONENT_RERANK` (there is no `MODEL_CATEGORY_RERANK`).
+     * `SDK_COMPONENT_RERANK`, which a lifecycle load of a `MODEL_CATEGORY_RERANK`
+     * model fills.
      */
     private suspend fun prepareHandle(snapshot: ComponentLifecycleSnapshot) {
         val model = snapshot.model
@@ -134,7 +135,9 @@ object CppBridgeRerank {
             )
         }
 
-        if (currentModelId == modelId) {
+        // An unload or a reload of the same id frees the component's copy,
+        // so the id alone does not say the model is still in the handle.
+        if (currentModelId == modelId && inner.isLoaded) {
             return
         }
 

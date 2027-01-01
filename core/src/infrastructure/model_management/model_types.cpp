@@ -145,6 +145,9 @@ rac_inference_framework_t rac_model_category_default_framework(rac_model_categor
         case RAC_MODEL_CATEGORY_LANGUAGE:
         case RAC_MODEL_CATEGORY_MULTIMODAL:
             return RAC_FRAMEWORK_LLAMACPP;
+        case RAC_MODEL_CATEGORY_RERANK:
+            // Matches rac_rerank_service.cpp's own default_framework.
+            return RAC_FRAMEWORK_LLAMACPP;
         case RAC_MODEL_CATEGORY_SPEECH_RECOGNITION:
         case RAC_MODEL_CATEGORY_SPEECH_SYNTHESIS:
         case RAC_MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION:

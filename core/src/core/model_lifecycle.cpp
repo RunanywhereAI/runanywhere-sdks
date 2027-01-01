@@ -121,6 +121,7 @@ void destroy_loaded_model(const std::shared_ptr<LoadedModel>& model) {
     model->segmentation_ops = nullptr;
     model->segmentation_provider.reset();
     model->ocr_ops = nullptr;
+    model->rerank_ops = nullptr;
 }
 
 // Cross-modality DSP eviction. A single Hexagon NPU cannot hold an LLM, a VLM,
@@ -391,6 +392,24 @@ rac_result_t create_backend_impl(const rac_engine_vtable_t* vt, rac_primitive_t 
                 };
             }
             break;
+        case RAC_PRIMITIVE_RERANK:
+            if (!vt->rerank_ops || !vt->rerank_ops->create) {
+                return RAC_ERROR_BACKEND_NOT_FOUND;
+            }
+            rc = vt->rerank_ops->create(resolved_path.c_str(), nullptr, &impl);
+            if (rc == RAC_SUCCESS && impl && vt->rerank_ops->initialize) {
+                rc = vt->rerank_ops->initialize(impl, resolved_path.c_str());
+            }
+            if (rc == RAC_SUCCESS && impl) {
+                auto* ops = vt->rerank_ops;
+                *out_destroy = [ops, impl]() {
+                    if (ops->cleanup)
+                        (void)ops->cleanup(impl);
+                    if (ops->destroy)
+                        ops->destroy(impl);
+                };
+            }
+            break;
         case RAC_PRIMITIVE_DECIDE:
             if (!vt->decision_ops || !vt->decision_ops->create) {
                 return RAC_ERROR_BACKEND_NOT_FOUND;
@@ -459,6 +478,11 @@ rac_result_t create_backend_impl(const rac_engine_vtable_t* vt, rac_primitive_t 
                 case RAC_PRIMITIVE_OCR:
                     if (vt->ocr_ops && vt->ocr_ops->destroy) {
                         vt->ocr_ops->destroy(impl);
+                    }
+                    break;
+                case RAC_PRIMITIVE_RERANK:
+                    if (vt->rerank_ops && vt->rerank_ops->destroy) {
+                        vt->rerank_ops->destroy(impl);
                     }
                     break;
                 case RAC_PRIMITIVE_DECIDE:
@@ -1253,6 +1277,8 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
         loaded->segmentation_provider = std::move(segmentation_provider);
     } else if (primitive == RAC_PRIMITIVE_OCR) {
         loaded->ocr_ops = vt->ocr_ops;
+    } else if (primitive == RAC_PRIMITIVE_RERANK) {
+        loaded->rerank_ops = vt->rerank_ops;
     } else if (primitive == RAC_PRIMITIVE_DECIDE) {
         loaded->decision_ops = vt->decision_ops;
     }

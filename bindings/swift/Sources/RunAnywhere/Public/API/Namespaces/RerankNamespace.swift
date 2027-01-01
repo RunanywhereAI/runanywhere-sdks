@@ -58,8 +58,9 @@ extension RunAnywhere {
             throw SDKException(code: .notInitialized, message: "SDK not initialized", category: .internal)
         }
         try await ensureServicesReady()
-        // Rerank has no `ModelCategory`, so the lifecycle cannot auto-load it;
-        // the model must already be resident under the rerank component.
+        // The model must already be loaded (`models.load(id)` of a model
+        // registered with the rerank category); the lifecycle reports it on
+        // the rerank component.
         guard let snapshot = componentLifecycleSnapshot(.rerank),
               !(snapshot.modelID.isEmpty && snapshot.model.id.isEmpty) else {
             throw SDKException(

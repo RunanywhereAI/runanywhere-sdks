@@ -87,67 +87,24 @@ rac_result_t copy_proto(const google::protobuf::MessageLite& message, rac_proto_
 }
 
 // ---------------------------------------------------------------------------
-// Enum converters (mirrors model_registry.cpp static helpers — duplicated
-// here to keep this TU self-contained and avoid touching model_registry.cpp
-// while another agent is working on it).
+// Enum converters. Category uses the shared mappers; format and framework
+// mirror model_registry.cpp's static helpers, duplicated to keep this TU
+// self-contained.
 // ---------------------------------------------------------------------------
 
+// The category goes through the shared mappers (model_types_mappers.cpp), so
+// every category the registry knows survives this factory, not just the ones a
+// local copy of the switch listed.
 runanywhere::v1::ModelCategory model_category_to_proto(rac_model_category_t c) {
-    switch (c) {
-        case RAC_MODEL_CATEGORY_LANGUAGE:
-            return runanywhere::v1::MODEL_CATEGORY_LANGUAGE;
-        case RAC_MODEL_CATEGORY_SPEECH_RECOGNITION:
-            return runanywhere::v1::MODEL_CATEGORY_SPEECH_RECOGNITION;
-        case RAC_MODEL_CATEGORY_SPEECH_SYNTHESIS:
-            return runanywhere::v1::MODEL_CATEGORY_SPEECH_SYNTHESIS;
-        case RAC_MODEL_CATEGORY_VISION:
-            return runanywhere::v1::MODEL_CATEGORY_VISION;
-        case RAC_MODEL_CATEGORY_IMAGE_GENERATION:
-            return runanywhere::v1::MODEL_CATEGORY_IMAGE_GENERATION;
-        case RAC_MODEL_CATEGORY_MULTIMODAL:
-            return runanywhere::v1::MODEL_CATEGORY_MULTIMODAL;
-        case RAC_MODEL_CATEGORY_AUDIO:
-            return runanywhere::v1::MODEL_CATEGORY_AUDIO;
-        case RAC_MODEL_CATEGORY_EMBEDDING:
-            return runanywhere::v1::MODEL_CATEGORY_EMBEDDING;
-        case RAC_MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION:
-            return runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION;
-        case RAC_MODEL_CATEGORY_SPEAKER_DIARIZATION:
-            return runanywhere::v1::MODEL_CATEGORY_SPEAKER_DIARIZATION;
-        case RAC_MODEL_CATEGORY_SEMANTIC_SEGMENTATION:
-            return runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
-        default:
-            return runanywhere::v1::MODEL_CATEGORY_UNSPECIFIED;
-    }
+    int32_t v = 0;
+    (void)rac_model_category_to_proto(c, &v);
+    return static_cast<runanywhere::v1::ModelCategory>(v);
 }
 
 rac_model_category_t model_category_from_proto(runanywhere::v1::ModelCategory c) {
-    switch (c) {
-        case runanywhere::v1::MODEL_CATEGORY_LANGUAGE:
-            return RAC_MODEL_CATEGORY_LANGUAGE;
-        case runanywhere::v1::MODEL_CATEGORY_SPEECH_RECOGNITION:
-            return RAC_MODEL_CATEGORY_SPEECH_RECOGNITION;
-        case runanywhere::v1::MODEL_CATEGORY_SPEECH_SYNTHESIS:
-            return RAC_MODEL_CATEGORY_SPEECH_SYNTHESIS;
-        case runanywhere::v1::MODEL_CATEGORY_VISION:
-            return RAC_MODEL_CATEGORY_VISION;
-        case runanywhere::v1::MODEL_CATEGORY_IMAGE_GENERATION:
-            return RAC_MODEL_CATEGORY_IMAGE_GENERATION;
-        case runanywhere::v1::MODEL_CATEGORY_MULTIMODAL:
-            return RAC_MODEL_CATEGORY_MULTIMODAL;
-        case runanywhere::v1::MODEL_CATEGORY_AUDIO:
-            return RAC_MODEL_CATEGORY_AUDIO;
-        case runanywhere::v1::MODEL_CATEGORY_EMBEDDING:
-            return RAC_MODEL_CATEGORY_EMBEDDING;
-        case runanywhere::v1::MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION:
-            return RAC_MODEL_CATEGORY_VOICE_ACTIVITY_DETECTION;
-        case runanywhere::v1::MODEL_CATEGORY_SPEAKER_DIARIZATION:
-            return RAC_MODEL_CATEGORY_SPEAKER_DIARIZATION;
-        case runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION:
-            return RAC_MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
-        default:
-            return RAC_MODEL_CATEGORY_UNKNOWN;
-    }
+    rac_model_category_t out = RAC_MODEL_CATEGORY_UNKNOWN;
+    (void)rac_model_category_from_proto(static_cast<int32_t>(c), &out);
+    return out;
 }
 
 runanywhere::v1::ModelFormat model_format_to_proto(rac_model_format_t f) {

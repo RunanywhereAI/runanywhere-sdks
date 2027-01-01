@@ -146,6 +146,8 @@ ModelCategory category_for_component(SDKComponent component) {
             return runanywhere::v1::MODEL_CATEGORY_SPEAKER_DIARIZATION;
         case runanywhere::v1::SDK_COMPONENT_SEMANTIC_SEGMENTATION:
             return runanywhere::v1::MODEL_CATEGORY_SEMANTIC_SEGMENTATION;
+        case runanywhere::v1::SDK_COMPONENT_RERANK:
+            return runanywhere::v1::MODEL_CATEGORY_RERANK;
         case runanywhere::v1::SDK_COMPONENT_OCR:
             return runanywhere::v1::MODEL_CATEGORY_OCR;
         case runanywhere::v1::SDK_COMPONENT_DECISION:
@@ -215,6 +217,12 @@ void decompose_service(SDKComponent component, rac_handle_t service, detail::Loa
             auto* s = static_cast<rac_segmentation_service_t*>(service);
             entry->segmentation_ops = s->ops;
             entry->segmentation_provider = rac::segmentation::service_provider(service);
+            entry->impl = s->impl;
+            break;
+        }
+        case runanywhere::v1::SDK_COMPONENT_RERANK: {
+            auto* s = static_cast<rac_rerank_service_t*>(service);
+            entry->rerank_ops = s->ops;
             entry->impl = s->impl;
             break;
         }

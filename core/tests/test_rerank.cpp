@@ -12,25 +12,35 @@
  *     echo.
  *   - Graceful failure on null args, missing model (not loaded), and a missing
  *     rerank backend (none registered).
+ *   - A registered rerank model loads by id through rac_model_lifecycle_load_proto,
+ *     fills the SDK_COMPONENT_RERANK snapshot that Swift and Kotlin read, ranks
+ *     through a component loaded from that snapshot, and unloads.
  */
 
+#include "model_types.pb.h"
+#include "rag.pb.h"
+#include "rerank.pb.h"
+#include "sdk_events.pb.h"
+
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_model_lifecycle.h"
 #include "rac/features/rag/rac_rag.h"
 #include "rac/features/rerank/rac_rerank.h"
 #include "rac/foundation/rac_proto_buffer.h"
+#include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/plugin/rac_engine_vtable.h"
 #include "rac/plugin/rac_plugin_entry.h"
 #include "rac/plugin/rac_primitive.h"
-
-#include "rag.pb.h"
-#include "rerank.pb.h"
 
 namespace {
 
@@ -53,17 +63,26 @@ struct FakeRerankImpl {
     std::string load_path;
 };
 
+// Instances created and not yet destroyed, so a test can tell how many copies
+// of the model are resident.
+int g_fake_live = 0;
+
 rac_result_t fake_create(const char* model_id, const char* /*config*/, void** out_impl) {
     if (!model_id || !out_impl) {
         return RAC_ERROR_NULL_POINTER;
     }
     *out_impl = new FakeRerankImpl{};
+    ++g_fake_live;
     return RAC_SUCCESS;
 }
 
 rac_result_t fake_initialize(void* impl, const char* model_path) {
     if (!impl || !model_path) {
         return RAC_ERROR_NULL_POINTER;
+    }
+    // A path with this marker stands for a model file the engine refuses.
+    if (std::strstr(model_path, "refused-by-engine") != nullptr) {
+        return RAC_ERROR_MODEL_LOAD_FAILED;
     }
     static_cast<FakeRerankImpl*>(impl)->load_path = model_path;
     return RAC_SUCCESS;
@@ -131,7 +150,10 @@ rac_result_t fake_rerank(void* impl, const char* query, const rac_rerank_candida
 
 rac_result_t fake_cleanup(void* /*impl*/) { return RAC_SUCCESS; }
 
-void fake_destroy(void* impl) { delete static_cast<FakeRerankImpl*>(impl); }
+void fake_destroy(void* impl) {
+    --g_fake_live;
+    delete static_cast<FakeRerankImpl*>(impl);
+}
 
 const rac_rerank_service_ops_t g_fake_rerank_ops = {
     /* initialize */ fake_initialize,
@@ -166,6 +188,233 @@ std::string build_request(const std::string& query, const std::vector<std::strin
         request.mutable_options()->set_top_n(top_n);
     }
     return request.SerializeAsString();
+}
+
+bool take_proto(rac_proto_buffer_t* buffer, google::protobuf::MessageLite* out) {
+    uint8_t* data = nullptr;
+    size_t size = 0;
+    if (rac_proto_buffer_take_data(buffer, &data, &size) != RAC_SUCCESS) {
+        return false;
+    }
+    const bool parsed = out->ParseFromArray(data, static_cast<int>(size));
+    std::free(data);
+    return parsed;
+}
+
+runanywhere::v1::ComponentLifecycleSnapshot rerank_snapshot() {
+    runanywhere::v1::ComponentLifecycleSnapshot snapshot;
+    rac_proto_buffer_t out = {};
+    rac_proto_buffer_init(&out);
+    if (rac_component_lifecycle_snapshot_proto(
+            static_cast<uint32_t>(runanywhere::v1::SDK_COMPONENT_RERANK), &out) == RAC_SUCCESS) {
+        (void)take_proto(&out, &snapshot);
+    }
+    rac_proto_buffer_free(&out);
+    return snapshot;
+}
+
+bool load_by_id(rac_model_registry_handle_t registry, const char* model_id,
+                runanywhere::v1::ModelLoadResult* out) {
+    runanywhere::v1::ModelLoadRequest request;
+    request.set_model_id(model_id);
+    const std::string bytes = request.SerializeAsString();
+    rac_proto_buffer_t buffer = {};
+    rac_proto_buffer_init(&buffer);
+    const rac_result_t rc = rac_model_lifecycle_load_proto(
+        registry, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &buffer);
+    const bool parsed = rc == RAC_SUCCESS && take_proto(&buffer, out);
+    rac_proto_buffer_free(&buffer);
+    return parsed;
+}
+
+// A rerank model goes through the same lifecycle load as every other modality:
+// registered by id, loaded by id (the registry has to keep its category), and
+// reported on the SDK_COMPONENT_RERANK snapshot. `RunAnywhere.rerank` in Swift
+// and Kotlin reads that snapshot and loads its resolved path into a rerank
+// component, so the test ranks two documents the same way.
+void test_lifecycle_load() {
+    rac_model_lifecycle_reset();
+
+    const auto model_root =
+        std::filesystem::temp_directory_path() /
+        ("runanywhere-rerank-lifecycle-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code fs_error;
+    std::filesystem::create_directories(model_root, fs_error);
+    check(!fs_error, "rerank lifecycle fixture directory creates");
+    const auto model_path = model_root / "reranker.gguf";
+    std::ofstream(model_path, std::ios::binary).put('\0');
+
+    rac_model_registry_handle_t registry = nullptr;
+    check(rac_model_registry_create(&registry) == RAC_SUCCESS && registry != nullptr,
+          "model registry creates");
+    if (registry == nullptr) {
+        std::filesystem::remove_all(model_root, fs_error);
+        return;
+    }
+
+    runanywhere::v1::ModelInfo model;
+    model.set_id("lifecycle.rerank");
+    model.set_name("Lifecycle Reranker");
+    model.set_category(runanywhere::v1::MODEL_CATEGORY_RERANK);
+    model.set_format(runanywhere::v1::MODEL_FORMAT_GGUF);
+    model.set_local_path(model_path.string());
+    model.set_registry_status(runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+    model.set_is_available(true);
+    const std::string model_bytes = model.SerializeAsString();
+    check(rac_model_registry_register_proto(registry,
+                                            reinterpret_cast<const uint8_t*>(model_bytes.data()),
+                                            model_bytes.size()) == RAC_SUCCESS,
+          "rerank model registers");
+
+    {
+        uint8_t* stored_bytes = nullptr;
+        size_t stored_size = 0;
+        runanywhere::v1::ModelInfo stored;
+        check(rac_model_registry_get_proto(registry, "lifecycle.rerank", &stored_bytes,
+                                           &stored_size) == RAC_SUCCESS &&
+                  stored.ParseFromArray(stored_bytes, static_cast<int>(stored_size)) &&
+                  stored.category() == runanywhere::v1::MODEL_CATEGORY_RERANK,
+              "registry keeps the rerank category");
+        rac_model_registry_proto_free(stored_bytes);
+    }
+
+    check(rerank_snapshot().model_id().empty(), "no rerank model in the snapshot before load");
+
+    // Load by id alone, so the registry has to supply the category.
+    const int live_before = g_fake_live;
+    runanywhere::v1::ModelLoadResult load_result;
+    check(load_by_id(registry, "lifecycle.rerank", &load_result),
+          "lifecycle load returns a ModelLoadResult");
+    check(!load_result.has_error() && load_result.model_id() == "lifecycle.rerank",
+          "a registered rerank model loads through the lifecycle");
+    if (load_result.has_error()) {
+        std::fprintf(stderr, "  load error: %s\n", load_result.error().message().c_str());
+    }
+    check(load_result.category() == runanywhere::v1::MODEL_CATEGORY_RERANK,
+          "the load result reports the rerank category");
+    check(g_fake_live == live_before + 1, "the load creates one rerank instance");
+
+    const runanywhere::v1::ComponentLifecycleSnapshot snapshot = rerank_snapshot();
+    check(snapshot.state() == runanywhere::v1::COMPONENT_LIFECYCLE_STATE_READY,
+          "the rerank snapshot is READY");
+    check(snapshot.model_id() == "lifecycle.rerank", "the rerank snapshot names the model");
+    check(snapshot.resolved_path() == model_path.string(),
+          "the rerank snapshot carries the resolved model path");
+
+    {
+        runanywhere::v1::CurrentModelRequest current_request;
+        current_request.set_category(runanywhere::v1::MODEL_CATEGORY_RERANK);
+        const std::string current_bytes = current_request.SerializeAsString();
+        rac_proto_buffer_t current_out = {};
+        rac_proto_buffer_init(&current_out);
+        runanywhere::v1::CurrentModelResult current;
+        check(rac_model_lifecycle_current_model_proto(
+                  reinterpret_cast<const uint8_t*>(current_bytes.data()), current_bytes.size(),
+                  &current_out) == RAC_SUCCESS &&
+                  take_proto(&current_out, &current) && current.found() &&
+                  current.model_id() == "lifecycle.rerank",
+              "the current model for the rerank category is the loaded one");
+        rac_proto_buffer_free(&current_out);
+    }
+
+    // Unload by category frees the instance and clears the snapshot.
+    {
+        runanywhere::v1::ModelUnloadRequest unload_request;
+        unload_request.set_category(runanywhere::v1::MODEL_CATEGORY_RERANK);
+        const std::string unload_bytes = unload_request.SerializeAsString();
+        rac_proto_buffer_t unload_out = {};
+        rac_proto_buffer_init(&unload_out);
+        runanywhere::v1::ModelUnloadResult unload_result;
+        check(
+            rac_model_lifecycle_unload_proto(reinterpret_cast<const uint8_t*>(unload_bytes.data()),
+                                             unload_bytes.size(), &unload_out) == RAC_SUCCESS &&
+                take_proto(&unload_out, &unload_result) && !unload_result.has_error() &&
+                unload_result.unloaded_model_ids_size() == 1 &&
+                unload_result.unloaded_model_ids(0) == "lifecycle.rerank",
+            "unload by the rerank category unloads the model");
+        rac_proto_buffer_free(&unload_out);
+        check(g_fake_live == live_before, "unload destroys the rerank instance");
+        check(rerank_snapshot().model_id().empty(), "the rerank snapshot is empty after unload");
+    }
+
+    // The SDK path: load, then rank with a component loaded from the snapshot.
+    // The component takes over the rerank slot, so the lifecycle's instance is
+    // freed and only one copy of the model stays resident.
+    runanywhere::v1::ModelLoadResult reload_result;
+    check(load_by_id(registry, "lifecycle.rerank", &reload_result) && !reload_result.has_error(),
+          "the rerank model loads again after unload");
+    const runanywhere::v1::ComponentLifecycleSnapshot loaded = rerank_snapshot();
+    rac_handle_t component = nullptr;
+    check(rac_rerank_component_create(&component) == RAC_SUCCESS && component != nullptr,
+          "rerank component created for the snapshot");
+    if (component != nullptr) {
+        check(rac_rerank_component_load_model(component, loaded.resolved_path().c_str(),
+                                              loaded.model_id().c_str(),
+                                              loaded.model().name().c_str()) == RAC_SUCCESS,
+              "the component loads the snapshot's model");
+        check(g_fake_live == live_before + 1, "one rerank instance is resident, not two");
+        check(rerank_snapshot().model_id() == "lifecycle.rerank",
+              "the snapshot still names the model while the component holds it");
+        {
+            runanywhere::v1::CurrentModelRequest current_request;
+            current_request.set_category(runanywhere::v1::MODEL_CATEGORY_RERANK);
+            const std::string current_bytes = current_request.SerializeAsString();
+            rac_proto_buffer_t current_out = {};
+            rac_proto_buffer_init(&current_out);
+            runanywhere::v1::CurrentModelResult current;
+            check(rac_model_lifecycle_current_model_proto(
+                      reinterpret_cast<const uint8_t*>(current_bytes.data()), current_bytes.size(),
+                      &current_out) == RAC_SUCCESS &&
+                      take_proto(&current_out, &current) && current.found() &&
+                      current.model_id() == "lifecycle.rerank",
+                  "the component's model is the current model for the rerank category");
+            rac_proto_buffer_free(&current_out);
+        }
+        const std::string request_bytes =
+            build_request("which is longer", {"short", "a longer passage"}, /*top_n=*/0);
+        rac_proto_buffer_t out = {};
+        rac_proto_buffer_init(&out);
+        runanywhere::v1::RerankResult result;
+        check(rac_rerank_component_rerank_proto(
+                  component, reinterpret_cast<const uint8_t*>(request_bytes.data()),
+                  request_bytes.size(), &out) == RAC_SUCCESS &&
+                  take_proto(&out, &result),
+              "the snapshot's model ranks documents");
+        check(result.items_size() == 2 && result.items(0).index() == 1 &&
+                  result.items(1).index() == 0,
+              "the longer document ranks first");
+        check(result.model_id() == "lifecycle.rerank", "the result names the lifecycle model");
+        rac_proto_buffer_free(&out);
+        rac_rerank_component_destroy(component);
+        check(g_fake_live == live_before, "destroying the component frees the instance");
+    }
+
+    // A model the engine refuses: the failed load frees what it created and
+    // leaves nothing READY in the slot.
+    {
+        const auto refused_path = model_root / "refused-by-engine.gguf";
+        std::ofstream(refused_path, std::ios::binary).put('\0');
+        runanywhere::v1::ModelInfo refused = model;
+        refused.set_id("lifecycle.rerank.refused");
+        refused.set_local_path(refused_path.string());
+        const std::string refused_bytes = refused.SerializeAsString();
+        check(rac_model_registry_register_proto(
+                  registry, reinterpret_cast<const uint8_t*>(refused_bytes.data()),
+                  refused_bytes.size()) == RAC_SUCCESS,
+              "refused rerank model registers");
+        runanywhere::v1::ModelLoadResult refused_result;
+        check(load_by_id(registry, "lifecycle.rerank.refused", &refused_result) &&
+                  refused_result.has_error(),
+              "a rerank model the engine refuses fails to load");
+        check(g_fake_live == live_before, "the failed load frees the instance it created");
+        check(rerank_snapshot().state() != runanywhere::v1::COMPONENT_LIFECYCLE_STATE_READY,
+              "the rerank snapshot is not READY after a failed load");
+    }
+
+    rac_model_lifecycle_reset();
+    rac_model_registry_destroy(registry);
+    std::filesystem::remove_all(model_root, fs_error);
 }
 
 }  // namespace
@@ -405,6 +654,9 @@ int main() {
               "RerankResult proto round-trips");
     }
 
+    // (6) Lifecycle load by model id, the way the platform SDKs reach rerank.
+    test_lifecycle_load();
+
     rac_plugin_unregister("fake_rerank");
     check(rac_plugin_find(RAC_PRIMITIVE_RERANK) == nullptr,
           "rerank route removed after unregister");
@@ -419,8 +671,9 @@ int main() {
     // not here.
 
     if (g_failures == 0) {
-        std::fprintf(stdout, "  ok: rerank primitive wiring, routing, proto round-trip, graceful "
-                             "failure\n");
+        std::fprintf(stdout,
+                     "  ok: rerank primitive wiring, routing, proto round-trip, graceful "
+                     "failure, lifecycle load\n");
         return 0;
     }
     std::fprintf(stderr, "test_rerank: %d checks failed\n", g_failures);

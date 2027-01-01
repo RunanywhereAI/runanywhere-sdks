@@ -76,10 +76,10 @@ typedef struct rac_image_embedding_service_ops {
 /**
  * @brief A created image-embedding service.
  *
- * Same shape as `rac_rerank_service_t`, and created the same way: a STANDALONE service factory,
- * not a lifecycle component. Rerank set that precedent for a reason -- a model that serves one
- * narrow primitive does not need a `LoadedModel` slot, a `ModelCategory` arm, or a component
- * enum; it needs a handle. Image embedding is the same shape.
+ * Same shape as `rac_rerank_service_t`: a STANDALONE service factory, not a lifecycle component.
+ * A model that serves one narrow primitive needs a handle, not a `LoadedModel` slot, a
+ * `ModelCategory` arm or a component enum, until a platform SDK has to reach it. Rerank started
+ * this way and gained all three once `RunAnywhere.rerank` needed a lifecycle load.
  */
 typedef struct rac_image_embedding_service {
     const rac_image_embedding_service_ops_t* ops;
