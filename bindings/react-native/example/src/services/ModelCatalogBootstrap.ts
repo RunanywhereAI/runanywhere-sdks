@@ -348,6 +348,15 @@ export async function registerAll(
         memoryRequirementBytes: 1_700_000_000,
         supportsThinking: true,
       }),
+      registerModel({
+        id: 'ternary-bonsai-2-9b-q2_0',
+        name: 'Bonsai 2 9B Q2_0',
+        url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf/resolve/82265ccc78ddaac4700286a35e9badcc32376dd9/Ternary-Bonsai-2-9B-Q2_0.gguf',
+        framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+        downloadSizeBytes: 2_556_640_128,
+        memoryRequirementBytes: 3_200_000_000,
+        supportsThinking: true,
+      }),
       // Nemotron (NVIDIA) — portable llama.cpp GGUFs shared with the other
       // example apps. These three rows are EMBEDDING-modality (see
       // EmbeddingCatalogPolicy.ts); they stay with the llama.cpp rows to mirror

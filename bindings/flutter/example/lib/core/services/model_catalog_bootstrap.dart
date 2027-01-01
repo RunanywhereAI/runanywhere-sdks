@@ -381,6 +381,16 @@ abstract final class ModelCatalogBootstrap {
       memoryRequirement: 1700000000,
       supportsThinking: true,
     );
+    await _registerLLM(
+      id: 'ternary-bonsai-2-9b-q2_0',
+      name: 'Bonsai 2 9B Q2_0',
+      url:
+          'https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf/resolve/82265ccc78ddaac4700286a35e9badcc32376dd9/Ternary-Bonsai-2-9B-Q2_0.gguf',
+      framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+      memoryRequirement: 3200000000,
+      downloadSize: 2556640128,
+      supportsThinking: true,
+    );
     debugPrint('LLM models registered');
 
     if (mlxRegistered) {
@@ -959,6 +969,7 @@ abstract final class ModelCatalogBootstrap {
     required InferenceFramework framework,
     ModelCategory modality = ModelCategory.MODEL_CATEGORY_LANGUAGE,
     required int memoryRequirement,
+    int? downloadSize,
     bool supportsThinking = false,
     bool supportsLora = false,
   }) async {
@@ -971,6 +982,7 @@ abstract final class ModelCatalogBootstrap {
           framework: framework,
           category: modality,
           memoryRequirementBytes: memoryRequirement,
+          downloadSizeBytes: downloadSize,
           supportsThinking: supportsThinking,
           supportsLora: supportsLora,
         ),
