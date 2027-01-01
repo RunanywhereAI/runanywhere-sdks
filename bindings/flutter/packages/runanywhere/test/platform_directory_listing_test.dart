@@ -13,6 +13,8 @@ import 'package:runanywhere/native/types/memory_platform_types.dart';
 const int _sentinelByte = 0xA5;
 final bool _fileLinksSupported = _canCreateFileLink();
 final bool _selfLinksSupported = _canCreateSelfLink();
+final bool _danglingLinksSupported = _canCreateDanglingLink();
+final bool _directoryLinksSupported = _canCreateDirectoryLink();
 
 String _join(String parent, String child) =>
     '$parent${Platform.pathSeparator}$child';
@@ -73,6 +75,49 @@ bool _canCreateSelfLink() {
         Directory(
           root.path,
         ).listSync(followLinks: false).any((e) => e is Link && e.path == link);
+  } finally {
+    _deleteTree(root);
+  }
+}
+
+bool _canCreateDanglingLink() {
+  final root = Directory.systemTemp.createTempSync('rac_dangling_probe_');
+  try {
+    final link = _join(root.path, 'dangling');
+    if (!_tryCreateLink(
+      link,
+      _join(root.path, 'missing'),
+      allowJunction: true,
+    )) {
+      return false;
+    }
+    return Directory(root.path)
+            .listSync(followLinks: false)
+            .any((e) => e is Link && e.path == link) &&
+        FileStat.statSync(link).type == FileSystemEntityType.notFound &&
+        FileSystemEntity.typeSync(link, followLinks: false) ==
+            FileSystemEntityType.link;
+  } on FileSystemException {
+    return false;
+  } finally {
+    _deleteTree(root);
+  }
+}
+
+bool _canCreateDirectoryLink() {
+  final root = Directory.systemTemp.createTempSync('rac_dir_link_probe_');
+  try {
+    final target = Directory(_join(root.path, 'target'))..createSync();
+    final link = _join(root.path, 'link');
+    if (!_tryCreateLink(link, target.path, allowJunction: true)) {
+      return false;
+    }
+    return Directory(root.path)
+            .listSync(followLinks: false)
+            .any((e) => e is Link && e.path == link) &&
+        FileStat.statSync(link).type == FileSystemEntityType.directory;
+  } on FileSystemException {
+    return false;
   } finally {
     _deleteTree(root);
   }
@@ -200,14 +245,20 @@ void main() {
       expect(fill.entries.containsKey('child.bin'), isFalse);
     });
 
-    test('symlink to directory is reported as directory with size 0', () {
-      final target = Directory(_join(root.path, 'target_dir'))..createSync();
-      final link = _join(listing.path, 'dir_link');
-      expect(_tryCreateLink(link, target.path, allowJunction: true), isTrue);
-      final fill = _fill(listing.path, 1);
-      expect(fill.status, DirectoryListingStatus.success);
-      expect(fill.entries['dir_link'], (isDir: true, size: 0));
-    });
+    test(
+      'symlink to directory is reported as directory with size 0',
+      () {
+        final target = Directory(_join(root.path, 'target_dir'))..createSync();
+        final link = _join(listing.path, 'dir_link');
+        expect(_tryCreateLink(link, target.path, allowJunction: true), isTrue);
+        final fill = _fill(listing.path, 1);
+        expect(fill.status, DirectoryListingStatus.success);
+        expect(fill.entries['dir_link'], (isDir: true, size: 0));
+      },
+      skip: _directoryLinksSupported
+          ? null
+          : 'directory link creation or observation unavailable on host',
+    );
 
     test(
       'symlink to regular file reports target size',
@@ -224,47 +275,67 @@ void main() {
           : 'file symlink creation unavailable on host',
     );
 
-    test('confirmed dangling symlink is a non-directory entry with size 0', () {
-      final link = _join(listing.path, 'dangling');
-      expect(
-        _tryCreateLink(link, _join(root.path, 'missing'), allowJunction: true),
-        isTrue,
-      );
-      final classified = <String>[];
-      final fill = _fill(
-        listing.path,
-        1,
-        isConfirmedMissing: (path) {
-          classified.add(path);
-          return true;
-        },
-      );
-      expect(fill.status, DirectoryListingStatus.success);
-      expect(fill.entries['dangling'], (isDir: false, size: 0));
-      expect(classified, [link]);
-    });
+    test(
+      'confirmed dangling symlink is a non-directory entry with size 0',
+      () {
+        final link = _join(listing.path, 'dangling');
+        expect(
+          _tryCreateLink(
+            link,
+            _join(root.path, 'missing'),
+            allowJunction: true,
+          ),
+          isTrue,
+        );
+        final classified = <String>[];
+        final fill = _fill(
+          listing.path,
+          1,
+          isConfirmedMissing: (path) {
+            classified.add(path);
+            return true;
+          },
+        );
+        expect(fill.status, DirectoryListingStatus.success);
+        expect(fill.entries['dangling'], (isDir: false, size: 0));
+        expect(classified, [link]);
+      },
+      skip: _danglingLinksSupported
+          ? null
+          : 'dangling link creation or observation unavailable on host',
+    );
 
-    test('inconclusive target probe or classifier exception fails listing', () {
-      final link = _join(listing.path, 'dangling');
-      expect(
-        _tryCreateLink(link, _join(root.path, 'missing'), allowJunction: true),
-        isTrue,
-      );
-      expect(
-        _query(listing.path).status,
-        DirectoryListingStatus.entryProbeFailed,
-      );
-      final fill = _fill(listing.path, 1);
-      expect(fill.status, DirectoryListingStatus.entryProbeFailed);
-      expect(fill.rawBytes.every((b) => b == _sentinelByte), isTrue);
+    test(
+      'inconclusive target probe or classifier exception fails listing',
+      () {
+        final link = _join(listing.path, 'dangling');
+        expect(
+          _tryCreateLink(
+            link,
+            _join(root.path, 'missing'),
+            allowJunction: true,
+          ),
+          isTrue,
+        );
+        expect(
+          _query(listing.path).status,
+          DirectoryListingStatus.entryProbeFailed,
+        );
+        final fill = _fill(listing.path, 1);
+        expect(fill.status, DirectoryListingStatus.entryProbeFailed);
+        expect(fill.rawBytes.every((b) => b == _sentinelByte), isTrue);
 
-      final throwing = _fill(
-        listing.path,
-        1,
-        isConfirmedMissing: (_) => throw const FileSystemException('probe'),
-      );
-      expect(throwing.status, DirectoryListingStatus.entryProbeFailed);
-    });
+        final throwing = _fill(
+          listing.path,
+          1,
+          isConfirmedMissing: (_) => throw const FileSystemException('probe'),
+        );
+        expect(throwing.status, DirectoryListingStatus.entryProbeFailed);
+      },
+      skip: _danglingLinksSupported
+          ? null
+          : 'dangling link creation or observation unavailable on host',
+    );
 
     test(
       'link loop fails listing when classifier is inconclusive',
