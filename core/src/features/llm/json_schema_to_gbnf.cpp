@@ -26,8 +26,13 @@ namespace {
 using nlohmann::json;
 
 const char* kPrimitiveWs = "ws ::= [ \\t\\n]*";
+// Strict JSON string: no raw control characters, and \uXXXX escapes where a surrogate only appears
+// as a high/low pair, since the JSON parser rejects a lone one.
 const char* kPrimitiveString =
-    "string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" [\"\\\\/bfnrt] )* \"\\\"\"";
+    "string ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" ( "
+    "( [0-9a-cA-CefEF] [0-9a-fA-F] | [dD] [0-7] ) [0-9a-fA-F] [0-9a-fA-F] | "
+    "[dD] [89abAB] [0-9a-fA-F] [0-9a-fA-F] \"\\\\u\" [dD] [c-fC-F] [0-9a-fA-F] [0-9a-fA-F] "
+    ") ) )* \"\\\"\"";
 const char* kPrimitiveInteger = "integer ::= \"-\"? ( \"0\" | [1-9] [0-9]* )";
 const char* kPrimitiveNumber =
     "number ::= \"-\"? ( \"0\" | [1-9] [0-9]* ) ( \".\" [0-9]+ )? ( [eE] [-+]? [0-9]+ )?";
@@ -133,7 +138,8 @@ struct Builder {
                     parts << " ws \",\" ws ";
                 }
                 first = false;
-                parts << lit(std::string("\"") + it.key() + "\"") << " ws \":\" ws "
+                // The key as JSON text, so a quote, backslash or control character is escaped.
+                parts << lit(json_stringify_scalar(it.key())) << " ws \":\" ws "
                       << build(it.value());
                 if (!error.empty()) {
                     return {};
