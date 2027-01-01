@@ -310,16 +310,29 @@ int main() {
     }
 
 #ifdef RAC_HAVE_PROTOBUF
-    // The dedicated cross-encoder reranker path previously gated here via
-    // RAGConfiguration.reranker_model_id was deleted from rag.proto outright
-    // (idl/rag.proto: RAGConfiguration no longer declares that field, not even
-    // reserved -- confirmed by grep). rac_rag_proto_abi's matching
-    // RAC_ERROR_NOT_IMPLEMENTED rejection was removed with it: rerank_results
-    // (LLM-pointwise reranking with the session LLM) is now the only reranking
-    // path, and it is fully wired via rag_pipeline_graph with no rejection
-    // branch left to test here. There is nothing left for this RAG-gated case
-    // to exercise; test_rerank.cpp still covers the standalone rerank
-    // primitive/component contract independently of RAG.
+    // --- session create: reranker_model_id is rejected until it is wired ---
+    {
+        // Neither id is registered: the rejection runs before model lookup.
+        runanywhere::v1::RAGConfiguration config;
+        config.set_embedding_model_id("rag.embedding.does-not-exist");
+        config.set_reranker_model_id("rag.reranker.does-not-exist");
+        std::string bytes;
+        CHECK(config.SerializeToString(&bytes), "reranker RAGConfiguration serializes");
+
+        rac_handle_t session = nullptr;
+        rac_result_t rc = rac_rag_session_create_proto(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &session);
+        CHECK(rc == RAC_ERROR_NOT_IMPLEMENTED, "reranker_model_id -> NOT_IMPLEMENTED");
+        CHECK(session == nullptr, "rejected reranker_model_id creates no session");
+
+        // An empty id means no cross-encoder, so create continues to model lookup.
+        config.set_reranker_model_id("");
+        CHECK(config.SerializeToString(&bytes), "empty-reranker RAGConfiguration serializes");
+        rc = rac_rag_session_create_proto(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                          bytes.size(), &session);
+        CHECK(rc == RAC_ERROR_MODEL_NOT_FOUND, "empty reranker_model_id is not rejected");
+        CHECK(session == nullptr, "unknown embedding id creates no session");
+    }
 #endif  // RAC_HAVE_PROTOBUF
 
     std::fprintf(stdout, "=== %d checks, %d failures ===\n", g_checks, g_failures);

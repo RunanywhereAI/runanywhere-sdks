@@ -179,6 +179,7 @@ extension CppBridge {
         // `OpaquePointer` itself is not Sendable under Swift 6.
         private static let manager = OSAllocatedUnfairLock<ManagerHandle?>(initialState: nil)
         private static let activeEnvironment = OSAllocatedUnfairLock<SDKEnvironment?>(initialState: nil)
+        private static let heldToken = OSAllocatedUnfairLock<String?>(initialState: nil)
 
         /// Initialize telemetry manager
         static func initialize(environment: SDKEnvironment, deviceId: String) {
@@ -222,6 +223,17 @@ extension CppBridge {
             rac_telemetry_manager_set_http_callback(newManager?.ptr, telemetryHttpCallback, userData)
         }
 
+        /// Keep the access token for the batches that a shutdown still sends.
+        /// A repeated shutdown has no token any more and keeps the one held before.
+        static func holdToken(_ token: String? = rac_auth_get_access_token().map { String(cString: $0) }) {
+            guard let token, !token.isEmpty else { return }
+            heldToken.withLock { $0 = token }
+        }
+
+        static var tokenHeldByShutdown: String? {
+            heldToken.withLock { $0 }
+        }
+
         /// Shutdown telemetry manager and drain every accepted HTTP callback.
         static func shutdown() async {
             let mgr = manager.withLock { current -> ManagerHandle? in
@@ -239,6 +251,7 @@ extension CppBridge {
             // terminal batches are admitted. Close admission before awaiting to
             // prevent a late callback from escaping this SDK lifetime.
             await telemetryHTTPTasks.drain()
+            heldToken.withLock { $0 = nil }
             activeEnvironment.withLock { $0 = nil }
         }
 
@@ -280,6 +293,21 @@ extension CppBridge {
         static var environment: SDKEnvironment? {
             activeEnvironment.withLock { $0 }
         }
+
+        /// Report the outcome of one batch to C++, which re-sends it with backoff
+        /// when it failed. Held under the lock so teardown cannot free the manager
+        /// mid-call; a completion that arrives after teardown is dropped.
+        fileprivate static func complete(batch: UInt32, error: String?) { // swiftlint:disable:this strict_fileprivate
+            manager.withLock { current in
+                guard let current else { return }
+                rac_telemetry_manager_http_complete_batch(
+                    current.ptr,
+                    batch,
+                    error == nil ? RAC_TRUE : RAC_FALSE,
+                    error
+                )
+            }
+        }
     }
 }
 
@@ -296,33 +324,34 @@ private func telemetryHttpCallback(
     let path = String(cString: endpoint)
     let json = String(cString: jsonBody)
     let needsAuth = requiresAuth == RAC_TRUE
+    // Posts run side by side and can finish in any order.
+    let batch = rac_telemetry_current_batch_id()
 
     telemetryHTTPTasks.submit {
-        await performTelemetryHTTP(path: path, json: json, requiresAuth: needsAuth)
+        let error = await performTelemetryHTTP(path: path, json: json, requiresAuth: needsAuth)
+        CppBridge.Telemetry.complete(batch: batch, error: error)
     }
 }
 
-private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool) async {
+/// Post one batch. Returns nil once the backend accepted it, otherwise why not.
+private func performTelemetryHTTP(path: String, json: String, requiresAuth: Bool) async -> String? {
     let logger = SDKLogger(category: "CppBridge.Telemetry")
 
     let hasUsableConfiguration = await CppBridge.HTTP.hasUsableConfiguration
     guard hasUsableConfiguration else {
-        logger.debug("Skipping telemetry/device registration: no usable config")
-        return
-    }
-
-    // Check if HTTP is configured before attempting request
-    let isConfigured = await CppBridge.HTTP.shared.isConfigured
-    guard isConfigured else {
-        logger.debug("Skipping telemetry/device registration: no usable config")
-        return
+        logger.debug("Telemetry not sent: no usable config")
+        return "HTTP not configured"
     }
 
     do {
-        _ = try await CppBridge.HTTP.shared.post(path, json: json, requiresAuth: requiresAuth)
+        _ = try await CppBridge.HTTP.shared.post(
+            path, json: json, requiresAuth: requiresAuth, heldToken: CppBridge.Telemetry.tokenHeldByShutdown
+        )
         logger.debug("✅ Telemetry sent to \(path)")
+        return nil
     } catch {
         logger.warning("Telemetry delivery failed; request details omitted")
+        return "telemetry POST failed"
     }
 }
 

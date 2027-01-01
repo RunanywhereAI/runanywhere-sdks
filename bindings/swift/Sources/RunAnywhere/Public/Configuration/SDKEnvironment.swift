@@ -137,8 +137,9 @@ public struct SDKInitParams: Sendable {
 
     // MARK: - Default Development URL
 
-    /// Placeholder URL used for development when no URL is provided.
-    /// Development mode uses local analytics, so this is just a placeholder.
+    /// Stands for "no URL given" in development. The core replaces it with the
+    /// backend URL baked into the binary, or sends nothing when the build has
+    /// none. No request ever goes to the placeholder.
     private static let developmentPlaceholderURL: URL = {
         guard let url = URL(string: RADefaults.Environment.developmentPlaceholderUrl) else {
             fatalError("Invalid hardcoded development URL")

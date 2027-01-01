@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 
+#include "core/internal/sdk_state_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_model_lifecycle.h"
@@ -35,6 +36,8 @@
 
 static std::atomic<bool> s_initialized{false};
 static std::mutex s_init_mutex;
+// This thread runs rac_shutdown() and holds the mutex, also in the app's event handlers.
+static thread_local bool t_is_shutting_down = false;
 // Atomic so concurrent rac_get_platform_adapter() / rac_log() / convenience
 // helpers do not race with rac_init / rac_shutdown / rac_set_platform_adapter.
 // Readers snapshot the pointer into a local before dereferencing any field,
@@ -129,6 +132,9 @@ void rac_log(rac_log_level_t level, const char* category, const char* message) {
 // =============================================================================
 
 rac_result_t rac_init(const rac_config_t* config) {
+    if (t_is_shutting_down) {
+        return RAC_ERROR_INVALID_STATE;
+    }
     std::lock_guard<std::mutex> lock(s_init_mutex);
     // No STARTED/COMPLETED emit here: the SDK lifecycle pair is published once
     // by rac_sdk_init_phase1_proto (sdk_init.cpp), which every SDK drives.
@@ -255,7 +261,13 @@ rac_result_t rac_init(const rac_config_t* config) {
 }
 
 void rac_shutdown(void) {
+    if (t_is_shutting_down) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(s_init_mutex);
+    // An app can start again when it hears of the shutdown, but not before all of it is done.
+    const rac::state::RefuseStarts refuse_starts;
+    t_is_shutting_down = true;
 
     const bool core_was_initialized = s_initialized.load(std::memory_order_acquire);
     const bool state_was_initialized = rac_state_is_initialized();
@@ -274,19 +286,17 @@ void rac_shutdown(void) {
     rac_device_manager_clear_callbacks();
 
     // Canonical ownership boundary: one call clears every Commons copy of SDK
-    // configuration and credentials. rac_state_shutdown publishes the
-    // shutdown event when Phase 1 state exists; core-only users still receive
-    // exactly one event from the fallback below.
-    rac_state_shutdown();
-    if (core_was_initialized && !state_was_initialized) {
-        rac::events::publish_shutdown();
-    }
-
-    // Deliver the terminal event while auth and the platform HTTP callback are
+    // configuration and credentials. rac_state_shutdown publishes and delivers
+    // the shutdown event when Phase 1 state exists; core-only users still
+    // receive exactly one event from the fallback below.
+    //
+    // Both deliver the event while auth and the platform HTTP callback are
     // still valid. Platform SDKs drain callback work before releasing their
     // transport; flushing after rac_auth_init(nullptr) would defer the batch as
     // unauthenticated and the subsequent telemetry-manager destroy would drop it.
-    if (core_was_initialized || state_was_initialized) {
+    rac_state_shutdown();
+    if (core_was_initialized && !state_was_initialized) {
+        rac::events::publish_shutdown();
         (void)rac_events_flush_telemetry_sink();
     }
 
@@ -310,6 +320,7 @@ void rac_shutdown(void) {
         s_log_tag = "RAC";
     }
     s_initialized.store(false, std::memory_order_release);
+    t_is_shutting_down = false;
 }
 
 rac_bool_t rac_is_initialized(void) {

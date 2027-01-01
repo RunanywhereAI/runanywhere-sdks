@@ -139,7 +139,7 @@ RAC_API void rac_device_manager_clear_callbacks(void);
  *
  * This is the main entry point for device registration.
  * Business logic:
- * 1. Check if already registered (via callback)
+ * 1. Check if already registered (via callback) for this backend and API key
  * 2. If not, gather device info (via callback)
  * 3. Build JSON payload (C++ implementation)
  * 4. POST to backend (via callback)
@@ -156,7 +156,8 @@ RAC_API rac_result_t rac_device_manager_register_if_needed(rac_environment_t env
 /**
  * @brief Check if device is registered
  *
- * Delegates to the is_registered callback.
+ * Delegates to the is_registered callback. A registration for another backend
+ * or API key does not count.
  *
  * @return RAC_TRUE if registered, RAC_FALSE otherwise
  */

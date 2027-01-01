@@ -12,9 +12,9 @@ import 'package:runanywhere/native/dart_bridge_cua.dart';
 import 'package:runanywhere/native/dart_bridge_device.dart';
 import 'package:runanywhere/native/dart_bridge_download.dart';
 import 'package:runanywhere/native/dart_bridge_embeddings.dart';
+import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/dart_bridge_events.dart';
 import 'package:runanywhere/native/dart_bridge_file_manager.dart';
-import 'package:runanywhere/native/dart_bridge_http.dart';
 import 'package:runanywhere/native/dart_bridge_llm.dart';
 import 'package:runanywhere/native/dart_bridge_lora.dart';
 import 'package:runanywhere/native/dart_bridge_model_lifecycle.dart';
@@ -33,6 +33,7 @@ import 'package:runanywhere/native/dart_bridge_vlm.dart';
 import 'package:runanywhere/native/dart_bridge_voice_agent.dart';
 import 'package:runanywhere/native/native_functions.dart';
 import 'package:runanywhere/native/platform_loader.dart';
+import 'package:runanywhere/native/token_renewal.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
 
@@ -245,27 +246,19 @@ class DartBridge {
   /// Initialize service bridges.
   ///
   /// This is Phase 2 of 2-phase initialization:
-  /// 1. Setup HTTP transport/native config (if needed)
-  /// 2. Register platform-owned async callbacks and secure-storage caches
-  /// 3. Initialize C++ state/auth secure storage with resolved credentials
-  /// 4. Drive commons-owned deterministic Phase 2 orchestration
+  /// 1. Register platform-owned async callbacks and secure-storage caches
+  /// 2. Install the auth secure storage
+  /// 3. Drive commons-owned deterministic Phase 2 orchestration
   ///
   /// Call this AFTER Phase 1. Can be called in background.
   ///
-  /// [apiKey] API key for production/staging
-  /// [baseURL] Backend URL for production/staging
-  /// [deviceId] Device identifier
+  /// [buildToken] Build token forwarded to commons
   // `force_refresh_assignments`/`flush_telemetry`/
   // `discover_downloaded_models`/`rescan_local_models` were deleted outright
   // from `SdkInitPhase2Request` (idl/sdk_init.proto): "Telemetry flushing and
   // registry/local-file reconciliation are commons behaviour, not per-call
   // hints" — commons now always performs them during Phase 2.
-  static Future<SdkInitResult?> initializeServices({
-    String? apiKey,
-    String? baseURL,
-    String? deviceId,
-    String? buildToken,
-  }) async {
+  static Future<SdkInitResult?> initializeServices({String? buildToken}) async {
     if (!_isInitialized) {
       throw StateError('Must call initialize() before initializeServices()');
     }
@@ -277,30 +270,10 @@ class DartBridge {
 
     _logger.debug('Starting Phase 2 services initialization');
 
-    // Step 1: HTTP transport — configure C++ HTTP layer BEFORE phase2 so that
-    // rac_sdk_init_phase2_proto's device-registration POST has a live transport.
-    // Mirrors Swift Step 1 in _performServicesInitialization(): setupHTTP runs
-    // before CppBridge.SdkInit.phase2() (RunAnywhere.swift:266-279 → :287).
-    if (!DartBridgeHTTP.instance.isConfigured) {
-      try {
-        await DartBridgeHTTP.instance.configure(
-          environment: _environment,
-          apiKey: apiKey,
-          baseURL: baseURL,
-        );
-        _logger.debug('HTTP transport configured');
-      } catch (_) {
-        _logger.warning('HTTP setup failed; SDK remains offline');
-      }
-    }
-
-    // Step 2: Register platform-owned async callbacks before commons Phase 2.
+    // Step 1: Register platform-owned async callbacks before commons Phase 2.
     // Device registration itself is owned by rac_sdk_init_phase2_proto; this
     // call only installs callbacks, SharedPreferences, and the cached device id.
-    await DartBridgeDevice.register(
-      environment: _environment,
-      baseURL: baseURL,
-    );
+    await DartBridgeDevice.register(environment: _environment);
     _logger.debug('Device callbacks wired for Phase 2');
 
     // Platform services registration also drains the async secure-storage cache
@@ -308,27 +281,55 @@ class DartBridge {
     await DartBridgePlatform.registerServices();
     _logger.debug('Platform services registered');
 
-    // Step 3: Install auth secure storage now that platform async caches are
-    // ready. Commons Phase 1 already owns rac_state_initialize with the
-    // resolved credentials/device ID.
-    await DartBridgeState.instance.initialize(
-      environment: _environment,
-      baseURL: baseURL,
-    );
+    // Another isolate can have started the SDK with another account while this
+    // one waited above. Commons keeps one account for the whole process, so that
+    // one stays: it is not signed out, and nothing is sent with its key.
+    final SdkInitResult? phase2Result;
+    final Future<void> registration;
+    try {
+      (
+        phase2Result,
+        registration,
+      ) = await DartBridgeAuth.instance.whenNotRenewing(
+        () => (
+          _startAccountServices(buildToken ?? ''),
+          // Commons Phase 2 owns device registration, but the Dart FFI
+          // http_post callback can only capture the request. It goes out now.
+          DartBridgeDevice.flushPendingRegistrationPost(),
+        ),
+      );
+    } on OtherAccountException {
+      _logger.warning('The SDK runs with the account of another isolate');
+      _servicesInitialized = _isInitialized; // false when a shutdown began
+      return null;
+    }
+
+    await registration;
+
+    _servicesInitialized = true;
+    _logger.info('Phase 2 services initialization complete');
+    return phase2Result;
+  }
+
+  /// The part of Phase 2 that works with the account of commons. It does not
+  /// wait, so [DartBridgeAuth.whenNotRenewing] can run it for one account.
+  static SdkInitResult? _startAccountServices(String buildToken) {
+    // Install auth secure storage now that platform async caches are ready.
+    // Commons Phase 1 already owns rac_state_initialize with the resolved
+    // credentials/device ID.
+    DartBridgeState.instance.initialize(environment: _environment);
     _logger.debug('Auth secure storage initialized');
 
-    // Step 4: Drive the canonical Phase 2 step-list inside commons. HTTP and
-    // platform callbacks are configured, and model paths are set by
+    // Drive the canonical Phase 2 step-list inside commons. HTTP and platform
+    // callbacks are configured, and model paths are set by
     // RunAnywhere._runPhase2 before this call so commons can discover local
     // downloads through the global registry.
     // Soft failures (offline mode, missing creds) come back as
     // success=true + warning; hard failures throw.
-    SdkInitResult? phase2Result;
     try {
       final result = DartBridgeSdkInit.phase2(
-        SdkInitPhase2Request(buildToken: buildToken ?? ''),
+        SdkInitPhase2Request(buildToken: buildToken),
       );
-      phase2Result = result;
       // `http_configured`/`device_registered`/`discovered_orphans`/
       // `duration_ms` were all deleted outright (idl/sdk_init.proto) —
       // `has_completed_http_setup`/`http_applicable`/`linked_models_count`/
@@ -342,20 +343,13 @@ class DartBridge {
           'hasWarning': result.hasWarning(),
         },
       );
+      return result;
     } catch (_) {
       // Non-fatal: services init may still succeed via the per-bridge
-      // registrations below even when the C++ step-list reports an error.
+      // registrations even when the C++ step-list reports an error.
       _logger.warning('SDK Phase 2 proto failed');
+      return null;
     }
-
-    // Flutter-only async bridge: commons Phase 2 owns device registration,
-    // but the Dart FFI device http_post callback can only capture the request.
-    // Drain the captured POST after the C ABI returns.
-    await DartBridgeDevice.flushPendingRegistrationPost();
-
-    _servicesInitialized = true;
-    _logger.info('Phase 2 services initialization complete');
-    return phase2Result;
   }
 
   // -------------------------------------------------------------------------
@@ -367,7 +361,7 @@ class DartBridge {
   /// Async because per-modality component destroy() paths must complete
   /// before Telemetry/Events teardown so commons-side handles created via
   /// the lifecycle ABIs and current component-handle paths like
-  /// TTS `listVoicesProto`, `synthesizeProto`, `synthesizeStreamProto`)
+  /// TTS `synthesizeProto`, `synthesizeStreamProto`)
   /// do not leak across `RunAnywhere.reset()` -> `initialize()` cycles.
   ///
   /// Mirrors Swift `CppBridge.shutdown()`
@@ -410,11 +404,15 @@ class DartBridge {
       }
     }
 
+    // A token renewal that is on its way ends before anything it needs, and
+    // the last telemetry batch gets the new token.
+    //
     // Destroy per-modality component handles FIRST so commons-side state
     // is released while Telemetry/Events are still wired (mirrors Swift's
     // CppBridge.shutdown() order at CppBridge.swift:181-186). Each destroy()
     // is best-effort and swallows its own errors internally.
     if (wasInitialized) {
+      await runAsyncCleanup(DartBridgeAuth.instance.renewalsDone);
       runCleanup(DartBridgeLLM.shared.destroy);
       runCleanup(DartBridgeSTT.shared.destroy);
       runCleanup(DartBridgeTTS.shared.destroy);
@@ -431,7 +429,9 @@ class DartBridge {
     // Commons owns the canonical native teardown. Keep the event subscription
     // plus telemetry, HTTP, and platform adapters alive until rac_shutdown has
     // published its terminal lifecycle event and released every borrowed
-    // callback pointer.
+    // callback pointer. It clears the account as well, before the last telemetry
+    // batch is sent, so keep the token for that.
+    DartBridgeTelemetry.holdToken(DartBridgeAuth.instance.tokenForShutdown());
     runCleanup(() {
       final invokedNativeShutdown = DartBridgeState.instance.shutdown(
         requireNative: nativeTeardownRequired,
@@ -451,7 +451,6 @@ class DartBridge {
     }
     if (telemetryShutdownComplete) {
       runCleanup(DartBridgeEvents.unregister);
-      runCleanup(DartBridgeHTTP.instance.shutdown);
       runCleanup(HTTPClientAdapter.shared.shutdown);
       runCleanup(DartBridgePlatform.unregister);
       runCleanup(DartBridgeAuth.reset);
@@ -495,9 +494,6 @@ class DartBridge {
 
   /// Events bridge
   static DartBridgeEvents get events => DartBridgeEvents.instance;
-
-  /// HTTP bridge
-  static DartBridgeHTTP get http => DartBridgeHTTP.instance;
 
   /// Embeddings bridge
   static DartBridgeEmbeddings get embeddings => DartBridgeEmbeddings.shared;
@@ -561,27 +557,18 @@ class DartBridge {
 
   /// Configure C++ logging based on environment.
   ///
-  /// Uses canonical `RacLogLevel` values from `basic_types.dart` matching
-  /// `rac_log_level_t` in commons (`include/rac/core/rac_types.h`):
-  /// `trace=0, debug=1, info=2, warning=3, error=4, fatal=5`.
+  /// `rac_configure_logging` takes a `rac_environment_t`, not a log level.
+  /// Commons picks the level: DEBUG with stderr on in development, WARNING with
+  /// stderr off in production.
   static void _configureLogging(SDKEnvironment environment) {
-    int logLevel;
-    switch (environment) {
-      case SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION:
-        logLevel = RacLogLevel.warning;
-        break;
-      case SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT:
-      default:
-        logLevel = RacLogLevel.debug;
-        break;
-    }
-
     try {
       final configureLogging = lib
           .lookupFunction<Void Function(Int32), void Function(int)>(
             'rac_configure_logging',
           );
-      configureLogging(logLevel);
+      configureLogging(
+        DartBridgeEnvironment.instance.toRacEnvironment(environment),
+      );
     } catch (_) {
       _logger.warning('Failed to configure C++ logging');
     }

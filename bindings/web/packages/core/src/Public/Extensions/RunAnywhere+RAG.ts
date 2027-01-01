@@ -651,6 +651,7 @@ class CrossWasmRAGProvider implements RAGProvider {
 
   async ragCreatePipeline(config: RAGConfiguration): Promise<void> {
     validateNativeRAGConfiguration(config, 'RAG.createPipeline');
+    rejectCrossWasmRerank(config);
     if (!config.llmModelId.trim()) {
       throw SDKException.backendNotAvailable(
         'RAG.createPipeline',
@@ -837,6 +838,7 @@ class CrossWasmRAGProvider implements RAGProvider {
     feature: 'RAG.query' | 'RAG.queryStream',
   ): Promise<CrossWasmPreparedQuery> {
     this.requireInitialized(feature);
+    assertNativeOnlyRetrievalKnobsUnset(options, feature);
     const version = this.lifecycleVersion;
     const query = question.trim();
     if (!query) {
@@ -1249,6 +1251,8 @@ async function ensureProviderForExecutionPlan(
         + 'are not both registered).',
     );
   }
+  // Check before the current provider is torn down or a new one is registered.
+  rejectCrossWasmRerank(config);
 
   const current = _provider;
   if (current?.providerKind === 'cross-wasm') return;
@@ -1309,8 +1313,27 @@ interface RAGTokenSpan {
 }
 
 /** Scripts written without inter-word spaces, so one whitespace run can hold many words. */
-const SCRIPT_FREE_SPACE_REGEX =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Myanmar}\p{Script=Khmer}\p{Script=Tibetan}]/u;
+const SCRIPT_FREE_SPACE_CHARS =
+  '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Myanmar}\\p{Script=Khmer}\\p{Script=Tibetan}';
+const SCRIPT_FREE_SPACE_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_CHARS}]`, 'u');
+// Inside a word that holds one of these scripts, a run also takes the kana and
+// Han marks and letters that have no script of their own: ideographic tone marks,
+// combining (han)dakuten, 〆, kana repeat marks, 〼, ー, and the halfwidth ｰ ﾞ ﾟ.
+// Listed by hand because Script_Extensions would also pull in characters Latin
+// and Cyrillic words use (ʼ, combining tilde, dot below).
+const SCRIPT_FREE_SPACE_RUN_CHARS =
+  SCRIPT_FREE_SPACE_CHARS + '\\u302A-\\u302D\\u3099-\\u309A\\u3006\\u3031-\\u3035\\u303C\\u30FC\\uFF70\\uFF9E\\uFF9F';
+const SCRIPT_FREE_SPACE_RUN_REGEX = new RegExp(`[${SCRIPT_FREE_SPACE_RUN_CHARS}]`, 'u');
+// Splits a whitespace-free word into runs of letters, marks and digits outside
+// the run set above, and runs of space-free script text with any punctuation.
+// A word beside CJK stays one piece even with letters outside ASCII
+// ("Pokémon", "Müller", "Москва"), while CJK punctuation stays in the script
+// run, which is charged per code point. Marks after script text or punctuation
+// (variation selectors like U+FE0F) stay with it.
+const SCRIPT_FREE_SPACE_PIECES_REGEX = new RegExp(
+  `(?:(?![${SCRIPT_FREE_SPACE_RUN_CHARS}])[\\p{L}\\p{M}\\p{N}])+|(?:(?:[${SCRIPT_FREE_SPACE_RUN_CHARS}]|[^\\p{L}\\p{M}\\p{N}])\\p{M}*)+`,
+  'gu',
+);
 
 /**
  * Counts the number of Unicode code points in a string, correctly counting surrogate pairs as one code point.
@@ -1359,10 +1382,11 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
   };
   for (const match of matches) {
     const matchStart = match.index ?? 0;
-    // A whitespace-free word that mixes Latin text with a space-free script is cut into Latin
-    // and non-Latin pieces first, so an English word beside CJK text is never clipped (#922).
-    const pieces = SCRIPT_FREE_SPACE_REGEX.test(match[0])
-      ? [...match[0].matchAll(/[A-Za-z0-9]+|[^A-Za-z0-9]+/g)].map((m) => ({
+    // A whitespace-free word that mixes a space-free script with other words is cut into word
+    // pieces and script pieces first, so a word beside CJK text is never clipped (#922).
+    const holdsScript = SCRIPT_FREE_SPACE_REGEX.test(match[0]);
+    const pieces = holdsScript
+      ? [...match[0].matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => ({
           text: m[0],
           offset: m.index ?? 0,
         }))
@@ -1371,7 +1395,7 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
       const pieceText = piece.text;
       const pieceStart = matchStart + piece.offset;
       const cpCount = countCodePoints(pieceText);
-      const isScriptRun = SCRIPT_FREE_SPACE_REGEX.test(pieceText);
+      const isScriptRun = holdsScript && SCRIPT_FREE_SPACE_RUN_REGEX.test(pieceText);
       const isOversized = cpCount > size && (isScriptRun || cpCount > 40);
 
       if (!isOversized) {
@@ -1409,13 +1433,15 @@ function splitRAGText(text: string, requestedSize: number, requestedOverlap: num
       tokenCount: end - start,
     });
     if (end === tokens.length) break;
-    // Next window starts at the earliest token whose tail up to `end` fits the overlap budget,
-    // counting the separators between the tail's tokens the same way the window does.
+    // Reserve room for the first unseen token and its separator so overlap alone
+    // can never fill the next window.
+    const nextToken = tokens[end]!;
+    const overlapBudget = Math.min(overlap, size - nextToken.gapWeight - nextToken.weight);
     let next = end;
     let tail = 0;
     while (next > start + 1) {
       const cost = tokens[next - 1]!.weight + (next < end ? tokens[next]!.gapWeight : 0);
-      if (tail + cost > overlap) break;
+      if (tail + cost > overlapBudget) break;
       tail += cost;
       next--;
     }
@@ -1440,15 +1466,16 @@ function boundedRAGContext(chunks: RAGSearchResult[], requestedMaxTokens: number
     // multi-word chunk cannot bypass the budget (#922); ordinary words cost one unit each.
     for (const word of words) {
       if (available <= 0) break;
-      // Same piece split as the chunker: a word mixing Latin with a script-free run is costed
-      // piece by piece, so the English part is kept whole and the CJK part is charged per code point.
-      const pieces = SCRIPT_FREE_SPACE_REGEX.test(word)
-        ? [...word.matchAll(/[A-Za-z0-9]+|[^A-Za-z0-9]+/g)].map((m) => m[0])
+      // Same piece split as the chunker: a word mixing other text with a script-free run is costed
+      // piece by piece, so the word part is kept whole and the CJK part is charged per code point.
+      const holdsScript = SCRIPT_FREE_SPACE_REGEX.test(word);
+      const pieces = holdsScript
+        ? [...word.matchAll(SCRIPT_FREE_SPACE_PIECES_REGEX)].map((m) => m[0])
         : [word];
       let keptWord = '';
       for (const piece of pieces) {
         if (available <= 0) break;
-        if (SCRIPT_FREE_SPACE_REGEX.test(piece)) {
+        if (holdsScript && SCRIPT_FREE_SPACE_RUN_REGEX.test(piece)) {
           const slice = [...piece].slice(0, available);
           keptWord += slice.join('');
           available -= slice.length;
@@ -1509,6 +1536,34 @@ function validateNativeRAGConfiguration(config: RAGConfiguration, feature: strin
       'Native Web RAG session creation requires RAGConfiguration.embeddingModelId or an explicit RAG.setSessionHandle(...).',
     );
   }
+  rejectRerankerModel(config, feature);
+}
+
+/**
+ * Commons rejects `rerankerModelId` too (rac_rag_proto_abi.cpp), but the
+ * cross-WASM provider never calls native session create.
+ */
+function rejectRerankerModel(
+  config: Partial<RAGConfiguration> | undefined,
+  feature: string,
+): void {
+  if (config?.rerankerModelId) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'RAGConfiguration.rerankerModelId is not supported yet. Leave it empty.',
+      feature,
+    );
+  }
+}
+
+function rejectCrossWasmRerank(config: RAGConfiguration): void {
+  if (config.rerankResults) {
+    throw SDKException.fromCode(
+      -ProtoErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      'The cross-WASM Web RAG provider does not support RAGConfiguration.rerankResults.',
+      'RAG.createPipeline',
+    );
+  }
 }
 
 export function createDefaultRAGConfiguration(
@@ -1555,8 +1610,41 @@ function makeRAGQuery(
       enableMultiQuery: options.retrieval?.enableMultiQuery ?? retrievalDefaults.enableMultiQuery,
       multiQueryCount: options.retrieval?.multiQueryCount ?? retrievalDefaults.multiQueryCount,
       scopePrefix: options.retrieval?.scopePrefix,
+      bm25K1: options.retrieval?.bm25K1,
+      bm25B: options.retrieval?.bm25B,
+      rrfK: options.retrieval?.rrfK,
+      vectorStore: options.retrieval?.vectorStore,
     },
   };
+}
+
+/**
+ * The cross-WASM provider ranks by embedding cosine similarity in TypeScript and reads
+ * only `topK` / `scoreThreshold`, so the BM25 / RRF / vector-store knobs, multi-query
+ * expansion and scope filtering would change nothing there. Fail loudly instead of
+ * silently ignoring them; only the native `wasm-session` provider honors them.
+ *
+ * The four tuning knobs count whenever present. For the other three only a value that
+ * would change native retrieval counts: `enableMultiQuery: false` (which the
+ * `RunAnywhere.rag` namespace always sends), `multiQueryCount: 0` (the native "use the
+ * default") and an empty `scopePrefix` (the whole index) are what this provider does anyway.
+ */
+function assertNativeOnlyRetrievalKnobsUnset(options: RAGQueryOverrides, feature: string): void {
+  const retrieval = options.retrieval;
+  if (!retrieval) return;
+  const set: string[] = (
+    ['bm25K1', 'bm25B', 'rrfK', 'vectorStore'] as const
+  ).filter((key) => retrieval[key] !== undefined);
+  if (retrieval.enableMultiQuery === true) set.push('enableMultiQuery');
+  if (retrieval.multiQueryCount !== undefined && retrieval.multiQueryCount !== 0) {
+    set.push('multiQueryCount');
+  }
+  if (retrieval.scopePrefix) set.push('scopePrefix');
+  if (set.length === 0) return;
+  throw SDKException.invalidConfiguration(
+    `${feature}: ${set.join(', ')} require the native RAG session provider; the active `
+      + "'cross-wasm' provider ranks by embedding similarity only and cannot honor them.",
+  );
 }
 
 function makeRAGSearchRequest(
@@ -1752,6 +1840,11 @@ export async function ragCreatePipeline(
   llmModelId?: string,
   baseConfiguration?: Partial<RAGConfiguration>,
 ): Promise<void> {
+  // Check before any model loads or the current provider is swapped out.
+  rejectRerankerModel(
+    typeof configOrEmbeddingModelId === 'string' ? baseConfiguration : configOrEmbeddingModelId,
+    'RAG.createPipeline',
+  );
   const config = typeof configOrEmbeddingModelId === 'string'
     ? await ragResolvedConfiguration(
       configOrEmbeddingModelId,

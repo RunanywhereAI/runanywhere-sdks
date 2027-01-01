@@ -26,7 +26,11 @@ namespace {
 // Staging backend base URL — baked into release/CI builds so
 // environment=development needs no explicit URL. Leave the placeholder to
 // require an explicit URL for local/OSS builds without the secret.
-constexpr const char* STAGING_BASE_URL = "YOUR_STAGING_BASE_URL";
+//
+// The label in front lets scripts/validation/gates/check_staging_url.py find the
+// URL in a finished binary, and tell the core from a library that links to it.
+#define RAC_STAGING_URL_LABEL "rac-staging-base-url="
+constexpr char LABELLED_STAGING_BASE_URL[] = RAC_STAGING_URL_LABEL "YOUR_STAGING_BASE_URL";
 
 }  // anonymous namespace
 
@@ -37,7 +41,7 @@ constexpr const char* STAGING_BASE_URL = "YOUR_STAGING_BASE_URL";
 extern "C" {
 
 const char* rac_dev_config_get_staging_base_url(void) {
-    return STAGING_BASE_URL;
+    return LABELLED_STAGING_BASE_URL + sizeof(RAC_STAGING_URL_LABEL) - 1;
 }
 
 }  // extern "C"

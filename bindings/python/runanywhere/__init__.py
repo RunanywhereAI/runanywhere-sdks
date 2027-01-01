@@ -105,6 +105,7 @@ from .options import (
     RagConfig,
     RagQueryOptions,
     RagRetrievalOptions,
+    RagVectorStore,
     ReasoningMode,
     ReasoningOptions,
     SegmentationOptions,
@@ -159,7 +160,7 @@ from .results import (
     Word,
 )
 
-__version__ = "0.20.37"
+__version__ = "0.21.0"
 
 
 def initialize(
@@ -170,12 +171,19 @@ def initialize(
     """Bring the SDK up; everything local inference needs happens inside this one call.
 
     Args:
-        api_key: accepted for cross-SDK signature parity. This SDK has no control-plane
-            client, so no authentication, device registration or telemetry is performed.
-        base_url: accepted for the same reason, and equally unused.
+        api_key: with ``base_url``, signs in to the backend and sends usage telemetry for
+            that account.
+        base_url: the backend URL.
+        environment: ``PRODUCTION``, the default, does no network work without a key.
+            ``DEVELOPMENT`` sends usage telemetry without an account when there is no key,
+            to ``base_url`` or the URL built into the wheel, if it has one.
+
+    Sign-in and telemetry need the ``rag`` extra (protobuf). A build without the control
+    plane does neither.
 
     Raises:
-        SDKException: the native library cannot be loaded or initialized.
+        SDKException: the native library cannot be loaded or initialized, or ``reset()`` still
+            runs on another thread.
 
     Example:
         >>> import runanywhere
@@ -238,7 +246,7 @@ def capabilities() -> SDKCapabilities:
     wheel built before those bindings existed (or without CoreML for images) still gets
     an honest answer here. ``rerank`` remains unbound.
     """
-    lora_ok = _bound("lora_apply_proto")
+    lora_ok = _bound("lora_register_proto")
     diarization_ok = _bound("load_diarization_model")
     segmentation_ok = _bound("load_segmentation_model")
     voice_ok = _bound("create_voice_agent")
@@ -297,8 +305,8 @@ def capabilities() -> SDKCapabilities:
                     "not initialized yet (unknown until then)"
                     if not is_ready()
                     else "this native/_core build predates the LoRA bindings "
-                    "(lora_apply_proto / lora_remove_proto / lora_list_proto are not exported by "
-                    "native/module.cpp) — rebuild the native extension"
+                    "(lora_register_proto / lora_apply_proto / lora_remove_proto / lora_list_proto "
+                    "are not all exported by native/module.cpp) — rebuild the native extension"
                 ),
             )
         )
@@ -445,6 +453,7 @@ __all__ = [
     "RagConfig",
     "RagQueryOptions",
     "RagRetrievalOptions",
+    "RagVectorStore",
     "ReasoningMode",
     "ReasoningOptions",
     "SegmentationOptions",

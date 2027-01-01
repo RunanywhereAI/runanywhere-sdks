@@ -10,6 +10,8 @@
  * the later wiring stages.
  */
 
+import type { TelemetryBatch, TelemetryIdentity } from '../Adapters/TelemetryAdapter.js';
+
 /** Logical backend that owns a DedicatedWorker + WASM heap. */
 export type BackendWorkerBackendId = 'llamacpp' | 'onnx';
 
@@ -54,6 +56,28 @@ export interface BackendWorkerInitRequest {
   type: 'init';
   requestId: string;
   payload?: unknown;
+  /** Native rac_log_level_t, independent of backend-specific init options. */
+  logLevel?: number;
+}
+
+export interface BackendWorkerLogLevelRequest {
+  type: 'setLogLevel';
+  requestId: string;
+  logLevel: number;
+}
+
+/** Turns telemetry on for the worker's module, or off with `null`. */
+export interface BackendWorkerConfigureTelemetryRequest {
+  type: 'configureTelemetry';
+  requestId: string;
+  identity: TelemetryIdentity | null;
+}
+
+/** Answers one `telemetryBatch`; no `error` means the backend accepted it. */
+export interface BackendWorkerTelemetryResultRequest {
+  type: 'telemetryResult';
+  requestId: string;
+  error?: string;
 }
 
 export interface BackendWorkerLoadModelRequest {
@@ -102,6 +126,9 @@ export interface BackendWorkerHealthRequest {
 
 export type BackendWorkerRequest =
   | BackendWorkerInitRequest
+  | BackendWorkerLogLevelRequest
+  | BackendWorkerConfigureTelemetryRequest
+  | BackendWorkerTelemetryResultRequest
   | BackendWorkerLoadModelRequest
   | BackendWorkerUnloadModelRequest
   | BackendWorkerUnaryInferenceRequest
@@ -140,6 +167,15 @@ export interface BackendWorkerHealthResponse {
   details?: unknown;
 }
 
+/** Asks the host to deliver a batch; it answers with `telemetryResult`. */
+export interface BackendWorkerTelemetryBatchResponse {
+  type: 'telemetryBatch';
+  requestId: string;
+  /** The `configureTelemetry` request that was in force when the batch was made. */
+  configurationId: string;
+  batch: TelemetryBatch;
+}
+
 export interface BackendWorkerErrorResponse {
   type: 'error';
   requestId?: string;
@@ -152,6 +188,7 @@ export type BackendWorkerResponse =
   | BackendWorkerStreamEventResponse
   | BackendWorkerCompleteResponse
   | BackendWorkerHealthResponse
+  | BackendWorkerTelemetryBatchResponse
   | BackendWorkerErrorResponse;
 
 export interface BackendWorkerDiagnostics {

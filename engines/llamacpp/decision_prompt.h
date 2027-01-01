@@ -208,11 +208,14 @@ inline TaggedPrompt build(const std::string& template_src, const llama_vocab* vo
             });
             option_request_index.push_back(static_cast<int32_t>(request_index));
         }
+        // The models were trained with the id standing in for missing instructions.
+        const char* id = question.id != nullptr ? question.id : "";
+        const bool has_instructions =
+            question.instructions != nullptr && question.instructions[0] != '\0';
         inp_questions.push_back(common_json{
-            {"id", question.id ? question.id : ""},
+            {"id", id},
             {"type", question_type_name(question.type)},
-            {"instructions",
-             question.instructions ? common_json(question.instructions) : common_json(nullptr)},
+            {"instructions", has_instructions ? question.instructions : id},
             {"options", options},
         });
     }

@@ -7,7 +7,7 @@
  * Reference: bindings/swift/Sources/ONNXRuntime/ONNX.swift
  */
 
-import { requireNativeONNXModule, isNativeONNXModuleAvailable } from './native/NativeRunAnywhereONNX';
+import { getNativeONNXModule, isNativeONNXModuleAvailable } from './native/NativeRunAnywhereONNX';
 import { SDKLogger } from '@runanywhere/core/internal';
 
 // Use SDKLogger with ONNX.Provider category
@@ -32,15 +32,11 @@ export class ONNXProvider {
    * Register ONNX backend with the C++ service registry.
    * Calls rac_backend_onnx_register() to register all ONNX
    * service providers (STT, TTS, VAD) with the C++ commons layer.
-   * Safe to call multiple times - subsequent calls are no-ops.
+   * Safe to call multiple times: every call reaches native, which keeps
+   * backends that are registered and reinstalls any that were released.
    * @returns Promise<boolean> true if registered successfully
    */
   static async register(): Promise<boolean> {
-    if (this.registered) {
-      logger.debug('ONNX already registered, returning');
-      return true;
-    }
-
     if (!isNativeONNXModuleAvailable()) {
       logger.warning('ONNX native module not available');
       return false;
@@ -49,7 +45,7 @@ export class ONNXProvider {
     logger.info('Registering ONNX backend with C++ registry...');
 
     try {
-      const native = requireNativeONNXModule();
+      const native = getNativeONNXModule();
       // Call the native registration method from the ONNX module
       const success = await native.registerBackend();
       if (success) {
@@ -78,7 +74,7 @@ export class ONNXProvider {
     }
 
     try {
-      const native = requireNativeONNXModule();
+      const native = getNativeONNXModule();
       const success = await native.unregisterBackend();
       if (success) {
         this.registered = false;
@@ -86,6 +82,7 @@ export class ONNXProvider {
       }
       return success;
     } catch (error) {
+      // Native refused the teardown: still registered, so a retry must reach native.
       return false;
     }
   }
@@ -100,7 +97,7 @@ export class ONNXProvider {
     }
 
     try {
-      const native = requireNativeONNXModule();
+      const native = getNativeONNXModule();
       const registered = await native.isBackendRegistered();
       this.registered = registered;
       return registered;

@@ -27,10 +27,12 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "win32_platform_adapter.h"
@@ -197,16 +199,6 @@ int32_t register_handle(std::unordered_map<int32_t, rac_handle_t>& map, rac_hand
     return hid;
 }
 
-// Pop a handle out of its map (returns nullptr if the id is unknown).
-rac_handle_t take_handle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id) {
-    std::lock_guard<std::mutex> lock(g_handles_mutex);
-    auto it = map.find(id);
-    if (it == map.end()) return nullptr;
-    rac_handle_t h = it->second;
-    map.erase(it);
-    return h;
-}
-
 // =============================================================================
 // In-flight operation tracking — prevents destroy-during-call use-after-free.
 //
@@ -251,10 +243,8 @@ struct OpScope {
 
 // Wait until handle `id` is idle, then remove and return it from `map` (nullptr if unknown).
 // The CALLER MUST release the GIL first: a streaming worker's token callback needs the GIL to
-// drive the native loop to completion so the in-flight count can drain. Generation is bounded
-// (max_tokens) and sync/async stream teardown stops the worker, so the wait is bounded in
-// normal use; a caller that abandons a paused stream without closing it is the only way to
-// block here, which is a caller-side leak, not a hang we can safely pre-empt.
+// drive the native loop to completion so the in-flight count can drain. It waits for every call
+// that uses the handle. Generation is bounded (max_tokens) and never waits for its reader.
 rac_handle_t take_handle_when_idle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id) {
     std::unique_lock<std::mutex> lock(g_handles_mutex);
     g_inflight_cv.wait(lock, [&] {
@@ -266,6 +256,14 @@ rac_handle_t take_handle_when_idle(std::unordered_map<int32_t, rac_handle_t>& ma
     rac_handle_t h = it->second;
     map.erase(it);
     return h;
+}
+
+// Take handle `id` out of `map` and free it. Without the GIL to the end: a free waits in the
+// core for a stream of the model, and the callback of that stream needs the GIL.
+template <typename Free>
+void unload_handle(std::unordered_map<int32_t, rac_handle_t>& map, int32_t id, Free free_handle) {
+    py::gil_scoped_release release;
+    if (rac_handle_t h = take_handle_when_idle(map, id)) free_handle(h);
 }
 
 // Voice-agent handles are a distinct opaque pointer type (not rac_handle_t).
@@ -326,6 +324,16 @@ rac_voice_agent_handle_t take_voice_handle_when_idle(int32_t id) {
                                            : (context + " failed: " + std::to_string(code));
         throw std::runtime_error(msg);
     }
+}
+
+// Frees a handle whose load failed, and raises `rc`. Without the GIL, like unload_handle().
+template <typename Free>
+[[noreturn]] void fail_load(rac_handle_t h, Free free_handle, rac_result_t rc, const char* what) {
+    {
+        py::gil_scoped_release release;
+        free_handle(h);
+    }
+    raise_rac_error(rc, what);
 }
 
 // Map RUNANYWHERE_LOG_LEVEL (trace/debug/info/warning/error/fatal) to a rac level.
@@ -475,7 +483,7 @@ char* http_dup(const std::string& s) {
 
 // rac_http_transport_ops_t::request_send — the one HTTP primitive commons routes
 // every request through. Marshals to the Python urllib poster:
-//   poster(method, url, [(k,v)...], body: bytes, timeout_ms) ->
+//   poster(method, url, [(k,v)...], body: bytes, timeout_ms, follow_redirects: bool) ->
 //       (status: int, [(k,v)...], body: bytes)  |  None on a network/connect error
 // Per the transport contract, ANY HTTP response (incl. 4xx/5xx) is RAC_SUCCESS with
 // out->status set; only connect/DNS/TLS/timeout failures return an error code.
@@ -495,7 +503,7 @@ rac_result_t py_http_request_send(void* /*ud*/, const rac_http_request_t* req,
                        req->body_len);
         py::object r = g_http_poster(std::string(req->method ? req->method : "GET"),
                                      std::string(req->url ? req->url : ""), headers, body,
-                                     req->timeout_ms);
+                                     req->timeout_ms, req->follow_redirects != RAC_FALSE);
         if (r.is_none()) return RAC_ERROR_NETWORK_ERROR;  // connect/DNS/TLS/timeout
         py::tuple t = r.cast<py::tuple>();
         out->status = t[0].cast<int32_t>();
@@ -526,10 +534,20 @@ rac_result_t py_http_request_send(void* /*ud*/, const rac_http_request_t* req,
 rac_http_transport_ops_t g_py_transport_ops = {py_http_request_send, nullptr, nullptr, nullptr,
                                                nullptr};
 
+// The access token, renewed first when it is about to run out. One thread renews and
+// the others wait for it. The renewal needs the GIL for its request, so a thread that
+// holds the GIL gives it up for the wait.
+std::string fresh_access_token() {
+    std::optional<py::gil_scoped_release> release;
+    if (PyGILState_Check()) release.emplace();
+    const char* token = rac_sdk_get_fresh_access_token();
+    return token ? token : "";
+}
+
 // Delivers a queued telemetry batch over the registered HTTP transport. Wired via
 // rac_telemetry_manager_set_http_callback (user_data = the manager); reports the
-// outcome back through rac_telemetry_manager_http_complete. Runs on commons'
-// telemetry thread — pure C++, never touches Python state or the GIL.
+// outcome back through rac_telemetry_manager_http_complete. Runs on the thread that
+// reported the event, with or without the GIL.
 void py_telemetry_http_callback(void* user_data, const char* endpoint, const char* json_body,
                                 size_t json_length, rac_bool_t requires_auth) {
     auto* manager = static_cast<rac_telemetry_manager_t*>(user_data);
@@ -556,11 +574,21 @@ void py_telemetry_http_callback(void* user_data, const char* endpoint, const cha
     }
     std::string auth_value;
     if (requires_auth == RAC_TRUE) {
-        const char* token = rac_auth_get_access_token();
-        if (token && token[0] != '\0') {
-            auth_value = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", auth_value.c_str()});
+        const std::string token = fresh_access_token();
+        if (token.empty()) {
+            if (manager)
+                rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr, "not signed in");
+            return;
         }
+        auth_value = "Bearer " + token;
+        headers.push_back({"Authorization", auth_value.c_str()});
+    }
+    // After the URL, the key and the token were read: they are from the account of the
+    // batch. Another thread can start the SDK with a different one.
+    if (rac_telemetry_current_batch_run() != rac_telemetry_current_run()) {
+        if (manager)
+            rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr, "account changed");
+        return;
     }
 
     rac_http_client_t* client = nullptr;
@@ -632,14 +660,9 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     const auto env = static_cast<rac_environment_t>(environment);
 
-    // Install the urllib poster + register our transport before any HTTP runs.
-    g_http_poster = http_poster;
-    rac_http_transport_register(&g_py_transport_ops, nullptr);
-
-    // Runtime state first (the auth/device/telemetry paths read env + creds from
-    // rac_state), then the copied SDK configuration + client info.
-    rac_state_initialize(env, api_key.c_str(), base_url.c_str(), device_id.c_str());
-
+    // The copied configuration first, because it is what checks the URL and the
+    // key: a key must not go to an http:// backend in production. Then the
+    // runtime state, which auth, device and telemetry read them from.
     rac_sdk_config_t sdk_config = {};
     sdk_config.environment = env;
     sdk_config.api_key = api_key.c_str();
@@ -651,7 +674,16 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
     sdk_config.client_info.app_identifier = app_identifier.c_str();
     sdk_config.client_info.app_name = app_name.c_str();
     sdk_config.client_info.app_version = app_version.c_str();
-    rac_sdk_init(&sdk_config);
+    const rac_validation_result_t validation = rac_sdk_init(&sdk_config);
+    if (validation != RAC_VALIDATION_OK) {
+        raise_rac_error(RAC_ERROR_INVALID_CONFIGURATION, rac_validation_error_message(validation));
+    }
+
+    // Install the urllib poster + register our transport before any HTTP runs.
+    g_http_poster = http_poster;
+    rac_http_transport_register(&g_py_transport_ops, nullptr);
+
+    rac_state_initialize(env, api_key.c_str(), base_url.c_str(), device_id.c_str());
 
     // Per-run auth (NULL secure storage: tokens aren't persisted across runs,
     // like rcli). Authentication still runs when Phase 2 expects a key.
@@ -682,6 +714,8 @@ py::bytes configure_control_plane(py::function http_poster, int32_t environment,
         rac_proto_buffer_init(&phase1_out);
         rc = rac_sdk_init_phase1_proto(reinterpret_cast<const uint8_t*>(phase1_bytes.data()),
                                        phase1_bytes.size(), &phase1_out);
+        // Phase 1 answers with an empty result, or with the error that stopped it.
+        if (rc == RAC_SUCCESS && phase1_out.size > 0) rc = RAC_ERROR_INITIALIZATION_FAILED;
         rac_proto_buffer_free(&phase1_out);
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "sdk_init_phase1");
@@ -714,6 +748,7 @@ void telemetry_teardown() {
         g_telemetry_manager = nullptr;
     }
     if (mgr) {
+        py::gil_scoped_release release;  // waits for a batch that another thread sends
         rac_events_set_telemetry_sink(nullptr);
         rac_telemetry_manager_destroy(mgr);
     }
@@ -804,10 +839,7 @@ int32_t load_model(const std::string& path, std::optional<std::string> id,
         py::gil_scoped_release release;
         rc = rac_llm_component_load_model(h, path.c_str(), model_id.c_str(), model_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_llm_component_destroy(h);
-        raise_rac_error(rc, "load_model");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_llm_component_destroy, rc, "load_model");
     return register_handle(g_llm_handles, h);
 }
 
@@ -851,19 +883,15 @@ void generate(int32_t handle, const std::string& prompt, py::function on_token,
 }
 
 void unload_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;  // let an in-flight generate's callback drain
-        h = take_handle_when_idle(g_llm_handles, handle);
-    }
-    if (h) rac_llm_component_destroy(h);
+    unload_handle(g_llm_handles, handle, rac_llm_component_destroy);
 }
 
 void cancel_generate(int32_t handle) {
     // Best-effort: invalid / already-unloaded handles are a no-op so stream teardown
     // can call cancel without racing unload.
-    rac_handle_t h = handle_for(g_llm_handles, handle);
+    rac_handle_t h = begin_op(g_llm_handles, handle);
     if (!h) return;
+    OpScope op(handle);
     rac_result_t rc = rac_llm_component_cancel(h);
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "cancel_generate");
 }
@@ -889,10 +917,7 @@ int32_t load_vlm_model(const std::string& model_path, const std::string& mmproj_
         rc = rac_vlm_component_load_model(h, model_path.c_str(), mmproj_path.c_str(),
                                           model_id.c_str(), model_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_vlm_component_destroy(h);
-        raise_rac_error(rc, "vlm load_model");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_vlm_component_destroy, rc, "vlm load_model");
     return register_handle(g_vlm_handles, h);
 }
 
@@ -931,19 +956,15 @@ void generate_vlm(int32_t handle, const std::string& image_path, const std::stri
 }
 
 void cancel_generate_vlm(int32_t handle) {
-    rac_handle_t h = handle_for(g_vlm_handles, handle);
+    rac_handle_t h = begin_op(g_vlm_handles, handle);
     if (!h) return;
+    OpScope op(handle);
     rac_result_t rc = rac_vlm_component_cancel(h);
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "cancel_generate_vlm");
 }
 
 void unload_vlm_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_vlm_handles, handle);
-    }
-    if (h) rac_vlm_component_destroy(h);
+    unload_handle(g_vlm_handles, handle, rac_vlm_component_destroy);
 }
 
 // =============================================================================
@@ -1047,12 +1068,7 @@ py::list embed_batch(int32_t handle, const std::vector<std::string>& texts,
 }
 
 void unload_embedding_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_embed_handles, handle);
-    }
-    if (h) rac_embeddings_destroy(h);
+    unload_handle(g_embed_handles, handle, rac_embeddings_destroy);
 }
 
 // =============================================================================
@@ -1060,10 +1076,10 @@ void unload_embedding_model(int32_t handle) {
 //
 // The RAG session ABI carries *model ids* (RAGConfiguration.embedding_model_id
 // / llm_model_id) and resolves them to on-disk paths through the GLOBAL model
-// registry (rac_get_model -> info->local_path). The Python SDK otherwise loads
-// models purely by path and never populates that registry, so create_rag first
-// registers each resolved model here. Not RAG-gated — it is generally useful
-// and links against core commons only.
+// registry (rac_get_model -> info->local_path), so rag.open registers both of its
+// models here. A load goes by path, and commons takes the engine for a path from the
+// same registry, so a model with a path or an engine of the app is registered before its
+// load too. The registry outlives a shutdown.
 // =============================================================================
 
 // Duplicate a std::string into a malloc'd C string owned by the rac_model_info
@@ -1161,7 +1177,8 @@ void remove_model(const std::string& model_id) {
         py::gil_scoped_release release;
         rc = rac_model_registry_remove(reg, model_id.c_str());
     }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "remove_model");
+    // Most models of the catalog are never registered here, so there may be nothing to remove.
+    if (rc != RAC_SUCCESS && rc != RAC_ERROR_NOT_FOUND) raise_rac_error(rc, "remove_model");
 }
 
 // Turn a returned rac_proto_buffer_t into py::bytes, or raise. Prefers the
@@ -1306,10 +1323,10 @@ void rag_query_stream(int32_t handle, const std::string& query_bytes, py::functi
 }
 
 void rag_cancel(int32_t handle) {
-    // Cancel must reach a session that already holds an in-flight lease (query/stream),
-    // so look up without taking another lease — destroy still waits for active ops.
-    rac_handle_t h = handle_for(g_rag_handles, handle);
+    // The query that it cancels has a lease of its own: a session can have several.
+    rac_handle_t h = begin_op(g_rag_handles, handle);
     if (!h) throw std::runtime_error("invalid rag handle");
+    OpScope op(handle);
     rac_result_t rc;
     {
         py::gil_scoped_release release;
@@ -1347,12 +1364,7 @@ py::bytes rag_stats(int32_t handle) {
 }
 
 void rag_session_destroy(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_rag_handles, handle);
-    }
-    if (h) rac_rag_session_destroy_proto(h);
+    unload_handle(g_rag_handles, handle, rac_rag_session_destroy_proto);
 }
 #endif  // RAC_HAVE_BACKEND_RAG
 
@@ -1376,10 +1388,7 @@ int32_t load_stt_model(const std::string& dir, std::optional<std::string> id,
         py::gil_scoped_release release;
         rc = rac_stt_component_load_model(h, dir.c_str(), model_id.c_str(), model_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_stt_component_destroy(h);
-        raise_rac_error(rc, "stt load_model");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_stt_component_destroy, rc, "stt load_model");
     return register_handle(g_stt_handles, h);
 }
 
@@ -1410,12 +1419,7 @@ std::string transcribe(int32_t handle, const py::buffer& pcm16) {
 }
 
 void unload_stt_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_stt_handles, handle);
-    }
-    if (h) rac_stt_component_destroy(h);
+    unload_handle(g_stt_handles, handle, rac_stt_component_destroy);
 }
 
 // =============================================================================
@@ -1438,10 +1442,7 @@ int32_t load_tts_voice(const std::string& dir, std::optional<std::string> id,
         py::gil_scoped_release release;
         rc = rac_tts_component_load_voice(h, dir.c_str(), voice_id.c_str(), voice_name.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_tts_component_destroy(h);
-        raise_rac_error(rc, "tts load_voice");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_tts_component_destroy, rc, "tts load_voice");
     return register_handle(g_tts_handles, h);
 }
 
@@ -1472,183 +1473,225 @@ py::tuple synthesize(int32_t handle, const std::string& text) {
 }
 
 void unload_tts_voice(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_tts_handles, handle);
-    }
-    if (h) rac_tts_component_destroy(h);
+    unload_handle(g_tts_handles, handle, rac_tts_component_destroy);
 }
 
 // =============================================================================
 // Voice activity detection (built-in energy VAD; no model required).
 // =============================================================================
+struct VadCallback {
+    py::function on_event;
+    bool removed = false;
+};
+
+// All of this is used with the GIL held. The callbacks are never destroyed as a static: Python
+// is gone by then.
+auto& g_vad_callbacks = *new std::unordered_map<int32_t, std::shared_ptr<VadCallback>>;
+std::unordered_map<uint64_t, int32_t> g_vad_sessions;  // stream session -> its detector
+// The callback for the stream call that runs on this thread, see with_vad_session().
+thread_local const VadCallback* t_vad_callback = nullptr;
+
+bool in_vad_callback() { return t_vad_callback != nullptr; }
+
+// For what waits until no stream call reports an event any more: here it would wait for itself.
+void refuse_in_vad_callback(const std::string& what) {
+    if (in_vad_callback()) {
+        raise_rac_error(RAC_ERROR_INVALID_STATE, "a vad stream callback cannot " + what);
+    }
+}
+
+// Every detector reports its stream events here, on the thread of the stream call.
+void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* /*ud*/) {
+    if (!t_vad_callback || !event_bytes || event_size == 0) return;
+    py::gil_scoped_acquire gil;
+    if (t_vad_callback->removed) return;
+    try {
+        t_vad_callback->on_event(py::bytes(reinterpret_cast<const char*>(event_bytes), event_size));
+    } catch (...) {
+        // An error in the app's callback must not pass through the core.
+    }
+}
+
 int32_t create_vad(std::optional<float> threshold) {
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_handle_t h = nullptr;
-    if (rac_vad_component_create(&h) != RAC_SUCCESS || !h) {
-        throw std::runtime_error("vad create failed");
-    }
+    rac_result_t rc = rac_vad_component_create(&h);
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad create");
     rac_vad_config_t cfg = RAC_VAD_CONFIG_DEFAULT;
     if (threshold.has_value()) cfg.energy_threshold = *threshold;
-    if (rac_vad_component_configure(h, &cfg) != RAC_SUCCESS ||
-        rac_vad_component_initialize(h) != RAC_SUCCESS) {
-        rac_vad_component_destroy(h);
-        throw std::runtime_error("vad configure/initialize failed");
-    }
+    rc = rac_vad_component_configure(h, &cfg);
+    if (rc == RAC_SUCCESS) rc = rac_vad_component_initialize(h);
+    if (rc == RAC_SUCCESS) rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr);
+    if (rc != RAC_SUCCESS) fail_load(h, rac_vad_component_destroy, rc, "vad create");
     return register_handle(g_vad_handles, h);
+}
+
+// Runs `call(handle)` on a detector that no other thread can free meanwhile. False when
+// the id is unknown. Without the GIL: the component stays locked while it sends the
+// telemetry of a speech event, and sending needs the GIL.
+template <typename Call>
+bool with_vad(int32_t handle, Call call) {
+    rac_handle_t h = begin_op(g_vad_handles, handle);
+    if (!h) return false;
+    OpScope op(handle);
+    py::gil_scoped_release release;
+    call(h);
+    return true;
+}
+
+// A reset or an unload on another thread can free the detector between two calls of a recording.
+[[noreturn]] void raise_unloaded_vad() {
+    raise_rac_error(RAC_ERROR_INVALID_HANDLE, "the voice activity detector is unloaded");
 }
 
 // vad_process(handle, float32 ndarray) -> bool (speech in this frame).
 bool vad_process(int32_t handle, py::array_t<float, py::array::c_style | py::array::forcecast> samples) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
     auto buf = samples.request();
     const float* data = static_cast<const float*>(buf.ptr);
     size_t count = static_cast<size_t>(buf.size);
     rac_bool_t is_speech = RAC_FALSE;
-    rac_result_t rc = rac_vad_component_process(h, data, count, &is_speech);
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_component_process(h, data, count, &is_speech);
+        })) {
+        raise_unloaded_vad();
+    }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad process");
     return is_speech == RAC_TRUE;
 }
 
 bool vad_is_active(int32_t handle) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) return false;
-    return rac_vad_component_is_speech_active(h) == RAC_TRUE;
+    rac_bool_t is_active = RAC_FALSE;
+    with_vad(handle, [&](rac_handle_t h) { is_active = rac_vad_component_is_speech_active(h); });
+    return is_active == RAC_TRUE;
 }
 
 void vad_set_threshold(int32_t handle, float threshold) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (h) rac_vad_component_set_energy_threshold(h, threshold);
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_component_set_energy_threshold(h, threshold);
+        })) {
+        raise_unloaded_vad();
+    }
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_set_threshold");
+}
+
+float vad_get_threshold(int32_t handle) {
+    float threshold = 0.0f;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            threshold = rac_vad_component_get_energy_threshold(h);
+        })) {
+        raise_unloaded_vad();
+    }
+    return threshold;
 }
 
 void vad_reset(int32_t handle) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (h) rac_vad_component_reset(h);
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) { rc = rac_vad_component_reset(h); })) {
+        raise_unloaded_vad();
+    }
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_reset");
 }
-
 
 void load_vad_model(int32_t handle, const std::string& model_path,
                     std::optional<std::string> id, std::optional<std::string> name) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
+    refuse_in_vad_callback("load a model into a detector");
     std::string mid = id.has_value() ? *id : model_path;
     std::string mname = name.has_value() ? *name : mid;
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_component_load_model(h, model_path.c_str(), mid.c_str(), mname.c_str());
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_component_load_model(h, model_path.c_str(), mid.c_str(), mname.c_str());
+            rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, nullptr);  // the load clears it
+        })) {
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "load_vad_model");
-}
-
-void unload_vad(int32_t handle) {
-    rac_handle_t h = take_handle_when_idle(g_vad_handles, handle);
-    if (h) rac_vad_component_destroy(h);
 }
 
 // =============================================================================
 // VAD streaming (rac_vad_stream_* — commons owns min-speech / silence / hangover).
 // =============================================================================
-struct VadStreamCtx {
-    py::function on_event;
-    std::exception_ptr py_exc;
-};
-
-void vad_stream_event_cb(const uint8_t* event_bytes, size_t event_size, void* ud) {
-    auto* ctx = static_cast<VadStreamCtx*>(ud);
-    if (!ctx || !event_bytes || event_size == 0) return;
-    std::string copy(reinterpret_cast<const char*>(event_bytes), event_size);
-    py::gil_scoped_acquire gil;
-    try {
-        ctx->on_event(py::bytes(copy));
-    } catch (py::error_already_set&) {
-        ctx->py_exc = std::current_exception();
-    } catch (...) {
-        ctx->py_exc = std::current_exception();
-    }
-}
-
-std::unordered_map<int32_t, VadStreamCtx*> g_vad_stream_ctx;
-
+// Neither of the two waits for a stream call on another thread. After a replacement that call
+// goes on with the callback it began with; a removed callback gets no further event. The old one
+// is freed last, because its finalizer may unload the detector.
 void vad_set_stream_callback(int32_t handle, py::function on_event) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
-    auto it = g_vad_stream_ctx.find(handle);
-    if (it != g_vad_stream_ctx.end()) {
-        rac_vad_unset_stream_proto_callback(h);
-        rac_vad_proto_quiesce();
-        delete it->second;
-        g_vad_stream_ctx.erase(it);
-    }
-    auto* ctx = new VadStreamCtx();
-    ctx->on_event = std::move(on_event);
-    rac_result_t rc = rac_vad_set_stream_proto_callback(h, vad_stream_event_cb, ctx);
-    if (rc != RAC_SUCCESS) {
-        delete ctx;
-        raise_rac_error(rc, "vad_set_stream_callback");
-    }
-    g_vad_stream_ctx[handle] = ctx;
+    if (!handle_for(g_vad_handles, handle)) raise_unloaded_vad();
+    auto callback = std::make_shared<VadCallback>(VadCallback{std::move(on_event)});
+    std::swap(g_vad_callbacks[handle], callback);
 }
 
 void vad_unset_stream_callback(int32_t handle) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    auto it = g_vad_stream_ctx.find(handle);
-    if (h) {
-        rac_vad_unset_stream_proto_callback(h);
-        rac_vad_proto_quiesce();
-    } else {
-        rac_vad_proto_quiesce();
-    }
-    if (it != g_vad_stream_ctx.end()) {
-        delete it->second;
-        g_vad_stream_ctx.erase(it);
-    }
+    const auto entry = g_vad_callbacks.extract(handle);
+    if (entry) entry.mapped()->removed = true;
 }
 
 uint64_t vad_stream_start(int32_t handle, const std::string& options_bytes) {
-    rac_handle_t h = handle_for(g_vad_handles, handle);
-    if (!h) throw std::runtime_error("invalid vad handle");
     uint64_t session_id = 0;
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_start_proto(
-            h, reinterpret_cast<const uint8_t*>(options_bytes.data()), options_bytes.size(),
-            &session_id);
+    rac_result_t rc = RAC_SUCCESS;
+    if (!with_vad(handle, [&](rac_handle_t h) {
+            rc = rac_vad_stream_start_proto(
+                h, reinterpret_cast<const uint8_t*>(options_bytes.data()), options_bytes.size(),
+                &session_id);
+        })) {
+        raise_unloaded_vad();
     }
     if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_start");
+    g_vad_sessions[session_id] = handle;
     return session_id;
+}
+
+// Sets the callback for the stream call that this thread makes.
+struct VadCallbackScope {
+    const VadCallback* outer;
+    explicit VadCallbackScope(const VadCallback* callback)
+        : outer(std::exchange(t_vad_callback, callback)) {}
+    ~VadCallbackScope() { t_vad_callback = outer; }
+    VadCallbackScope(const VadCallbackScope&) = delete;
+    VadCallbackScope& operator=(const VadCallbackScope&) = delete;
+};
+
+// Runs `call()` on a stream session whose detector no other thread can free meanwhile. The
+// core reports the events on this thread, and all of them go to the callback that is set now.
+// It is kept until the detector is free again, because its finalizer may unload the detector.
+template <typename Call>
+void with_vad_session(uint64_t session_id, const char* name, Call call) {
+    rac_result_t rc = RAC_ERROR_INVALID_ARGUMENT;  // as the core answers for an unknown session
+    const auto session = g_vad_sessions.find(session_id);
+    if (session != g_vad_sessions.end()) {
+        const auto entry = g_vad_callbacks.find(session->second);
+        const auto callback = entry == g_vad_callbacks.end() ? nullptr : entry->second;
+        VadCallbackScope scope(callback.get());
+        with_vad(session->second, [&](rac_handle_t) { rc = call(); });
+    }
+    if (rc != RAC_SUCCESS) raise_rac_error(rc, name);
 }
 
 void vad_stream_feed(uint64_t session_id, py::bytes audio_bytes) {
     std::string buf = audio_bytes;
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_feed_audio_proto(
+    with_vad_session(session_id, "vad_stream_feed", [&] {
+        return rac_vad_stream_feed_audio_proto(
             session_id, reinterpret_cast<const uint8_t*>(buf.data()), buf.size());
-    }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_feed");
+    });
 }
 
 void vad_stream_stop(uint64_t session_id) {
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_stop_proto(session_id);
-    }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_stop");
+    with_vad_session(session_id, "vad_stream_stop",
+                     [&] { return rac_vad_stream_stop_proto(session_id); });
+    g_vad_sessions.erase(session_id);
 }
 
 void vad_stream_cancel(uint64_t session_id) {
-    rac_result_t rc;
-    {
-        py::gil_scoped_release release;
-        rc = rac_vad_stream_cancel_proto(session_id);
-    }
-    if (rc != RAC_SUCCESS) raise_rac_error(rc, "vad_stream_cancel");
+    with_vad_session(session_id, "vad_stream_cancel",
+                     [&] { return rac_vad_stream_cancel_proto(session_id); });
+    g_vad_sessions.erase(session_id);
+}
+
+void unload_vad(int32_t handle) {
+    refuse_in_vad_callback("unload a detector");
+    unload_handle(g_vad_handles, handle, rac_vad_component_destroy);
+    std::erase_if(g_vad_sessions, [&](const auto& session) { return session.second == handle; });
+    vad_unset_stream_callback(handle);
 }
 
 // =============================================================================
@@ -1786,6 +1829,16 @@ void llm_cancel_proto() {
 // Commons owns scale resolution (explicit → catalog incl. 0.0 → 1.0) — never
 // coerce an unset optional scale to 1.0f before the call.
 // =============================================================================
+py::bytes lora_register_proto(const std::string& entry_bytes) {
+    if (!g_initialized.load()) throw std::runtime_error("not initialized");
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    const rac_result_t rc = rac_lora_register_proto(
+        rac_get_lora_registry(), reinterpret_cast<const uint8_t*>(entry_bytes.data()),
+        entry_bytes.size(), &out);
+    return finish_proto_out(rc, &out, "lora_register_proto");
+}
+
 py::bytes lora_apply_proto(const std::string& request_bytes) {
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_proto_buffer_t out;
@@ -1863,10 +1916,7 @@ int32_t load_diarization_model(const std::string& model_path, std::optional<std:
         py::gil_scoped_release release;
         rc = rac_diarization_initialize(h, model_path.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_diarization_destroy(h);
-        raise_rac_error(rc, "diarization_initialize");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_diarization_destroy, rc, "diarization_initialize");
     return register_handle(g_diar_handles, h);
 }
 
@@ -1918,15 +1968,10 @@ py::dict diarize(int32_t handle,
 }
 
 void unload_diarization_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_diar_handles, handle);
-    }
-    if (h) {
+    unload_handle(g_diar_handles, handle, [](rac_handle_t h) {
         rac_diarization_cleanup(h);
         rac_diarization_destroy(h);
-    }
+    });
 }
 
 // =============================================================================
@@ -1953,10 +1998,7 @@ int32_t load_segmentation_model(const std::string& model_path, std::optional<std
         py::gil_scoped_release release;
         rc = rac_segmentation_initialize(h, model_path.c_str());
     }
-    if (rc != RAC_SUCCESS) {
-        rac_segmentation_destroy(h);
-        raise_rac_error(rc, "segmentation_initialize");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_segmentation_destroy, rc, "segmentation_initialize");
     return register_handle(g_seg_handles, h);
 }
 
@@ -2042,15 +2084,10 @@ py::dict segment(int32_t handle, const py::buffer& data, int32_t width, int32_t 
 }
 
 void unload_segmentation_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_seg_handles, handle);
-    }
-    if (h) {
+    unload_handle(g_seg_handles, handle, [](rac_handle_t h) {
         rac_segmentation_cleanup(h);
         rac_segmentation_destroy(h);
-    }
+    });
 }
 
 // =============================================================================
@@ -2151,6 +2188,7 @@ static py::dict decode_voice_agent_result(const uint8_t* data, size_t size) {
 }
 
 int32_t create_voice_agent() {
+    refuse_in_vad_callback("create a voice agent");  // it could not free one that fails to start
     if (!g_initialized.load()) throw std::runtime_error("not initialized");
     rac_voice_agent_handle_t h = nullptr;
     rac_result_t rc;
@@ -2227,11 +2265,9 @@ py::dict process_voice_turn(int32_t handle, const py::buffer& pcm16) {
 }
 
 void destroy_voice_agent(int32_t handle) {
-    rac_voice_agent_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_voice_handle_when_idle(handle);
-    }
+    refuse_in_vad_callback("free a voice agent");  // which has a detector
+    py::gil_scoped_release release;
+    rac_voice_agent_handle_t h = take_voice_handle_when_idle(handle);
     if (h) {
         rac_voice_agent_cleanup(h);
         rac_voice_agent_destroy(h);
@@ -2261,10 +2297,7 @@ int32_t load_diffusion_model(const std::string& model_path, std::optional<std::s
         py::gil_scoped_release release;
         rc = rac_diffusion_initialize(h, model_path.c_str(), nullptr);
     }
-    if (rc != RAC_SUCCESS) {
-        rac_diffusion_destroy(h);
-        raise_rac_error(rc, "diffusion_initialize");
-    }
+    if (rc != RAC_SUCCESS) fail_load(h, rac_diffusion_destroy, rc, "diffusion_initialize");
     return register_handle(g_diff_handles, h);
 }
 
@@ -2318,15 +2351,10 @@ py::dict generate_image(int32_t handle, const std::string& prompt,
 }
 
 void unload_diffusion_model(int32_t handle) {
-    rac_handle_t h;
-    {
-        py::gil_scoped_release release;
-        h = take_handle_when_idle(g_diff_handles, handle);
-    }
-    if (h) {
+    unload_handle(g_diff_handles, handle, [](rac_handle_t h) {
         rac_diffusion_cleanup(h);
         rac_diffusion_destroy(h);
-    }
+    });
 }
 #endif  // RAC_HAVE_BACKEND_NEURT
 
@@ -2334,6 +2362,7 @@ void unload_diffusion_model(int32_t handle) {
 // shutdown()
 // =============================================================================
 void shutdown() {
+    refuse_in_vad_callback("shut the runtime down");
     if (g_initialized.exchange(false)) {
         // Destroy every still-loaded component and clear the handle maps so no id
         // outlives the runtime — a later unload/use can't touch freed native
@@ -2343,8 +2372,7 @@ void shutdown() {
             // its component — otherwise destroy / rac_shutdown() could race a live rac_* call on
             // a worker or executor thread (use-after-free). Normally client.shutdown() has already
             // unloaded each model (each unload_*() waited + freed), so this drains only stragglers.
-            // RAG ingest/query/stream/clear/stats take g_inflight leases; VAD unload waits via
-            // take_handle_when_idle (vad_process itself holds the GIL for the whole call).
+            // RAG ingest/query/stream/clear/stats and the VAD calls take g_inflight leases.
             py::gil_scoped_release release;
             std::unique_lock<std::mutex> lock(g_handles_mutex);
             g_inflight_cv.wait(lock, [] {
@@ -2397,13 +2425,18 @@ void shutdown() {
 #endif
             g_inflight.clear();
         }
+        g_vad_sessions.clear();
+        {
+            // Out of the map first: a finalizer of a callback may unload its detector.
+            const auto old_callbacks = std::exchange(g_vad_callbacks, {});
+        }
 #ifdef RAC_PY_CONTROL_PLANE
         // Flush queued telemetry while the HTTP transport is still registered:
         // rac_shutdown() tears the transport down before its own terminal flush,
         // which would otherwise drop the last batch ("transport unavailable").
         {
-            std::lock_guard<std::mutex> lock(g_handles_mutex);
-            if (g_telemetry_manager) rac_events_flush_telemetry_sink();
+            py::gil_scoped_release release;
+            rac_events_flush_telemetry_sink();
         }
 #endif
         rac_shutdown();
@@ -2432,7 +2465,9 @@ py::object secure_get(const std::string& key) {
     rac_result_t rc = g_adapter.secure_get(key.c_str(), &out, g_adapter.user_data);
     if (rc != RAC_SUCCESS || !out) {
         if (out) rac_free(out);
-        return py::none();  // clean miss
+        // Only an absent key is a clean miss; any other error is a failed read.
+        if (rc != RAC_SUCCESS && rc != RAC_ERROR_FILE_NOT_FOUND) raise_rac_error(rc, "secure_get");
+        return py::none();
     }
     std::string val(out);
     rac_free(out);
@@ -2540,6 +2575,8 @@ PYBIND11_MODULE(_core, m) {
     m.def("unload_model", &unload_model, py::arg("handle"), "Unload an LLM handle.");
 
     // LoRA — lifecycle proto ABI; commons owns optional scale resolution.
+    m.def("lora_register_proto", &lora_register_proto, py::arg("entry_bytes"),
+          "Put a LoRA adapter into the catalog of commons via rac_lora_register_proto.");
     m.def("lora_apply_proto", &lora_apply_proto, py::arg("request_bytes"),
           "Apply LoRA adapters via rac_lora_apply_proto (optional scale preserved).");
     m.def("lora_remove_proto", &lora_remove_proto, py::arg("request_bytes"),
@@ -2633,16 +2670,20 @@ PYBIND11_MODULE(_core, m) {
           "Return True if speech is currently active.");
     m.def("vad_set_threshold", &vad_set_threshold, py::arg("handle"), py::arg("threshold"),
           "Set the VAD energy threshold.");
+    m.def("vad_get_threshold", &vad_get_threshold, py::arg("handle"),
+          "Return the threshold of the detector: that of its model once one is loaded.");
     m.def("vad_reset", &vad_reset, py::arg("handle"), "Reset the VAD state.");
     m.def("load_vad_model", &load_vad_model, py::arg("handle"), py::arg("model_path"),
           py::arg("id") = py::none(), py::arg("name") = py::none(),
           "Load a Silero/sherpa VAD model onto an existing energy VAD handle.");
     m.def("unload_vad", &unload_vad, py::arg("handle"), "Unload a VAD handle.");
+    m.def("in_vad_callback", &in_vad_callback,
+          "Whether this thread runs a VAD stream callback, which cannot free a detector.");
     m.def("vad_set_stream_callback", &vad_set_stream_callback, py::arg("handle"),
           py::arg("on_event"),
           "Register a VADStreamEvent proto-byte callback on a VAD handle.");
     m.def("vad_unset_stream_callback", &vad_unset_stream_callback, py::arg("handle"),
-          "Unregister the VAD stream callback and quiesce in-flight dispatches.");
+          "Unregister the VAD stream callback; no further event reaches it.");
     m.def("vad_stream_start", &vad_stream_start, py::arg("handle"), py::arg("options_bytes"),
           "Start a VAD stream session from serialized VADOptions; returns session id.");
     m.def("vad_stream_feed", &vad_stream_feed, py::arg("session_id"), py::arg("audio_bytes"),
@@ -2723,6 +2764,6 @@ PYBIND11_MODULE(_core, m) {
     m.def("secure_set", &secure_set, py::arg("key"), py::arg("value"),
           "Store a key/value pair in the platform secure store (DPAPI on Windows; plaintext 0600 on POSIX).");
     m.def("secure_get", &secure_get, py::arg("key"),
-          "Read a secure value; returns str or None on a miss.");
+          "Read a secure value; returns None for a missing key and raises if it cannot be read.");
     m.def("secure_delete", &secure_delete, py::arg("key"), "Delete a secure key.");
 }

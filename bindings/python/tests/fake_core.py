@@ -7,6 +7,7 @@ each call as ``(method, args)`` and hands back fake integer handles.
 
 from __future__ import annotations
 
+import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -37,6 +38,7 @@ class FakeCore:
         self.dimension = dimension
         self.last_kwargs: Optional[dict] = None
         self.emitted = 0
+        self.generates_until_stopped = False
         self.stopped = False
         self._next_handle = 1
         self._vad_index = 0
@@ -107,6 +109,7 @@ class FakeCore:
             if keep is False:
                 self.stopped = True
                 return
+        self._wait_for_a_stop()
 
     def generate_typed(self, handle: int, prompt: str, on_delta: Callable, **kwargs) -> None:
         self._record("generate_typed", handle, prompt)
@@ -121,6 +124,12 @@ class FakeCore:
             if keep is False:
                 self.stopped = True
                 return
+        self._wait_for_a_stop()
+
+    def _wait_for_a_stop(self) -> None:
+        deadline = time.monotonic() + 5
+        while self.generates_until_stopped and not self.stopped and time.monotonic() < deadline:
+            time.sleep(0.001)
 
     def cancel_generate(self, handle: int) -> None:
         self._record("cancel_generate", handle)
@@ -130,9 +139,34 @@ class FakeCore:
         self._record("unload_model", handle)
 
     # -- LoRA (rac_lora_*_proto — optional scale presence preserved) ---------
+    lora_clear_error = ""
+    lora_list_error = ""
+
     def __init_lora_state(self) -> None:
         if not hasattr(self, "_lora_state"):
-            self._lora_state: list = []
+            self._lora_catalog: dict = {}  # adapter id -> the base models it is for
+            self._lora_state: list = []  # (id, path, scale)
+
+    def __base_model_id(self) -> str:
+        return [args[1] for name, args in self.calls if name == "load_model"][-1]
+
+    def __fill_lora_state(self, state) -> bytes:
+        state.base_model_id = self.__base_model_id()
+        for adapter_id, adapter_path, scale in self._lora_state:
+            state.loaded_adapters.add(
+                adapter_id=adapter_id, adapter_path=adapter_path, scale=scale, applied=True
+            )
+        return state.SerializeToString()
+
+    def lora_register_proto(self, entry_bytes: bytes) -> bytes:
+        from runanywhere._proto import lora_options_pb2 as lora_pb
+
+        self.__init_lora_state()
+        entry = lora_pb.LoraAdapterCatalogEntry()
+        entry.ParseFromString(bytes(entry_bytes))
+        self._record("lora_register_proto", entry.id, list(entry.compatible_models))
+        self._lora_catalog[entry.id] = list(entry.compatible_models)
+        return bytes(entry_bytes)
 
     def lora_apply_proto(self, request_bytes: bytes) -> bytes:
         from runanywhere._proto import lora_options_pb2 as lora_pb
@@ -151,22 +185,22 @@ class FakeCore:
                 )
             )
         self._record("lora_apply_proto", len(bytes(request_bytes)), tuple(recorded), req.keep_existing)
-        if not req.keep_existing:
-            self._lora_state = []
         result = lora_pb.LoraApplyResult()
         result.request_id = req.request_id
         for adapter in req.adapters:
+            if self.__base_model_id() not in self._lora_catalog.get(adapter.adapter_id, []):
+                result.error.message = f"LoRA adapter '{adapter.adapter_id}' is not registered"
+                return result.SerializeToString()
+            if any(path == adapter.adapter_path for _id, path, _scale in self._lora_state):
+                result.error.message = "LoRA adapter already loaded"
+                return result.SerializeToString()
+        if not req.keep_existing:
+            self._lora_state = []
+        for adapter in req.adapters:
             # Simulate commons resolve_effective_lora_scale for list/read-back only.
             resolved = float(adapter.scale) if adapter.HasField("scale") else 1.0
-            info = result.adapters.add()
-            info.adapter_id = adapter.adapter_id
-            info.adapter_path = adapter.adapter_path
-            info.scale = resolved
-            info.applied = True
-            self._lora_state = [
-                s for s in self._lora_state if s[0] != (adapter.adapter_id or adapter.adapter_path)
-            ]
-            self._lora_state.append((adapter.adapter_id or adapter.adapter_path, resolved))
+            result.adapters.add(adapter_path=adapter.adapter_path, scale=resolved, applied=True)
+            self._lora_state.append((adapter.adapter_id, adapter.adapter_path, resolved))
         return result.SerializeToString()
 
     def lora_remove_proto(self, request_bytes: bytes) -> bytes:
@@ -176,19 +210,18 @@ class FakeCore:
         req = lora_pb.LoraRemoveRequest()
         req.ParseFromString(bytes(request_bytes))
         self._record("lora_remove_proto", len(bytes(request_bytes)), list(req.adapter_ids), req.clear_all)
-        if req.clear_all:
-            self._lora_state = []
-        else:
-            remove = set(req.adapter_ids)
-            self._lora_state = [s for s in self._lora_state if s[0] not in remove]
         state = lora_pb.LoraState()
-        for adapter_id, scale in self._lora_state:
-            info = state.loaded_adapters.add()
-            info.adapter_id = adapter_id
-            info.adapter_path = adapter_id
-            info.scale = float(scale)
-            info.applied = True
-        return state.SerializeToString()
+        applied = [adapter_id for adapter_id, _path, _scale in self._lora_state]
+        if self.lora_clear_error:
+            state.error.message = self.lora_clear_error
+            state.error.code = 236  # NOT_SUPPORTED
+        elif req.clear_all:
+            self._lora_state = []
+        elif any(applied.count(adapter_id) != 1 for adapter_id in req.adapter_ids):
+            state.error.message = "adapter_ids has an id that is not active, or is ambiguous"
+        else:
+            self._lora_state = [s for s in self._lora_state if s[0] not in req.adapter_ids]
+        return self.__fill_lora_state(state)
 
     def lora_list_proto(self, state_bytes: bytes) -> bytes:
         from runanywhere._proto import lora_options_pb2 as lora_pb
@@ -196,13 +229,10 @@ class FakeCore:
         self.__init_lora_state()
         self._record("lora_list_proto", len(bytes(state_bytes)))
         state = lora_pb.LoraState()
-        for adapter_id, scale in self._lora_state:
-            info = state.loaded_adapters.add()
-            info.adapter_id = adapter_id
-            info.adapter_path = adapter_id
-            info.scale = float(scale)
-            info.applied = True
-        return state.SerializeToString()
+        if self.lora_list_error:
+            state.error.message = self.lora_list_error
+            state.error.code = 236  # NOT_SUPPORTED
+        return self.__fill_lora_state(state)
 
     def lora_state_proto(self, state_bytes: bytes) -> bytes:
         return self.lora_list_proto(state_bytes)
@@ -292,6 +322,7 @@ class FakeCore:
         return self._handle()
 
     def vad_process(self, handle: int, samples: np.ndarray) -> bool:
+        self._record("vad_process", handle, len(samples))
         index = self._vad_index
         self._vad_index += 1
         if not self.vad_decisions:
@@ -303,6 +334,9 @@ class FakeCore:
 
     def vad_set_threshold(self, handle: int, threshold: float) -> None:
         self._record("vad_set_threshold", handle, threshold)
+
+    def vad_get_threshold(self, handle: int) -> float:
+        return 0.5  # that of a model
 
     def vad_reset(self, handle: int) -> None:
         self._record("vad_reset", handle)
@@ -338,13 +372,14 @@ class FakeCore:
 
             opts = vad_pb.VADOptions()
             opts.ParseFromString(self._vad_options_bytes)
-            self._vad_min_speech = int(opts.min_speech_duration_ms) or 100
-            self._vad_min_silence = int(opts.min_silence_duration_ms) or 300
-            self._vad_prefix_ms = int(opts.prefix_padding_ms)
+            # Commons takes its default for all that is not more than 0.
+            self._vad_min_speech = max(0, opts.min_speech_duration_ms) or 100
+            self._vad_min_silence = max(0, opts.min_silence_duration_ms) or 300
+            self._vad_prefix_ms = max(0, opts.prefix_padding_ms) or 300
         except Exception:  # noqa: BLE001
             self._vad_min_speech = 100
             self._vad_min_silence = 300
-            self._vad_prefix_ms = 0
+            self._vad_prefix_ms = 300
         return self._vad_session
 
     def _emit_activity(self, kind: int, start_ms: int, end_ms: int = 0) -> None:
@@ -361,45 +396,42 @@ class FakeCore:
 
     def vad_stream_feed(self, session_id: int, audio_bytes: bytes) -> None:
         self._record("vad_stream_feed", session_id, len(bytes(audio_bytes)))
-        # 512 float samples @ 16 kHz = 32 ms; PCM16 is 2 bytes/sample.
-        frame_samples = 512
-        frame_ms = 32
-        raw = bytes(audio_bytes)
-        n_frames = max(1, len(raw) // (frame_samples * 2)) if raw else 0
+        # One verdict for each feed, however long it is, like commons. PCM16 at 16 kHz.
+        frame_ms = len(bytes(audio_bytes)) // 32
+        if not frame_ms:
+            return
         from runanywhere._proto import vad_options_pb2 as vad_pb
 
-        for _ in range(n_frames):
-            speech = False
-            if self.vad_decisions:
-                speech = bool(
-                    self.vad_decisions[min(self._vad_index, len(self.vad_decisions) - 1)]
+        speech = False
+        if self.vad_decisions:
+            speech = bool(
+                self.vad_decisions[min(self._vad_index, len(self.vad_decisions) - 1)]
+            )
+            self._vad_index += 1
+        if speech:
+            self._vad_silence_ms = 0
+            if not self._vad_in_speech:
+                self._vad_in_speech = True
+                self._vad_speech_ms = 0
+                self._vad_start_ms = max(0, self._vad_at_ms - self._vad_prefix_ms)
+            prev = self._vad_speech_ms
+            self._vad_speech_ms += frame_ms
+            # Emit STARTED once speech clears min_speech (simulates commons policy).
+            if prev < self._vad_min_speech <= self._vad_speech_ms:
+                self._emit_activity(
+                    vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_STARTED, self._vad_start_ms
                 )
-                self._vad_index += 1
-            if speech:
-                self._vad_silence_ms = 0
-                if not self._vad_in_speech:
-                    self._vad_in_speech = True
-                    self._vad_speech_ms = 0
-                    self._vad_start_ms = max(0, self._vad_at_ms - self._vad_prefix_ms)
-                prev = self._vad_speech_ms
-                self._vad_speech_ms += frame_ms
-                # Emit STARTED once speech clears min_speech (simulates commons policy).
-                if prev < self._vad_min_speech <= self._vad_speech_ms:
-                    self._emit_activity(
-                        vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_STARTED, self._vad_start_ms
+        elif self._vad_in_speech:
+            self._vad_silence_ms += frame_ms
+            if self._vad_silence_ms >= self._vad_min_silence:
+                if self._vad_speech_ms >= self._vad_min_speech:
+                    self._emit_activity(  # commons counts the silence too
+                        vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_ENDED,
+                        self._vad_start_ms,
+                        self._vad_at_ms + frame_ms,
                     )
-            elif self._vad_in_speech:
-                self._vad_silence_ms += frame_ms
-                if self._vad_silence_ms >= self._vad_min_silence:
-                    if self._vad_speech_ms >= self._vad_min_speech:
-                        end_ms = self._vad_at_ms - self._vad_silence_ms + frame_ms
-                        self._emit_activity(
-                            vad_pb.SPEECH_ACTIVITY_KIND_SPEECH_ENDED,
-                            self._vad_start_ms,
-                            max(end_ms, self._vad_start_ms),
-                        )
-                    self._vad_in_speech = False
-            self._vad_at_ms += frame_ms
+                self._vad_in_speech = False
+        self._vad_at_ms += frame_ms
 
     def vad_stream_stop(self, session_id: int) -> None:
         self._record("vad_stream_stop", session_id)
@@ -570,9 +602,9 @@ class FakeCore:
             "speech_detected": True,
             "transcription": self.transcript,
             "assistant_response": "hi from the agent",
-            "synthesized_audio": b"RIFF" + b"\x00" * 40,
-            "sample_rate_hz": 22050,
-            "channels": 1,
+            "synthesized_audio": bytes(self.audio_float32_to_wav(np.zeros(8, np.float32), 22050)),
+            "sample_rate_hz": 0,  # commons sends the rate in the WAV header only
+            "channels": 0,
             "stt_time_ms": 10,
             "llm_time_ms": 20,
             "tts_time_ms": 30,

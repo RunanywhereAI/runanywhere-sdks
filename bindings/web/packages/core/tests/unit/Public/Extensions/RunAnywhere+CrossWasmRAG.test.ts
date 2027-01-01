@@ -10,7 +10,7 @@ import {
   LLMStreamEvent,
   LLMStreamEventKind,
 } from '@runanywhere/proto-ts/llm_service';
-import { SDKError } from '@runanywhere/proto-ts/errors';
+import { ErrorCode, SDKError } from '@runanywhere/proto-ts/errors';
 import { type RAGSearchResult, type RAGStreamEvent } from '@runanywhere/proto-ts/rag';
 import { FinishReason } from '@runanywhere/proto-ts/finish_reason';
 import { ReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
@@ -181,6 +181,52 @@ describe('CrossWasmRAGProvider', () => {
       { id: 'zephyr', name: 'Zephyr Notes', chunkCount: 1 },
       { id: 'maple', name: 'Maple Notes', chunkCount: 1 },
     ]);
+  });
+
+  it('rejects native-only BM25/RRF/vector-store knobs on query and queryStream', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+    await expect(
+      provider.ragQuery('anything', { retrieval: { bm25K1: 1.5 } as never }),
+    ).rejects.toThrow(/bm25K1.*native RAG session provider/);
+    const stream = provider.ragQueryStream!('anything', { retrieval: { rrfK: 30 } as never });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow(/rrfK/);
+    // VECTOR_STORE_USEARCH (1): even the only on-device store is a native-session knob.
+    await expect(
+      provider.ragQuery('anything', { retrieval: { vectorStore: 1 } as never }),
+    ).rejects.toThrow(/vectorStore/);
+  });
+
+  it('rejects multi-query expansion and scope filtering it cannot honor (#1095)', async () => {
+    installBackendSpies();
+    vi.spyOn(Embeddings, 'embed').mockResolvedValue(
+      embeddingsResult([vector([1, 0], 'anything', 0)]),
+    );
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+    await expect(
+      provider.ragQuery('anything', { retrieval: { enableMultiQuery: true } as never }),
+    ).rejects.toThrow(/enableMultiQuery.*native RAG session provider/);
+    await expect(
+      provider.ragQuery('anything', { retrieval: { multiQueryCount: 3 } as never }),
+    ).rejects.toThrow(/multiQueryCount/);
+    const scoped = provider.ragQueryStream!('anything', {
+      retrieval: { scopePrefix: 'docs/' } as never,
+    });
+    await expect(scoped[Symbol.asyncIterator]().next()).rejects.toThrow(/scopePrefix/);
+
+    // The "off" values -- what the RunAnywhere.rag namespace sends on every query -- still
+    // run: an empty index answers ungrounded instead of tripping the guard.
+    await expect(provider.ragQuery('anything', {
+      retrieval: { enableMultiQuery: false, multiQueryCount: 0, scopePrefix: '' } as never,
+    })).resolves.toMatchObject({ retrievedChunks: [] });
   });
 
   it('ingests a 140,000-code-point document through ragIngest without RangeError (#1014)', async () => {
@@ -435,6 +481,81 @@ describe('CrossWasmRAGProvider', () => {
       clearModelOwnedByBackendWorker('all-minilm-l6-v2', 'onnx');
       clearModelOwnedByBackendWorker('onnx-local-llm', 'onnx');
     }
+  });
+
+  it.each([
+    ['rerankerModelId', { rerankerModelId: 'bge-reranker-v2-m3' }],
+    ['rerankResults', { rerankResults: true }],
+  ])('rejects %s instead of ignoring it (#1498)', async (field, override) => {
+    const { loadModel } = installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      ...override,
+    }))).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+      message: expect.stringContaining(field),
+    });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('rejects rerankerModelId before loading models by id (#1498)', async () => {
+    const { loadModel } = installBackendSpies();
+
+    await expect(ragCreatePipeline('all-minilm-l6-v2', 'lfm2-350m-q4_k_m', {
+      rerankerModelId: 'bge-reranker-v2-m3',
+    })).rejects.toMatchObject({ code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('leaves the facade untouched when it rejects rerankResults (#1498)', async () => {
+    installBackendSpies();
+    const configuration = createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankResults: true,
+    });
+
+    // No provider yet: the rejected one must not be registered.
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(RAG.availability().source).not.toBe('cross-wasm');
+
+    // A live native session must survive.
+    const ragDestroyPipeline = vi.fn(async () => {});
+    RAG.setProvider({
+      providerKind: 'wasm-session',
+      async ragCreatePipeline() {},
+      ragDestroyPipeline,
+      async ragIngest() {},
+      async ragQuery() {
+        return { answer: '', retrievedChunks: [] } as never;
+      },
+      async ragClearDocuments() {},
+      async ragGetDocumentCount() {
+        return 1;
+      },
+    });
+    const before = RAG.pipelineState();
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_NOT_IMPLEMENTED,
+    });
+    expect(ragDestroyPipeline).not.toHaveBeenCalled();
+    expect(RAG.pipelineState()).toEqual(before);
+  });
+
+  it('accepts an empty rerankerModelId (#1498)', async () => {
+    installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      rerankerModelId: '',
+    }))).resolves.toBeUndefined();
   });
 
   it('rethrows a mid-stream failure from ragQueryStream without leaking an unhandled rejection', async () => {
@@ -697,6 +818,51 @@ describe('splitRAGText', () => {
     );
   });
 
+  it('keeps a word with non-ASCII letters intact beside a space-free script', () => {
+    // The accented word costs one unit, like 'Paris'; each CJK code point costs one.
+    expect(__testing__.splitRAGText('Ünïcödé東京', 2, 0).map((c) => c.text)).toEqual(['Ünïcödé', '東京']);
+    expect(__testing__.splitRAGText('Pokémonカード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ード']);
+    expect(__testing__.boundedRAGContext([ragChunk('Pokémon人工智能', 1)], 2)).toBe(
+      '[Source 1: Document]\nPokémon人',
+    );
+    expect(__testing__.boundedRAGContext([ragChunk('Müller东京', 1)], 1)).toBe(
+      '[Source 1: Document]\nMüller',
+    );
+    expect(__testing__.splitRAGText('Москва東京', 2, 0).map((c) => c.text)).toEqual(['Москва', '東京']);
+  });
+
+  it('keeps CJK punctuation in the script run, charged per code point', () => {
+    expect(__testing__.splitRAGText('東京」。大阪', 5, 0).map((c) => c.text)).toEqual(['東京」。大', '阪']);
+    expect(
+      __testing__.splitRAGText('あいうえおかきくけこ。さしすせそたちつてと。なにぬねの', 10, 4).map((c) => c.text),
+    ).toEqual(['あいうえおかきくけこ', 'きくけこ。さしすせそ', 'しすせそたちつてと。', 'つてと。なにぬねの']);
+  });
+
+  it('charges shared kana marks like ー and combining dakuten per code point', () => {
+    expect(__testing__.splitRAGText(`カ${'ー'.repeat(5)}`, 2, 0).map((c) => c.text)).toEqual(['カー', 'ーー', 'ーー']);
+    expect(__testing__.splitRAGText('Pokémonカーード', 2, 0).map((c) => c.text)).toEqual(['Pokémonカ', 'ーー', 'ド']);
+    expect(__testing__.splitRAGText(`ｶ${'ｰ'.repeat(3)}`, 2, 0).map((c) => c.text)).toEqual(['ｶｰ', 'ｰｰ']);
+    // "ガーデン" with ガ decomposed (カ + U+3099 combining dakuten).
+    const context = __testing__.boundedRAGContext([ragChunk('Müllerカ\u3099ーデン', 1)], 3);
+    expect(context).toBe('[Source 1: Document]\nMüllerカ\u3099');
+  });
+
+  it('keeps Latin and Cyrillic marks in the word, and words without CJK letters at one unit', () => {
+    const viet = 'Việt中'.normalize('NFD');
+    expect(__testing__.boundedRAGContext([ragChunk(viet, 1)], 2)).toBe(`[Source 1: Document]\n${viet}`);
+    expect(__testing__.splitRAGText(viet, 2, 0).map((c) => c.text)).toEqual([viet]);
+    expect(__testing__.boundedRAGContext([ragChunk('мʼясо中', 1)], 2)).toBe('[Source 1: Document]\nмʼясо中');
+    expect(__testing__.splitRAGText('foo、bar baz', 2, 0).map((c) => c.text)).toEqual(['foo、bar baz']);
+    expect(__testing__.boundedRAGContext([ragChunk('foo、bar baz', 1)], 2)).toBe('[Source 1: Document]\nfoo、bar baz');
+  });
+
+  it('keeps a variation selector with the character before it', () => {
+    expect(__testing__.splitRAGText('abc def ありがとう❤\uFE0F', 8, 0).map((c) => c.text)).toEqual([
+      'abc def',
+      'ありがとう❤\uFE0F',
+    ]);
+  });
+
   it('charges a long CJK run inside a multi-word chunk against the context budget (#922)', () => {
     const context = __testing__.boundedRAGContext([ragChunk(`hello ${'中'.repeat(200)}`, 1)], 2);
     expect(context).toBe('[Source 1: Document]\nhello 中');
@@ -880,6 +1046,14 @@ describe('splitRAGText separator accounting (#1130)', () => {
     for (const overlapText of overlaps) {
       expect(overlapText).toBe('机器学习模\n机器学习模');
     }
+  });
+
+  it('trims overlap to leave room for the next unseen run and its separator', () => {
+    const doc = '机器学习模\n'.repeat(3) + '中文'.repeat(5);
+    const chunks = expectRawChunksWithin(doc, 20, 11);
+
+    expect(chunks.map((chunk) => chunk.endOffset)).toEqual([17, doc.length]);
+    expect(overlapsOf(doc, chunks)).toEqual(['机器学习模']);
   });
 
   it('drops a tail line once its separator pushes the overlap past the budget', () => {

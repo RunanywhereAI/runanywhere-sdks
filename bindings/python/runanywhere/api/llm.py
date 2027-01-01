@@ -188,9 +188,7 @@ class Llm:
         """
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        opts.structured_output = StructuredOutput(schema=schema)
-        opts.tools = []
-        opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+        _constrain(opts, schema)
         result = _generation.collect(self._plain(text, opts))
         return _structured(result)
 
@@ -205,9 +203,7 @@ class Llm:
         """Async form of :meth:`generate_structured`."""
         _require_constrained_mode(mode)
         text, opts = prepare(prompt, options)
-        opts.structured_output = StructuredOutput(schema=schema)
-        opts.tools = []
-        opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+        _constrain(opts, schema)
         result = await _generation.acollect(self._aplain(text, opts))
         return _structured(result)
 
@@ -328,6 +324,17 @@ def _require_constrained_mode(mode: StructuredOutputMode) -> None:
         )
 
 
+def _constrain(opts: LlmOptions, schema: JsonSchema) -> None:
+    """Make ``opts`` decode to ``schema`` with tools off.
+
+    Keeps the caller's ``mode`` and ``strict``, so what ``generate`` refuses is refused here too.
+    """
+    wanted = opts.structured_output or StructuredOutput(schema=schema)
+    opts.structured_output = StructuredOutput(schema, strict=wanted.strict, mode=wanted.mode)
+    opts.tools = []
+    opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
+
+
 def _structured(result: GenerationResult) -> StructuredResult:
     """Parse a grammar-constrained generation into a :class:`StructuredResult`."""
     try:
@@ -339,6 +346,7 @@ def _structured(result: GenerationResult) -> StructuredResult:
         value=value,
         raw=result.text,
         valid=valid,
+        mode=StructuredOutputMode.CONSTRAINED,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         time_to_first_token_ms=result.time_to_first_token_ms,

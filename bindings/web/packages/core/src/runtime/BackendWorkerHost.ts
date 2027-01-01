@@ -12,21 +12,25 @@ import type {
   BackendWorkerModality,
   BackendWorkerRequest,
   BackendWorkerResponse,
+  BackendWorkerTelemetryBatchResponse,
 } from './BackendWorkerProtocol.js';
 import {
   clearModelOwnedByBackendWorker,
   markLlamaBackendWorkerDead,
   markOnnxBackendWorkerDead,
 } from './BackendWorkerModelOwnership.js';
-import { setRuntimeDegradedReason } from '../Foundation/RuntimeConfig.js';
+import { SDKLogger, toRacLogLevel } from '../Foundation/SDKLogger.js';
+import { setActiveAccelerationMode, setRuntimeDegradedReason } from '../Foundation/RuntimeConfig.js';
 
 function isWasmAbortMessage(message: string): boolean {
   return /Aborted\s*\(|RuntimeError:\s*Aborted/i.test(message);
 }
 import {
+  getBackendTelemetryRelay,
   getBackendWorkerHost,
   getRegisteredBackendWorkerDiagnostics,
   setBackendWorkerHost,
+  type BackendTelemetryRelay,
 } from './BackendWorkerHostRegistry.js';
 import { workerDefaults } from '@runanywhere/proto-ts/defaults/pool';
 
@@ -88,6 +92,14 @@ interface StreamPending {
 type PendingRequest = UnaryPending | StreamPending;
 
 const defaultInitTimeoutMs = workerDefaults.handshakeTimeoutMs;
+/**
+ * Diagnostics round trip, not an inference call: a wedged worker must not hold
+ * a model load open while the caller waits for a device report.
+ */
+const defaultHealthTimeoutMs = 2000;
+const signInCheckMs = 2000;
+/** The worker's core keeps track of at least this many open batches. */
+const maxWaitingTelemetryBatches = 64;
 
 /** Current worker-runtime state for `RunAnywhere.runtime` diagnostics. */
 export function getBackendWorkerRuntimeDiagnostics(): BackendWorkerDiagnostics {
@@ -117,6 +129,9 @@ export class BackendWorkerHost {
   private requestCounter = 0;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly activeStreamIds = new Set<string>();
+  private waitingTelemetryBatches = 0;
+  /** The run of the SDK the worker's telemetry belongs to: its request id and relay. Null without a worker. */
+  private telemetryRun: { id: string; relay: BackendTelemetryRelay } | null = null;
   private executionContext: 'main' | 'worker' = 'main';
   /** Last successful/requested init payload — reused after crash recovery. */
   private lastInitPayload: unknown = undefined;
@@ -161,6 +176,7 @@ export class BackendWorkerHost {
         this.initReject = null;
         this.executionContext = 'worker';
         resolve();
+        this.configureTelemetry();
       };
       this.initReject = (error: unknown) => {
         clearTimeout(timeout);
@@ -180,12 +196,32 @@ export class BackendWorkerHost {
         worker.onerror = (event) => this.handleCrash(
           new BackendWorkerCrashedError(`Backend worker error: ${event.message || '<unknown>'}`),
         );
-        worker.postMessage({ type: 'init', requestId, payload: initPayload }, transfer);
+        worker.postMessage({
+          type: 'init', requestId, payload: initPayload, logLevel: toRacLogLevel(SDKLogger.level),
+        }, transfer);
       } catch (error) {
         this.initReject?.(error);
       }
     });
     return this.ready;
+  }
+
+  setLogLevel(logLevel: number): void {
+    if (!this.worker) return;
+    try {
+      this.post({ type: 'setLogLevel', requestId: this.nextRequestId('logLevel'), logLevel });
+    } catch (error) {
+      this.handleCrash(error);
+    }
+  }
+
+  /** Pass the current telemetry relay on. A worker still starting gets it once ready. */
+  configureTelemetry(): void {
+    if (this.executionContext !== 'worker') return;
+    const relay = getBackendTelemetryRelay();
+    const requestId = this.nextRequestId('telemetry');
+    this.telemetryRun = relay && { id: requestId, relay };
+    this.post({ type: 'configureTelemetry', requestId, identity: relay?.identity ?? null });
   }
 
   async loadModel(
@@ -297,8 +333,13 @@ export class BackendWorkerHost {
     }
   }
 
-  async health(): Promise<BackendWorkerHealthResponse> {
-    return this.request('health', {}) as Promise<BackendWorkerHealthResponse>;
+  /**
+   * Ask the worker for its health/device report. The deadline covers both
+   * initialization and the response. A timeout lets shared initialization
+   * continue for callers that are loading a model.
+   */
+  async health(timeoutMs: number = defaultHealthTimeoutMs): Promise<BackendWorkerHealthResponse> {
+    return this.request('health', {}, undefined, timeoutMs) as Promise<BackendWorkerHealthResponse>;
   }
 
   async teardown(): Promise<void> {
@@ -319,6 +360,7 @@ export class BackendWorkerHost {
     this.worker = null;
     this.ready = null;
     this.executionContext = 'main';
+    this.telemetryRun = null;
     // Terminating the worker destroys its WASM heap, so every model this host
     // owned is gone — for ONNX exactly as much as for llamacpp. Clearing only
     // llamacpp left `currentModel()` answering "Silero is loaded" from stale
@@ -333,21 +375,43 @@ export class BackendWorkerHost {
     }
   }
 
-  private async request(
+  private request(
     type: 'loadModel' | 'unloadModel' | 'infer' | 'health' | 'teardown',
     fields: Record<string, unknown>,
     transfer?: Transferable[],
+    timeoutMs?: number,
   ): Promise<unknown> {
-    await this.init();
     const requestId = this.nextRequestId(type);
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(requestId, { kind: 'unary', resolve, reject });
-      try {
-        this.post({ type, requestId, ...fields } as BackendWorkerRequest, transfer);
-      } catch (error) {
-        this.pending.delete(requestId);
-        reject(error);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const pending: UnaryPending = {
+        kind: 'unary',
+        resolve: (value) => {
+          if (timer !== undefined) clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (reason) => {
+          if (timer !== undefined) clearTimeout(timer);
+          reject(reason);
+        },
+      };
+      this.pending.set(requestId, pending);
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          if (!this.pending.has(requestId)) return;
+          this.failRequest(
+            requestId,
+            new BackendWorkerError(`${type} request timed out after ${timeoutMs}ms`),
+          );
+        }, timeoutMs);
       }
+      void this.init()
+        .then(() => {
+          if (this.pending.has(requestId)) {
+            this.post({ type, requestId, ...fields } as BackendWorkerRequest, transfer);
+          }
+        })
+        .catch((error: unknown) => this.failRequest(requestId, error));
     });
   }
 
@@ -356,7 +420,57 @@ export class BackendWorkerHost {
     this.worker.postMessage(request, transfer);
   }
 
+  /**
+   * Waits for the sign-in. Only the main thread knows about it: the worker's core
+   * would count a batch sent before as failed, and give up after three times.
+   * A batch belongs to the run it came from: the next one can have another account.
+   */
+  private async readyTelemetryRelay(configurationId: string): Promise<BackendTelemetryRelay> {
+    const run = this.telemetryRun;
+    if (run?.id !== configurationId || getBackendTelemetryRelay() !== run.relay) {
+      throw new Error('telemetry is off');
+    }
+    const { relay } = run;
+    if (relay.isReady()) return relay;
+    if (this.waitingTelemetryBatches >= maxWaitingTelemetryBatches) {
+      throw new Error('not signed in yet');
+    }
+    this.waitingTelemetryBatches += 1;
+    try {
+      while (!relay.isReady()) {
+        await new Promise((resolve) => setTimeout(resolve, signInCheckMs));
+        if (this.telemetryRun !== run || getBackendTelemetryRelay() !== relay) {
+          throw new Error('telemetry is off');
+        }
+      }
+      return relay;
+    } finally {
+      this.waitingTelemetryBatches -= 1;
+    }
+  }
+
+  private async deliverTelemetry(
+    { requestId, configurationId, batch }: BackendWorkerTelemetryBatchResponse,
+  ): Promise<void> {
+    const worker = this.worker;
+    let error: string | undefined;
+    try {
+      const relay = await this.readyTelemetryRelay(configurationId);
+      await relay.deliver(batch);
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : String(reason);
+    }
+    // A replaced worker never sent this batch.
+    if (worker && worker === this.worker) {
+      worker.postMessage({ type: 'telemetryResult', requestId, error });
+    }
+  }
+
   private handleResponse(response: BackendWorkerResponse): void {
+    if (response.type === 'telemetryBatch') {
+      void this.deliverTelemetry(response);
+      return;
+    }
     if (response.type === 'ready') {
       this.initResolve?.();
       return;
@@ -414,6 +528,7 @@ export class BackendWorkerHost {
     // inference as a successful recovery — worker-owned models are gone.
     const message = error instanceof Error ? error.message : String(error);
     this.executionContext = 'main';
+    this.telemetryRun = null;
     this.ready = null;
     this.worker?.terminate();
     this.worker = null;
@@ -424,6 +539,10 @@ export class BackendWorkerHost {
     }
     if (this.backendId === 'llamacpp') {
       markLlamaBackendWorkerDead(message);
+      // The worker that reported the device is gone, so the published LLM
+      // mode no longer describes a live runtime. Clear it instead of letting
+      // `LlamaCPP.accelerationMode` keep claiming the pre-crash device.
+      setActiveAccelerationMode(null);
     } else if (this.backendId === 'onnx') {
       markOnnxBackendWorkerDead(message);
     }

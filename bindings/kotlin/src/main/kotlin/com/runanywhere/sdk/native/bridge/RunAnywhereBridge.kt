@@ -882,7 +882,9 @@ object RunAnywhereBridge {
     /**
      * Set HTTP callback for telemetry.
      * The callback object must implement:
-     * - onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean)
+     * - onHttpRequest(endpoint: String, body: String, bodyLength: Int, requiresAuth: Boolean, batchId: Int)
+     *
+     * One without `batchId` still works, but cannot report its result, so a failed batch is not sent again.
      */
     @JvmStatic
     external fun racTelemetryManagerSetHttpCallback(handle: Long, callback: Any)
@@ -892,6 +894,15 @@ object RunAnywhereBridge {
      */
     @JvmStatic
     external fun racTelemetryManagerFlush(handle: Long): Int
+
+    /**
+     * Report the outcome of one telemetry POST. The core re-sends a failed
+     * batch with backoff. Ignored when [handle] is no longer the live manager.
+     * @param batchId The id that came with the request.
+     * @param error Reason for the failure, or null when the POST succeeded.
+     */
+    @JvmStatic
+    external fun racTelemetryManagerHttpComplete(handle: Long, batchId: Int, error: String?)
 
     // EVENT TELEMETRY SINK (rac_events_set_telemetry_sink)
 
@@ -1728,7 +1739,9 @@ object RunAnywhereBridge {
 
     /** Build the JSON body for POST /api/v1/auth/sdk/authenticate.
      *  Returns null on error. The 6-arg signature mirrors rac_sdk_config_t.
-     *  environment: 0 = DEVELOPMENT, 2 = PRODUCTION (1 reserved). */
+     *  environment: 0 = DEVELOPMENT, 2 = PRODUCTION (1 reserved).
+     *  Pass the key and URL that the SDK was started with, since the tokens are kept for
+     *  them, and send one request at a time: an answer does not say which one it is for. */
     @JvmStatic external fun racAuthBuildAuthenticateRequest(
         apiKey: String,
         baseUrl: String,
@@ -1742,10 +1755,11 @@ object RunAnywhereBridge {
      *  Returns null if no refresh token is available. */
     @JvmStatic external fun racAuthBuildRefreshRequest(): String?
 
-    /** Parse + store an authenticate response. Returns 0 on success, -1 on parse error. */
+    /** Parse + store the answer to the last request built here. Returns 0 on success, or a
+     *  negative error, also when the app signed out or switched the account meanwhile. */
     @JvmStatic external fun racAuthHandleAuthenticateResponse(json: String): Int
 
-    /** Parse + store a refresh response. Returns 0 on success, -1 on parse error. */
+    /** Parse + store a refresh response, as [racAuthHandleAuthenticateResponse] does. */
     @JvmStatic external fun racAuthHandleRefreshResponse(json: String): Int
 
     /** Returns String[2] = [token-or-null, "true"/"false"-needs-refresh] or null on error.
@@ -2013,6 +2027,13 @@ object RunAnywhereBridge {
      * `rac_sdk_retry_http_proto`.
      */
     @JvmStatic external fun racSdkRetryHttpProto(): ByteArray?
+
+    /**
+     * The access token for a request that is about to be sent, renewed first when it is about
+     * to run out, or null when nobody is signed in. Waits for the network while it renews.
+     * Forwards to `rac_sdk_get_fresh_access_token`.
+     */
+    @JvmStatic external fun racSdkGetFreshAccessToken(): String?
 
     // FILE MANAGER — FULL PROTO/STRUCTURED SURFACE
     //
@@ -2300,6 +2321,7 @@ object RunAnywhereBridge {
     val RAC_ERROR_SERVICE_NOT_FOUND = -ErrorCode.ERROR_CODE_SERVICE_NOT_FOUND.value
     val RAC_ERROR_NOT_FOUND = -ErrorCode.ERROR_CODE_NOT_FOUND.value
     val RAC_ERROR_FEATURE_NOT_AVAILABLE = -ErrorCode.ERROR_CODE_FEATURE_NOT_AVAILABLE.value
+    val RAC_ERROR_PLUGIN_BUSY = -ErrorCode.ERROR_CODE_PLUGIN_BUSY.value
 
     // Lifecycle states
     const val RAC_LIFECYCLE_IDLE = 0

@@ -8,6 +8,7 @@
  * module lifetime.
  */
 
+import { RAC_ENV_DEVELOPMENT, RAC_ENV_PRODUCTION } from '../Foundation/RACEnvironment.js';
 import {
   RAC_ERROR_HTTP_ERROR,
   RAC_ERROR_INVALID_CONFIGURATION,
@@ -17,8 +18,13 @@ import {
   RAC_OK,
 } from '../Foundation/RACErrors.js';
 import { SDKLogger } from '../Foundation/SDKLogger.js';
+import {
+  CONTROL_PLANE_REDIRECT,
+  controlPlaneHeaders,
+  resolveControlPlaneURL,
+} from './ControlPlaneRequest.js';
 import type { EmscriptenRunanywhereModule } from '../runtime/EmscriptenModule.js';
-import type { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
+import { SDKEnvironment } from '@runanywhere/proto-ts/model_types';
 import { networkDefaults } from '@runanywhere/proto-ts/defaults/pool';
 
 const logger = new SDKLogger('DeviceRegistrationAdapter');
@@ -29,8 +35,6 @@ const MAX_OS_VERSION_LENGTH = 32;
 const LEGACY_REGISTRATION_STORAGE_PREFIX = 'rac_sdk_plaintext_device_registered_';
 
 export interface DeviceRegistrationConfiguration {
-  /** Control-plane origin (or same-origin proxy base) selected by the host. */
-  baseURL?: string;
   /** Browser-visible client credential. Never logged or persisted here. */
   apiKey?: string;
   sdkVersion: string;
@@ -68,6 +72,7 @@ interface NavigatorWithWebGPU {
 export interface DeviceRegistrationModule extends EmscriptenRunanywhereModule {
   _rac_device_manager_set_callbacks?(callbacksPtr: number): number;
   _rac_device_manager_clear_callbacks?(): void;
+  _rac_state_get_base_url?(): number;
   _rac_state_get_device_id?(): number;
   _rac_state_is_device_registered?(): number;
   _rac_state_set_device_registered?(registered: number): void;
@@ -202,11 +207,6 @@ const DEFAULT_HARDWARE_SNAPSHOT: HardwareSnapshot = {
 let hardwareSnapshot: HardwareSnapshot = DEFAULT_HARDWARE_SNAPSHOT;
 let hardwareSnapshotPrefetch: Promise<void> | null = null;
 
-interface ResolvedControlPlaneConfiguration {
-  baseURL: string;
-  apiKey: string;
-}
-
 interface PreparedHTTPRequest {
   key: string;
   result: number;
@@ -222,29 +222,6 @@ function requiredLayoutHelper(
     throw new Error(`WASM module missing ${name}; rebuild the core Web artifact.`);
   }
   return helper();
-}
-
-function resolveControlPlaneURL(baseURL: string, endpoint: string): string | null {
-  const trimmedBase = baseURL.trim();
-  let baseEnd = trimmedBase.length;
-  while (baseEnd > 0 && trimmedBase[baseEnd - 1] === '/') baseEnd -= 1;
-  const normalizedBase = trimmedBase.slice(0, baseEnd);
-  if (!normalizedBase || !endpoint.startsWith('/') || endpoint.startsWith('//')) return null;
-  try {
-    const base = new URL(normalizedBase);
-    if (
-      (base.protocol !== 'https:' && base.protocol !== 'http:')
-      || base.username.length > 0
-      || base.password.length > 0
-      || base.search.length > 0
-      || base.hash.length > 0
-    ) {
-      return null;
-    }
-    return `${normalizedBase}/${endpoint.replace(/^\/+/, '')}`;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -469,12 +446,10 @@ export class DeviceRegistrationAdapter {
   private readonly callbackLayout: CallbackLayout;
   private readonly deviceInfoLayout: DeviceInfoLayout;
   private readonly responseLayout: HTTPResponseLayout;
-  private configuredBaseURL: string;
   private configuredApiKey: string;
   private readonly requestTimeoutMs: number;
   private pendingRequest: Promise<void> | null = null;
   private preparedRequest: PreparedHTTPRequest | null = null;
-  private nativeRetryRequired = false;
   private activeRequestController: AbortController | null = null;
   private disposed = false;
 
@@ -482,7 +457,6 @@ export class DeviceRegistrationAdapter {
     private readonly module: DeviceRegistrationModule,
     private readonly configuration: DeviceRegistrationConfiguration,
   ) {
-    this.configuredBaseURL = configuration.baseURL?.trim() ?? '';
     this.configuredApiKey = configuration.apiKey?.trim() ?? '';
     this.requestTimeoutMs = Math.max(
       1,
@@ -506,20 +480,9 @@ export class DeviceRegistrationAdapter {
     return adapter;
   }
 
-  /**
-   * Wait for a browser registration request that the synchronous native
-   * callback started on the event loop. The caller must then invoke
-   * `rac_device_manager_register_if_needed` once more so native state is only
-   * committed after the bounded fetch has actually completed.
-   */
-  static async waitForPendingRegistration(
-    module: DeviceRegistrationModule,
-  ): Promise<boolean> {
-    const adapter = DeviceRegistrationAdapter.installedAdapters.get(module);
-    if (!adapter || !adapter.nativeRetryRequired || adapter.disposed) return false;
-    const pending = adapter.pendingRequest;
-    if (pending) await pending;
-    return adapter.nativeRetryRequired && !adapter.disposed;
+  /** Resolves when no registration is under way, whether or not the last one succeeded. */
+  static async waitForPendingRegistration(module: DeviceRegistrationModule): Promise<void> {
+    await DeviceRegistrationAdapter.installedAdapters.get(module)?.pendingRequest;
   }
 
   cleanup(): void {
@@ -528,8 +491,6 @@ export class DeviceRegistrationAdapter {
     this.activeRequestController = null;
     this.pendingRequest = null;
     this.preparedRequest = null;
-    this.nativeRetryRequired = false;
-    this.configuredBaseURL = '';
     this.configuredApiKey = '';
     if (DeviceRegistrationAdapter.installedAdapters.get(this.module) === this) {
       DeviceRegistrationAdapter.installedAdapters.delete(this.module);
@@ -740,28 +701,24 @@ export class DeviceRegistrationAdapter {
     try {
       const endpoint = this.module.UTF8ToString(endpointPtr);
       const jsonBody = this.module.UTF8ToString(jsonBodyPtr);
-      const controlPlane = this.currentControlPlaneConfiguration();
-      if (!controlPlane) {
+      const apiKey = this.configuredApiKey;
+      // Read per request: the core knows the URL only after phase 1, and it
+      // fills in the baked one when a development app gave none.
+      const url = resolveControlPlaneURL(
+        this.readNativeString(this.module._rac_state_get_base_url),
+        endpoint,
+      );
+      if (!url || !apiKey) {
         return this.writeHTTPFailure(
           outResponsePtr,
           RAC_ERROR_INVALID_CONFIGURATION,
           0,
-          'Device registration requires a matching base URL and API key.',
-        );
-      }
-      const { baseURL, apiKey } = controlPlane;
-      const url = resolveControlPlaneURL(baseURL, endpoint);
-      if (!url) {
-        return this.writeHTTPFailure(
-          outResponsePtr,
-          RAC_ERROR_INVALID_CONFIGURATION,
-          0,
-          'Device registration URL is unavailable.',
+          'Device registration requires a backend URL and an API key.',
         );
       }
 
       const accessToken = requiresAuth !== 0 ? this.currentAccessToken() : '';
-      if (requiresAuth !== 0 && (!apiKey || !accessToken)) {
+      if (requiresAuth !== 0 && !accessToken) {
         return this.writeHTTPFailure(
           outResponsePtr,
           RAC_ERROR_INVALID_CONFIGURATION,
@@ -778,7 +735,6 @@ export class DeviceRegistrationAdapter {
       if (this.preparedRequest?.key === requestKey) {
         const prepared = this.preparedRequest;
         this.preparedRequest = null;
-        this.nativeRetryRequired = false;
         if (prepared.result !== RAC_OK) {
           return this.writeHTTPFailure(
             outResponsePtr,
@@ -796,20 +752,16 @@ export class DeviceRegistrationAdapter {
         return RAC_OK;
       }
 
-      if (!this.pendingRequest) {
-        this.nativeRetryRequired = true;
-        const pending = this.prepareHTTPRequest({
-          key: requestKey,
-          url,
-          jsonBody,
-          apiKey,
-          accessToken,
-        });
-        this.pendingRequest = pending;
-        void pending.finally(() => {
-          if (this.pendingRequest === pending) this.pendingRequest = null;
-        });
-      }
+      this.pendingRequest ??= this.prepareHTTPRequest({
+        key: requestKey,
+        url,
+        jsonBody,
+        apiKey,
+        accessToken,
+      }).then(() => {
+        this.finishRegistration();
+        this.pendingRequest = null;
+      });
       return this.writeHTTPFailure(
         outResponsePtr,
         RAC_ERROR_NOT_INITIALIZED,
@@ -824,6 +776,27 @@ export class DeviceRegistrationAdapter {
         'Device registration request failed.',
       );
     }
+  }
+
+  /**
+   * Run the native registration again, which now finds the response. Whatever
+   * asked for it (the start, an HTTP retry, a sign-in during a token renewal)
+   * got "pending" and does not come back for it. Nothing in the call suspends the
+   * module, so it needs no async entry.
+   */
+  private finishRegistration(): void {
+    if (this.disposed) return;
+    const environment = this.configuration.environment === SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+      ? RAC_ENV_PRODUCTION
+      : RAC_ENV_DEVELOPMENT;
+    try {
+      const result = this.module._rac_device_manager_register_if_needed?.(environment, 0);
+      if (result !== RAC_OK) logger.warning(`Device registration did not finish (code ${result}).`);
+    } catch {
+      logger.warning('Device registration could not be finished.');
+    }
+    // The next registration has to send a request of its own.
+    this.preparedRequest = null;
   }
 
   private writeHTTPFailure(
@@ -844,21 +817,6 @@ export class DeviceRegistrationAdapter {
     return this.readNativeString(this.module._rac_auth_get_access_token);
   }
 
-  /**
-   * Resolve URL + credential atomically so embedded secrets never cross origins.
-   *
-   * No released SDK bakes or reads Supabase credentials or a build token: the
-   * backend is reached only through the effective base URL supplied by commons
-   * state (keyless staging attributes to a PUBLIC org). The dev/keyless path
-   * therefore falls through to the same effective-base-URL configuration as any
-   * other environment — there is no separate dev-config credential branch.
-   */
-  private currentControlPlaneConfiguration(): ResolvedControlPlaneConfiguration | null {
-    return this.configuredBaseURL && this.configuredApiKey
-      ? { baseURL: this.configuredBaseURL, apiKey: this.configuredApiKey }
-      : null;
-  }
-
   private async prepareHTTPRequest(options: {
     key: string;
     url: string;
@@ -870,19 +828,15 @@ export class DeviceRegistrationAdapter {
     this.activeRequestController = controller;
     const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs);
     try {
-      const headers = new Headers({
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-SDK-Client': 'RunAnywhereSDK',
-        'X-SDK-Version': this.configuration.sdkVersion,
-        'X-Platform': 'web',
-      });
-      if (options.apiKey) headers.set('apikey', options.apiKey);
-      if (options.accessToken) headers.set('Authorization', `Bearer ${options.accessToken}`);
       const response = await fetch(options.url, {
         method: 'POST',
-        headers,
+        headers: controlPlaneHeaders({
+          sdkVersion: this.configuration.sdkVersion,
+          apiKey: options.apiKey,
+          accessToken: options.accessToken,
+        }),
         body: options.jsonBody,
+        redirect: CONTROL_PLANE_REDIRECT,
         signal: controller.signal,
       });
       const accepted = response.ok || response.status === 409;

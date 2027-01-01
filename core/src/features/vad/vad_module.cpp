@@ -513,6 +513,38 @@ static void vad_speech_activity_callback(rac_speech_activity_event_t event, void
     }
 }
 
+/**
+ * Creates an energy VAD that reports to @p component and is ready to process
+ * audio (it starts calibrating). Leaves @p out_vad untouched on failure.
+ */
+static rac_result_t create_energy_vad(rac_vad_component* component, const rac_vad_config_t& config,
+                                      rac_energy_vad_handle_t* out_vad) {
+    rac_energy_vad_config_t vad_config = {};
+    vad_config.sample_rate = config.sample_rate;
+    vad_config.frame_length = config.frame_length;
+    vad_config.energy_threshold = config.energy_threshold;
+
+    rac_energy_vad_handle_t vad = nullptr;
+    rac_result_t result = rac_energy_vad_create(&vad_config, &vad);
+    if (result != RAC_SUCCESS) {
+        RAC_LOG_ERROR("VAD.Component", "Failed to create energy VAD service");
+        return result;
+    }
+
+    result = rac_energy_vad_set_speech_callback(vad, vad_speech_activity_callback, component);
+    if (result == RAC_SUCCESS) {
+        result = rac_energy_vad_initialize(vad);
+    }
+    if (result != RAC_SUCCESS) {
+        RAC_LOG_ERROR("VAD.Component", "Failed to initialize energy VAD service");
+        rac_energy_vad_destroy(vad);
+        return result;
+    }
+
+    *out_vad = vad;
+    return RAC_SUCCESS;
+}
+
 // =============================================================================
 // LIFECYCLE API
 // =============================================================================
@@ -585,6 +617,21 @@ extern "C" rac_result_t rac_vad_component_configure(rac_handle_t handle,
 
     // ==========================================================================
 
+    // A live detector copied its settings at creation, so rebuild it. Build the
+    // replacement first: on failure the current detector and config stay in use.
+    if (component->is_initialized) {
+        rac_energy_vad_handle_t replacement = nullptr;
+        const rac_result_t result = create_energy_vad(component, *config, &replacement);
+        if (result != RAC_SUCCESS) {
+            return result;
+        }
+        // stop() can emit a final speech-ended event, which reads the sample
+        // rate from component->config. Store the new config only after it.
+        rac_energy_vad_stop(component->vad_service);
+        rac_energy_vad_destroy(component->vad_service);
+        component->vad_service = replacement;
+    }
+
     component->config = *config;
 
     RAC_LOG_INFO("VAD.Component", "VAD component configured");
@@ -612,34 +659,9 @@ extern "C" rac_result_t rac_vad_component_initialize(rac_handle_t handle) {
         return RAC_SUCCESS;
     }
 
-    // Create energy VAD configuration
-    rac_energy_vad_config_t vad_config = {};
-    vad_config.sample_rate = component->config.sample_rate;
-    vad_config.frame_length = component->config.frame_length;
-    vad_config.energy_threshold = component->config.energy_threshold;
-
-    // Create energy VAD service
-    rac_result_t result = rac_energy_vad_create(&vad_config, &component->vad_service);
+    const rac_result_t result =
+        create_energy_vad(component, component->config, &component->vad_service);
     if (result != RAC_SUCCESS) {
-        RAC_LOG_ERROR("VAD.Component", "Failed to create energy VAD service");
-        return result;
-    }
-
-    // Set speech callback
-    result = rac_energy_vad_set_speech_callback(component->vad_service,
-                                                vad_speech_activity_callback, component);
-    if (result != RAC_SUCCESS) {
-        rac_energy_vad_destroy(component->vad_service);
-        component->vad_service = nullptr;
-        return result;
-    }
-
-    // Initialize the VAD (starts calibration)
-    result = rac_energy_vad_initialize(component->vad_service);
-    if (result != RAC_SUCCESS) {
-        RAC_LOG_ERROR("VAD.Component", "Failed to initialize energy VAD service");
-        rac_energy_vad_destroy(component->vad_service);
-        component->vad_service = nullptr;
         return result;
     }
 
@@ -860,7 +882,6 @@ extern "C" rac_result_t rac_vad_component_load_model(rac_handle_t handle, const 
     (void)model_name;  // Reserved for future use
 
     auto* component = reinterpret_cast<rac_vad_component*>(handle);
-    std::lock_guard<std::mutex> lock(component->mtx);
 
     // Clear any prior proto-stream callback
     // registration BEFORE re-creating the internal model service. The
@@ -871,8 +892,11 @@ extern "C" rac_result_t rac_vad_component_load_model(rac_handle_t handle, const 
     rac_vad_unset_stream_proto_callback(handle);
     // Drain any in-flight dispatcher bound to the
     // previous model before swapping in the new one so user_data captured by
-    // the previous registration can be safely freed.
+    // the previous registration can be safely freed. This is done before the
+    // component is locked: a callback that runs may call the same component.
     rac_vad_proto_quiesce();
+
+    std::lock_guard<std::mutex> lock(component->mtx);
 
     // Unload any previously loaded model
     if (component->model_service) {

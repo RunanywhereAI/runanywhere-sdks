@@ -386,7 +386,8 @@ class LoraApi {
   /// await RunAnywhere.lora.apply('chat-style', 0.8);
   /// ```
   ///
-  /// Throws [SDKException] when the adapter is unknown or incompatible.
+  /// Throws [SDKException] when the adapter is unknown, not downloaded or
+  /// incompatible, or when other weights of it are still applied.
   Future<void> apply(String adapterId, {double? scale}) async {
     if (!DartBridge.isInitialized) {
       throw SDKException.notInitialized();
@@ -397,11 +398,21 @@ class LoraApi {
     if (!lookup.found) {
       throw SDKException.modelNotFound(adapterId);
     }
-    final entry = lookup.entry;
-    final path = entry.localPath;
-    if (path.isEmpty) {
+    final path = await RunAnywhereLoRACapability.shared.localPathOf(
+      lookup.entry,
+    );
+    if (path == null) {
       throw SDKException.modelNotDownloaded(
-        'LoRA adapter is not on disk: $adapterId',
+        'LoRA adapter is not on disk or has another checksum: $adapterId',
+      );
+    }
+    // Commons tracks an adapter by its file and would apply both weights.
+    final active = await RunAnywhereLoRACapability.shared.list();
+    if (active.loadedAdapters.any(
+      (a) => a.adapterId == adapterId && a.adapterPath != path,
+    )) {
+      throw SDKException.invalidState(
+        'Other weights of $adapterId are applied; remove them first',
       );
     }
     final result = await RunAnywhereLoRACapability.shared.apply(
@@ -485,7 +496,12 @@ class LoraApi {
   /// metadata (idl/lora_options.proto: "everything generic about the
   /// artifact ... lives on the ModelInfo record for this adapter"), so the
   /// caller supplies the [artifact] describing where/how to fetch the
-  /// adapter bytes.
+  /// adapter bytes. `RunAnywhere.models.download(artifact.id)` works too.
+  ///
+  /// An app can register at every start: a downloaded file stays in use. New
+  /// weights need another artifact id. With a new `checksumSha256` under the old
+  /// id the old file is not applied any more, and has to be deleted with
+  /// `RunAnywhere.models.delete` before the new one can be downloaded.
   ///
   /// Throws [SDKException] when registration fails.
   Future<void> register(

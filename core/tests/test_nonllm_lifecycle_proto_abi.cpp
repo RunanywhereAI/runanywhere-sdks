@@ -42,9 +42,12 @@
 #endif
 
 #if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
-// rac_commons is linked as a static archive here, so these definitions take the
-// place of core/src/core/rac_memory.cpp. rac_strdup fails for one sentinel
-// string so a test can force an allocation failure inside a proto adapter.
+// Enabled on static builds (where these definitions supersede
+// core/src/core/rac_memory.cpp's archive member) and on shared Linux builds
+// (where rac_commons uses default symbol visibility and ELF interposition
+// routes calls inside librac_commons.so here). Disabled on shared macOS and
+// Windows builds. rac_strdup fails for one sentinel string so a test can
+// force an allocation failure inside a proto adapter.
 constexpr char kOomSentinel[] = "rac-test-oom";
 
 extern "C" {
@@ -93,6 +96,9 @@ struct MockState {
     std::string model_path;
     float vad_threshold{0.015f};
 };
+
+// The raw bytes the STT engine was last handed.
+std::string last_stt_audio;
 
 const std::filesystem::path& test_model_root() {
     static const auto root =
@@ -169,6 +175,7 @@ rac_result_t mock_stt_transcribe(void*, const void* audio_data, size_t audio_siz
                                  const rac_stt_options_t*, rac_stt_result_t* out_result) {
     if (!audio_data || audio_size == 0 || !out_result)
         return RAC_ERROR_NULL_POINTER;
+    last_stt_audio.assign(static_cast<const char*>(audio_data), audio_size);
     *out_result = {};
     out_result->text = dup_cstr("hello lifecycle");
     out_result->detected_language = dup_cstr("en");
@@ -183,6 +190,7 @@ rac_result_t mock_stt_transcribe_stream(void*, const void* audio_data, size_t au
                                         rac_stt_stream_callback_t callback, void* user_data) {
     if (!audio_data || audio_size == 0 || !callback)
         return RAC_ERROR_INVALID_ARGUMENT;
+    last_stt_audio.assign(static_cast<const char*>(audio_data), audio_size);
     callback("stream-draft", RAC_FALSE, user_data);
     callback("stream-final", RAC_TRUE, user_data);
     return RAC_SUCCESS;
@@ -501,6 +509,54 @@ int test_lifecycle_proto_operations(rac_model_registry_handle_t registry) {
         }
     }
 
+    // Engines read 16-bit samples, so float audio is converted on the way in.
+    // 1600 samples at 16 kHz are 100 ms in either encoding.
+    {
+        const std::vector<float> float_samples(1600, 0.5f);
+        const std::vector<int16_t> expected(1600, 16384);
+        const std::string expected_bytes(reinterpret_cast<const char*>(expected.data()),
+                                         expected.size() * sizeof(int16_t));
+        runanywhere::v1::STTTranscriptionRequest float_request = stt_request;
+        auto* float_audio = float_request.mutable_audio();
+        float_audio->set_audio_data(float_samples.data(), float_samples.size() * sizeof(float));
+        float_audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+        CHECK(serialize(float_request, &bytes), "STT float request serializes");
+
+        last_stt_audio.clear();
+        rac_proto_buffer_init(&out);
+        rc = rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS && parse_buffer(out, &stt_output), "STT accepts float audio");
+        CHECK(last_stt_audio == expected_bytes, "STT engine gets float audio as 16-bit samples");
+        CHECK(stt_output.duration_ms() == 100, "STT float audio keeps its duration");
+        rac_proto_buffer_free(&out);
+
+        last_stt_audio.clear();
+        int64_t stream_duration_ms = 0;
+        auto duration_cb = [](const uint8_t* data, size_t size, void* user_data) {
+            runanywhere::v1::STTStreamEvent event;
+            if (event.ParseFromArray(data, static_cast<int>(size)) && event.has_final_output()) {
+                *static_cast<int64_t*>(user_data) = event.final_output().duration_ms();
+            }
+        };
+        rc = rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), duration_cb,
+                                                       &stream_duration_ms);
+        CHECK(rc == RAC_SUCCESS && last_stt_audio == expected_bytes,
+              "STT streaming engine gets float audio as 16-bit samples");
+        CHECK(stream_duration_ms == 100, "STT streamed float audio keeps its duration");
+
+        float_audio->mutable_audio_data()->pop_back();
+        CHECK(serialize(float_request, &bytes), "truncated STT float request serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out) ==
+                  RAC_ERROR_INVALID_ARGUMENT,
+              "STT refuses float audio that ends inside a sample");
+        rac_proto_buffer_free(&out);
+        CHECK(rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), duration_cb,
+                                                        &stream_duration_ms) ==
+                  RAC_ERROR_INVALID_ARGUMENT,
+              "STT streaming refuses float audio that ends inside a sample");
+    }
+
     runanywhere::v1::TTSSynthesisRequest tts_request;
     tts_request.set_request_id("tts-1");
     tts_request.set_text("hello");
@@ -736,6 +792,21 @@ int test_options_adapter_result_codes() {
               diffusion_raw.prompt == nullptr && diffusion_raw.input_image_data == nullptr,
           "diffusion options adapter reports a mismatched image as DECODING_ERROR");
 
+    runanywhere::v1::DiffusionGenerationOptions mask_only;
+    mask_only.set_prompt("a cat");
+    mask_only.set_width(768);
+    mask_only.set_mask_image("\x89PNG\r\n\x1a\n");
+    const auto& defaults = RAC_DIFFUSION_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_diffusion_options_from_proto(mask_only, &diffusion_raw) ==
+                  RAC_ERROR_DECODING_ERROR &&
+              diffusion_raw.prompt == defaults.prompt &&
+              diffusion_raw.input_image_data == defaults.input_image_data &&
+              diffusion_raw.input_image_size == defaults.input_image_size &&
+              diffusion_raw.mask_data == defaults.mask_data &&
+              diffusion_raw.mask_size == defaults.mask_size &&
+              diffusion_raw.width == defaults.width && diffusion_raw.mode == defaults.mode,
+          "diffusion options adapter rejects a mask without an image and resets out");
+
 #if defined(RAC_TEST_INTERPOSE_RAC_MEMORY)
     {
         runanywhere::v1::DiffusionGenerationOptions oom_prompt;
@@ -790,6 +861,54 @@ int test_options_adapter_result_codes() {
     return 0;
 }
 
+// idl/llm_options.proto: an explicit top_p of 0 reaches the VLM engine, while
+// max_output_tokens and repeat_penalty have no usable zero, so 0 keeps the
+// RAC_VLM_OPTIONS_DEFAULT value, the same as an absent field.
+int test_vlm_options_explicit_zero() {
+    const rac_vlm_options_t defaults = RAC_VLM_OPTIONS_DEFAULT;
+    runanywhere::v1::LLMGenerationOptions zeros;
+    zeros.set_max_output_tokens(0);
+    zeros.set_top_p(0.0f);
+    zeros.set_repeat_penalty(0.0f);
+    rac_vlm_options_t vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(zeros, nullptr, &vlm_raw) == RAC_SUCCESS,
+          "VLM options adapter accepts explicit zeros");
+    CHECK(vlm_raw.top_p == 0.0f, "VLM options adapter honours an explicit top_p of 0");
+    CHECK(vlm_raw.max_tokens == defaults.max_tokens,
+          "VLM options adapter keeps the default max_tokens for max_output_tokens 0");
+    CHECK(vlm_raw.repetition_penalty == defaults.repetition_penalty,
+          "VLM options adapter keeps the default repetition_penalty for repeat_penalty 0");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+
+    runanywhere::v1::LLMGenerationOptions values;
+    values.set_max_output_tokens(64);
+    values.set_top_p(0.5f);
+    values.set_repeat_penalty(1.3f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(values, nullptr, &vlm_raw) == RAC_SUCCESS &&
+              vlm_raw.max_tokens == 64 && vlm_raw.top_p == 0.5f &&
+              vlm_raw.repetition_penalty == 1.3f,
+          "VLM options adapter forwards non-zero values");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+
+    runanywhere::v1::LLMGenerationOptions out_of_range;
+    out_of_range.set_top_p(-0.5f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(out_of_range, nullptr, &vlm_raw) ==
+                  RAC_SUCCESS &&
+              vlm_raw.top_p == 0.0f,
+          "VLM options adapter clamps a negative top_p to 0");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+    out_of_range.set_top_p(1.5f);
+    vlm_raw = RAC_VLM_OPTIONS_DEFAULT;
+    CHECK(rac::foundation::rac_vlm_options_from_proto(out_of_range, nullptr, &vlm_raw) ==
+                  RAC_SUCCESS &&
+              vlm_raw.top_p == 1.0f,
+          "VLM options adapter clamps a top_p above 1 to 1");
+    rac::foundation::rac_vlm_options_free_owned(&vlm_raw);
+    return 0;
+}
+
 #endif  // RAC_HAVE_PROTOBUF
 
 }  // namespace
@@ -813,6 +932,7 @@ int main() {
         test_lifecycle_proto_operations(registry);
         test_portable_source_blockers();
         test_options_adapter_result_codes();
+        test_vlm_options_explicit_zero();
 
         rac_model_lifecycle_reset();
         rac_plugin_unregister("onnx");

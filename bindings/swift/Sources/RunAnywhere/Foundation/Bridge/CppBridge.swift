@@ -335,7 +335,9 @@ public enum CppBridge {
         Device.unregister()
 
         // Canonical native shutdown must run exactly once before its borrowed
-        // platform adapter and event/log dependencies are detached.
+        // platform adapter and event/log dependencies are detached. It clears the
+        // account before the last telemetry batch is sent, so keep the token.
+        Telemetry.holdToken()
         State.shutdown()
 
         // Stop the EventBus native subscription while the native ABI surface

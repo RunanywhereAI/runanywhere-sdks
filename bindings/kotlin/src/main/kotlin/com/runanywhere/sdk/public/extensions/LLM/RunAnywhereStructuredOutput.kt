@@ -68,8 +68,12 @@ suspend fun RunAnywhere.generateWithStructuredOutput(
                 )
             }
         promptResult.error?.let { throw SDKException(it) }
-        promptResult.system_prompt?.let { sys ->
-            internalOptions = internalOptions.copy(system_prompt = sys)
+        promptResult.system_prompt?.takeIf { it.isNotEmpty() }?.let { instructions ->
+            val caller = internalOptions.system_prompt.orEmpty()
+            internalOptions =
+                internalOptions.copy(
+                    system_prompt = if (caller.isEmpty()) instructions else "$caller\n\n$instructions",
+                )
         }
     }
     val request = internalOptions.toRALLMGenerateRequest(prompt)

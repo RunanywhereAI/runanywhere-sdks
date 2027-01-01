@@ -14,9 +14,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "features/voice_agent/voice_agent_internal.h"
+#include "rac/core/rac_audio_utils.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/llm/rac_llm_component.h"
 #include "rac/features/llm/rac_llm_service.h"
@@ -31,6 +33,7 @@
 #include "rac/features/voice_agent/rac_voice_event_abi.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
+#include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/plugin/rac_engine_vtable.h"
 #include "rac/plugin/rac_plugin_entry.h"
 
@@ -177,10 +180,30 @@ rac_result_t mock_stt_initialize(void* impl, const char*) {
     return RAC_SUCCESS;
 }
 
+// The audio the mock engine got last.
+std::mutex g_stt_audio_mutex;
+std::string g_stt_audio;
+
+void record_stt_audio(const void* audio_data, size_t audio_size) {
+    std::lock_guard<std::mutex> lock(g_stt_audio_mutex);
+    g_stt_audio.assign(static_cast<const char*>(audio_data), audio_size);
+}
+
+// True when the mock engine got `samples` as 16-bit audio. Forgets the audio.
+bool take_converted_stt_audio(const std::vector<float>& samples) {
+    std::vector<int16_t> pcm16(samples.size());
+    (void)rac_audio_float32_to_pcm16(samples.data(), samples.size(), pcm16.data());
+    const std::string expected(reinterpret_cast<const char*>(pcm16.data()),
+                               pcm16.size() * sizeof(int16_t));
+    std::lock_guard<std::mutex> lock(g_stt_audio_mutex);
+    return std::exchange(g_stt_audio, {}) == expected;
+}
+
 rac_result_t mock_stt_transcribe(void* impl, const void* audio_data, size_t audio_size,
                                  const rac_stt_options_t*, rac_stt_result_t* out_result) {
     if (!impl || !audio_data || audio_size == 0 || !out_result)
         return RAC_ERROR_INVALID_ARGUMENT;
+    record_stt_audio(audio_data, audio_size);
     const int active = g_stt_active_calls.fetch_add(1) + 1;
     int observed = g_stt_max_active_calls.load();
     while (active > observed && !g_stt_max_active_calls.compare_exchange_weak(observed, active)) {}
@@ -196,8 +219,10 @@ rac_result_t mock_stt_transcribe(void* impl, const void* audio_data, size_t audi
     return out_result->text ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
 }
 
-rac_result_t mock_stt_stream(void*, const void*, size_t, const rac_stt_options_t*,
-                             rac_stt_stream_callback_t callback, void* user_data) {
+rac_result_t mock_stt_stream(void*, const void* audio_data, size_t audio_size,
+                             const rac_stt_options_t*, rac_stt_stream_callback_t callback,
+                             void* user_data) {
+    record_stt_audio(audio_data, audio_size);
     callback("hello", RAC_FALSE, user_data);
     callback("hello mock", RAC_TRUE, user_data);
     return RAC_SUCCESS;
@@ -557,6 +582,32 @@ int test_mocked_stt() {
     CHECK(rc == RAC_SUCCESS && events.count == 3 && events.saw_started && events.saw_final &&
               events.valid_envelope,
           "STT stream emits generated STTStreamEvent envelopes");
+
+    // The engine reads 16-bit samples, so float audio reaches it converted.
+    const std::vector<float> samples = {0.0f, 0.5f, -0.5f, 0.25f};
+    const size_t samples_size = samples.size() * sizeof(float);
+    request.mutable_audio()->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+    request.mutable_audio()->set_audio_data(samples.data(), samples_size);
+    CHECK(serialize(request, &bytes), "float STTTranscriptionRequest serializes");
+    rac_proto_buffer_init(&out);
+    rc = rac_stt_component_transcribe_proto(stt, bytes.data(), bytes.size(), &out);
+    CHECK(rc == RAC_SUCCESS && take_converted_stt_audio(samples), "STT converts float audio");
+    rac_proto_buffer_free(&out);
+    rc = rac_stt_component_transcribe_stream_proto(stt, bytes.data(), bytes.size(), stream_cb,
+                                                   &events);
+    CHECK(rc == RAC_SUCCESS && take_converted_stt_audio(samples),
+          "STT stream converts float audio");
+
+    request.mutable_audio()->set_audio_data(samples.data(), samples_size - 1);
+    CHECK(serialize(request, &bytes), "cut STTTranscriptionRequest serializes");
+    rac_proto_buffer_init(&out);
+    CHECK(rac_stt_component_transcribe_proto(stt, bytes.data(), bytes.size(), &out) ==
+              RAC_ERROR_INVALID_ARGUMENT,
+          "STT refuses float audio that ends inside a sample");
+    rac_proto_buffer_free(&out);
+    CHECK(rac_stt_component_transcribe_stream_proto(stt, bytes.data(), bytes.size(), stream_cb,
+                                                    &events) == RAC_ERROR_INVALID_ARGUMENT,
+          "STT stream refuses float audio that ends inside a sample");
     rac_stt_component_destroy(stt);
     return 0;
 }
@@ -813,6 +864,89 @@ bool saw_turn_kind(const VoiceCapture& capture, runanywhere::v1::TurnLifecycleEv
         }
     }
     return false;
+}
+
+struct VadActivityCounts {
+    int started = 0;
+    int ended = 0;
+};
+
+// Calibration takes 20 frames; after it, one loud frame starts speech.
+void calibrate_then_speak(rac_handle_t vad) {
+    const std::vector<float> silence(1600, 0.0f);
+    const std::vector<float> loud(1600, 0.5f);
+    rac_bool_t is_speech = RAC_FALSE;
+    for (int i = 0; i < 20; ++i) {
+        (void)rac_vad_component_process(vad, silence.data(), silence.size(), &is_speech);
+    }
+    (void)rac_vad_component_process(vad, loud.data(), loud.size(), &is_speech);
+}
+
+int test_vad_reconfigure_after_initialize() {
+    rac_voice_agent_handle_t agent = nullptr;
+    CHECK(rac_voice_agent_create_standalone(&agent) == RAC_SUCCESS, "reconfigure agent creates");
+    rac_voice_agent_config_t agent_config = RAC_VOICE_AGENT_CONFIG_DEFAULT;
+    agent_config.vad_config.energy_threshold = 0.25f;
+    CHECK(rac_voice_agent_initialize(agent, &agent_config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(agent->vad_handle) == 0.25f,
+          "voice agent applies its first VAD threshold");
+    CHECK(rac_voice_agent_cleanup(agent) == RAC_SUCCESS, "voice agent cleans up");
+    agent_config.vad_config.energy_threshold = 0.5f;
+    CHECK(rac_voice_agent_initialize(agent, &agent_config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(agent->vad_handle) == 0.5f,
+          "re-initializing a voice agent changes the detector's threshold");
+    rac_voice_agent_destroy(agent);
+
+    rac_handle_t vad = nullptr;
+    CHECK(rac_vad_component_create(&vad) == RAC_SUCCESS, "reconfigure VAD creates");
+    VadActivityCounts counts;
+    auto on_activity = [](rac_speech_activity_t activity, void* user_data) {
+        auto* c = static_cast<VadActivityCounts*>(user_data);
+        ++(activity == RAC_SPEECH_STARTED ? c->started : c->ended);
+    };
+    rac_vad_config_t config = RAC_VAD_CONFIG_DEFAULT;
+    config.sample_rate = 16000;
+    config.energy_threshold = 0.25f;
+    CHECK(rac_vad_component_set_activity_callback(vad, on_activity, &counts) == RAC_SUCCESS &&
+              rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_initialize(vad) == RAC_SUCCESS,
+          "reconfigure VAD initializes");
+    calibrate_then_speak(vad);
+    CHECK(counts.started == 1 && counts.ended == 0, "speech is active before reconfiguring");
+
+    rac_vad_config_t rejected = config;
+    rejected.sample_rate = 0;
+    CHECK(rac_vad_component_configure(vad, &rejected) == RAC_ERROR_INVALID_PARAMETER &&
+              rac_vad_component_is_speech_active(vad) == RAC_TRUE && counts.ended == 0,
+          "a rejected config leaves the running detector alone");
+
+    // Development managers send each event as soon as a callback exists.
+    std::string telemetry;
+    auto on_telemetry = [](void* user_data, const char*, const char* body, size_t size,
+                           rac_bool_t) {
+        static_cast<std::string*>(user_data)->append(body, size);
+    };
+    auto* manager =
+        rac_telemetry_manager_create(RAC_ENV_DEVELOPMENT, "vad-device", "test", "0.20.0");
+    rac_telemetry_manager_set_http_callback(manager, on_telemetry, &telemetry);
+    rac_events_set_telemetry_sink(manager);
+    config.sample_rate = 8000;
+    config.energy_threshold = 0.5f;
+    CHECK(rac_vad_component_configure(vad, &config) == RAC_SUCCESS &&
+              rac_vad_component_get_energy_threshold(vad) == 0.5f,
+          "configure rebuilds an initialized detector");
+    rac_events_set_telemetry_sink(nullptr);
+    rac_telemetry_manager_destroy(manager);
+    CHECK(counts.ended == 1 && rac_vad_component_is_speech_active(vad) == RAC_FALSE,
+          "the replaced detector ends its open utterance once");
+    CHECK(telemetry.find("\"sample_rate\":16000") != std::string::npos &&
+              telemetry.find("\"sample_rate\":8000") == std::string::npos,
+          "the final speech-ended event keeps the old sample rate");
+
+    calibrate_then_speak(vad);
+    CHECK(counts.started == 2, "the replacement detector reports activity");
+    rac_vad_component_destroy(vad);
+    return 0;
 }
 
 int test_voice_agent_proto_sequence_and_component_failure() {
@@ -1313,6 +1447,7 @@ int main() {
         test_mocked_stt();
         test_mocked_tts();
         test_mocked_vad_and_activity();
+        test_vad_reconfigure_after_initialize();
         test_voice_agent_proto_sequence_and_component_failure();
         test_voice_agent_d7_process_turn_proto_full_flow();
         test_voice_agent_d7_queued_cancel_and_next_request_isolation();

@@ -90,8 +90,11 @@ abstract final class MLX {
   }
 
   /// Releases Dart-side binding state after unregistering the runtime.
+  ///
+  /// Keeps that state when the runtime cannot be unregistered, because it is
+  /// still in use.
   static Future<void> dispose() async {
-    await unregister();
+    if (!await unregister()) return;
     _bindings = null;
     _isRegistered = false;
   }

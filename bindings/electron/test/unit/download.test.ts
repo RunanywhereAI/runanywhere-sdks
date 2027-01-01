@@ -98,6 +98,7 @@ test('module exports exactly the public surface', () => {
     'readDownloadTasks',
     'resolveModel',
     'sha256File',
+    'stopDownloads',
   ]);
 });
 

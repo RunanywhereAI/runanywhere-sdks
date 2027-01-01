@@ -136,8 +136,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [[ ! "${STAGING_BASE_URL}" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "::error::STAGING_BASE_URL must be an http(s) origin without whitespace (got '${STAGING_BASE_URL}')."
+          if [[ ! "${STAGING_BASE_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::STAGING_BASE_URL must be an https origin without whitespace (got '${STAGING_BASE_URL}')."
             exit 1
           fi
           echo "STAGING_BASE_URL is set and looks usable for release bake."
@@ -180,8 +180,8 @@ jobs:
 
   native_ios:
     needs: validate
-    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.2+.
-    # Use the macOS 26 runner line for Xcode 26 (mlx-audio-swift needs Swift 6.2+).
+    # MLX audio is linked through mlx-audio-swift, which requires Swift 6.3+.
+    # Use the macOS 26 runner line for Xcode 26 (mlx-audio-swift needs Swift 6.3+).
     if: ${{ !inputs.publish_from_run_id }}
     runs-on: macos-26
     # The Apple build compiles all XCFramework slices + the heavy mlx-swift/MLX
@@ -1211,7 +1211,7 @@ jobs:
     # See pass3-syn-008.
     needs: [validate, native_ios]
     # Swift consumers now resolve the default RunAnywhereMLX graph, including
-    # mlx-audio-swift, so this validation also needs Swift 6.2+.
+    # mlx-audio-swift, so this validation also needs Swift 6.3+.
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -1254,7 +1254,7 @@ jobs:
             echo "::error::Missing platform-selected MLX Metal resource XCFramework"
             exit 1
           fi
-          for bundle in swift-crypto_Crypto swift-transformers_Hub; do
+          for bundle in MLXAudio_MLXAudioTTS swift-crypto_Crypto swift-transformers_Hub; do
             if [ ! -d "$BINARIES/RunAnywhereMLXRuntimeResources/${bundle}.bundle" ]; then
               echo "::error::Missing staged MLX runtime resource bundle: ${bundle}.bundle"
               exit 1
@@ -2232,6 +2232,10 @@ jobs:
           done
           (cd release-flat && ls -la > MANIFEST.txt)
           cat release-flat/MANIFEST.txt
+      - name: Refuse files built without a backend URL
+        run: |
+          python3 scripts/validation/gates/check_staging_url.py \
+            release-flat/*.zip release-flat/*.tar.gz release-flat/*.tgz
       - name: Verify complete release asset set and checksums
         # Assert exact, versioned names for every platform and client package.
         # Every public payload must have a checksum sidecar that validates after

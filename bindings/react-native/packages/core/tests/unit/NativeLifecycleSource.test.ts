@@ -29,14 +29,12 @@ describe('native lifecycle source invariants', () => {
       'DeviceBridge::shared().unregisterCallbacks();'
     );
     expect(commonsShutdown).toContain('rac_shutdown();');
-    expect(commonsShutdown).not.toContain('HTTPBridge::shared().reset();');
 
     const platformRelease = functionBody(
       source,
       'void InitBridge::releasePlatformState()',
       'void InitBridge::resetNativeState()'
     );
-    expect(platformRelease).toContain('HTTPBridge::shared().reset();');
     expect(platformRelease).not.toContain('rac_shutdown();');
 
     for (const sensitiveState of [
@@ -63,6 +61,54 @@ describe('native lifecycle source invariants', () => {
     expect(source).not.toContain('rac_sdk_reset();');
     expect(source.match(/resetNativeState\(\);/g)?.length ?? 0).toBe(4);
     expect(source).not.toContain('static std::string s_deviceId');
+  });
+
+  test('a refused start is read with the field numbers of its schema', () => {
+    const schema = (file: string, message: string): string =>
+      functionBody(
+        readFileSync(resolve(__dirname, '../../../../../../idl', file), 'utf8'),
+        `message ${message} {`,
+        '\n}'
+      );
+    const fieldNumber = (body: string, field: string): string =>
+      new RegExp(`\\b${field}\\s*=\\s*(\\d+)`).exec(body)?.[1] ?? 'missing';
+    const result = schema('sdk_init.proto', 'SdkInitResult');
+    const source = readBridgeSource('InitBridge.cpp');
+    const parse = functionBody(
+      source,
+      'static SdkInitResultSummary parseSdkInitResult(',
+      'static rac_result_t callSdkInitProto('
+    );
+    for (const [field, target] of [
+      ['linked_models_count', 'linkedModelsCount'],
+      ['has_completed_http_setup', 'hasCompletedHttpSetup'],
+      ['http_applicable', 'httpApplicable'],
+    ] as const) {
+      expect(parse).toMatch(
+        new RegExp(`case ${fieldNumber(result, field)}:\\s*summary\\.${target} = `)
+      );
+    }
+    for (const [field, target] of [
+      ['error', 'error = parseSdkErrorCode\\('],
+      ['warning', 'warning\\.assign\\('],
+    ] as const) {
+      expect(parse).toMatch(
+        new RegExp(
+          `fieldNumber == ${fieldNumber(result, field)}\\) \\{\\s*summary\\.${target}`
+        )
+      );
+    }
+    const errorCode = fieldNumber(schema('errors.proto', 'SDKError'), 'c_abi_code');
+    expect(source).toContain(`if (tag == ((${errorCode}U << 3) | 0U)) {`);
+
+    // The error decides the outcome, so `initialize` resets instead of going on.
+    expect(
+      functionBody(
+        source,
+        'static rac_result_t callSdkInitProto(',
+        'static rac_result_t callSdkRetryHttpProto('
+      )
+    ).toContain('return summary.error;');
   });
 
   test('normal destroy flushes terminal telemetry before local release', () => {
@@ -129,7 +175,7 @@ describe('native lifecycle source invariants', () => {
     expect(source).not.toContain('TelemetryBridge::~TelemetryBridge()');
   });
 
-  test('device and HTTP bridge state can be safely rebuilt after reset', () => {
+  test('device bridge state can be safely rebuilt after reset', () => {
     const device = readBridgeSource('DeviceBridge.cpp');
     const unregister = functionBody(
       device,
@@ -150,19 +196,6 @@ describe('native lifecycle source invariants', () => {
       'std::lock_guard<std::mutex> lock(platformCallbacksMutex_);'
     );
     expect(getDeviceId).toContain('platformCallbacks_.getDeviceId()');
-
-    const http = readBridgeSource('HTTPBridge.cpp');
-    const reset = functionBody(
-      http,
-      'void HTTPBridge::reset()',
-      'std::string HTTPBridge::buildURL('
-    );
-    expect(reset).toContain('std::lock_guard<std::mutex> lock(mutex_);');
-    expect(reset).toContain('wipeAndClear(apiKey_);');
-    expect(reset).toContain('wipeAndClear(*authToken_);');
-    expect(reset).toContain('authToken_.reset();');
-    expect(reset).toContain('baseURL_.clear();');
-    expect(reset).toContain('configured_ = false;');
   });
 
   test('SDK event subscription insertion failure retires native ownership safely', () => {
@@ -208,7 +241,7 @@ describe('native lifecycle source invariants', () => {
     const core = readCppSource('HybridRunAnywhereCore.cpp');
     const init = readBridgeSource('InitBridge.cpp');
     const device = readBridgeSource('DeviceBridge.cpp');
-    const http = readBridgeSource('HTTPBridge.cpp');
+    const telemetry = readBridgeSource('TelemetryBridge.cpp');
 
     expect(init).toContain('req.follow_redirects = RAC_FALSE;');
     expect(common).toContain(
@@ -249,6 +282,7 @@ describe('native lifecycle source invariants', () => {
     expect(core).not.toContain('Model assignment HTTP GET: %s');
     expect(core).not.toContain('strdup(e.what())');
     expect(device).not.toContain('Making HTTP POST to: %s');
-    expect(http).not.toContain('baseURL=%s');
+    expect(init).not.toContain('baseURL=%s');
+    expect(telemetry).not.toContain('baseURL=%s');
   });
 });

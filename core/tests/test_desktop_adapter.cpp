@@ -3,10 +3,10 @@
  * @brief Unit tests for the desktop platform adapter (RAC_DESKTOP_ADAPTER).
  *
  * Exercises the desktop adapter slots directly (no rac_init needed), secure
- * secure-store contract, the libcurl transport registration, and the
- * model-paths base-dir dedup rule the desktop layout depends on. Network
- * behavior is covered by the Docker CLI e2e (hermetic local-HTTP pull), not
- * here.
+ * secure-store contract, the libcurl transport registration, the cancel of a
+ * transfer that stands still, and the model-paths base-dir dedup rule the
+ * desktop layout depends on. Other network behavior is covered by the Docker
+ * CLI e2e (hermetic local-HTTP pull), not here.
  */
 
 #include "test_common.h"
@@ -19,14 +19,22 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "rac/core/rac_platform_adapter.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/desktop/rac_desktop.h"
+#include "rac/infrastructure/device/rac_device_manager.h"
+#include "rac/infrastructure/http/rac_http_client.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/model_management/rac_model_paths.h"
 
@@ -346,6 +354,49 @@ TestResult test_http_transport_registration() {
     return result;
 }
 
+// The app starts with another key while the stored flag of the first account is read.
+TestResult test_registration_flag_during_a_switch() {
+    TestResult result;
+    result.test_name = "registration_flag_during_a_switch";
+
+    static int reads = 0;
+    reads = 0;
+    static rac_platform_adapter_t adapter{};  // the core keeps the pointer
+    adapter.secure_get = [](const char* key, char** out, void*) -> rac_result_t {
+        if (std::strcmp(key, "device_registered") != 0) {
+            return RAC_ERROR_FILE_NOT_FOUND;
+        }
+        if (++reads == 2) {
+            rac_state_initialize(RAC_ENV_PRODUCTION, "another-key", "https://backend.test", "id");
+        }
+        *out = rac_strdup("1");
+        return RAC_SUCCESS;
+    };
+    rac_set_platform_adapter(&adapter);
+    rac_desktop_http_transport_register();
+
+    const auto start = [] {
+        rac_state_initialize(RAC_ENV_PRODUCTION, "key", "https://backend.test", "id");
+    };
+    start();
+    const bool counts =
+        rac_device_manager_is_registered() == RAC_TRUE && rac_state_is_device_registered();
+    rac_state_shutdown();
+    start();
+    const bool counts_for_the_other =
+        rac_device_manager_is_registered() == RAC_TRUE || rac_state_is_device_registered();
+
+    rac_state_shutdown();
+    rac_device_manager_clear_callbacks();
+    rac_http_transport_register(nullptr, nullptr);
+    if (!counts || reads != 2 || counts_for_the_other) {
+        result.details = counts ? "the flag counts for the new account" : "the flag does not count";
+        return result;
+    }
+    result.passed = true;
+    return result;
+}
+
 TestResult test_model_paths_desktop_dedup() {
     TestResult result;
     result.test_name = "model_paths_desktop_dedup";
@@ -421,6 +472,89 @@ TestResult test_default_base_dir() {
     return result;
 }
 
+#if !defined(_WIN32)
+// Answers one request with the first bytes of a body, and with nothing after that.
+class StallingServer {
+   public:
+    StallingServer() {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof(address);
+        auto* generic = reinterpret_cast<sockaddr*>(&address);
+        if (bind(listener_, generic, size) != 0 || listen(listener_, 1) != 0 ||
+            getsockname(listener_, generic, &size) != 0) {
+            return;
+        }
+        url = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/model";
+        thread_ = std::thread([this] {
+            const std::string answer = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nbegin";
+            pollfd waiting{listener_, POLLIN, 0};
+            if (poll(&waiting, 1, 20000) != 1) {
+                return;
+            }
+            const int client = accept(listener_, nullptr, nullptr);
+            send(client, answer.data(), answer.size(), 0);
+            char byte = 0;
+            while (recv(client, &byte, 1, 0) > 0) {
+            }
+            close(client);
+        });
+    }
+
+    ~StallingServer() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        close(listener_);
+    }
+
+    std::string url;
+
+   private:
+    int listener_ = socket(AF_INET, SOCK_STREAM, 0);
+    std::thread thread_;
+};
+
+TestResult test_cancel_of_a_transfer_that_stands_still() {
+    TestResult result;
+    result.test_name = "cancel_of_a_transfer_that_stands_still";
+
+    StallingServer server;
+    rac_http_client_t* client = nullptr;
+    if (server.url.empty() || rac_desktop_http_transport_register() != RAC_SUCCESS ||
+        rac_http_client_create(&client) != RAC_SUCCESS) {
+        result.details = "setup failed";
+        return result;
+    }
+
+    rac_http_request_t request{};
+    request.method = "GET";
+    request.url = server.url.c_str();
+    request.timeout_ms = 20000;
+    std::string body;
+    rac_http_response_t response{};
+    const rac_result_t rc = rac_http_request_stream(
+        client, &request,
+        [](const uint8_t* chunk, size_t size, uint64_t, uint64_t, void* user_data) -> rac_bool_t {
+            auto* received = static_cast<std::string*>(user_data);
+            received->append(reinterpret_cast<const char*>(chunk), size);
+            return size == 0 && !received->empty() ? RAC_FALSE : RAC_TRUE;
+        },
+        &body, &response);
+    rac_http_response_free(&response);
+    rac_http_client_destroy(client);
+    rac_http_transport_register(nullptr, nullptr);
+
+    if (rc != RAC_ERROR_CANCELLED || body != "begin") {
+        result.details = "rc " + std::to_string(rc) + ", body '" + body + "'";
+        return result;
+    }
+    result.passed = true;
+    return result;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -430,7 +564,13 @@ int main(int argc, char** argv) {
     suite.add("secure_store", test_secure_store);
     suite.add("memory_info_and_clock", test_memory_info_and_clock);
     suite.add("http_transport_registration", test_http_transport_registration);
+#if !defined(_WIN32)
+    suite.add("cancel_of_a_transfer_that_stands_still",
+              test_cancel_of_a_transfer_that_stands_still);
+#endif
     suite.add("model_paths_desktop_dedup", test_model_paths_desktop_dedup);
     suite.add("default_base_dir", test_default_base_dir);
+    // Last, because its platform adapter stays.
+    suite.add("registration_flag_during_a_switch", test_registration_flag_during_a_switch);
     return suite.run(argc, argv);
 }

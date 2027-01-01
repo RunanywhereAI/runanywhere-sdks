@@ -77,6 +77,12 @@ await RunAnywhere.reset();
 `apiKey` and `baseUrl` drive authentication and telemetry on a desktop-control-plane
 build (`RAC_DESKTOP_ADAPTER=ON`): `initialize` runs the two-phase handshake over the
 bundled libcurl transport. On an inference-only build they are accepted and ignored.
+Without either of them `initialize` starts in development and sends usage telemetry
+without an account: model names, timings, token counts, error messages and device
+details, not prompts, responses, audio or images. Pass `environment: 'production'`
+without an `apiKey` to send nothing. Production accepts only an `https://` `baseUrl`;
+use development for a local backend. A build made without `STAGING_BASE_URL` has no
+development backend and sends nothing either.
 `deviceId` is the persistent id commons mints once the control plane runs, otherwise a
 locally-minted fallback.
 
@@ -173,6 +179,17 @@ constraints shape how it does that:
 
 Tool executors passed from a renderer run in the renderer. They cannot reach the
 native addon directly.
+
+All windows of one `RunAnywhereMain` share one utility process, and so one account: start
+them with the same options. `auth.clear()` in one window signs all of them out, also one that
+is still starting. `reset()` in a window that has started the SDK shuts it down for all of
+them: a start that still runs in another window then fails, and in every window `isReady()`
+is false until it calls `initialize()` again. A call to `models` or `lora` that still runs
+ends there, and the rest of it does not run in the next start. An `initialize()` right after
+`reset()` waits for it, and fails when the `reset()` fails. After a crash of that process the first
+window that reconnects starts the next one for all, and signs in again when there is an
+account. After `auth.clear()` it does not: the app stays signed out until it calls
+`auth.retry()`, or `initialize()` in a new window.
 
 Renderers that bundle the SDK can import audio helpers:
 

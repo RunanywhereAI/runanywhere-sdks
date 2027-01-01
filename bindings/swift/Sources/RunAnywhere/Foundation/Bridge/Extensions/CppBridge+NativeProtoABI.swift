@@ -6,7 +6,6 @@
 //
 
 import CRACommons
-import Darwin
 import Foundation
 import SwiftProtobuf
 
@@ -20,7 +19,7 @@ enum NativeProtoABI {
     static let unavailableMessage = "Native proto ABI is not exported by the linked RACommons binary"
 
     static func load<T>(_ symbolName: String, as _: T.Type) -> T? {
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), symbolName) else {
+        guard let symbol = ra_native_symbol(symbolName) else {
             return nil
         }
         return unsafeBitCast(symbol, to: T.self)

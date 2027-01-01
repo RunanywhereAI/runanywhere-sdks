@@ -34,10 +34,10 @@ Apple Silicon devices and Android phones with 6 GB+ RAM are recommended for 3B+ 
 
 ## Installation
 
-Install the core package plus the backends you need. Pin to **0.20.37**:
+Install the core package plus the backends you need. Pin to **0.20.27**:
 
 ```bash
-npm install @runanywhere/core@0.20.37 @runanywhere/llamacpp@0.20.37
+npm install @runanywhere/core@0.20.27 @runanywhere/llamacpp@0.20.27
 ```
 
 | Package | Purpose |
@@ -80,7 +80,7 @@ For streaming tokens, voice (STT/TTS), vision, RAG, and tool calling, see the [d
 ```typescript
 await RunAnywhere.initialize({
   apiKey: '<YOUR_API_KEY>',
-  baseURL: 'https://api.runanywhere.ai',
+  baseUrl: '<YOUR_BACKEND_URL>',
   environment: SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION,
 });
 ```
@@ -88,7 +88,6 @@ await RunAnywhere.initialize({
 | Environment | Description |
 |-------------|-------------|
 | `SDK_ENVIRONMENT_DEVELOPMENT` | Keyless OSS mode, verbose logging |
-| `SDK_ENVIRONMENT_STAGING` | Testing with real services |
 | `SDK_ENVIRONMENT_PRODUCTION` | Authenticated control plane, telemetry |
 
 ---
@@ -153,10 +152,10 @@ try {
 ## FAQ
 
 **Do I need an internet connection?**  
-Only for initial model download. Inference runs entirely on-device afterward.
+Only to download models and to send usage telemetry. Inference runs entirely on-device and works offline.
 
 **Is user data sent to the cloud?**  
-No. All inference is local. Production mode may collect anonymous telemetry (configurable).
+Prompts, responses, audio and images are not: all inference is local. The SDK sends usage telemetry (model names, timings, token counts, error messages and device details). Without an API key it is sent without an account.
 
 **Can I use custom models?**  
 Yes — register any compatible GGUF, ONNX/Sherpa, or MLX bundle via `RunAnywhere.registerModel()`.

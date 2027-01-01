@@ -15,7 +15,7 @@ lives where it does) is [`scripts/README.md`](README.md); don't duplicate its ta
 | `release/` | version bump, artifact validation, npm/consumer-app publish helpers (see below) | `README.md` |
 | `setup/` | `doctor.sh`, `setup.sh`, `setup-toolchain.sh`, `detect-mode.sh`, `sync-skills.sh` | `README.md` |
 | `validation/` | CI gates (`gates/`), C++ commons checks (`commons/`), the seven-lane e2e harness (`e2e/`), plus root-level `verify_default_pool.sh` (cross-language default-value parity check) | [`validation/README.md`](validation/README.md) |
-| `ci/` | `check_agent_skills.py` — the agent-instruction-tree gate (mirror drift + private-coordinate scan; see below). `verify_cpp_desktop_kit.py` — kit tarball contract (proto headers, SCHEMA_LOCK, Windows `zlibstatic`/`bz2`/`libcurl`, sherpa routability). `oss_keyless_telemetry_blast.sh` is retired (CLI lives in RunanywhereAI/RCLI). Windows ARM64 public kits must ship `lib/libcurl.lib`; `v0.20.28` did not (packager only globbed x64-windows-static). | — |
+| `ci/` | `check_agent_skills.py` — the agent-instruction-tree gate (mirror drift + private-coordinate scan; see below). `test_agent_skills.py` — positive and negative cases for every rule in that gate, so a regex that stops matching fails CI. `verify_cpp_desktop_kit.py` — kit tarball contract (proto headers, SCHEMA_LOCK, Windows `zlibstatic`/`bz2`/`libcurl`, sherpa routability). `oss_keyless_telemetry_blast.sh` is retired (CLI lives in RunanywhereAI/RCLI). Windows ARM64 public kits must ship `lib/libcurl.lib`; `v0.20.28` did not (packager only globbed x64-windows-static). | — |
 | `models/` | empty on this branch — a BigVGAN ONNX exporter and a Parakeet CTC prep script have existed here on other commits/branches; a stale `__pycache__` from one of those checkouts may linger locally and is safe to delete | — |
 
 ## Path resolution: every script derives repo root from its own location, never cwd
@@ -78,6 +78,7 @@ Both rules are enforced by `scripts/ci/check_agent_skills.py`, wired into CI as
 ```bash
 scripts/setup/sync-skills.sh              # after editing .claude/skills/
 python3 scripts/ci/check_agent_skills.py  # mirror drift + private-coordinate scan
+python3 scripts/ci/test_agent_skills.py   # every gate rule still matches its shape
 ```
 
 ## Release scripts: why they're this paranoid
@@ -93,6 +94,12 @@ before changing its checks, the full story is there:
   unresolvable `"workspace:*"` dependency; and `@runanywhere/core` 0.20.18 shipped missing
   a generated header that five other shipped headers `#include`. None of those are visible
   to `npm pack`, artifact size, or `nm -gU` — only to this script.
+- **`STAGING_BASE_URL=... validation/gates/check_staging_url.py FILE...`** — refuses a file
+  whose core was built without that backend URL; without it an app that gives neither an
+  API key nor a URL sends no telemetry. `release.yml` and `cpp-desktop-kit.yml` run it
+  before they publish. Run it yourself on every archive with the core in it that you upload
+  to a GitHub Release by hand: the 0.20.37 iOS and Linux files were replaced by hand-built
+  ones that failed exactly this.
 - **`release/bump-consumer-apps.sh <version> [apps-root]`** — bumps and opens a PR against
   each of the six extracted consumer/starter apps once `<version>` is already *published*.
   Refreshes the manifest **and** the ecosystem's real enforcement layer, because editing

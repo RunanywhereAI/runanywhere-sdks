@@ -112,7 +112,8 @@ staging_url_from_local_config() {
     local cfg="core/src/infrastructure/network/development_config.cpp"
     [ -f "${cfg}" ] || die "--env-staging needs the git-ignored development_config.cpp (copy the .template next to it and fill STAGING_BASE_URL)"
     local url
-    url="$(sed -n 's/.*STAGING_BASE_URL = "\([^"]*\)".*/\1/p' "${cfg}" | head -1)"
+    # The template puts a label in front of the URL; files copied before that have none.
+    url="$(sed -n 's/.*STAGING_BASE_URL[^"]*= [^"]*"\([^"]*\)".*/\1/p' "${cfg}" | head -1)"
     case "${url}" in
         ""|YOUR_*) die "STAGING_BASE_URL is not filled in development_config.cpp" ;;
     esac

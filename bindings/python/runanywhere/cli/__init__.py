@@ -59,6 +59,8 @@ def main(argv: Optional[list] = None) -> int:
         # command (NULL get_vendor_id/http_download — Python downloads via urllib, path-based
         # model resolution, MLX-unavailable). Keep normal runs clean; -v restores the full logs.
         os.environ["RUNANYWHERE_LOG_LEVEL"] = "debug" if args.verbose else "error"
+    if args.home:
+        os.environ["RUNANYWHERE_HOME"] = args.home  # before any command looks for a model
     output.set_quiet(args.quiet)
     if getattr(args, "version", False):
         from .. import __version__

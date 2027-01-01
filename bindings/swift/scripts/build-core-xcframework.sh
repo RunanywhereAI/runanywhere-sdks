@@ -459,10 +459,9 @@ collect_protobuf_static_deps() {
                 protobuf_archives+=("${dep}")
                 ;;
         esac
-    # Skip stale Debug output. Everything above builds `--config Release`, but the
-    # iOS build roots use the multi-config Xcode generator, which keeps
-    # `Debug-iphoneos*` directories from any earlier Debug build alongside the
-    # Release ones — and nothing ever cleans them.
+    # Skip stale Debug output. Every build root is single-config Ninja now, but one
+    # left over from the multi-config Xcode generator keeps `Debug-iphoneos*`
+    # directories alongside the Release ones — and nothing ever cleans them.
     #
     # protobuf survives that by accident: its debug archive is `libprotobufd.a`,
     # so the exact names above already exclude it. abseil has no such suffix, so
@@ -471,13 +470,6 @@ collect_protobuf_static_deps() {
     # consuming app with ~1200 "duplicate symbol" errors naming two members of the
     # same archive — a symptom that reads like a corrupted build rather than a
     # glob one predicate short.
-    #
-    # This EXCLUDES Debug rather than allow-listing Release, because the two build
-    # roots are laid out differently and an allow-list silently drops one of them:
-    #   iOS   (multi-config): _deps/absl-build/absl/base/Release-iphoneos/libabsl_base.a
-    #   macOS (single-config): _deps/absl-build/absl/base/libabsl_base.a
-    # A `-path "*/Release-*/*"` filter matches the first and misses the second
-    # entirely, which trips the "no vendored protobuf/abseil archives" guard below.
     done < <(find "${build_root}/_deps" -type f \( \
         -name "libprotobuf.a" -o \
         -name "libprotobuf-lite.a" -o \
@@ -513,13 +505,13 @@ merge_commons_slice() {
     local arch="$4"
     local scratch_dir="${STAGING_DIR}/prepared/${slice_dir}/commons"
     local inputs=(
-        "${build_root}/core/${slice_dir}/librac_commons.a"
-        "${build_root}/_deps/libarchive-build/libarchive/${slice_dir}/libarchive.a"
+        "${build_root}/core/librac_commons.a"
+        "${build_root}/_deps/libarchive-build/libarchive/libarchive.a"
     )
 
     # libcurl was removed from the native HTTP transport, but older dependency
     # graphs may still produce it. Bundle it only when it exists.
-    local bundled_curl="${build_root}/_deps/curl_fetched-build/lib/${slice_dir}/libcurl.a"
+    local bundled_curl="${build_root}/_deps/curl_fetched-build/lib/libcurl.a"
     if [ "${DRY_RUN}" = "1" ] || [ -f "${bundled_curl}" ]; then
         inputs+=("${bundled_curl}")
     fi
@@ -626,23 +618,23 @@ merge_llamacpp_backend_slice() {
     local arch="$4"
     local scratch_dir="${STAGING_DIR}/prepared/${slice_dir}/llamacpp"
     local inputs=(
-        "${build_root}/engines/llamacpp/${slice_dir}/librac_backend_llamacpp.a"
-        "${build_root}/_deps/llamacpp-build/src/${slice_dir}/libllama.a"
-        "${build_root}/_deps/llamacpp-build/common/${slice_dir}/libllama-common.a"
-        "${build_root}/_deps/llamacpp-build/common/${slice_dir}/libllama-common-base.a"
-        "${build_root}/_deps/llamacpp-build/ggml/src/${slice_dir}/libggml.a"
-        "${build_root}/_deps/llamacpp-build/ggml/src/${slice_dir}/libggml-base.a"
-        "${build_root}/_deps/llamacpp-build/ggml/src/${slice_dir}/libggml-cpu.a"
+        "${build_root}/engines/llamacpp/librac_backend_llamacpp.a"
+        "${build_root}/_deps/llamacpp-build/src/libllama.a"
+        "${build_root}/_deps/llamacpp-build/common/libllama-common.a"
+        "${build_root}/_deps/llamacpp-build/common/libllama-common-base.a"
+        "${build_root}/_deps/llamacpp-build/ggml/src/libggml.a"
+        "${build_root}/_deps/llamacpp-build/ggml/src/libggml-base.a"
+        "${build_root}/_deps/llamacpp-build/ggml/src/libggml-cpu.a"
     )
 
-    if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/_deps/llamacpp-build/ggml/src/ggml-metal/${slice_dir}/libggml-metal.a" ]; then
-        inputs+=("${build_root}/_deps/llamacpp-build/ggml/src/ggml-metal/${slice_dir}/libggml-metal.a")
+    if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/_deps/llamacpp-build/ggml/src/ggml-metal/libggml-metal.a" ]; then
+        inputs+=("${build_root}/_deps/llamacpp-build/ggml/src/ggml-metal/libggml-metal.a")
     fi
-    if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/_deps/llamacpp-build/ggml/src/ggml-blas/${slice_dir}/libggml-blas.a" ]; then
-        inputs+=("${build_root}/_deps/llamacpp-build/ggml/src/ggml-blas/${slice_dir}/libggml-blas.a")
+    if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/_deps/llamacpp-build/ggml/src/ggml-blas/libggml-blas.a" ]; then
+        inputs+=("${build_root}/_deps/llamacpp-build/ggml/src/ggml-blas/libggml-blas.a")
     fi
-    if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/_deps/llamacpp-build/vendor/cpp-httplib/${slice_dir}/libcpp-httplib.a" ]; then
-        inputs+=("${build_root}/_deps/llamacpp-build/vendor/cpp-httplib/${slice_dir}/libcpp-httplib.a")
+    if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/_deps/llamacpp-build/vendor/cpp-httplib/libcpp-httplib.a" ]; then
+        inputs+=("${build_root}/_deps/llamacpp-build/vendor/cpp-httplib/libcpp-httplib.a")
     fi
 
     local prepared=()
@@ -699,14 +691,14 @@ merge_onnx_backend_slice() {
     # the sherpa-onnx prebuilt archives out of this slice so consumers linking
     # both RABackendONNX + RABackendSherpa don't see duplicate symbols.
     local inputs=(
-        "${build_root}/engines/onnx/${slice_dir}/librac_backend_onnx.a"
-        "${build_root}/runtimes/onnxrt/${slice_dir}/librac_runtime_onnxrt.a"
+        "${build_root}/engines/onnx/librac_backend_onnx.a"
+        "${build_root}/runtimes/onnxrt/librac_runtime_onnxrt.a"
         "$(find_onnxruntime_ios_archive "${slice_dir}")"
     )
 
     if [ "${RAC_BACKEND_SHERPA}" = "OFF" ]; then
-        if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/engines/sherpa/${slice_dir}/librac_backend_sherpa.a" ]; then
-            inputs+=("${build_root}/engines/sherpa/${slice_dir}/librac_backend_sherpa.a")
+        if [ "${DRY_RUN}" = "1" ] || [ -f "${build_root}/engines/sherpa/librac_backend_sherpa.a" ]; then
+            inputs+=("${build_root}/engines/sherpa/librac_backend_sherpa.a")
         fi
         local sherpa_dir
         if [ "${slice_dir}" = "Release-iphoneos" ]; then
@@ -767,7 +759,7 @@ merge_sherpa_backend_slice() {
     local arch="$4"
     local scratch_dir="${STAGING_DIR}/prepared/${slice_dir}/sherpa"
     local inputs=(
-        "${build_root}/engines/sherpa/${slice_dir}/librac_backend_sherpa.a"
+        "${build_root}/engines/sherpa/librac_backend_sherpa.a"
     )
     local sherpa_dir
 
@@ -821,7 +813,7 @@ merge_mlx_backend_slice() {
     local arch="$4"
     local scratch_dir="${STAGING_DIR}/prepared/${slice_dir}/mlx"
     local inputs=(
-        "${build_root}/engines/mlx/${slice_dir}/librac_backend_mlx.a"
+        "${build_root}/engines/mlx/librac_backend_mlx.a"
     )
 
     local prepared=()
@@ -961,7 +953,7 @@ merge_neurt_backend_slice() {
     # configured, and the shell has no unresolved `U _g_neurt_llm_ops` to satisfy because its
     # vtable slot is NULL.
     local inputs=(
-        "${build_root}/engines/neurt/${slice_dir}/librac_backend_neurt.a"
+        "${build_root}/engines/neurt/librac_backend_neurt.a"
     )
     local _prebuilt_root _archive
     _prebuilt_root="$(neurt_prebuilt_root_for_slice "${slice_dir}")"
@@ -970,7 +962,7 @@ merge_neurt_backend_slice() {
     else
         echo "note: NeuRT prebuilt archives absent — packaging the non-routable shell slice (${slice_dir})" >&2
     fi
-    inputs+=("${build_root}/runtimes/coreml/${slice_dir}/librac_runtime_coreml.a")
+    inputs+=("${build_root}/runtimes/coreml/librac_runtime_coreml.a")
 
     local prepared=()
     local input
@@ -1208,10 +1200,9 @@ run cmake --build --preset macos-release --target "${macos_build_targets[@]}" --
 # 3. Locate archives and package each target as an xcframework with both
 #    device + simulator slices.
 #
-# Under the Xcode generator, static-library targets land at
-#   ${CMAKE_BINARY_DIR}/<source-subdir>/Release-iphoneos/lib<target>.a
-# and
-#   ${CMAKE_BINARY_DIR}/<source-subdir>/Release-iphonesimulator/lib<target>.a
+# Static-library targets land at
+#   ${CMAKE_BINARY_DIR}/<source-subdir>/lib<target>.a
+# in one build root per slice.
 # ────────────────────────────────────────────────────────────────────────────
 DEV_BIN="${REPO_ROOT}/build/ios-device"
 SIM_BIN="${REPO_ROOT}/build/ios-simulator"
@@ -1219,8 +1210,8 @@ MAC_BIN="${REPO_ROOT}/build/macos-release"
 
 # find_lib <subdir-under-bin> <libname>
 find_lib() {
-    local dev_path="${DEV_BIN}/$1/Release-iphoneos/$2"
-    local sim_path="${SIM_BIN}/$1/Release-iphonesimulator/$2"
+    local dev_path="${DEV_BIN}/$1/$2"
+    local sim_path="${SIM_BIN}/$1/$2"
     if [ "${DRY_RUN}" = "1" ]; then
         # In dry-run mode the files don't exist; emit placeholders so
         # downstream `run xcodebuild -create-xcframework` still prints
@@ -1728,8 +1719,9 @@ build_mlx_runtime_xcframework() {
     # simulator slice; Cmlx finds it by CFBundleIdentifier in allFrameworks.
     # The static runtime has a strong undefined reference to its C anchor, so
     # dead-strip cannot discard the resource framework. Swift-generated
-    # Bundle.module accessors in swift-crypto and swift-transformers still
-    # require their platform-neutral bundles at the application resource root.
+    # Bundle.module accessors in swift-crypto, swift-transformers and
+    # mlx-audio-swift still require their platform-neutral bundles at the
+    # application resource root.
     run rm -rf "${resources}"
     run mkdir -p "${resources}"
     run rm -rf "${metal_output}"
@@ -1753,6 +1745,7 @@ build_mlx_runtime_xcframework() {
         -output "${metal_output}"
     run normalize_xcframework_info_plist "${metal_output}"
     run cp -R "${device_build_dir}/swift-crypto_Crypto.bundle" "${resources}/"
+    run cp -R "${device_build_dir}/MLXAudio_MLXAudioTTS.bundle" "${resources}/"
     run cp -R "${device_build_dir}/swift-transformers_Hub.bundle" "${resources}/"
     stage_mlx_runtime_notices \
         "${device_scratch}/checkouts" \
@@ -1780,11 +1773,10 @@ COMMONS_MAC_LIB="${STAGING_DIR}/Release-macos/librac_commons.a"
 merge_commons_slice "${DEV_BIN}" "Release-iphoneos" "${COMMONS_DEV_LIB}" "arm64"
 merge_commons_slice "${SIM_BIN}" "Release-iphonesimulator" "${COMMONS_SIM_LIB}" "arm64"
 merge_commons_macos_slice "${MAC_BIN}" "${COMMONS_MAC_LIB}" "arm64"
-# CMake's Xcode generator disambiguates duplicate object basenames with a
-# checkout-path-derived digest. Keep the reviewed, pinned collision inventory
-# explicit so a new upstream content-addressed member fails closed.
-run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${COMMONS_DEV_LIB}" parser=2
-run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${COMMONS_SIM_LIB}" parser=2
+# Ninja keeps object names as they are. Expect no member named after a
+# checkout-path-derived digest, so one that appears fails closed.
+run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${COMMONS_DEV_LIB}"
+run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${COMMONS_SIM_LIB}"
 run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${COMMONS_MAC_LIB}"
 sanitize_and_validate_archive_host_paths "${COMMONS_DEV_LIB}" "ios-device RACommons"
 sanitize_and_validate_archive_host_paths "${COMMONS_SIM_LIB}" "ios-simulator RACommons"
@@ -1799,13 +1791,8 @@ LLAMACPP_MAC_LIB="${STAGING_DIR}/Release-macos/librac_backend_llamacpp.a"
 merge_llamacpp_backend_slice "${DEV_BIN}" "Release-iphoneos" "${LLAMACPP_DEV_LIB}" "arm64"
 merge_llamacpp_backend_slice "${SIM_BIN}" "Release-iphonesimulator" "${LLAMACPP_SIM_LIB}" "arm64"
 merge_llamacpp_backend_macos_slice "${MAC_BIN}" "${LLAMACPP_MAC_LIB}" "arm64"
-# llama.cpp unity-builds models/*.cpp, so src/models/llama.cpp no
-# longer collides with src/llama.cpp. The remaining stems are still doubled.
-LLAMACPP_HASHED_MEMBER_INVENTORY=(
-    ggml=2 ggml-cpu=2 ggml-metal-device=2 quants=2 repack=2
-)
-run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${LLAMACPP_DEV_LIB}" "${LLAMACPP_HASHED_MEMBER_INVENTORY[@]}"
-run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${LLAMACPP_SIM_LIB}" "${LLAMACPP_HASHED_MEMBER_INVENTORY[@]}"
+run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${LLAMACPP_DEV_LIB}"
+run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${LLAMACPP_SIM_LIB}"
 run python3 "${ARCHIVE_MEMBER_NORMALIZER}" "${LLAMACPP_MAC_LIB}"
 sanitize_and_validate_archive_host_paths "${LLAMACPP_DEV_LIB}" "ios-device RABackendLLAMACPP"
 sanitize_and_validate_archive_host_paths "${LLAMACPP_SIM_LIB}" "ios-simulator RABackendLLAMACPP"
@@ -1846,7 +1833,7 @@ if [ "${RAC_BACKEND_SHERPA}" = "ON" ]; then
     SHERPA_DEV_LIB="${STAGING_DIR}/Release-iphoneos/librac_backend_sherpa.a"
     SHERPA_SIM_LIB="${STAGING_DIR}/Release-iphonesimulator/librac_backend_sherpa.a"
     SHERPA_MAC_LIB="${STAGING_DIR}/Release-macos/librac_backend_sherpa.a"
-    if [ "${DRY_RUN}" = "1" ] || [ -f "${DEV_BIN}/engines/sherpa/Release-iphoneos/librac_backend_sherpa.a" ]; then
+    if [ "${DRY_RUN}" = "1" ] || [ -f "${DEV_BIN}/engines/sherpa/librac_backend_sherpa.a" ]; then
         merge_sherpa_backend_slice "${DEV_BIN}" "Release-iphoneos" "${SHERPA_DEV_LIB}" "arm64"
         merge_sherpa_backend_slice "${SIM_BIN}" "Release-iphonesimulator" "${SHERPA_SIM_LIB}" "arm64"
         merge_sherpa_backend_macos_slice "${MAC_BIN}" "${SHERPA_MAC_LIB}" "arm64"
@@ -1883,7 +1870,7 @@ if [ "${RAC_BACKEND_NEURT}" = "ON" ]; then
     NEURT_DEV_LIB="${STAGING_DIR}/Release-iphoneos/librac_backend_neurt.a"
     NEURT_SIM_LIB="${STAGING_DIR}/Release-iphonesimulator/librac_backend_neurt.a"
     NEURT_MAC_LIB="${STAGING_DIR}/Release-macos/librac_backend_neurt.a"
-    if [ "${DRY_RUN}" = "1" ] || [ -f "${DEV_BIN}/engines/neurt/Release-iphoneos/librac_backend_neurt.a" ]; then
+    if [ "${DRY_RUN}" = "1" ] || [ -f "${DEV_BIN}/engines/neurt/librac_backend_neurt.a" ]; then
         merge_neurt_backend_slice "${DEV_BIN}" "Release-iphoneos" "${NEURT_DEV_LIB}" "arm64"
         merge_neurt_backend_slice "${SIM_BIN}" "Release-iphonesimulator" "${NEURT_SIM_LIB}" "arm64"
         merge_neurt_backend_macos_slice "${MAC_BIN}" "${NEURT_MAC_LIB}" "arm64"
@@ -1973,6 +1960,7 @@ sync_react_native_frameworks() {
         "${rn_mlx}/Resources/RunAnywhereMLXMetalDevice.bundle" \
         "${rn_mlx}/Resources/RunAnywhereMLXMetalSimulator.bundle" \
         "${rn_mlx}/Resources/swift-crypto_Crypto.bundle" \
+        "${rn_mlx}/Resources/MLXAudio_MLXAudioTTS.bundle" \
         "${rn_mlx}/Resources/swift-transformers_Hub.bundle" \
         "${rn_mlx}/ThirdPartyNotices" \
         "${rn_mlx}/Frameworks"
@@ -1987,6 +1975,7 @@ sync_react_native_frameworks() {
         run cp -R "${DEST}/RunAnywhereMLXMetal.xcframework" "${rn_mlx}/Binaries/"
         run cp -R \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-crypto_Crypto.bundle" \
+            "${DEST}/RunAnywhereMLXRuntimeResources/MLXAudio_MLXAudioTTS.bundle" \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-transformers_Hub.bundle" \
             "${rn_mlx}/Resources/"
         run cp -R \
@@ -1997,7 +1986,7 @@ sync_react_native_frameworks() {
 
 # Copy locally built XCFrameworks into each Flutter plugin's package-owned
 # native directory. Core/LlamaCPP/ONNX support CocoaPods and SwiftPM; MLX is
-# CocoaPods-only so its Hub/Crypto bundles land at the application root.
+# CocoaPods-only so its Audio/Crypto/Hub bundles land at the application root.
 # Remove the superseded ios/Frameworks copies; active package contracts
 # reference ios/<package>/Frameworks only.
 #
@@ -2082,6 +2071,7 @@ sync_flutter_frameworks() {
         "${flutter_mlx_resources}/RunAnywhereMLXMetalDevice.bundle" \
         "${flutter_mlx_resources}/RunAnywhereMLXMetalSimulator.bundle" \
         "${flutter_mlx_resources}/swift-crypto_Crypto.bundle" \
+        "${flutter_mlx_resources}/MLXAudio_MLXAudioTTS.bundle" \
         "${flutter_mlx_resources}/swift-transformers_Hub.bundle" \
         "${flutter_mlx_root}/ThirdPartyNotices"
 
@@ -2094,6 +2084,7 @@ sync_flutter_frameworks() {
         run cp -R "${DEST}/RunAnywhereMLXMetal.xcframework" "${flutter_mlx}/"
         run cp -R \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-crypto_Crypto.bundle" \
+            "${DEST}/RunAnywhereMLXRuntimeResources/MLXAudio_MLXAudioTTS.bundle" \
             "${DEST}/RunAnywhereMLXRuntimeResources/swift-transformers_Hub.bundle" \
             "${flutter_mlx_resources}/"
         run cp -R \

@@ -95,8 +95,12 @@ Your code rarely picks hardware. Engines register what they can run, and the hig
 The fastest way to feel it. Install, load, generate, all local:
 
 ```bash
-pip install runanywhere
+git clone https://github.com/RunanywhereAI/runanywhere-sdks.git
+cd runanywhere-sdks
+# Follow the Install section in bindings/python/README.md (code generation, Sherpa-ONNX, wheel repair)
 ```
+
+`runanywhere` is not on PyPI yet, so install from source by following the [Python SDK README](bindings/python/README.md#install) (CMake, a C++ toolchain, generated IDL bindings, Sherpa-ONNX, and wheel repair on Windows/Linux).
 
 ```python
 import runanywhere as ra
@@ -234,7 +238,10 @@ dependencies:
   runanywhere_llamacpp: ^0.20.27  # LLM/VLM text generation
   # runanywhere_onnx: ^0.20.27    # STT, TTS, VAD, voice agent
   # runanywhere_mlx: ^0.20.27     # Apple-native LLM/VLM/STT/TTS/embeddings
-  # runanywhere_qhexrt: ^0.20.27  # Snapdragon Hexagon NPU
+  # Snapdragon Hexagon NPU: runanywhere_qhexrt is published on its own, older version
+  # line; see bindings/flutter/packages/runanywhere_qhexrt/ for the pub.dev version
+  # and the native payload, which is not in this repo. The copy in this tree is a
+  # member of the bindings/flutter workspace and builds against the core in this checkout.
 ```
 
 [Documentation](https://docs.runanywhere.ai/flutter/introduction) · [Source](bindings/flutter/)
@@ -365,13 +372,9 @@ result = ra.llm.generate("Capital of France? One word.")
 print(result.text, result.tokens_per_second)   # "Paris" 41.2
 ```
 
-Namespaces per modality (`llm`, `vlm`, `stt`, `tts`, `vad`, `embeddings`, `rag`, `models`), an `a`-prefixed async twin for every blocking verb, structured output and tool calling, with prebuilt wheels that bundle the native runtime. CUDA is available as an opt-in source build.
+Namespaces per modality (`llm`, `vlm`, `stt`, `tts`, `vad`, `embeddings`, `rag`, `models`), an `a`-prefixed async twin for every blocking verb, structured output and tool calling. There are no prebuilt wheels yet, so install from source as below; CUDA is an opt-in source build.
 
-Install via pip:
-
-```bash
-pip install runanywhere==0.20.27
-```
+Install from the root of a clone of this repo (`runanywhere` is not on PyPI yet, so there is no wheel to download) by following the [Python SDK README](bindings/python/README.md#install) — including IDL codegen, Sherpa-ONNX, and wheel repair on Windows/Linux.
 
 [Source](bindings/python/)
 
@@ -420,12 +423,12 @@ irm https://raw.githubusercontent.com/RunanywhereAI/wally/main/install.ps1 | iex
 | **React Native** | iOS, Android | Beta | npm (`@runanywhere/core`) | [docs.runanywhere.ai/react-native](https://docs.runanywhere.ai/react-native/introduction) |
 | **Web** | Chromium, Safari, Firefox | Beta | npm (`@runanywhere/web`) | [SDK README](bindings/web/) |
 | **Electron** | Windows x64 desktop | Preview | [Build from source](bindings/electron/) | [SDK README](bindings/electron/) |
-| **Python** | Windows, macOS, Linux | Alpha | pip (`runanywhere`) | [SDK README](bindings/python/) |
+| **Python** | Windows, macOS, Linux | Alpha | [Build from source](bindings/python/) (`pip install ./bindings/python`) | [SDK README](bindings/python/) |
 | **wally** | macOS, Linux, Windows | Stable | install script | [wally](https://github.com/RunanywhereAI/wally) |
 
-All SDKs ship on one version line, currently **0.20.37**, from a single C++ core. Pin the same version across the core package and its backends. See [Releases](https://github.com/RunanywhereAI/runanywhere-sdks/releases) for what is published today.
+All SDKs ship on one version line, currently **0.21.0**, from a single C++ core. Pin the same version across the core package and its backends. See [Releases](https://github.com/RunanywhereAI/runanywhere-sdks/releases) for what is published today.
 
-<!-- TEMP: install pins stay on 0.20.27 until v0.20.37 is on the package registries. -->
+<!-- TEMP: install pins stay on 0.20.27 until v0.21.0 is on the package registries. -->
 
 ---
 
@@ -529,7 +532,11 @@ Available on the Kotlin, Flutter, and React Native SDKs. Snapdragon (Android arm
 The Python SDK and wally both expose the local runtime as a drop-in OpenAI API, so anything that speaks the OpenAI client works against models running on your machine:
 
 ```bash
-pip install "runanywhere[server]"
+# See bindings/python/README.md#install first (Windows and Linux require a repaired wheel)
+# macOS (Apple Silicon):
+python3 -m pip install "./bindings/python[server]"
+# Windows (use python) and Linux:
+# python3 -m pip install "<repaired wheel>[server]"
 runanywhere serve        # http://127.0.0.1:8000
 ```
 
@@ -556,7 +563,7 @@ The Console is the control plane for on-device AI fleets. SDKs authenticate with
 - **Analytics**: usage, latency, and errors per modality across the fleet.
 - **Benchmarks**: compare local models against hosted providers.
 
-The Console is optional. Every SDK runs fully offline without an API key, and telemetry is scoped per modality when enabled.
+The Console is optional: inference runs on the device with or without an API key, and works offline. Without a key, the SDKs start in development mode and send usage telemetry without an account (model names, timings, token counts, error messages and device details, not prompts, responses, audio or images). Electron with `environment: 'production'` sends nothing without a key, and React Native with only a URL means production, which refuses to start without one. The Python SDK sends it only with `environment=Environment.DEVELOPMENT`; its default sends nothing without a key, and all of its telemetry needs the `rag` extra (protobuf). A build from source without a backend URL sends nothing without a key either.
 
 ---
 

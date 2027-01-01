@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -54,6 +55,7 @@
 #include "model_bridge.h"
 #include "proto_bridge.h"
 #include "speech_bridge.h"
+#include "telemetry_bridge.h"
 #include "tool_bridge.h"
 #include "vlm_bridge.h"
 #include "voice_bridge.h"
@@ -94,15 +96,9 @@
 #include "rac/desktop/rac_desktop.h"
 #include "rac/infrastructure/device/rac_device_identity.h"
 #include "rac/infrastructure/device/rac_device_manager.h"
-#include "rac/infrastructure/events/rac_sdk_event_stream.h"
-#include "rac/infrastructure/http/rac_http_client.h"
-#include "rac/infrastructure/http/rac_http_transport.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
-#include "rac/infrastructure/network/rac_client_info.h"
 #include "rac/infrastructure/network/rac_dev_config.h"
-#include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
-#include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 #include "rac/lifecycle/rac_sdk_init.h"
 #endif
 
@@ -147,13 +143,7 @@ using rac_electron::RunNativeCall;
 // The adapter struct is caller-owned and must outlive rac_shutdown().
 rac_platform_adapter_t g_adapter;
 std::atomic<bool> g_initialized{false};
-
-#ifdef RAC_ELECTRON_HAVE_DESKTOP
-// Owns the telemetry manager for the process lifetime so the flush at shutdown
-// can deliver through our HTTP callback before teardown. Guarded by
-// g_handles_mutex on create/destroy.
-rac_telemetry_manager_t* g_telemetry_manager = nullptr;
-#endif
+std::mutex g_lifecycle_mutex;  // held while the runtime starts or shuts down
 
 // Handles are exposed to JS as small integer ids. LLM and VLM components use
 // distinct rac_*_component_destroy calls, so they live in separate maps.
@@ -460,6 +450,8 @@ Napi::Value Initialize(const Napi::CallbackInfo& info) {
         (info.Length() > 1 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : secure;
 
     return RunNativeCall(env, "rac_init", [secure, base]() -> rac_result_t {
+        // After a crash all windows start the next host at once. One does it, the others wait.
+        const std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
         if (g_initialized.load())
             return RAC_SUCCESS;
 
@@ -646,86 +638,11 @@ Napi::Value HfTokenConfigured(const Napi::CallbackInfo& info) {
 // A behavioral port of rcli's bootstrap (rcli/src/bootstrap.cpp)
 // and the Electron/Python-mirrored module.cpp. The desktop adapter linked into
 // commons provides the libcurl transport, so telemetry HTTP is delivered
-// entirely in C++ (rac_http_client_* over the registered transport) — never on
-// the JS thread. Phase-1/2 proto requests are built in TS (ts-proto sdk_init)
-// and handed in as Buffers. The two-phase init runs on an AsyncWorker so the
-// auth network round-trip never blocks the utility-host JS event loop.
+// entirely in C++ (telemetry_bridge.cpp) — never on the JS thread. Phase-1/2
+// proto requests are built in TS (ts-proto sdk_init) and handed in as Buffers.
+// The two-phase init runs on an AsyncWorker so the auth network round-trip
+// never blocks the utility-host JS event loop.
 // =============================================================================
-
-// Delivers a queued telemetry batch over the desktop HTTP transport. Wired via
-// rac_telemetry_manager_set_http_callback (user_data = the manager); reports
-// the outcome back through rac_telemetry_manager_http_complete. Runs on
-// commons' telemetry thread — pure C++, never touches JS or a
-// ThreadSafeFunction.
-void electron_telemetry_http_callback(void* user_data, const char* endpoint, const char* json_body,
-                                      size_t json_length, rac_bool_t requires_auth) {
-    auto* manager = static_cast<rac_telemetry_manager_t*>(user_data);
-    const char* base_url = rac_state_get_base_url();
-    if (base_url == nullptr || base_url[0] == '\0' ||
-        rac_http_transport_is_registered() != RAC_TRUE) {
-        if (manager)
-            rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
-                                                "telemetry transport unavailable");
-        return;
-    }
-
-    char url[2048] = {};
-    if (rac_build_url(base_url, endpoint, url, sizeof(url)) < 0) {
-        if (manager)
-            rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
-                                                "telemetry URL build failed");
-        return;
-    }
-
-    std::vector<rac_http_header_kv_t> headers;
-    const rac_http_header_kv_t* defaults = nullptr;
-    size_t default_count = 0;
-    if (rac_http_default_headers(&defaults, &default_count) == RAC_SUCCESS && defaults) {
-        headers.assign(defaults, defaults + default_count);
-    }
-    std::string auth_value;
-    if (requires_auth == RAC_TRUE) {
-        const char* token = rac_auth_get_access_token();
-        if (token && token[0] != '\0') {
-            auth_value = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", auth_value.c_str()});
-        }
-    }
-
-    rac_http_client_t* client = nullptr;
-    if (rac_http_client_create(&client) != RAC_SUCCESS) {
-        if (manager)
-            rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
-                                                "telemetry client create failed");
-        return;
-    }
-
-    rac_http_request_t request = {};
-    request.method = "POST";
-    request.url = url;
-    request.headers = headers.empty() ? nullptr : headers.data();
-    request.header_count = headers.size();
-    request.body_bytes = reinterpret_cast<const uint8_t*>(json_body);
-    request.body_len = json_length;
-    request.timeout_ms = rac_env_default_http_timeout_ms(rac_state_get_environment());
-    request.follow_redirects = RAC_FALSE;
-
-    rac_http_response_t response = {};
-    const rac_result_t rc = rac_http_request_send(client, &request, &response);
-    rac_http_client_destroy(client);
-
-    const bool ok = rc == RAC_SUCCESS && response.status >= 200 && response.status < 300;
-    std::string body;
-    if (response.body_bytes && response.body_len > 0) {
-        body.assign(reinterpret_cast<const char*>(response.body_bytes), response.body_len);
-    }
-    if (manager) {
-        rac_telemetry_manager_http_complete(manager, ok ? RAC_TRUE : RAC_FALSE,
-                                            body.empty() ? nullptr : body.c_str(),
-                                            ok ? nullptr : "telemetry POST failed");
-    }
-    rac_http_response_free(&response);
-}
 
 // The auth manager's persistence vtable, backed by the same secure store the
 // public `secure` namespace uses (DPAPI on Windows, owner-only files
@@ -773,74 +690,6 @@ int auth_storage_delete(const char* key, void*) {
     return g_adapter.secure_delete(key, g_adapter.user_data) == RAC_SUCCESS ? 0 : -1;
 }
 
-// Commons flushes on batch size and on a five-second timeout, but that timeout
-// is only evaluated when the next event arrives — a queue that goes quiet holds
-// its events until shutdown, and a crash loses them. This thread is the wall
-// clock commons does not have.
-constexpr std::chrono::seconds kTelemetryFlushInterval{30};
-std::thread g_telemetry_flush_thread;
-std::condition_variable g_telemetry_flush_cv;
-std::mutex g_telemetry_flush_mutex;
-bool g_telemetry_flush_stop = false;
-
-void telemetry_flush_thread_start() {
-    if (g_telemetry_flush_thread.joinable())
-        return;
-    {
-        std::lock_guard<std::mutex> lock(g_telemetry_flush_mutex);
-        g_telemetry_flush_stop = false;
-    }
-    g_telemetry_flush_thread = std::thread([]() {
-        for (;;) {
-            std::unique_lock<std::mutex> lock(g_telemetry_flush_mutex);
-            if (g_telemetry_flush_cv.wait_for(lock, kTelemetryFlushInterval,
-                                              [] { return g_telemetry_flush_stop; })) {
-                return;
-            }
-            lock.unlock();
-            rac_telemetry_manager_t* manager = nullptr;
-            {
-                std::lock_guard<std::mutex> handles(g_handles_mutex);
-                manager = g_telemetry_manager;
-            }
-            if (manager)
-                rac_telemetry_manager_flush(manager);
-        }
-    });
-}
-
-void telemetry_flush_thread_stop() {
-    if (!g_telemetry_flush_thread.joinable())
-        return;
-    {
-        std::lock_guard<std::mutex> lock(g_telemetry_flush_mutex);
-        g_telemetry_flush_stop = true;
-    }
-    g_telemetry_flush_cv.notify_all();
-    g_telemetry_flush_thread.join();
-}
-
-// Detach + destroy the telemetry manager. Flush first (while the transport is
-// up) so the last batch is delivered; then detach the sink so no shutdown-time
-// event routes to a torn-down transport.
-void telemetry_teardown_flush() {
-    std::lock_guard<std::mutex> lock(g_handles_mutex);
-    if (g_telemetry_manager)
-        rac_events_flush_telemetry_sink();
-}
-void telemetry_teardown_destroy() {
-    rac_telemetry_manager_t* mgr = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_handles_mutex);
-        mgr = g_telemetry_manager;
-        g_telemetry_manager = nullptr;
-    }
-    if (mgr) {
-        rac_events_set_telemetry_sink(nullptr);
-        rac_telemetry_manager_destroy(mgr);
-    }
-}
-
 // devicePersistentId(): the persistent per-device UUID commons mints.
 Napi::Value DevicePersistentId(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -861,15 +710,20 @@ Napi::Value DevStagingBaseUrl(const Napi::CallbackInfo& info) {
     return Napi::String::New(env, "");
 }
 
+// The phase 2 request of a start without the sign-in. retryControlPlane() runs it.
+// JS thread only.
+std::optional<std::vector<uint8_t>> g_waiting_phase2;
+
 // Runs transport-register + state seed + telemetry sink + two-phase init off
-// the JS thread; resolves with the serialized SdkInitResult bytes.
+// the JS thread; resolves with the serialized SdkInitResult bytes. Without the
+// sign-in it stops after phase 1.
 class ControlPlaneWorker : public Napi::AsyncWorker {
    public:
     ControlPlaneWorker(Napi::Env env, int32_t environment, std::string api_key,
                        std::string base_url, std::string device_id, std::string platform,
                        std::string sdk_version, std::string sdk_binding, std::string app_identifier,
                        std::string app_name, std::string app_version, std::vector<uint8_t> phase1,
-                       std::vector<uint8_t> phase2)
+                       std::vector<uint8_t> phase2, bool sign_in)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           env_(environment),
@@ -883,7 +737,8 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
           app_name_(std::move(app_name)),
           app_version_(std::move(app_version)),
           phase1_(std::move(phase1)),
-          phase2_(std::move(phase2)) {}
+          phase2_(std::move(phase2)),
+          sign_in_(sign_in) {}
 
     Napi::Promise Promise() { return deferred_.Promise(); }
 
@@ -899,10 +754,9 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
             return;
         }
 
-        // Runtime state first (auth/device/telemetry read env + creds from it),
-        // then the copied SDK configuration + client info.
-        rac_state_initialize(env, api_key_.c_str(), base_url_.c_str(), device_id_.c_str());
-
+        // The configuration first, because it is what checks the URL and the key:
+        // a key must not go to an http:// backend in production. Then the runtime
+        // state, which auth, device and telemetry read them from.
         rac_sdk_config_t cfg = {};
         cfg.environment = env;
         cfg.api_key = api_key_.c_str();
@@ -914,7 +768,13 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
         cfg.client_info.app_identifier = app_identifier_.c_str();
         cfg.client_info.app_name = app_name_.c_str();
         cfg.client_info.app_version = app_version_.c_str();
-        rac_sdk_init(&cfg);
+        const rac_validation_result_t validation = rac_sdk_init(&cfg);
+        if (validation != RAC_VALIDATION_OK) {
+            code_ = RAC_ERROR_INVALID_CONFIGURATION;
+            err_ = rac_validation_error_message(validation);
+            return;
+        }
+        rac_state_initialize(env, api_key_.c_str(), base_url_.c_str(), device_id_.c_str());
 
         // Auth persistence must be installed before phase 1: phase 1 writes the
         // API key and base URL through this same vtable.
@@ -924,36 +784,35 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
         // Restore tokens from the previous run. A miss is first launch; anything
         // else is a real storage failure worth reporting, but not worth refusing
         // to start over — the handshake below just re-authenticates.
-        const int load_rc = rac_auth_load_stored_tokens();
+        const int load_rc = sign_in_ ? rac_auth_load_stored_tokens() : RAC_SUCCESS;
         if (load_rc != RAC_SUCCESS && load_rc != RAC_ERROR_FILE_NOT_FOUND) {
             RAC_LOG_WARNING("Electron", "stored auth tokens unreadable (%d); re-authenticating",
                             load_rc);
         }
 
-        {
-            std::lock_guard<std::mutex> lock(g_handles_mutex);
-            if (!g_telemetry_manager) {
-                g_telemetry_manager = rac_telemetry_manager_create(
-                    env, device_id_.c_str(), platform_.c_str(), sdk_version_.c_str());
-                if (g_telemetry_manager) {
-                    rac_telemetry_manager_set_device_info(
-                        g_telemetry_manager, rac_desktop_device_model(), rac_desktop_os_version());
-                    rac_telemetry_manager_set_http_callback(
-                        g_telemetry_manager, electron_telemetry_http_callback, g_telemetry_manager);
-                    rac_events_set_telemetry_sink(g_telemetry_manager);
-                }
-            }
-        }
-        telemetry_flush_thread_start();
+        rac_electron::StartTelemetry(env, device_id_.c_str(), platform_.c_str(),
+                                     sdk_version_.c_str());
 
         rac_proto_buffer_t p1out;
         rac_proto_buffer_init(&p1out);
         rac_result_t rc = rac_sdk_init_phase1_proto(phase1_.data(), phase1_.size(), &p1out);
+        if (rc == RAC_SUCCESS && p1out.size > 0) {
+            // Phase 1 answers with an empty result, or with the error that stopped it.
+            result_.assign(p1out.data, p1out.data + p1out.size);
+            ok_ = true;
+        }
         rac_proto_buffer_free(&p1out);
+        if (ok_)
+            return;
         if (rc != RAC_SUCCESS) {
             code_ = rc;
             details_ = current_rac_error_details();
             err_ = "sdk_init_phase1 failed: " + std::to_string(rc);
+            return;
+        }
+
+        if (!sign_in_) {
+            ok_ = true;
             return;
         }
 
@@ -994,6 +853,7 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
     std::string api_key_, base_url_, device_id_, platform_, sdk_version_, sdk_binding_;
     std::string app_identifier_, app_name_, app_version_;
     std::vector<uint8_t> phase1_, phase2_, result_;
+    bool sign_in_;
     std::string err_;
     std::string details_;
     bool ok_ = false;
@@ -1001,20 +861,22 @@ class ControlPlaneWorker : public Napi::AsyncWorker {
 };
 
 // configureControlPlane(env, apiKey, baseUrl, deviceId, platform, sdkVersion,
-//   sdkBinding, appIdentifier, appName, appVersion, phase1Bytes, phase2Bytes)
-//   -> Promise<Buffer>  (serialized SdkInitResult)
+//   sdkBinding, appIdentifier, appName, appVersion, phase1Bytes, phase2Bytes,
+//   signIn = true) -> Promise<Buffer>  (serialized SdkInitResult)
+// With signIn false, phase 2 and the sign-in wait for retryControlPlane().
 Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!g_initialized.load()) {
         Napi::Error::New(env, "not initialized").ThrowAsJavaScriptException();
         return env.Undefined();
     }
+    // info[12] is undefined when it was left out.
     if (info.Length() < 12 || !info[0].IsNumber() || !info[10].IsTypedArray() ||
-        !info[11].IsTypedArray()) {
+        !info[11].IsTypedArray() || !(info[12].IsUndefined() || info[12].IsBoolean())) {
         Napi::TypeError::New(env,
                              "configureControlPlane(env, apiKey, baseUrl, deviceId, platform, "
                              "sdkVersion, sdkBinding, appIdentifier, appName, appVersion, "
-                             "phase1Bytes, phase2Bytes) bad args")
+                             "phase1Bytes, phase2Bytes, signIn?) bad args")
             .ThrowAsJavaScriptException();
         return env.Undefined();
     }
@@ -1025,10 +887,14 @@ Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
     Napi::Uint8Array p2 = info[11].As<Napi::Uint8Array>();
     std::vector<uint8_t> phase1(p1.Data(), p1.Data() + p1.ByteLength());
     std::vector<uint8_t> phase2(p2.Data(), p2.Data() + p2.ByteLength());
+    const bool sign_in = info[12].IsUndefined() || info[12].As<Napi::Boolean>().Value();
+    g_waiting_phase2.reset();
+    if (!sign_in)
+        g_waiting_phase2 = phase2;
 
     auto* worker = new ControlPlaneWorker(env, info[0].As<Napi::Number>().Int32Value(), str(1),
                                           str(2), str(3), str(4), str(5), str(6), str(7), str(8),
-                                          str(9), std::move(phase1), std::move(phase2));
+                                          str(9), std::move(phase1), std::move(phase2), sign_in);
     Napi::Promise promise = worker->Promise();
     worker->Queue();
     return promise;
@@ -1039,31 +905,33 @@ Napi::Value ConfigureControlPlane(const Napi::CallbackInfo& info) {
 // The recovery path for a run that started offline: commons re-runs the auth
 // handshake using the api key and base URL it already cached, then flushes the
 // telemetry queued during the offline window. Idempotent — an authenticated
-// process gets the fast path with no network round-trip.
+// process gets the fast path with no network round-trip. After a start without
+// the sign-in it runs phase 2, which also registers the device and fetches the
+// model assignments.
 Napi::Value RetryControlPlane(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!g_initialized.load()) {
         Napi::Error::New(env, "not initialized").ThrowAsJavaScriptException();
         return env.Undefined();
     }
+    if (g_waiting_phase2) {
+        std::vector<uint8_t> phase2 = std::move(*g_waiting_phase2);
+        g_waiting_phase2.reset();
+        return rac_electron::RunProtoCall(
+            env, "sdk_init_phase2", [phase2 = std::move(phase2)](rac_proto_buffer_t* out) {
+                return rac_sdk_init_phase2_proto(phase2.data(), phase2.size(), out);
+            });
+    }
     return rac_electron::RunProtoCall(env, "sdk_retry_http", [](rac_proto_buffer_t* out) {
         return rac_sdk_retry_http_proto(out);
     });
 }
 
-// telemetryFlush() -> Promise<void>. Drains the queue through the same HTTP
-// callback the periodic thread uses; commons keeps a failed batch in its retry
-// queue rather than dropping it.
+// telemetryFlush() -> Promise<void>. Resolves once the backend answered for the
+// queued events; commons keeps a failed batch in its retry queue.
 Napi::Value TelemetryFlush(const Napi::CallbackInfo& info) {
     return RunNativeCall(info.Env(), "telemetry_flush", []() -> rac_result_t {
-        rac_telemetry_manager_t* manager = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(g_handles_mutex);
-            manager = g_telemetry_manager;
-        }
-        if (!manager)
-            return RAC_SUCCESS;  // no control plane configured; nothing queued
-        rac_telemetry_manager_flush(manager);
+        rac_electron::FlushTelemetry();
         return RAC_SUCCESS;
     });
 }
@@ -2700,6 +2568,7 @@ Napi::Value UnloadTtsVoice(const Napi::CallbackInfo& info) {
 // =============================================================================
 Napi::Value Shutdown(const Napi::CallbackInfo& info) {
     return RunNativeCall(info.Env(), "rac_shutdown", []() -> rac_result_t {
+        const std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
         if (g_initialized.exchange(false)) {
             // Drop the download progress callback and the storage analyzer before
             // anything else: commons must not hold a pointer into this addon once
@@ -2768,17 +2637,11 @@ Napi::Value Shutdown(const Napi::CallbackInfo& info) {
                 g_inflight.clear();
             }
 #ifdef RAC_ELECTRON_HAVE_DESKTOP
-            // Join the periodic flusher before the final flush so no batch is
-            // in flight when the manager is destroyed below.
-            telemetry_flush_thread_stop();
-            // Flush queued telemetry while the HTTP transport is still registered
-            // (rac_shutdown() tears it down first, which would drop the last batch).
-            telemetry_teardown_flush();
+            rac_electron::HoldTelemetryAccount();
 #endif
             rac_shutdown();
 #ifdef RAC_ELECTRON_HAVE_DESKTOP
-            // Detach + destroy the telemetry manager after the runtime is down.
-            telemetry_teardown_destroy();
+            rac_electron::StopTelemetry();
 #endif
         }
         return RAC_SUCCESS;
@@ -2826,8 +2689,8 @@ Napi::Value SecureGet(const Napi::CallbackInfo& info) {
     if (!g_adapter.secure_get)
         return env.Null();
     std::string key = info[0].As<Napi::String>().Utf8Value();
-    // A miss is not a failure: resolve null rather than reject, which is what the
-    // synchronous version returned and what every caller still expects.
+    // A miss is not a failure: resolve null rather than reject. Any other error
+    // rejects, so a key that could not be read is never taken for an absent one.
     auto value = std::make_shared<std::string>();
     auto found = std::make_shared<bool>(false);
     return RunNativeCall(
@@ -2841,7 +2704,7 @@ Napi::Value SecureGet(const Napi::CallbackInfo& info) {
             }
             if (out)
                 rac_free(out);
-            return RAC_SUCCESS;
+            return rc == RAC_ERROR_FILE_NOT_FOUND ? RAC_SUCCESS : rc;
         },
         [value, found](Napi::Env e) -> Napi::Value {
             if (!*found)

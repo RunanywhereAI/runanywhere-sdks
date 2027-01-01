@@ -11,6 +11,9 @@ import {
   requireNativeModule,
 } from '../../../native';
 
+/** Header length of the WAV files the core writes (`rac_audio_utils.h`). */
+const WAV_HEADER_SIZE = 44;
+
 function requireAudioNative() {
   if (!isNativeModuleAvailable()) {
     throw SDKException.nativeModuleUnavailable();
@@ -59,6 +62,17 @@ export function float32ToWav(
 }
 
 /**
+ * Quantize Float32 mono PCM to Int16 PCM: the samples of {@link float32ToWav}
+ * without its header.
+ */
+export function float32ToPcm16(
+  float32Bytes: ArrayBuffer,
+  sampleRate: number
+): ArrayBuffer {
+  return float32ToWav(float32Bytes, sampleRate).slice(WAV_HEADER_SIZE);
+}
+
+/**
  * Namespace bundle so the helpers can be attached to the public `RunAnywhere`
  * object (`RunAnywhere.pcm16ToFloat32(...)`) the same way other extensions are.
  */
@@ -67,4 +81,5 @@ export const AudioConvert = {
   pcm16ToFloat32Samples,
   pcm16ToWav,
   float32ToWav,
+  float32ToPcm16,
 };

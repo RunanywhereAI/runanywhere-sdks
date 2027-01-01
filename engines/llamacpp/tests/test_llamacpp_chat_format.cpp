@@ -1,7 +1,8 @@
 /**
  * @file test_llamacpp_chat_format.cpp
  * @brief Prompt rendering and reply parsing for models whose chat template
- *        llama_chat_apply_template does not know (Muse Glimmer, Inkling 2, Gemma 4).
+ *        llama_chat_apply_template does not know (Muse Glimmer, Inkling 2, Gemma 4),
+ *        and for known ones with a thinking switch (Qwen 3, Qwen 3.5, LFM3, Nemotron 3).
  *
  * Runs on the template files in the pinned llama.cpp source, so it needs no
  * weights. Replies are fed one byte at a time, which is harsher than real
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -156,6 +158,46 @@ void test_template_with_thinking_switch() {
     }
 }
 
+/** llama_chat_apply_template knows the markup of these, but not their thinking switch. */
+void test_known_template_with_thinking_switch(const char* template_file, const char* opener) {
+    std::printf("%s\n", template_file);
+    const auto format = ChatFormat::for_template(read_template(template_file));
+    expect("format is available", format != nullptr);
+    if (!format) {
+        return;
+    }
+    expect("callers may send this markup themselves", format->known_to_llama());
+    expect("a request that may think keeps the old path",
+           format->start({{"user", "Hi", {}}}, false) == nullptr);
+
+    const auto start = [&] {
+        return format->start({{"system", "Be brief.", {}},
+                              {"user", "My name is Priya.", {}},
+                              {"assistant", "Hello Priya.", {}},
+                              {"user", "What is my name?", {}}},
+                             true);
+    };
+    const auto exchange = start();
+    expect("messages render", exchange != nullptr);
+    if (!exchange) {
+        return;
+    }
+    const std::string prompt = exchange->prompt();
+    for (const char* part :
+         {"Be brief.", "My name is Priya.", "Hello Priya.", "What is my name?"}) {
+        expect(part, prompt.find(part) != std::string::npos);
+    }
+    expect_equal("starts in the answer",
+                 prompt.substr(prompt.size() - std::min(prompt.size(), std::strlen(opener))),
+                 opener);
+    expect_equal("answer", run(*exchange, "Priya \xC3\xA9"), "Priya \xC3\xA9");
+    // The two spellings tool calls arrive in: the SDK's own and the one these models learnt.
+    const std::string call =
+        "<tool_call>{\"tool\":\"t\",\"arguments\":{}}</tool_call>"
+        "<tool_call>\n<function=t>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>";
+    expect_equal("tool calls stay as written", run(*start(), call), call);
+}
+
 /** A turn marker the user typed must not open a turn. */
 void test_user_text_is_never_a_marker() {
     llama_model_params params = llama_model_default_params();
@@ -204,7 +246,7 @@ void test_stop_inside_a_long_chunk() {
 }
 
 void test_known_templates_keep_their_path() {
-    for (const char* name : {"Qwen-Qwen3-0.6B.jinja", "LFM2.5-Instruct.jinja"}) {
+    for (const char* name : {"Qwen-Qwen2.5-7B-Instruct.jinja", "LFM2.5-Instruct.jinja"}) {
         expect(name, ChatFormat::for_template(read_template(name)) == nullptr);
     }
     expect("no template", ChatFormat::for_template("") == nullptr);
@@ -226,6 +268,13 @@ int main() {
                  "<|message_model|><|content_text|>51 \xC3\xA9<|end_message|>",
                  "<|message_model|><|content_thinking|>17*3", "<|content_text|>"});
     test_template_with_thinking_switch();
+    test_known_template_with_thinking_switch("Qwen-Qwen3-0.6B.jinja",
+                                             "assistant\n<think>\n\n</think>\n\n");
+    test_known_template_with_thinking_switch("Qwen3.5-4B.jinja",
+                                             "assistant\n<think>\n\n</think>\n\n");
+    test_known_template_with_thinking_switch("LFM3.jinja", "assistant\n<think></think>");
+    test_known_template_with_thinking_switch("NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja",
+                                             "assistant\n<think></think>");
     test_user_text_is_never_a_marker();
     test_stop_inside_a_long_chunk();
     test_known_templates_keep_their_path();

@@ -14,7 +14,7 @@
  * tears it down when the last subscriber detaches, fanning each decoded
  * event out to every active `Flow` collector.
  *
- * Semantics (matched to Swift's HandleStreamAdapter exactly):
+ * Fan-out semantics:
  *   * The first subscriber installs one C callback registration.
  *   * Subsequent subscribers fan out from the same registration — all
  *     share the single registered trampoline.
@@ -118,22 +118,15 @@ class HandleStreamAdapter<Handle : Any, Event : Message<*, *>>(
      * dispatcher never blocks. Mirrors Swift's `AsyncStream` (default
      * `.unbounded`) and the React Native generateStream queue — a slow
      * collector grows its own buffer rather than losing events.
+     *
+     * Refused registration fails every waiting collector with [IllegalStateException].
+     * Swift's nonthrowing AsyncStream logs the refusal and finishes normally.
      */
     fun stream(): Flow<Event> =
         callbackFlow<Event> {
             val fanOut = fanOutFor(streamKey, handle, register, unregister, quiesce, decodeEvent, isTerminalEvent)
             val channel: SendChannel<Event> = channel
-            val added = fanOut.attach(channel)
-            if (!added) {
-                close(
-                    IllegalStateException(
-                        "HandleStreamAdapter[$streamKey]: register() returned " +
-                            "INVALID_CALLBACK_ID — C-side registration failed.",
-                    ),
-                )
-                return@callbackFlow
-            }
-
+            fanOut.attach(channel)
             awaitClose { fanOut.detach(channel) }
         }.buffer(
             // Per-collector unbounded buffer. Matches Swift's `AsyncStream`
@@ -203,10 +196,7 @@ class HandleStreamAdapter<Handle : Any, Event : Message<*, *>>(
         private var installState: InstallState = InstallState.NOT_INSTALLED
 
         /**
-         * Attach a collector. Returns `true` on success; returns `false`
-         * (and leaves the fan-out state unchanged) if this was the
-         * first subscriber AND the C-side registration failed, so the
-         * caller can propagate the error to its own flow.
+         * Attach a collector. A refused install closes all waiting channels with the cause.
          *
          * Swift parity (mlt-002): the collector is appended to
          * `collectors` BEFORE the C `register()` call runs, and
@@ -214,7 +204,7 @@ class HandleStreamAdapter<Handle : Any, Event : Message<*, *>>(
          * attacher takes the `INSTALLING` role and performs the C-side
          * registration; concurrent attachers join as plain subscribers.
          */
-        fun attach(channel: SendChannel<Event>): Boolean {
+        fun attach(channel: SendChannel<Event>) {
             val installer: Boolean =
                 synchronized(lock) {
                     collectors.add(channel)
@@ -232,7 +222,7 @@ class HandleStreamAdapter<Handle : Any, Event : Message<*, *>>(
                     }
                 }
 
-            if (!installer) return true
+            if (!installer) return
 
             // The C registration runs OUTSIDE the lock so that
             //   1. a synchronously-fired first callback that re-enters
@@ -242,23 +232,8 @@ class HandleStreamAdapter<Handle : Any, Event : Message<*, *>>(
             //      the installer's lock acquisition.
             val id = register(handle) { bytes -> broadcast(bytes) }
             if (id == INVALID_CALLBACK_ID) {
-                // Roll back: drop EVERY collector that joined the
-                // in-flight install (installer + joiners that appended
-                // while we were INSTALLING), reset state to NOT_INSTALLED
-                // so a fresh first subscriber can retry cleanly, then
-                // close every snapshotted channel OUTSIDE the lock.
-                //
-                // Mirrors Swift's `install()` rollback at
-                // HandleStreamAdapter.swift:189-207 which calls
-                // `lockedState.continuations.removeAll()` and
-                // `installation = .notInstalled`, then finishes every
-                // pending continuation. Without dropping joiners here,
-                // their flows hang forever in `awaitClose` on a fan-out
-                // that has no live C registration to feed it.
-                //
-                // Lock-ordering rule (mirrors decode-failure path in
-                // broadcast()): snapshot + clear under the lock, then
-                // RELEASE the lock before closing channels.
+                // Reset before notifying all waiting collectors so they can retry immediately.
+                // Close channels outside the lock because cleanup can re-enter detach().
                 val snapshot: List<SendChannel<Event>> =
                     synchronized(lock) {
                         val s = collectors.toList()
@@ -266,13 +241,17 @@ class HandleStreamAdapter<Handle : Any, Event : Message<*, *>>(
                         installState = InstallState.NOT_INSTALLED
                         s
                     }
-                for (c in snapshot) c.close()
-                return false
+                val error =
+                    IllegalStateException(
+                        "HandleStreamAdapter[${storeKey.streamKey}]: register() returned " +
+                            "INVALID_CALLBACK_ID — C-side registration failed.",
+                    )
+                for (c in snapshot) c.close(error)
+                return
             }
-            return synchronized(lock) {
+            synchronized(lock) {
                 callbackId = id
                 installState = InstallState.INSTALLED
-                true
             }
         }
 

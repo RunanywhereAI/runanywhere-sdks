@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import * as path from 'node:path';
 
 import type { RunAnywhereMain as RunAnywhereMainClass, RunAnywhereMainOptions } from '../../dist/process/main';
+import { isReportReceipt } from '../../dist/process/rpc';
 
 // If electron isn't installed (resolve throws), skip the whole file gracefully.
 let electronPath: string | null = null;
@@ -234,6 +235,22 @@ test('kill() kills the child and the next connect() re-forks', { skip: SKIP }, (
   assert.equal(state.forks.length, 2, 're-forked after kill');
 });
 
+test('the late exit of a killed host does not reach the renderer of the next one', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const exitCodes: number[] = [];
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js', onExit: (c) => exitCodes.push(c) });
+  const wc = fakeWebContents();
+  m.connect(asWebContents(wc));
+  m.kill();
+  assert.equal(wc.sent.length, 1, 'the renderer knows before it gets the next port');
+  m.connect(asWebContents(wc));
+  state.forks[0].child.emit('exit', 0);
+  assert.equal(wc.sent.length, 1);
+  assert.deepEqual(exitCodes, [0]);
+  m.connect(asWebContents(wc));
+  assert.equal(state.forks.length, 2, 'the replacement is kept');
+});
+
 test('child exit clears the child, notifies onExit, and re-forks on reconnect', { skip: SKIP }, () => {
   const { RunAnywhereMain, state } = freshMain();
   let exitCode: number | null = null;
@@ -258,6 +275,83 @@ test('child exit sends runanywhere-host-exited to every connected renderer', { s
     assert.ok(msg, 'renderer notified of host exit');
     assert.equal(msg.args[0], 9, 'exit code forwarded');
   }
+});
+
+for (const [name, messages, signedOut] of [
+  ['signed out of', [{ ready: true }, { signedOut: true }], '1'],
+  ['signed in to again', [{ signedOut: true }, { signedOut: false }], undefined],
+  ['never signed out of', [null, 'signedOut', { signedOut: 'yes' }], undefined],
+] as const) {
+  test(`a host that the app ${name} tells the next one`, { skip: SKIP }, () => {
+    const { RunAnywhereMain, state } = freshMain();
+    const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+    m.connect(asWebContents(fakeWebContents()));
+    for (const message of messages) state.forks[0].child.emit('message', message);
+    for (const next of [1, 2]) {
+      state.forks[next - 1].child.emit('exit', 1);
+      m.connect(asWebContents(fakeWebContents()));
+      assert.equal(state.forks[next].opts.env.RUNANYWHERE_SIGNED_OUT, signedOut);
+    }
+  });
+}
+
+test('a host is told that its report is kept, one that was replaced is not', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+  const receipts = (fork: number) =>
+    state.forks[fork].child.posts.map(({ msg }) => msg).filter(isReportReceipt).length;
+  m.connect(asWebContents(fakeWebContents()));
+  state.forks[0].child.emit('message', { ready: true });
+  assert.equal(receipts(0), 0);
+  state.forks[0].child.emit('message', { signedOut: true });
+  state.forks[0].child.emit('message', { signedOut: false });
+  assert.equal(receipts(0), 2);
+  m.kill();
+  m.connect(asWebContents(fakeWebContents()));
+  state.forks[0].child.emit('message', { signedOut: true });
+  assert.deepEqual([receipts(0), receipts(1)], [2, 0]);
+});
+
+test('every window is told of a shutdown before the host may answer the one that asked', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+  const windows = [fakeWebContents(), fakeWebContents(), fakeWebContents()];
+  for (const wc of windows) m.connect(asWebContents(wc));
+  windows[2].destroyed = true;
+  const { child } = state.forks[0];
+  const toldFirst: number[] = [];
+  const post = child.postMessage.bind(child);
+  child.postMessage = (msg, transfer) => {
+    toldFirst.push(windows.filter((wc) => wc.sent.length > 0).length);
+    post(msg, transfer);
+  };
+  child.emit('message', { endedRun: 'run-1' });
+  assert.deepEqual(
+    windows.map((wc) => wc.sent),
+    [...Array(2).fill([{ channel: 'runanywhere-host-shut-down', args: ['run-1'] }]), []]
+  );
+  assert.deepEqual(toldFirst, [2]);
+  assert.ok(isReportReceipt(child.posts.at(-1)?.msg));
+
+  m.kill();
+  m.connect(asWebContents(windows[0]));
+  windows[0].sent.length = 0;
+  child.emit('message', { endedRun: 'run-1' });
+  assert.deepEqual(windows[0].sent, [], 'a host that was replaced is over anyway');
+});
+
+test('a killed host does not undo the sign-out of the one that replaced it', { skip: SKIP }, () => {
+  const { RunAnywhereMain, state } = freshMain();
+  const m = new RunAnywhereMain({ hostPath: '/x/host.js' });
+  m.connect(asWebContents(fakeWebContents()));
+  m.kill();
+  m.connect(asWebContents(fakeWebContents()));
+  state.forks[1].child.emit('message', { signedOut: true });
+  state.forks[0].child.emit('message', { signedOut: false });
+  m.kill();
+  state.forks[0].child.emit('message', { signedOut: false });
+  m.connect(asWebContents(fakeWebContents()));
+  assert.equal(state.forks[2].opts.env.RUNANYWHERE_SIGNED_OUT, '1');
 });
 
 test('a destroyed renderer is not notified on host exit', { skip: SKIP }, () => {

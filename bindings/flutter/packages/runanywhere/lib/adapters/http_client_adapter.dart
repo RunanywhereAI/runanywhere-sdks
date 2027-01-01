@@ -96,10 +96,10 @@ class HttpClientResponse {
   bool get isSuccess => statusCode >= 200 && statusCode < 300;
 }
 
-/// Immutable config snapshot shipped to the worker isolate for each
-/// request. Keeps the adapter thread-safe.
-class _HttpRequestSpec {
-  const _HttpRequestSpec({
+/// One request as it goes to the native client: immutable, so it can be shipped
+/// to the worker isolate.
+class HttpRequestSpec {
+  const HttpRequestSpec({
     required this.method,
     required this.url,
     required this.headers,
@@ -131,6 +131,10 @@ class _HttpRequestResult {
   final Uint8List body;
   final int elapsedMs;
 }
+
+/// Sends one request through the native HTTP client.
+typedef HttpTransport =
+    Future<HttpClientResponse> Function(HttpRequestSpec request);
 
 class _HttpAdapterSnapshot {
   const _HttpAdapterSnapshot({
@@ -184,6 +188,13 @@ class HTTPClientAdapter {
   int _timeoutMs = defaultTimeoutMs;
 
   int _configurationGeneration = 0;
+
+  /// The adapter's two native calls. Unit tests replace them because they run
+  /// without the native library.
+  @visibleForTesting
+  HttpTransport transport = _sendNative;
+  @visibleForTesting
+  Map<String, String> Function() defaultHeaders = _commonsDefaultHeaders;
 
   // Per-request token resolver (injected by auth bridge to avoid a
   // cyclic import between this adapter and DartBridgeAuth).
@@ -251,7 +262,7 @@ class HTTPClientAdapter {
     bool followRedirects = true,
   }) async {
     final requestHeaders = headers ?? const <String, String>{};
-    final spec = _HttpRequestSpec(
+    final spec = HttpRequestSpec(
       method: method.toUpperCase(),
       url: url,
       headers: requestHeaders,
@@ -265,30 +276,13 @@ class HTTPClientAdapter {
       ),
     );
     _logger.debug('${spec.method} HTTP request');
-    // Commons HTTP now routes through platform transports:
-    //   - iOS: URLSession via RACommons.xcframework (H3)
-    //   - Android: OkHttp via librac_commons_jni.so (H4)
-    //   - Desktop / other: libcurl fallback inside commons
-    // The former Android-HTTPS bypass via `dart:io HttpClient` has been
-    // removed now that commons HTTP is functional on Android (B02/H1).
-    final res = await Isolate.run<_HttpRequestResult>(
-      () => _sendBlocking(spec),
-    );
-    if (res.rc != 0) {
-      throw HttpClientException(
-        'rac_http_request_send failed with code ${res.rc}',
-        statusCode: res.status,
-      );
-    }
-    return HttpClientResponse(
-      statusCode: res.status,
-      headers: res.headers,
-      bodyBytes: res.body,
-      elapsedMs: res.elapsedMs,
-    );
+    return transport(spec);
   }
 
   /// Send a request resolving SDK URL / auth / default header rules.
+  ///
+  /// [heldToken] is an access token the caller kept from earlier. It is used
+  /// only when there is no current one, as after a shutdown.
   Future<HttpClientResponse> send({
     required String method,
     required String path,
@@ -297,6 +291,7 @@ class HTTPClientAdapter {
     bool requiresAuth = false,
     int? timeoutMs,
     bool followRedirects = true,
+    String? heldToken,
   }) async {
     final snapshot = _snapshot();
     if (snapshot.baseURL.isEmpty) {
@@ -309,6 +304,7 @@ class HTTPClientAdapter {
       path: path,
       extra: headers,
       requiresAuth: requiresAuth,
+      heldToken: heldToken,
     );
     _requireCurrentConfiguration(snapshot.generation);
     final encodedBody = _encodeBody(body);
@@ -436,9 +432,7 @@ class HTTPClientAdapter {
     if (path.startsWith('http://') || path.startsWith('https://')) {
       return path;
     }
-    final base = configuredBaseURL.endsWith('/')
-        ? configuredBaseURL.substring(0, configuredBaseURL.length - 1)
-        : configuredBaseURL;
+    final base = configuredBaseURL.replaceFirst(RegExp(r'/+$'), '');
     final endpoint = path.startsWith('/') ? path : '/$path';
     return '$base$endpoint';
   }
@@ -465,21 +459,27 @@ class HTTPClientAdapter {
     required String path,
     required Map<String, String>? extra,
     required bool requiresAuth,
+    required String? heldToken,
   }) async {
     // flutter-core-006: pull canonical SDK headers from commons via FFI
     // (`rac_http_default_headers`) so every SDK ships the same
     // X-SDK-Client / X-SDK-Version / Content-Type / Accept set. X-Platform
     // is intentionally not in the commons list (it is platform-specific) so
     // we apply it here.
-    final headers = _commonsDefaultHeaders();
+    final headers = defaultHeaders();
     headers['X-Platform'] = SDKConstants.platform;
 
-    final token = await resolveAccessToken(
+    final currentToken = await resolveAccessToken(
       requiresAuth: requiresAuth,
       cachedAccessToken: snapshot.accessToken,
       tokenResolver: snapshot.tokenResolver,
       onResolverError: (_) => _logger.debug('Token resolver failed'),
     );
+    final hasCurrentToken = currentToken != null && currentToken.isNotEmpty;
+    final token = !requiresAuth || hasCurrentToken ? currentToken : heldToken;
+    if (requiresAuth && (token == null || token.isEmpty)) {
+      throw HttpClientException('Not signed in');
+    }
     headers.addAll(
       buildAuthHeaders(apiKey: snapshot.apiKey, accessToken: token),
     );
@@ -504,40 +504,6 @@ class HTTPClientAdapter {
       throw HttpClientException(
         'HTTP adapter lifetime changed before request dispatch',
       );
-    }
-  }
-
-  /// Snapshot of commons' canonical `rac_http_default_headers` list.
-  ///
-  /// The returned map is mutable; callers append `X-Platform` and per-request
-  /// overlays.
-  Map<String, String> _commonsDefaultHeaders() {
-    final defaultHeadersFn = RacNative.bindings.rac_http_default_headers;
-    final kvsOut = calloc<ffi.Pointer<RacHttpHeaderKv>>();
-    final countOut = calloc<ffi.Size>();
-    try {
-      final rc = defaultHeadersFn(kvsOut, countOut);
-      if (rc != RacResultCodes.success) {
-        throw StateError('rac_http_default_headers failed: $rc');
-      }
-      final kvs = kvsOut.value;
-      if (kvs == ffi.nullptr) {
-        throw StateError('rac_http_default_headers returned a null list');
-      }
-      final count = countOut.value;
-      final headers = <String, String>{};
-      for (var i = 0; i < count; i++) {
-        final kv = (kvs + i).ref;
-        if (kv.name == ffi.nullptr || kv.value == ffi.nullptr) continue;
-        headers[kv.name.toDartString()] = kv.value.toDartString();
-      }
-      if (headers.isEmpty) {
-        throw StateError('rac_http_default_headers returned an empty list');
-      }
-      return headers;
-    } finally {
-      calloc.free(kvsOut);
-      calloc.free(countOut);
     }
   }
 
@@ -577,10 +543,65 @@ class HttpClientException implements Exception {
 }
 
 // ============================================================================
-// Blocking FFI worker (runs on helper isolate)
+// Native calls
 // ============================================================================
 
-_HttpRequestResult _sendBlocking(_HttpRequestSpec spec) {
+/// Snapshot of commons' canonical `rac_http_default_headers` list.
+///
+/// The returned map is mutable; callers append `X-Platform` and per-request
+/// overlays.
+Map<String, String> _commonsDefaultHeaders() {
+  final defaultHeadersFn = RacNative.bindings.rac_http_default_headers;
+  final kvsOut = calloc<ffi.Pointer<RacHttpHeaderKv>>();
+  final countOut = calloc<ffi.Size>();
+  try {
+    final rc = defaultHeadersFn(kvsOut, countOut);
+    if (rc != RacResultCodes.success) {
+      throw StateError('rac_http_default_headers failed: $rc');
+    }
+    final kvs = kvsOut.value;
+    if (kvs == ffi.nullptr) {
+      throw StateError('rac_http_default_headers returned a null list');
+    }
+    final count = countOut.value;
+    final headers = <String, String>{};
+    for (var i = 0; i < count; i++) {
+      final kv = (kvs + i).ref;
+      if (kv.name == ffi.nullptr || kv.value == ffi.nullptr) continue;
+      headers[kv.name.toDartString()] = kv.value.toDartString();
+    }
+    if (headers.isEmpty) {
+      throw StateError('rac_http_default_headers returned an empty list');
+    }
+    return headers;
+  } finally {
+    calloc.free(kvsOut);
+    calloc.free(countOut);
+  }
+}
+
+/// Commons routes the request to the platform transport: URLSession on iOS,
+/// OkHttp on Android, libcurl on desktop.
+Future<HttpClientResponse> _sendNative(HttpRequestSpec request) async {
+  final res = await Isolate.run<_HttpRequestResult>(
+    () => _sendBlocking(request),
+  );
+  if (res.rc != 0) {
+    throw HttpClientException(
+      'rac_http_request_send failed with code ${res.rc}',
+      statusCode: res.status,
+    );
+  }
+  return HttpClientResponse(
+    statusCode: res.status,
+    headers: res.headers,
+    bodyBytes: res.body,
+    elapsedMs: res.elapsedMs,
+  );
+}
+
+/// Runs on a helper isolate because the native call blocks.
+_HttpRequestResult _sendBlocking(HttpRequestSpec spec) {
   final bindings = RacNative.bindings;
 
   final clientOut = calloc<ffi.Pointer<ffi.Void>>();

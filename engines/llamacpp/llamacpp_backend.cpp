@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llamacpp_logging.h"
+#include "llamacpp_token_text.h"
 // llama.cpp b9180 puts the model-memory fitting helper + status enum in a
 // dedicated header (common/fit.h). Include it explicitly so callers don't
 // rely on incidental re-export from common.h.
@@ -301,10 +302,51 @@ bool LlamaCppTextGeneration::is_ready_locked() const {
 
 void LlamaCppTextGeneration::clear_prompt_cache() {
     cached_prompt_tokens_.clear();
+    prompt_checkpoint_ = {};
     if (context_) {
         if (llama_memory_t mem = llama_get_memory(context_)) {
             llama_memory_clear(mem, true);
         }
+    }
+}
+
+void LlamaCppTextGeneration::save_prompt_checkpoint(size_t token_count) {
+    prompt_checkpoint_ = {};
+    try {
+        std::vector<uint8_t> state(
+            llama_state_seq_get_size_ext(context_, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        if (!state.empty() &&
+            llama_state_seq_get_data_ext(context_, state.data(), state.size(), 0,
+                                         LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state.size()) {
+            prompt_checkpoint_ = {std::move(state), token_count};
+        }
+    } catch (const std::bad_alloc&) {
+        RAC_LOG_WARNING("LLM.LlamaCpp", "No memory for the prompt checkpoint; continuing without");
+    }
+}
+
+bool LlamaCppTextGeneration::restore_prompt_checkpoint() {
+    const auto& [state, token_count] = prompt_checkpoint_;
+    try {
+        if (state.empty() ||
+            llama_state_seq_set_data_ext(context_, state.data(), state.size(), 0,
+                                         LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != state.size() ||
+            !llama_memory_seq_rm(llama_get_memory(context_), 0,
+                                 static_cast<llama_pos>(token_count), -1)) {
+            return false;
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    cached_prompt_tokens_.resize(token_count);
+    return true;
+}
+
+void LlamaCppTextGeneration::leave_prompt_cache() {
+    if (prompt_checkpoint_.state.empty()) {
+        cached_prompt_tokens_.clear();
+    } else {
+        clear_prompt_cache();
     }
 }
 
@@ -731,11 +773,13 @@ std::string LlamaCppTextGeneration::build_prompt(const TextGenerationRequest& re
         // below, which collapses the whole conversation into one turn — the model
         // then answers as if it had no history.
         //
-        // None of these belong to a ChatFormat template, so there they are user text.
-        if (!chat_format_ && (request.prompt.find("<|im_start|>") != std::string::npos ||
-                              request.prompt.find("<|begin_of_text|>") != std::string::npos ||
-                              request.prompt.find("<start_of_turn>") != std::string::npos ||
-                              request.prompt.find("[INST]") != std::string::npos)) {
+        // Templates llama_chat_apply_template does not know use none of these, so there
+        // they are user text.
+        const bool may_be_preformatted = !chat_format_ || chat_format_->known_to_llama();
+        if (may_be_preformatted && (request.prompt.find("<|im_start|>") != std::string::npos ||
+                                    request.prompt.find("<|begin_of_text|>") != std::string::npos ||
+                                    request.prompt.find("<start_of_turn>") != std::string::npos ||
+                                    request.prompt.find("[INST]") != std::string::npos)) {
             RAC_LOG_INFO("LLM.LlamaCpp",
                          "Prompt already contains chat template tokens, using as-is (len=%zu)",
                          request.prompt.length());
@@ -1029,12 +1073,12 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
             break;
         }
 
-        // The reply parser needs the model's own markup, so special tokens are
-        // rendered for it; everywhere else they stay hidden.
+        // The reply parser needs the model's own markup, so every special token is
+        // rendered for it.
         const std::string new_token_chars =
             chat_exchange_ ? chat_exchange_->feed(
                                  common_token_to_piece(context_, new_token_id, true), new_token_id)
-                           : common_token_to_piece(context_, new_token_id, false);
+                           : runanywhere::llamacpp_internal::reply_token_text(vocab, new_token_id);
 
         partial_utf8_buffer.append(new_token_chars);
         const size_t valid_upto =
@@ -1233,10 +1277,12 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
 
     // Exact repeats can use the final-prompt logits restored by the prior
     // request's terminal cleanup. A shorter prompt ends before those logits,
-    // so its final token must be decoded again.
+    // and a restored checkpoint has none, so the final token must be decoded
+    // again.
     size_t decode_start = common_prefix;
-    if (decode_start == tokens_list.size() && cached_prompt_tokens_.size() != tokens_list.size() &&
-        decode_start > 0) {
+    const bool has_final_logits = cached_prompt_tokens_.size() == tokens_list.size() &&
+                                  prompt_checkpoint_.state.empty();
+    if (decode_start == tokens_list.size() && !has_final_logits && decode_start > 0) {
         --decode_start;
     }
 
@@ -1273,11 +1319,30 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
                  prompt_tokens - static_cast<int>(decode_start), n_batch);
     llama_batch batch = llama_batch_init(n_batch, 0, 1);
 
+    // The next turn repeats this prompt except for its last few tokens, which
+    // open the reply and are rendered differently once the reply is history.
+    // A checkpoint the prompt already starts from stays valid.
+    if (decode_start == 0) {
+        prompt_checkpoint_ = {};
+    }
+    // Only on CPU and Metal: llama.cpp moves the state in a destructor, where a failed
+    // allocation ends the process. These two need only a few kilobytes of lists there;
+    // the other backends allocate staging buffers for the tensors themselves.
+    constexpr int kReplyOpeningTokens = 32;
+    const DeviceType device = backend_->get_device_type();
+    const bool can_checkpoint = device == DeviceType::CPU || device == DeviceType::METAL;
+    const bool needs_checkpoint = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
+    const int checkpoint_at =
+        can_checkpoint && needs_checkpoint ? prompt_tokens - kReplyOpeningTokens : 0;
+
     const auto prefill_start = std::chrono::steady_clock::now();
-    for (int chunk_start = static_cast<int>(decode_start); chunk_start < prompt_tokens;
-         chunk_start += n_batch) {
+    for (int chunk_start = static_cast<int>(decode_start), chunk_end = 0;
+         chunk_start < prompt_tokens; chunk_start = chunk_end) {
         batch.n_tokens = 0;
-        int chunk_end = std::min(chunk_start + n_batch, prompt_tokens);
+        chunk_end = std::min(chunk_start + n_batch, prompt_tokens);
+        if (chunk_start < checkpoint_at) {
+            chunk_end = std::min(chunk_end, checkpoint_at);
+        }
         bool is_last_chunk = (chunk_end == prompt_tokens);
 
         for (int i = chunk_start; i < chunk_end; i++) {
@@ -1291,6 +1356,9 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
             llama_batch_free(batch);
             clear_prompt_cache();
             return false;
+        }
+        if (chunk_end == checkpoint_at) {
+            save_prompt_checkpoint(static_cast<size_t>(checkpoint_at));
         }
     }
     cached_prompt_tokens_ = tokens_list;
@@ -1384,6 +1452,8 @@ bool LlamaCppTextGeneration::generate_stream(const TextGenerationRequest& reques
                 batch.n_tokens = 0;
                 rac_batch_add(batch, tokens_list.back(), prompt_tokens - 1, {0}, true);
                 prompt_cache_valid = llama_decode(context_, batch) == 0;
+            } else {
+                prompt_cache_valid = restore_prompt_checkpoint();
             }
         } else {
             prompt_cache_valid = false;
@@ -1466,7 +1536,7 @@ bool LlamaCppTextGeneration::append_context(const std::string& text) {
         return false;
     }
 
-    cached_prompt_tokens_.clear();
+    leave_prompt_cache();
     llama_memory_t mem = llama_get_memory(context_);
     const llama_pos start_pos = mem ? (llama_memory_seq_pos_max(mem, 0) + 1) : 0;
 
@@ -1529,7 +1599,7 @@ LlamaCppTextGeneration::generate_from_context(const TextGenerationRequest& reque
 
     cancel_requested_.store(false);
     decode_failed_ = false;
-    cached_prompt_tokens_.clear();
+    leave_prompt_cache();
 
     const std::string prompt = build_prompt(request);
 
@@ -1667,6 +1737,7 @@ nlohmann::json LlamaCppTextGeneration::get_model_info() const {
 bool LlamaCppTextGeneration::recreate_context() {
     RAC_LOG_INFO("LLM.LlamaCpp", "Recreating context to accommodate LoRA adapters");
     cached_prompt_tokens_.clear();
+    prompt_checkpoint_ = {};
 
     // Free existing sampler and context
     if (sampler_) {

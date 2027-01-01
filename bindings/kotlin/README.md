@@ -26,13 +26,13 @@ Add dependencies to your app module's `build.gradle.kts`:
 ```kotlin
 dependencies {
     // Core SDK (required)
-    implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.37")
+    implementation("io.github.sanchitmonga22:runanywhere-sdk:0.20.27")
 
     // LLM support via llama.cpp (~34 MB)
-    implementation("io.github.sanchitmonga22:runanywhere-llamacpp:0.20.37")
+    implementation("io.github.sanchitmonga22:runanywhere-llamacpp:0.20.27")
 
     // Optional: STT, TTS, VAD via ONNX/Sherpa (~25 MB)
-    implementation("io.github.sanchitmonga22:runanywhere-onnx:0.20.37")
+    implementation("io.github.sanchitmonga22:runanywhere-onnx:0.20.27")
 }
 ```
 
@@ -151,7 +151,7 @@ See [RunanywhereAI/runanywhere-android](https://github.com/RunanywhereAI/runanyw
 
 ## Privacy
 
-Inference runs on-device after models are downloaded. Network access is used for SDK authentication, model downloads, and optional analytics — prompts, responses, and audio are not sent to the cloud for inference by default.
+Inference runs on-device after models are downloaded. Network access is used for SDK authentication, model downloads, and usage telemetry (model names, timings, token counts, error messages and device details). Without an API key, telemetry is sent without an account. Prompts, responses, audio, and images are not sent to the cloud for inference by default.
 
 Compliance with regulations such as HIPAA or GDPR depends on your deployment, data handling practices, and backend configuration. Review your architecture and consult legal counsel for regulated use cases.
 

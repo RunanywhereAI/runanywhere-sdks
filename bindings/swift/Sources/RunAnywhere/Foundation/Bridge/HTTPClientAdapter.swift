@@ -38,8 +38,8 @@ public actor HTTPClientAdapter {
     private var nextConfigurationGeneration: UInt64 = 0
     private let logger = SDKLogger(category: "HTTPClientAdapter")
 
-    /// Concurrent queue used to run the blocking `rac_http_client_*`
-    /// request off the Swift concurrency pool.
+    /// Concurrent queue for the blocking calls into commons (requests and token
+    /// renewals), off the Swift concurrency pool.
     private static let executionQueue = DispatchQueue(
         label: "com.runanywhere.sdk.httpclient.adapter",
         qos: .userInitiated,
@@ -107,12 +107,20 @@ public actor HTTPClientAdapter {
         try await execute(method: "GET", path: path, body: nil, requiresAuth: requiresAuth)
     }
 
-    /// Raw-JSON-string post. Used by telemetry and auth.
+    /// Raw-JSON-string post.
     public func post(_ path: String, json: String, requiresAuth: Bool = false) async throws -> Data {
+        try await post(path, json: json, requiresAuth: requiresAuth, heldToken: nil)
+    }
+
+    /// Post for telemetry. `heldToken` is the access token a shutdown kept for its
+    /// last batches; it is used only when there is no current one.
+    func post(_ path: String, json: String, requiresAuth: Bool, heldToken: String?) async throws -> Data {
         guard let data = json.data(using: .utf8) else {
             throw SDKException(code: .validationFailed, message: "Invalid JSON string", category: .internal)
         }
-        return try await postRaw(path, data, requiresAuth: requiresAuth)
+        return try await execute(
+            method: "POST", path: path, body: data, requiresAuth: requiresAuth, heldToken: heldToken
+        )
     }
 
     // MARK: - One-shot URL fetch
@@ -138,13 +146,17 @@ public actor HTTPClientAdapter {
         method: String,
         path: String,
         body: Data?,
-        requiresAuth: Bool
+        requiresAuth: Bool,
+        heldToken: String? = nil
     ) async throws -> Data {
         guard let configuration else {
             throw SDKException(code: .serviceNotAvailable, message: "HTTP adapter not configured", category: .network)
         }
         let urlString = Self.buildURL(base: configuration.baseURL, path: path).absoluteString
-        let token = try await resolveToken(requiresAuth: requiresAuth)
+        let token = try await resolveToken(requiresAuth: requiresAuth) ?? (requiresAuth ? heldToken : nil)
+        if requiresAuth, token == nil {
+            throw SDKException(code: .unauthorized, message: "Not signed in", category: .auth)
+        }
         guard configurationIsCurrent(generation: configuration.generation) else {
             throw SDKException(
                 code: .invalidState,
@@ -168,28 +180,20 @@ public actor HTTPClientAdapter {
     /// bearer substitute — it already travels in the `apikey` header, and
     /// putting it in `Authorization: Bearer` turns a missing-token failure
     /// into the backend's misleading "Invalid JWT token: Not enough
-    /// segments". `nil` means no `Authorization` header is sent, whether
-    /// because auth was not required, no JWT is available yet, or the
-    /// resolver/refresh attempt failed.
+    /// segments". `nil` means there is no token: auth was not required, or
+    /// nobody is signed in. `execute` does not send a request that requires
+    /// auth then. After a renewal that failed it is the token from before.
     ///
     /// Not `private` so `@testable import` can characterize this contract
     /// directly against the real native auth state.
     func resolveToken(requiresAuth: Bool) async throws -> String? {
         if !requiresAuth { return nil }
-        // `rac_auth_get_valid_token` encodes the "valid → return / expired
-        // → signal refresh" handshake in one call.
-        var tokenPtr: UnsafePointer<CChar>?
-        var needsRefresh = false
-        var status = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
-        if status == 1 || needsRefresh {
-            _ = try CppBridge.SdkInit.retryHTTP()
-            status = rac_auth_get_valid_token(&tokenPtr, &needsRefresh)
+        // One call, so that a sign-out cannot come between the check and the renewal.
+        // Off this actor: a renewal can register the device, and that request
+        // goes through the actor while the renewal waits for it.
+        return try await Self.runBlocking {
+            rac_sdk_get_fresh_access_token().map { String(cString: $0) }
         }
-        if status == 0, let ptr = tokenPtr {
-            let token = String(cString: ptr)
-            return token.isEmpty ? nil : token
-        }
-        return nil
     }
 
     /// Split-header auth overlay, pure and FFI-free so it is unit-testable
@@ -236,6 +240,14 @@ public actor HTTPClientAdapter {
 
     // MARK: - C ABI marshalling (URLSession-flavoured continuation)
 
+    private static func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            executionQueue.async {
+                continuation.resume(with: Result(catching: work))
+            }
+        }
+    }
+
     /// Runs a single `rac_http_request_send` off the cooperative pool and
     /// maps the result back to `Data` / `SDKException`.
     private static func dispatch(
@@ -247,20 +259,16 @@ public actor HTTPClientAdapter {
         trustBoundary: RequestTrustBoundary,
         logger: SDKLogger
     ) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            executionQueue.async {
-                continuation.resume(with: Result {
-                    try syncDispatch(
-                        method: method,
-                        urlString: urlString,
-                        apiKey: apiKey,
-                        authToken: authToken,
-                        body: body,
-                        trustBoundary: trustBoundary,
-                        logger: logger
-                    )
-                })
-            }
+        try await runBlocking {
+            try syncDispatch(
+                method: method,
+                urlString: urlString,
+                apiKey: apiKey,
+                authToken: authToken,
+                body: body,
+                trustBoundary: trustBoundary,
+                logger: logger
+            )
         }
     }
 

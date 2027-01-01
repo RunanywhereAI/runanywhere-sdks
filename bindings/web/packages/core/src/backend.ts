@@ -29,6 +29,7 @@ export {
 } from './Public/SDKCore.js';
 
 export {
+  getActiveAccelerationMode,
   setAccelerationSwitcher,
   setActiveAccelerationMode,
   setSpeechAccelerationMode,
@@ -72,6 +73,7 @@ export {
   mustUseOnnxBackendWorker,
 } from './runtime/BackendWorkerModelOwnership.js';
 export { runBackendWorker } from './runtime/BackendWorker.js';
+export type { TelemetryModule } from './Adapters/TelemetryAdapter.js';
 export type {
   BackendWorkerHandlers,
   BackendWorkerScope,
@@ -124,9 +126,13 @@ export {
 } from './Adapters/ProtoAdapterTypes.js';
 export type { ModalityProtoModule } from './Adapters/ProtoAdapterTypes.js';
 
-export { SDKLogger } from './Foundation/SDKLogger.js';
+export { SDKLogger, racLogLevelToProto } from './Foundation/SDKLogger.js';
 export { SDKException, ProtoErrorCode } from './Foundation/SDKException.js';
-export { RAC_ERROR_MODULE_ALREADY_REGISTERED } from './Foundation/RACErrors.js';
+export {
+  RAC_ERROR_MODULE_NOT_FOUND,
+  RAC_ERROR_MODULE_ALREADY_REGISTERED,
+  RAC_ERROR_PLUGIN_BUSY,
+} from './Foundation/RACErrors.js';
 export type { AccelerationMode } from './Foundation/WASMBridge.js';
 
 export { redactResourceURL } from './Foundation/BackendContract.js';

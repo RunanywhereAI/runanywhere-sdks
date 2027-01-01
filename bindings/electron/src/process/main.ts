@@ -17,6 +17,8 @@ import {
   RUNANYWHERE_PLUGIN_PATHS_ENV,
   backendPluginPathsEnvValue,
 } from '../backend/plugin-registry';
+import { SIGNED_OUT_ENV, isShutdownReport, isSignOutReport } from './rpc';
+import type { ReportReceipt } from './rpc';
 
 export interface RunAnywhereMainOptions {
   /** Path to the compiled utility host (defaults to ./host.js beside this file). */
@@ -42,7 +44,11 @@ export interface RunAnywhereMainOptions {
 
 export class RunAnywhereMain {
   private child: UtilityProcess | undefined;
+  /** The host that was forked last, also when it is gone. */
+  private newest: UtilityProcess | undefined;
   private readonly connected = new Set<WebContents>();
+  /** Whether the app signed out, as the last host reported it. The next one starts with it. */
+  private signedOut = false;
   private readonly hostPath: string;
   private readonly nativePath?: string;
   private readonly catalogPath?: string;
@@ -74,8 +80,27 @@ export class RunAnywhereMain {
 
   /** Kill the utility (e.g. to exercise crash recovery); it re-forks on connect(). */
   kill(): void {
-    this.child?.kill();
-    this.child = undefined;
+    const child = this.child;
+    if (!child) return;
+    child.kill();
+    this.retire(child);
+  }
+
+  /**
+   * Forget a host and tell every connected renderer, so its preload rejects the
+   * calls in flight instead of waiting for a reply that never comes. A killed host
+   * exits later, when a replacement can be there already: each is reported once.
+   */
+  private retire(child: UtilityProcess, code?: number): void {
+    if (this.child !== child) return;
+    this.child = undefined; // the next connect() forks a new one
+    this.tellRenderers('runanywhere-host-exited', code);
+  }
+
+  private tellRenderers(channel: string, value: unknown): void {
+    for (const wc of this.connected) {
+      if (!wc.isDestroyed()) wc.send(channel, value);
+    }
   }
 
   private ensureChild(): UtilityProcess {
@@ -88,20 +113,25 @@ export class RunAnywhereMain {
         ? this.pluginPaths.join(path.delimiter)
         : backendPluginPathsEnvValue();
     if (pluginPaths) env[RUNANYWHERE_PLUGIN_PATHS_ENV] = pluginPaths;
+    if (this.signedOut) env[SIGNED_OUT_ENV] = '1';
+    else delete env[SIGNED_OUT_ENV]; // the app's own environment can have it
     const child = utilityProcess.fork(this.hostPath, [], { env, stdio: 'inherit' });
+    child.on('message', (message: unknown) => {
+      // A host that was replaced can report late, and the next one knows better.
+      if (this.newest !== child) return;
+      if (isSignOutReport(message)) this.signedOut = message.signedOut;
+      else if (isShutdownReport(message)) {
+        this.tellRenderers('runanywhere-host-shut-down', message.endedRun);
+      } else return;
+      const receipt: ReportReceipt = { reportHandled: true };
+      child.postMessage(receipt);
+    });
     child.on('exit', (code) => {
-      // Only clear if THIS child is still current — a kill() + connect() may have
-      // already forked a replacement, and a late exit from the old child must not
-      // drop the new one.
-      if (this.child === child) this.child = undefined; // lazily re-fork on the next connect()
-      // Tell every connected renderer so its preload rejects in-flight calls
-      // instead of hanging forever waiting on a reply that will never come.
-      for (const wc of this.connected) {
-        if (!wc.isDestroyed()) wc.send('runanywhere-host-exited', code);
-      }
+      this.retire(child, code);
       this.onExit?.(code);
     });
     this.child = child;
+    this.newest = child;
     return child;
   }
 }

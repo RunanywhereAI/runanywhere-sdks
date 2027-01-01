@@ -32,9 +32,8 @@ private val logger = SDKLogger(TAG)
  *
  * @param environment SDK environment
  * @param apiKey API key for authentication (required for production/staging)
- * @param baseURL Backend API base URL (required for production/staging)
  */
-internal fun initializePlatformBridge(environment: SDKEnvironment, apiKey: String?, baseURL: String?) {
+internal fun initializePlatformBridge(environment: SDKEnvironment, apiKey: String?) {
     logger.debug("Initializing CppBridge for environment: $environment")
 
     // Normalize UNSPECIFIED -> DEVELOPMENT so the downstream C-ABI call gets a valid value.
@@ -45,11 +44,6 @@ internal fun initializePlatformBridge(environment: SDKEnvironment, apiKey: Strin
             environment
         }
 
-    // Configure telemetry base URL if provided
-    if (!baseURL.isNullOrEmpty()) {
-        CppBridgeTelemetry.setBaseUrl(baseURL)
-        logger.debug("Telemetry base URL configured")
-    }
     if (!apiKey.isNullOrEmpty()) {
         CppBridgeTelemetry.setApiKey(apiKey)
         logger.debug("Telemetry API key configured")
