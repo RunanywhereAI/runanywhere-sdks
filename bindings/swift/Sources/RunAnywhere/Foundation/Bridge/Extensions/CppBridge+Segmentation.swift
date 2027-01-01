@@ -10,16 +10,7 @@ import Foundation
 
 private enum SegmentationLifecycleProtoABI {
     static let segmentName = "rac_segmentation_segment_lifecycle_proto"
-    static let segment: NativeProtoABI.ProtoRequest? = {
-        // RACommons ships as a static archive on Apple platforms. Keep a
-        // typed reference so the linker retains the segmentation archive
-        // member even when RTLD_DEFAULT cannot enumerate executable symbols.
-        let linked: NativeProtoABI.ProtoRequest = rac_segmentation_segment_lifecycle_proto
-        return NativeProtoABI.load(
-            segmentName,
-            as: NativeProtoABI.ProtoRequest.self
-        ) ?? linked
-    }()
+    static let segment = NativeProtoABI.load(segmentName, as: NativeProtoABI.ProtoRequest.self)
 }
 
 extension CppBridge {

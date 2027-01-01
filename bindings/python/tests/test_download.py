@@ -192,9 +192,11 @@ def test_resolve_model_direct_url(server, tmp_path):
         assert f.read() == PAYLOAD
 
 
-def test_models_root_shape():
-    root = models_root()
-    assert root.endswith(os.path.join(".runanywhere", "models"))
+def test_models_root_is_in_the_home_directory(monkeypatch, tmp_path):
+    monkeypatch.delenv("RUNANYWHERE_HOME", raising=False)
+    assert models_root() == os.path.join(os.path.expanduser("~"), ".runanywhere", "models")
+    monkeypatch.setenv("RUNANYWHERE_HOME", str(tmp_path))
+    assert models_root() == os.path.join(str(tmp_path), "models")
 
 
 def test_download_once_dedups_concurrent_calls(monkeypatch, tmp_path):

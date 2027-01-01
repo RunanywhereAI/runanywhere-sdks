@@ -702,6 +702,21 @@ bool start_from_plan(const rav1::DownloadPlanResult& plan,
     return ok;
 }
 
+bool cancel_task(const std::string& task_id, bool delete_partial, rav1::DownloadCancelResult* out) {
+    rav1::DownloadCancelRequest request;
+    request.set_task_id(task_id);
+    request.set_delete_partial_bytes(delete_partial);
+    const std::string bytes = serialize_msg(request);
+
+    rac_proto_buffer_t buffer;
+    rac_proto_buffer_init(&buffer);
+    const bool ok = rac_download_cancel_proto(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                              bytes.size(), &buffer) == RAC_SUCCESS &&
+                    parse_cancel(buffer, out);
+    rac_proto_buffer_free(&buffer);
+    return ok;
+}
+
 bool poll_progress(const std::string& task_id, rav1::DownloadProgress* out_progress) {
     rav1::DownloadSubscribeRequest request;
     request.set_task_id(task_id);
@@ -1596,6 +1611,96 @@ static TestResult test_proto_cancel_resume() {
     return r;
 }
 
+// A transfer that waits for data does not notice a cancel. Another download of the model must not
+// join it: it would end as cancelled, and with a shutdown in between it is that of another account.
+static TestResult test_proto_start_after_a_cancel_that_is_not_done() {
+    TestResult r;
+    r.test_name = "proto_start_after_a_cancel_that_is_not_done";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 3000;  // longer than a cancel waits
+    ScopedFakeTransport scoped(&fake);
+    ProgressCapture capture;
+    ScopedProgressCallback progress_scope(&capture);
+
+    std::string base_dir = create_temp_dir("proto_start_after_a_cancel");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-stalled", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+    rav1::DownloadStartResult start;
+    ASSERT_TRUE(start_from_plan(plan, &start) && start.accepted(), "Start should be accepted");
+    ASSERT_TRUE(wait_for_downloaded_progress(&capture), "The transfer should begin");
+
+    rav1::DownloadCancelResult cancelled;
+    ASSERT_TRUE(cancel_task(start.task_id(), false, &cancelled), "Cancel call should succeed");
+    ASSERT_TRUE(cancelled.has_error() && cancelled.was_running(), "The transfer still runs");
+
+    rav1::DownloadStartResult early;
+    ASSERT_TRUE(start_from_plan(plan, &early), "Start call should succeed");
+    ASSERT_TRUE(!early.accepted() && early.has_error() && early.task_id().empty(),
+                "A new start does not join the cancelled one");
+
+    rav1::DownloadProgress progress;
+    ASSERT_TRUE(wait_for_terminal_ms(start.task_id(), 5000, &progress) &&
+                    progress.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "The first one ends as cancelled");
+    fake.sleep_ms_per_chunk = 0;
+    rav1::DownloadStartResult next;
+    ASSERT_TRUE(start_from_plan(plan, &next) && next.accepted(), "After that it can start");
+    ASSERT_TRUE(wait_for_state(next.task_id(), rav1::DOWNLOAD_STATE_COMPLETED, &progress),
+                "and completes");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
+// The app gives a model up, and the shutdown that follows cancels the download once more.
+static TestResult test_proto_second_cancel_keeps_the_deletion() {
+    TestResult r;
+    r.test_name = "proto_second_cancel_keeps_the_deletion";
+
+    FakeTransport fake;
+    fake.sleep_ms_per_chunk = 3000;  // longer than a cancel waits
+    ScopedFakeTransport scoped(&fake);
+    ProgressCapture capture;
+    ScopedProgressCallback progress_scope(&capture);
+
+    std::string base_dir = create_temp_dir("proto_second_cancel");
+    ASSERT_TRUE(!base_dir.empty(), "Failed to create temp dir");
+    rac_model_paths_set_base_dir(base_dir.c_str());
+
+    rav1::DownloadPlanResult plan;
+    ASSERT_TRUE(make_plan("proto-model-given-up", "http://fake/success/model.gguf",
+                          static_cast<int64_t>(fake.payload.size()), &plan),
+                "Plan should succeed");
+    rav1::DownloadStartResult start;
+    ASSERT_TRUE(start_from_plan(plan, &start) && start.accepted(), "Start should be accepted");
+    ASSERT_TRUE(wait_for_downloaded_progress(&capture), "The transfer should begin");
+    const std::string partial = plan.files(0).destination_path() + ".part";
+    ASSERT_TRUE(std::ifstream(partial).good(), "It has bytes on the disk");
+
+    rav1::DownloadCancelResult cancelled;
+    ASSERT_TRUE(cancel_task(start.task_id(), true, &cancelled) && cancelled.has_error(),
+                "The first cancel gives up");
+    ASSERT_TRUE(cancel_task(start.task_id(), false, &cancelled) && cancelled.was_running(),
+                "The second one is accepted");
+
+    rav1::DownloadProgress progress;
+    ASSERT_TRUE(wait_for_terminal_ms(start.task_id(), 5000, &progress) &&
+                    progress.state() == rav1::DOWNLOAD_STATE_CANCELLED,
+                "The download ends as cancelled");
+    ASSERT_TRUE(!std::ifstream(partial).good(), "Its bytes are gone");
+
+    remove_dir(base_dir);
+    r.passed = true;
+    return r;
+}
+
 static TestResult test_proto_failed_transfer_no_stale_completion() {
     TestResult r;
     r.test_name = "proto_failed_transfer_no_stale_completion";
@@ -1684,6 +1789,10 @@ int main(int argc, char** argv) {
         suite.add("proto_parallel_permanent_error_fails_after_retries",
                   test_proto_parallel_permanent_error_fails_after_retries);
         suite.add("proto_cancel_resume", test_proto_cancel_resume);
+        suite.add("proto_start_after_a_cancel_that_is_not_done",
+                  test_proto_start_after_a_cancel_that_is_not_done);
+        suite.add("proto_second_cancel_keeps_the_deletion",
+                  test_proto_second_cancel_keeps_the_deletion);
         suite.add("proto_failed_transfer_no_stale_completion",
                   test_proto_failed_transfer_no_stale_completion);
 #endif

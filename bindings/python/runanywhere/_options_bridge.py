@@ -96,7 +96,7 @@ def llm_kwargs(options: Optional[LlmOptions], *, vlm: bool = False) -> dict:
             )
         if structured.mode not in (None, StructuredOutputMode.CONSTRAINED):
             raise SDKException.not_implemented(
-                f"structured_output.mode={structured.mode}: only constrained decoding "
+                f"structured_output.mode={structured.mode!r}: only constrained decoding "
                 "(StructuredOutputMode.CONSTRAINED) is exposed on this bridge"
             )
         if not structured.strict:

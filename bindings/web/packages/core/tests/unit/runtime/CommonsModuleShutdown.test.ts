@@ -15,6 +15,7 @@ describe('CommonsModule shutdown', () => {
       _module: CoreCommonsModule;
       _loaded: boolean;
       _deviceRegistrationAdapter: { cleanup(): void };
+      _telemetryAdapter: { uninstall(): void };
       _platformAdapter: { cleanup(): void };
     };
     internals._module = module;
@@ -22,13 +23,16 @@ describe('CommonsModule shutdown', () => {
     internals._deviceRegistrationAdapter = {
       cleanup: () => calls.push('device'),
     };
+    internals._telemetryAdapter = {
+      uninstall: () => calls.push('telemetry'),
+    };
     internals._platformAdapter = {
       cleanup: () => calls.push('platform'),
     };
 
     bridge.shutdown();
 
-    expect(calls).toEqual(['device', 'core', 'platform']);
+    expect(calls).toEqual(['device', 'core', 'telemetry', 'platform']);
     expect(bridge.isLoaded).toBe(false);
   });
 
@@ -71,7 +75,6 @@ describe('CommonsModule shutdown', () => {
       new URL('../../../src/Adapters/DeviceRegistrationAdapter.ts', import.meta.url),
       'utf8',
     );
-    expect(source).toContain("this.configuredBaseURL = '';");
     expect(source).toContain("this.configuredApiKey = '';");
   });
 });

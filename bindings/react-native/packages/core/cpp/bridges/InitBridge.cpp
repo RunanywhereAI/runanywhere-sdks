@@ -10,9 +10,9 @@
 #include "AuthBridge.hpp"
 #include "DeviceBridge.hpp"
 #include "ExternalConfigGuard.hpp"
-#include "HTTPBridge.hpp"
 #include "PlatformDownloadBridge.h"
 #include "rac/core/rac_logger.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/foundation/rac_sha256.h"
 #include "rac/infrastructure/device/rac_device_identity.h" // rac_device_get_or_create_persistent_id
@@ -832,10 +832,16 @@ static std::tuple<bool, int, std::string, std::string> postJsonViaRacHttpClient(
     const std::string& accessToken,
     bool requiresAuth
 ) {
-    std::vector<rac_http_header_kv_t> headers = {
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
+    std::vector<rac_http_header_kv_t> headers;
+    const rac_http_header_kv_t* defaults = nullptr;
+    size_t defaultCount = 0;
+    if (rac_http_default_headers(&defaults, &defaultCount) == RAC_SUCCESS && defaults) {
+        headers.assign(defaults, defaults + defaultCount);
+    }
+    const rac_sdk_config_t* sdkConfig = rac_sdk_get_config();
+    if (sdkConfig && sdkConfig->platform && sdkConfig->platform[0] != '\0') {
+        headers.push_back({"X-Platform", sdkConfig->platform});
+    }
     if (!apiKey.empty()) {
         headers.push_back({"apikey", apiKey.c_str()});
     }
@@ -890,16 +896,11 @@ static std::tuple<bool, int, std::string, std::string> postJsonViaRacHttpClient(
 // =============================================================================
 
 struct SdkInitResultSummary {
-    bool hasSuccess = false;
-    bool success = false;
-    bool httpConfigured = false;
-    bool hasCompletedHttpSetup = false;
-    // Default true mirrors Swift SDKState.httpSetupApplicable: only an
-    // explicit http_applicable=false from commons disables HTTP retries.
-    bool httpApplicable = true;
-    bool deviceRegistered = false;
+    rac_result_t error = RAC_SUCCESS;
     uint32_t linkedModelsCount = 0;
     std::string warning;
+    bool hasCompletedHttpSetup = false;
+    bool httpApplicable = false;
 };
 
 using SdkInitProtoFn = rac_result_t (*)(const uint8_t*, size_t, rac_proto_buffer_t*);
@@ -1050,6 +1051,13 @@ static void appendBoolField(std::vector<uint8_t>& out,
     appendVarint(out, 1U);
 }
 
+// SDKEnvironment wire values from idl/model_types.proto. They are not the
+// rac_environment_t values: production is 2 there and 3 here, and commons reads
+// anything but 3 as development.
+static uint64_t toProtoEnvironment(rac_environment_t environment) {
+    return environment == RAC_ENV_DEVELOPMENT ? 1U : 3U;
+}
+
 static std::vector<uint8_t> makePhase1RequestBytes(rac_environment_t environment,
                                                    const std::string& apiKey,
                                                    const std::string& baseURL,
@@ -1058,7 +1066,7 @@ static std::vector<uint8_t> makePhase1RequestBytes(rac_environment_t environment
                                                    const std::string& sdkVersion) {
     std::vector<uint8_t> bytes;
     appendVarint(bytes, 0x08);  // field 1: environment
-    appendVarint(bytes, static_cast<uint64_t>(environment));
+    appendVarint(bytes, toProtoEnvironment(environment));
     appendStringField(bytes, 2, apiKey);
     appendStringField(bytes, 3, baseURL);
     appendStringField(bytes, 4, deviceId);
@@ -1122,6 +1130,27 @@ static bool skipProtoField(uint32_t wireType,
     }
 }
 
+// The error code of an SDKError.
+static rac_result_t parseSdkErrorCode(const uint8_t* cursor, const uint8_t* end) {
+    while (cursor < end) {
+        uint64_t tag = 0;
+        if (!readVarint(cursor, end, tag)) {
+            break;
+        }
+        if (tag == ((4U << 3) | 0U)) {  // c_abi_code
+            uint64_t value = 0;
+            if (readVarint(cursor, end, value) && value != 0) {
+                return static_cast<rac_result_t>(value);
+            }
+            break;
+        }
+        if (!skipProtoField(static_cast<uint32_t>(tag & 0x07), cursor, end)) {
+            break;
+        }
+    }
+    return RAC_ERROR_INITIALIZATION_FAILED;
+}
+
 static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer) {
     SdkInitResultSummary summary;
     if (!buffer.data || buffer.size == 0) {
@@ -1132,35 +1161,32 @@ static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer)
     const uint8_t* end = buffer.data + buffer.size;
     while (cursor < end) {
         uint64_t tag = 0;
+        // The value of a scalar field, the length of the others.
+        uint64_t value = 0;
         if (!readVarint(cursor, end, tag)) {
             break;
         }
         const uint32_t fieldNumber = static_cast<uint32_t>(tag >> 3);
         const uint32_t wireType = static_cast<uint32_t>(tag & 0x07);
-
-        if (wireType == 0) {
-            uint64_t value = 0;
-            if (!readVarint(cursor, end, value)) {
+        if (wireType != 0 && wireType != 2) {
+            if (!skipProtoField(wireType, cursor, end)) {
                 break;
             }
+            continue;
+        }
+        if (!readVarint(cursor, end, value)) {
+            break;
+        }
+
+        if (wireType == 0) {
             switch (fieldNumber) {
                 case 2:
-                    summary.hasSuccess = true;
-                    summary.success = value != 0;
-                    break;
-                case 4:
-                    summary.httpConfigured = value != 0;
-                    break;
-                case 5:
-                    summary.deviceRegistered = value != 0;
-                    break;
-                case 6:
                     summary.linkedModelsCount = static_cast<uint32_t>(value);
                     break;
-                case 10:
+                case 4:
                     summary.hasCompletedHttpSetup = value != 0;
                     break;
-                case 11:
+                case 5:
                     summary.httpApplicable = value != 0;
                     break;
                 default:
@@ -1169,20 +1195,15 @@ static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer)
             continue;
         }
 
-        if (fieldNumber == 8 && wireType == 2) {
-            uint64_t length = 0;
-            if (!readVarint(cursor, end, length) ||
-                static_cast<uint64_t>(end - cursor) < length) {
-                break;
-            }
-            summary.warning.assign(reinterpret_cast<const char*>(cursor), length);
-            cursor += length;
-            continue;
-        }
-
-        if (!skipProtoField(wireType, cursor, end)) {
+        if (static_cast<uint64_t>(end - cursor) < value) {
             break;
         }
+        if (fieldNumber == 1) {
+            summary.error = parseSdkErrorCode(cursor, cursor + value);
+        } else if (fieldNumber == 3) {
+            summary.warning.assign(reinterpret_cast<const char*>(cursor), value);
+        }
+        cursor += value;
     }
     return summary;
 }
@@ -1218,11 +1239,10 @@ static rac_result_t callSdkInitProto(SdkInitProtoFn fn,
         outResultBytes->assign(out.data, out.data + out.size);
     }
     freeProtoBuffer(&out);
-    if (summary.hasSuccess && !summary.success) {
-        LOGE("%s completed with success=false", symbolName);
-        return RAC_ERROR_INITIALIZATION_FAILED;
+    if (summary.error != RAC_SUCCESS) {
+        LOGE("%s refused: %d", symbolName, summary.error);
     }
-    return RAC_SUCCESS;
+    return summary.error;
 }
 
 // rac_sdk_retry_http_proto takes no request bytes (output buffer only), so it
@@ -1234,8 +1254,9 @@ static rac_result_t callSdkRetryHttpProto(SdkInitResultSummary* outSummary,
     rac_proto_buffer_t out;
     initProtoBuffer(&out);
     rac_result_t rc = fn(&out);
+    const SdkInitResultSummary summary = parseSdkInitResult(out);
     if (outSummary) {
-        *outSummary = parseSdkInitResult(out);
+        *outSummary = summary;
     }
 
     if (rc != RAC_SUCCESS) {
@@ -1249,7 +1270,7 @@ static rac_result_t callSdkRetryHttpProto(SdkInitResultSummary* outSummary,
         outResultBytes->assign(out.data, out.data + out.size);
     }
     freeProtoBuffer(&out);
-    return status;
+    return status != RAC_SUCCESS ? status : summary.error;
 }
 
 // =============================================================================
@@ -1912,27 +1933,28 @@ rac_result_t InitBridge::registerDeviceCallbacks() {
         const std::string& jsonBody,
         bool requiresAuth
     ) -> std::tuple<bool, int, std::string, std::string> {
-        // Effective config from commons state (baked OSS URL fills development when empty)
-        // resolves the baked keyless base URL, dev/prod use whatever the app
-        // passed. There is no direct-to-datastore path — the backend is always
-        // reached through this base URL.
-        std::string baseURL = config::trim(InitBridge::shared().getBaseURL());
+        // Commons owns the backend URL and key; it fills in the baked URL when
+        // the app gave none in development.
+        const char* stateURL = rac_state_get_base_url();
+        std::string baseURL = config::trim(stateURL ? stateURL : "");
         std::string accessToken = AuthBridge::shared().getAccessToken();
         if (!config::isUsableSecret(accessToken)) {
             accessToken.clear();
         }
-        std::string apiKey = config::trim(InitBridge::shared().getApiKey());
+        const char* stateKey = rac_state_get_api_key();
+        std::string apiKey = config::trim(stateKey ? stateKey : "");
         if (!config::isUsableSecret(apiKey)) {
             apiKey.clear();
         }
         // Split-header model: apikey and the JWT access token travel
-        // independently (see postJsonViaRacHttpClient). At least one usable
-        // credential must exist for an auth-requiring call.
-        bool hasUsableCredential = !accessToken.empty() || !apiKey.empty();
+        // independently (see postJsonViaRacHttpClient). The key does not stand
+        // in for the token.
         if (!config::isUsableHttpUrl(baseURL) ||
-            (requiresAuth && !hasUsableCredential)) {
-            LOGI("Skipping device registration: no usable external config");
-            return {true, 204, "{}", ""};
+            (requiresAuth && accessToken.empty())) {
+            // Reported as a failure: a success would mark the device registered
+            // and it would never register once the app has a key.
+            LOGI("Skipping device registration: no usable backend config");
+            return {false, 0, "", "no usable backend config"};
         }
 
         std::string fullURL = config::appendEndpointPath(baseURL, endpoint);
@@ -1970,12 +1992,9 @@ rac_result_t InitBridge::completeServicesInitialization(std::vector<uint8_t>& ou
     if (!phase2Summary.warning.empty()) {
       LOGI("SDK Phase 2 completed with a warning");
     }
-    const bool httpConfigured =
-        phase2Summary.hasCompletedHttpSetup || phase2Summary.httpConfigured;
-    LOGI("SDK Phase 2 complete (http=%d, applicable=%d, device=%d, linked=%u)",
-         httpConfigured ? 1 : 0,
+    LOGI("SDK Phase 2 complete (http=%d, applicable=%d, linked=%u)",
+         phase2Summary.hasCompletedHttpSetup ? 1 : 0,
          phase2Summary.httpApplicable ? 1 : 0,
-         phase2Summary.deviceRegistered ? 1 : 0,
          phase2Summary.linkedModelsCount);
     return RAC_SUCCESS;
 }
@@ -1993,12 +2012,11 @@ rac_result_t InitBridge::retryHTTPSetup(std::vector<uint8_t>& outResultBytes) {
         return result;
     }
 
-    const bool httpConfigured = summary.hasCompletedHttpSetup || summary.httpConfigured;
     if (!summary.warning.empty()) {
       LOGI("HTTP retry completed with a warning");
     }
     LOGI("HTTP retry complete (http=%d, applicable=%d)",
-         httpConfigured ? 1 : 0,
+         summary.hasCompletedHttpSetup ? 1 : 0,
          summary.httpApplicable ? 1 : 0);
     return RAC_SUCCESS;
 }
@@ -2038,7 +2056,7 @@ std::string InitBridge::getDefaultModelBaseDirectory() {
 void InitBridge::shutdownCommons() {
   // Quiesce RN device producers first. Commons then owns all remaining
   // native state/auth/config teardown and emits the single shutdown event.
-  // Telemetry, HTTP, the platform adapter, and local configuration stay
+  // Telemetry, the platform adapter, and local configuration stay
   // alive until the coordinator flushes that terminal event.
   initialized_ = false;
   DeviceBridge::shared().unregisterCallbacks();
@@ -2046,7 +2064,6 @@ void InitBridge::shutdownCommons() {
 }
 
 void InitBridge::releasePlatformState() {
-  HTTPBridge::shared().reset();
   adapterRegistered_ = false;
   memset(&adapter_, 0, sizeof(adapter_));
   environment_ = RAC_ENV_DEVELOPMENT;

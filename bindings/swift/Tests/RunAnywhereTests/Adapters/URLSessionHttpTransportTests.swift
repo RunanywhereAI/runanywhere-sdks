@@ -19,6 +19,8 @@
 //      header for the requested resume offset.
 //   5. Range-honored disclosure: a 206 response sets `X-RAC-Range-Honored:
 //      true`, a 200 (server ignored the range) sets it to `false`.
+//   6. Redirects are followed only when the request asks for it, so a key is
+//      never replayed to another host.
 //
 //  All requests are intercepted by `StubURLProtocol` so the suite never
 //  touches the network. Buffered and streaming requests inject sessions
@@ -231,6 +233,49 @@ final class URLSessionHttpTransportTests: XCTestCase {
         )
     }
 
+    // MARK: - Test 6: redirects follow the request's own flag
+
+    func testRedirectIsReturnedUnlessTheRequestFollowsIt() throws {
+        let hosts = RequestedHosts()
+        StubURLProtocol.responder = { request in
+            hosts.append(request.url?.host)
+            guard request.url?.host == "example.test" else {
+                return StubResponse(statusCode: 200, headers: [:], body: Data())
+            }
+            return StubResponse(
+                statusCode: 307,
+                headers: ["Location": "https://elsewhere.test/authenticate"],
+                body: Data()
+            )
+        }
+        installStubStreamingSession()
+
+        for (follow, streamed, expectedStatus, expectedHosts) in [
+            (RAC_FALSE, false, Int32(307), ["example.test"]),
+            (RAC_FALSE, true, Int32(307), ["example.test"]),
+            (RAC_TRUE, false, Int32(200), ["example.test", "elsewhere.test"]),
+            (RAC_TRUE, true, Int32(200), ["example.test", "elsewhere.test"])
+        ] {
+            hosts.removeAll()
+            let sink = ChunkSink(cancelAtCall: nil)
+            var response = rac_http_response_t()
+            let rc = withRequest(
+                method: "POST",
+                url: "https://example.test/authenticate",
+                followRedirects: follow
+            ) { reqPtr in
+                streamed
+                    ? rac_http_request_stream(client, reqPtr, ChunkSink.cCallback, sink.userData, &response)
+                    : rac_http_request_send(client, reqPtr, &response)
+            }
+            defer { rac_http_response_free(&response) }
+
+            XCTAssertEqual(rc, RAC_SUCCESS)
+            XCTAssertEqual(response.status, expectedStatus)
+            XCTAssertEqual(hosts.all, expectedHosts)
+        }
+    }
+
     // MARK: - Helpers
 
     /// Install the stub `URLProtocol` as the streaming session so resume /
@@ -248,6 +293,7 @@ final class URLSessionHttpTransportTests: XCTestCase {
     private func withRequest(
         method: String,
         url: String,
+        followRedirects: rac_bool_t = RAC_FALSE,
         _ body: (UnsafePointer<rac_http_request_t>) -> rac_result_t
     ) -> rac_result_t {
         method.withCString { methodPtr in
@@ -255,6 +301,7 @@ final class URLSessionHttpTransportTests: XCTestCase {
                 var request = rac_http_request_t()
                 request.method = methodPtr
                 request.url = urlPtr
+                request.follow_redirects = followRedirects
                 return withUnsafePointer(to: &request) { body($0) }
             }
         }
@@ -312,10 +359,19 @@ private final class CapturedRequestBox: @unchecked Sendable {
     var value: URLRequest?
 }
 
+/// Hosts the stub was asked for, in order. Written on URLSession's thread and
+/// read once the request has returned.
+private final class RequestedHosts: @unchecked Sendable {
+    private(set) var all: [String] = []
+
+    func append(_ host: String?) { all.append(host ?? "") }
+    func removeAll() { all = [] }
+}
+
 // MARK: - Stub URLProtocol
 
 /// Fixed response definition handed back by the stub.
-private struct StubResponse {
+struct StubResponse {
     let statusCode: Int
     let headers: [String: String]
     let body: Data
@@ -325,8 +381,8 @@ private struct StubResponse {
 }
 
 /// In-process `URLProtocol` that answers every request from a configurable
-/// closure — no sockets, no network.
-private final class StubURLProtocol: URLProtocol {
+/// closure — no sockets, no network. Shared with `BackendContractTests`.
+final class StubURLProtocol: URLProtocol {
 
     /// Builds the canned response for an intercepted request.
     nonisolated(unsafe) static var responder: ((URLRequest) -> StubResponse)?
@@ -357,6 +413,15 @@ private final class StubURLProtocol: URLProtocol {
         ) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
+        }
+
+        // URLSession drops what follows when it takes the redirect, and hands
+        // it to the caller as the response when the redirect is refused.
+        if (300..<400).contains(stub.statusCode),
+           let target = stub.headers["Location"].flatMap({ URL(string: $0) }) {
+            var redirected = request
+            redirected.url = target
+            client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
         }
 
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

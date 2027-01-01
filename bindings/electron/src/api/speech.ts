@@ -314,6 +314,8 @@ function createSttStream(deps: SpeechDeps, format: AudioFormatSpec, options: Stt
   async function runNativePass(): Promise<void> {
     try {
       await pushChain;
+      // A frame that could not be converted has already ended the stream.
+      if (terminal) return;
       let total = 0;
       for (const c of chunks) total += c.length;
       if (!total) {
@@ -407,7 +409,9 @@ function createSttStream(deps: SpeechDeps, format: AudioFormatSpec, options: Stt
       announce();
       pushChain = pushChain
         .then(async () => {
-          if (closed || finished) return;
+          // `finish()` can come before this frame is converted. It still counts.
+          // After a failure or `close()` it does not.
+          if (terminal) return;
           chunks.push(await frameToMono(frame));
         })
         .catch((e) => {

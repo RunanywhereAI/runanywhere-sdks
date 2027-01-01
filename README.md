@@ -426,9 +426,9 @@ irm https://raw.githubusercontent.com/RunanywhereAI/wally/main/install.ps1 | iex
 | **Python** | Windows, macOS, Linux | Alpha | [Build from source](bindings/python/) (`pip install ./bindings/python`) | [SDK README](bindings/python/) |
 | **wally** | macOS, Linux, Windows | Stable | install script | [wally](https://github.com/RunanywhereAI/wally) |
 
-All SDKs ship on one version line, currently **0.20.37**, from a single C++ core. Pin the same version across the core package and its backends. See [Releases](https://github.com/RunanywhereAI/runanywhere-sdks/releases) for what is published today.
+All SDKs ship on one version line, currently **0.21.0**, from a single C++ core. Pin the same version across the core package and its backends. See [Releases](https://github.com/RunanywhereAI/runanywhere-sdks/releases) for what is published today.
 
-<!-- TEMP: install pins stay on 0.20.27 until v0.20.37 is on the package registries. -->
+<!-- TEMP: install pins stay on 0.20.27 until v0.21.0 is on the package registries. -->
 
 ---
 
@@ -563,7 +563,7 @@ The Console is the control plane for on-device AI fleets. SDKs authenticate with
 - **Analytics**: usage, latency, and errors per modality across the fleet.
 - **Benchmarks**: compare local models against hosted providers.
 
-The Console is optional. Every SDK runs fully offline without an API key, and telemetry is scoped per modality when enabled.
+The Console is optional: inference runs on the device with or without an API key, and works offline. Without a key, the SDKs start in development mode and send usage telemetry without an account (model names, timings, token counts, error messages and device details, not prompts, responses, audio or images). Electron with `environment: 'production'` sends nothing without a key, and React Native with only a URL means production, which refuses to start without one. The Python SDK sends it only with `environment=Environment.DEVELOPMENT`; its default sends nothing without a key, and all of its telemetry needs the `rag` extra (protobuf). A build from source without a backend URL sends nothing without a key either.
 
 ---
 

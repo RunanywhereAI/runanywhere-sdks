@@ -39,16 +39,18 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "core/internal/sdk_state_internal.h"
+#include "desktop/desktop_internal.h"
+#include "infrastructure/device/device_registration_internal.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_platform_adapter.h"
 #include "rac/core/rac_sdk_state.h"
-#include "desktop/desktop_internal.h"
 #include "rac/desktop/rac_desktop.h"
 #include "rac/infrastructure/device/rac_device_facts.h"
 #include "rac/infrastructure/device/rac_device_identity.h"
 #include "rac/infrastructure/device/rac_device_manager.h"
 #include "rac/infrastructure/http/rac_http_client.h"
 #include "rac/infrastructure/http/rac_http_transport.h"
-#include "rac/infrastructure/network/rac_auth_manager.h"
 #include "rac/infrastructure/network/rac_endpoints.h"
 #include "rac/infrastructure/network/rac_environment.h"
 
@@ -219,6 +221,8 @@ rac_bool_t device_is_registered(void* /*user_data*/) {
     if (adapter == nullptr || adapter->secure_get == nullptr) {
         return RAC_FALSE;
     }
+    // Another account can start while the storage is read.
+    const std::string backend = rac::auth::current_backend();
     char* stored = nullptr;
     if (adapter->secure_get(kRegisteredKey, &stored, adapter->user_data) != RAC_SUCCESS ||
         stored == nullptr) {
@@ -227,7 +231,7 @@ rac_bool_t device_is_registered(void* /*user_data*/) {
     const bool registered = stored[0] == '1';
     rac_free(stored);
     if (registered) {
-        rac_state_set_device_registered(true);
+        rac::state::mark_device_registered(backend);
     }
     return registered ? RAC_TRUE : RAC_FALSE;
 }
@@ -257,6 +261,8 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     state.response_error.clear();
     *out_response = {};
 
+    // The URL, the key and the token belong to the session of the registration.
+    const rac::auth::Session session = rac::device::registration_session();
     const char* base_url = rac_state_get_base_url();
     if (base_url == nullptr || base_url[0] == '\0' ||
         rac_http_transport_is_registered() != RAC_TRUE) {
@@ -290,11 +296,15 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     }
     std::string bearer;
     if (requires_auth == RAC_TRUE) {
-        const char* token = rac_auth_get_access_token();
-        if (token != nullptr && token[0] != '\0') {
-            bearer = std::string("Bearer ") + token;
-            headers.push_back({"Authorization", bearer.c_str()});
+        const char* token = rac::auth::access_token(session);
+        if (token == nullptr) {
+            state.response_error = "no access token for the device registration";
+            out_response->result = RAC_ERROR_UNAUTHORIZED;
+            out_response->error_message = state.response_error.c_str();
+            return out_response->result;
         }
+        bearer = std::string("Bearer ") + token;
+        headers.push_back({"Authorization", bearer.c_str()});
     }
 
     rac_http_client_t* client = nullptr;
@@ -317,7 +327,9 @@ rac_result_t device_http_post(const char* endpoint, const char* json_body, rac_b
     request.follow_redirects = RAC_FALSE;
 
     rac_http_response_t response = {};
-    rc = rac_http_request_send(client, &request, &response);
+    rc = session == rac::auth::current_session()
+             ? rac_http_request_send(client, &request, &response)
+             : RAC_ERROR_CANCELLED;
     rac_http_client_destroy(client);
 
     // rac_http_response_free zeroes the struct, so snapshot the status first.

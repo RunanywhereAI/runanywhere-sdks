@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { BACKEND_METHODS, rpcMethodFor } from '../api/backend';
+import { SDKException } from '../errors';
 import {
   DUPLEX_METHODS,
   RpcCallReply,
@@ -35,6 +36,8 @@ export interface DispatchDeps {
   duplexMethods?: Set<string>;
   /** Tracks host-initiated calls awaiting a client reply. Required for duplex methods. */
   duplex?: DuplexCalls;
+  /** The shutdown that ended a run of the SDK, or undefined while that is the current one. */
+  endOf?: (run: string) => Promise<void> | undefined;
 }
 
 /**
@@ -84,6 +87,7 @@ export class DuplexCalls {
   }
 }
 
+const SHUTDOWN = rpcMethodFor('shutdown');
 const DEFAULT_LOAD_RE = /^load(Model|VlmModel|EmbeddingModel|SttModel|TtsVoice)$/;
 
 /**
@@ -185,6 +189,19 @@ export function dispatch(port: DispatchPort, req: RpcRequest, deps: DispatchDeps
         ok: false,
         error: `unknown RPC method: '${method}'`,
       });
+      return;
+    }
+    // Another window can have shut the SDK down and started it anew. What this one still asks for
+    // must not change that new start, and the shutdown it asks for is the one that was made.
+    const end = req.run === undefined ? undefined : deps.endOf?.(req.run);
+    if (end) {
+      if (method !== SHUTDOWN) {
+        throw SDKException.invalidState('the SDK was shut down: call initialize() again');
+      }
+      end.then(
+        () => port.postMessage({ id, ok: true }),
+        (e) => port.postMessage({ id, ok: false, error: rpcError(e) })
+      );
       return;
     }
     const duplexMethods = deps.duplexMethods ?? DUPLEX_METHODS;

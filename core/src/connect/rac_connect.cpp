@@ -174,6 +174,21 @@ rac_result_t parse_message(const uint8_t* bytes, size_t size, Message* out_messa
     return RAC_SUCCESS;
 }
 
+// Cluster start/join/stop share one size ceiling, checked before ParseFromArray: a crafted
+// request claiming a huge layer list or tensor would otherwise be allocated in full before any
+// validation runs. The activation validator applies the same ceiling itself (its rejection is a
+// typed validation, not an error code).
+template <typename Message>
+rac_result_t parse_cluster_message(const uint8_t* bytes, size_t size, Message* out_message,
+                                   rac_proto_buffer_t* out_buffer, const char* error_context) {
+    if (size > RAC_CONNECT_MAX_CLUSTER_ACTIVATION_BYTES) {
+        rac_proto_buffer_set_error(out_buffer, RAC_ERROR_INVALID_ARGUMENT,
+                                   "Cluster request exceeds the 256 MiB protocol ceiling");
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    return parse_message(bytes, size, out_message, out_buffer, error_context);
+}
+
 rac_result_t generate_ephemeral_id(std::string* out_id, rac_proto_buffer_t* out_buffer) {
     if (out_id == nullptr || out_buffer == nullptr) {
         return RAC_ERROR_NULL_POINTER;
@@ -781,8 +796,8 @@ rac_result_t rac_connect_cluster_start_proto(const uint8_t* request_bytes, size_
 #else
     v1::ClusterStartRequest request;
     const rac_result_t parse_result =
-        parse_message(request_bytes, request_size, &request, out_cluster_state,
-                      "Invalid ClusterStartRequest protobuf payload");
+        parse_cluster_message(request_bytes, request_size, &request, out_cluster_state,
+                              "Invalid ClusterStartRequest protobuf payload");
     if (parse_result != RAC_SUCCESS) {
         return parse_result;
     }
@@ -807,6 +822,19 @@ rac_result_t rac_connect_cluster_start_proto(const uint8_t* request_bytes, size_
         rac_proto_buffer_set_error(out_cluster_state, RAC_ERROR_INVALID_ARGUMENT,
                                    rejection.c_str());
         return RAC_ERROR_INVALID_ARGUMENT;
+    }
+
+    // Same code as every other entry point for "platform not in the role policy", so callers
+    // can tell an unusable platform from a malformed request.
+    if (find_platform_policy(request.platform()) == nullptr) {
+        rac_proto_buffer_set_error(out_cluster_state, RAC_ERROR_NOT_SUPPORTED,
+                                   "ClusterStartRequest has an unknown coordinator platform");
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
+    if (!is_host_role_enabled(request.platform())) {
+        rac_proto_buffer_set_error(out_cluster_state, RAC_ERROR_NOT_SUPPORTED,
+                                   "This platform is not enabled to coordinate a cluster");
+        return RAC_ERROR_NOT_SUPPORTED;
     }
 
     if (cluster.is_active) {
@@ -872,8 +900,8 @@ rac_result_t rac_connect_cluster_join_proto(const uint8_t* request_bytes, size_t
 #else
     v1::ClusterJoinRequest request;
     const rac_result_t parse_result =
-        parse_message(request_bytes, request_size, &request, out_response,
-                      "Invalid ClusterJoinRequest protobuf payload");
+        parse_cluster_message(request_bytes, request_size, &request, out_response,
+                              "Invalid ClusterJoinRequest protobuf payload");
     if (parse_result != RAC_SUCCESS) {
         return parse_result;
     }
@@ -899,6 +927,12 @@ rac_result_t rac_connect_cluster_join_proto(const uint8_t* request_bytes, size_t
         response.set_accepted(false);
         response.set_rejection_reason(
             "Peer capability instance_id does not match request identity");
+    } else if (find_platform_policy(request.peer_capability().platform()) == nullptr) {
+        response.set_accepted(false);
+        response.set_rejection_reason("Peer capability has an unknown platform");
+    } else if (!is_client_role_enabled(request.peer_capability().platform())) {
+        response.set_accepted(false);
+        response.set_rejection_reason("Peer platform is not enabled as a Connect client");
     } else {
         auto it = cluster.peer_assignments.find(request.instance_id());
         if (it == cluster.peer_assignments.end()) {
@@ -940,8 +974,8 @@ rac_result_t rac_connect_cluster_stop_proto(const uint8_t* request_bytes, size_t
 #else
     v1::ClusterStopRequest request;
     const rac_result_t parse_result =
-        parse_message(request_bytes, request_size, &request, out_cluster_state,
-                      "Invalid ClusterStopRequest protobuf payload");
+        parse_cluster_message(request_bytes, request_size, &request, out_cluster_state,
+                              "Invalid ClusterStopRequest protobuf payload");
     if (parse_result != RAC_SUCCESS) {
         return parse_result;
     }
@@ -1026,9 +1060,11 @@ rac_result_t rac_connect_cluster_validate_activation_proto(const uint8_t* reques
         validation.set_rejection_reason(
             "Invalid activation tensor dimensions (seq_len/hidden_size zero)");
     } else {
-        bool valid_boundary = (request.from_layer() == 0);
+        // An activation is the handoff out of a real stage, so layer 0 (the first stage's input) is
+        // never a valid source boundary.
+        bool valid_boundary = false;
         for (const auto& a : cluster.assignments) {
-            if (request.from_layer() == a.layer_start()) {
+            if (a.layer_start() > 0 && request.from_layer() == a.layer_start()) {
                 valid_boundary = true;
                 break;
             }
@@ -1039,7 +1075,11 @@ rac_result_t rac_connect_cluster_validate_activation_proto(const uint8_t* reques
         const uint64_t element_size = activation_element_size(request.dtype());
         const uint64_t elements = static_cast<uint64_t>(request.seq_len()) * request.hidden_size();
         const bool size_overflows = element_size != 0 && elements > UINT64_MAX / element_size;
-        if (!valid_boundary) {
+        if (request.from_layer() == 0) {
+            // Layer 0 is a boundary, but it is the first stage's input: no stage produced it.
+            validation.set_rejection_reason(
+                "Activation from_layer 0 is the first stage's input, not an inter-stage handoff");
+        } else if (!valid_boundary) {
             validation.set_rejection_reason(
                 "Activation from_layer does not match any cluster layer boundary");
         } else if (element_size == 0) {

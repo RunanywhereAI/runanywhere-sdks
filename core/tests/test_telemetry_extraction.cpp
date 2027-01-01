@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
@@ -52,6 +53,8 @@ struct Capture {
     bool called = false;
     std::string endpoint;
     std::string body;
+    uint32_t batch_id = 0;
+    rac_telemetry_manager_t* fail_inline = nullptr;  // report a failure from the callback
 };
 
 void capture_cb(void* user_data, const char* endpoint, const char* json_body, size_t json_length,
@@ -60,6 +63,10 @@ void capture_cb(void* user_data, const char* endpoint, const char* json_body, si
     c->called = true;
     c->endpoint = endpoint != nullptr ? endpoint : "";
     c->body.assign(json_body != nullptr ? json_body : "", json_body != nullptr ? json_length : 0);
+    c->batch_id = rac_telemetry_current_batch_id();
+    if (c->fail_inline != nullptr) {
+        rac_telemetry_manager_http_complete(c->fail_inline, RAC_FALSE, nullptr, "simulated");
+    }
 }
 
 bool has(const std::string& hay, const std::string& needle) {
@@ -71,6 +78,19 @@ void envelope(v1::SDKEvent* ev, v1::SDKComponent component) {
     ev->set_timestamp_ms(1);
     ev->set_component(component);
     ev->set_source("cpp");
+}
+
+// Send one LLM batch and leave it open; returns its id.
+uint32_t send_open_batch(rac_telemetry_manager_t* mgr, const Capture& cap, const char* model_id) {
+    v1::SDKEvent ev;
+    envelope(&ev, v1::SDK_COMPONENT_LLM);
+    auto* g = ev.mutable_generation();
+    g->set_kind(v1::GENERATION_EVENT_KIND_COMPLETED);
+    g->set_model_id(model_id);
+    const std::string bytes = ev.SerializeAsString();
+    rac_telemetry_manager_track_proto(mgr, reinterpret_cast<const uint8_t*>(bytes.data()),
+                                      bytes.size());
+    return cap.batch_id;
 }
 
 // Serialize + track one event; the completion flush fires the capture callback
@@ -276,33 +296,108 @@ int main() {
         rac_sdk_set_client_info(&reset);
     }
 
-    // --- HTTP retry: a failed batch re-sends after backoff ------------------
+    // --- HTTP retry: exactly the failed batches re-send after backoff --------
     {
-        v1::SDKEvent ev;
-        envelope(&ev, v1::SDK_COMPONENT_LLM);
-        auto* g = ev.mutable_generation();
-        g->set_kind(v1::GENERATION_EVENT_KIND_COMPLETED);
-        g->set_model_id("retry-model");
+        rac_telemetry_payload_t untyped = rac_telemetry_payload_default();
+        CHECK(rac_telemetry_manager_track(mgr, &untyped) == RAC_ERROR_INVALID_ARGUMENT,
+              "an event without a type is refused");
+        untyped.event_type = "";
+        CHECK(rac_telemetry_manager_track(mgr, &untyped) == RAC_ERROR_INVALID_ARGUMENT,
+              "an event with an empty type is refused");
+    }
 
+    {
+        // Three batches open at once, finished in another order than they were
+        // sent: the last fails inside its callback, the second is accepted, and
+        // the first fails last.
         cap.called = false;
-        const std::string bytes = ev.SerializeAsString();
-        rac_telemetry_manager_track_proto(mgr, reinterpret_cast<const uint8_t*>(bytes.data()),
-                                          bytes.size());
+        const uint32_t failed = send_open_batch(mgr, cap, "retry-model");
         CHECK(cap.called, "retry: initial send delivered");
-        rac_telemetry_manager_http_complete(mgr, RAC_FALSE, nullptr, "simulated network failure");
+        const uint32_t accepted = send_open_batch(mgr, cap, "accepted-model");
+        cap.fail_inline = mgr;
+        const uint32_t failed_inline = send_open_batch(mgr, cap, "inline-model");
+        cap.fail_inline = nullptr;
+        CHECK(failed != 0 && accepted != 0 && failed_inline != 0, "retry: batches have ids");
+        CHECK(failed != accepted && accepted != failed_inline, "retry: ids differ");
+        CHECK(rac_telemetry_current_batch_id() == 0, "retry: no batch outside the callback");
+        rac_telemetry_manager_http_complete_batch(mgr, accepted, RAC_TRUE, nullptr);
+        rac_telemetry_manager_http_complete_batch(mgr, failed, RAC_FALSE, "simulated");
+        rac_telemetry_manager_http_complete_batch(mgr, failed, RAC_FALSE, "reported twice");
 
         // Before the backoff elapses a flush must NOT re-send the batch.
         cap.called = false;
         rac_telemetry_manager_flush(mgr);
         CHECK(!cap.called, "retry: no re-send before backoff");
 
+        // Read the re-sent batches from the queue, the way Flutter does.
         std::this_thread::sleep_for(std::chrono::milliseconds(5200));
-        cap.called = false;
+        rac_telemetry_manager_set_http_wakeup(mgr, [](void*) {}, nullptr);
         rac_telemetry_manager_flush(mgr);
-        CHECK(cap.called, "retry: re-sent after backoff");
-        CHECK(cap.endpoint == "/api/v2/sdk/telemetry/llm", "retry: same endpoint");
-        CHECK(has(cap.body, "retry-model"), "retry: same batch body");
+        std::vector<std::string> resent;
+        rac_proto_buffer_t request;
+        rac_proto_buffer_init(&request);
+        while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+            resent.emplace_back(reinterpret_cast<const char*>(request.data), request.size);
+            CHECK(rac_telemetry_current_batch_id() != 0, "retry: a polled batch has an id");
+            rac_telemetry_manager_http_complete_batch(mgr, rac_telemetry_current_batch_id(),
+                                                      RAC_TRUE, nullptr);
+            rac_proto_buffer_free(&request);
+            rac_proto_buffer_init(&request);
+        }
+        CHECK(rac_telemetry_current_batch_id() == 0, "retry: an empty poll hands out no batch");
+        CHECK(resent.size() == 2, "retry: only the failed batches are re-sent");
+        if (resent.size() == 2) {
+            CHECK(has(resent[0], "inline-model"), "retry: the one that failed in its callback");
+            CHECK(has(resent[1], "retry-model"), "retry: the one that failed last");
+            CHECK(has(resent[1], "/api/v2/sdk/telemetry/llm"), "retry: same endpoint");
+        }
+
+        // Polling two batches and then reporting both with the older call, which
+        // names no batch: the outcomes go to them in the order they were sent.
+        send_open_batch(mgr, cap, "first-model");
+        send_open_batch(mgr, cap, "second-model");
+        while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+            rac_proto_buffer_free(&request);
+            rac_proto_buffer_init(&request);
+        }
+        rac_telemetry_manager_http_complete_batch(mgr, 0, RAC_TRUE, nullptr);  // no batch
+        rac_telemetry_manager_http_complete(mgr, RAC_FALSE, nullptr, "simulated");
         rac_telemetry_manager_http_complete(mgr, RAC_TRUE, nullptr, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+        rac_telemetry_manager_flush(mgr);
+        resent.clear();
+        while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+            resent.emplace_back(reinterpret_cast<const char*>(request.data), request.size);
+            rac_proto_buffer_free(&request);
+            rac_proto_buffer_init(&request);
+        }
+        CHECK(resent.size() == 1 && has(resent[0], "first-model"),
+              "older call: the first batch failed and is re-sent, the second is done");
+        rac_telemetry_manager_http_complete(mgr, RAC_TRUE, nullptr, nullptr);
+
+        // As many batches as the queue holds, all polled and then all failed.
+        constexpr size_t kQueued = 64;
+        const auto poll_all = [&] {
+            std::vector<uint32_t> ids;
+            while (rac_telemetry_manager_poll_http_request(mgr, &request) == RAC_SUCCESS) {
+                ids.push_back(rac_telemetry_current_batch_id());
+                rac_proto_buffer_free(&request);
+                rac_proto_buffer_init(&request);
+            }
+            return ids;
+        };
+        for (size_t i = 0; i < kQueued; ++i) {
+            send_open_batch(mgr, cap, "queued-model");
+        }
+        const std::vector<uint32_t> polled = poll_all();
+        CHECK(polled.size() == kQueued, "full queue: every batch is polled");
+        for (const uint32_t id : polled) {
+            rac_telemetry_manager_http_complete_batch(mgr, id, RAC_FALSE, "simulated");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+        rac_telemetry_manager_flush(mgr);
+        CHECK(poll_all().size() == kQueued, "full queue: every failed batch is re-sent");
+        rac_telemetry_manager_set_http_wakeup(mgr, nullptr, nullptr);
     }
 
     rac_telemetry_manager_destroy(mgr);

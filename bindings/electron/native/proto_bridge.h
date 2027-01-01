@@ -52,6 +52,10 @@ Napi::Promise RunProtoCall(Napi::Env env, std::string context, ProtoCall call,
 
 Napi::Promise RunProtoCall(Napi::Env env, std::string context, ProtoCall call);
 
+// The same on a thread of its own, for a call that can wait for minutes. On the few libuv workers
+// such calls would hold up every other one, also the one that ends what they wait for.
+Napi::Promise RunProtoCallOnThread(Napi::Env env, std::string context, ProtoCall call);
+
 Napi::Promise RunProtoUnary(Napi::Env env, std::string context, ProtoUnaryFn fn,
                             std::vector<uint8_t> request);
 

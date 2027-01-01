@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "infrastructure/download/partial_download_internal.h"
+#include "infrastructure/network/auth_session_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_platform_adapter.h"
@@ -654,6 +655,15 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     // platform adapter). The assignment manager delegates HTTP to whatever
     // transport the SDK wired up.
     rac_result_t refresh_rc = RAC_SUCCESS;
+    const rac::auth::Session session = rac::auth::start_session();
+    const auto is_account_gone = [&] {
+        return request.include_remote_catalog() && session != rac::auth::current_session();
+    };
+    const auto cancel = [out_result] {
+        ModelRegistryRefreshResult result;
+        rac::foundation::populate_sdk_error(result.mutable_error(), RAC_ERROR_CANCELLED);
+        return serialize_proto_to_buffer(result, out_result);
+    };
     if (request.include_remote_catalog()) {
         rac_model_info_t** remote_models = nullptr;
         size_t remote_count = 0;
@@ -667,6 +677,11 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
         } else {
             RAC_LOG_WARNING("ModelRegistry", "Remote catalog refresh failed: %d", remote_rc);
             refresh_rc = remote_rc;
+        }
+        if (is_account_gone()) {
+            // In Flutter the file callbacks can belong to another isolate by now, and calling them
+            // from this one ends the process.
+            return cancel();
         }
     }
 
@@ -704,6 +719,10 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
             RAC_LOG_INFO("ModelRegistry", "Refresh pruned %d vanished downloads", prune.pruned);
             orphan_prune_deferred = prune.deferred > 0;
         }
+    }
+
+    if (is_account_gone()) {
+        return cancel();
     }
 
     std::vector<ModelInfo> models;

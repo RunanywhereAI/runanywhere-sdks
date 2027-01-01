@@ -1,13 +1,14 @@
 // facade.ts — assembles the v3 surface over a backend.
 //
-// `createRunAnywhere` is called exactly twice: once with `NativeBackend` for the
-// main process and once with `RpcBackend` in the preload. Both produce the same
+// The main process builds it over `NativeBackend`, the preload over `RpcBackend`
+// (and once more for each host that replaces a dead one). All produce the same
 // object shape, which is why `RunAnywhere.llm.generate` and
 // `window.runanywhere.llm.generate` are the same function written once.
 
 import { catalogEntries, catalogModelInfo } from '../catalog';
 import { ErrorCategory, SDKException, asSDKException } from '../errors';
 import { bindAudioBackend } from '../audio';
+import { SIGNED_OUT_MESSAGE } from './account-session';
 import { ModelAbi } from './model-abi';
 import type { ComponentLifecycleSnapshot, SDKComponent } from './model-abi';
 import {
@@ -17,8 +18,14 @@ import {
   createModelsNamespace,
   createSegmentationNamespace,
 } from './assets';
-import type { ImagesNamespace, LoraNamespace, ModelsNamespace, SegmentationNamespace } from './assets';
-import type { AuthState, RaBackend } from './backend';
+import type {
+  AssetDeps,
+  ImagesNamespace,
+  LoraNamespace,
+  ModelsNamespace,
+  SegmentationNamespace,
+} from './assets';
+import type { AuthState, HostMark, RaBackend } from './backend';
 import {
   backendsForRegistry,
   unavailableCapabilities,
@@ -45,6 +52,7 @@ import type {
   VadNamespace,
   VoiceNamespace,
 } from './speech';
+import { StartOrder } from './start-order';
 import { createStorageNamespace } from './storage';
 import type { StorageNamespace } from './storage';
 import { createLoggingNamespace } from './logging';
@@ -67,9 +75,14 @@ export interface InitializeOptions {
    * with a `baseUrl`, this drives authentication + telemetry via the two-phase init.
    */
   apiKey?: string;
-  /** Control-plane base URL. Required (with `apiKey`) to enable auth + telemetry. */
+  /** Control-plane base URL. Required (with `apiKey`) in production. */
   baseUrl?: string;
-  /** Deployment environment. Defaults to production. */
+  /**
+   * Deployment environment. Defaults to production when an `apiKey` or a
+   * `baseUrl` is given, and to development otherwise. Development without an
+   * `apiKey` sends telemetry without an account. Production without an
+   * `apiKey` sends nothing.
+   */
   environment?: Environment;
   /** Root for model storage and the secure store. Defaults to `~/.runanywhere`. */
   baseDir?: string;
@@ -90,8 +103,9 @@ export interface InitializeOptions {
  * - `disabled` — this build has no control plane, or no credentials were given.
  *   Local inference is fully usable; there is nothing to retry.
  * - `authenticated` — the handshake completed and the token is live.
- * - `offline` — the handshake ran and could not reach the backend. Tokens from a
- *   previous run may still be valid; {@link AuthNamespace.retry} is the fix.
+ * - `offline` — not signed in: the handshake could not reach the backend, the
+ *   token was lost later, or the app called {@link AuthNamespace.clear}.
+ *   {@link AuthNamespace.retry} is the fix.
  * - `rejected` — the backend answered and refused. Usually a bad API key, and
  *   retrying with the same credentials will fail the same way.
  */
@@ -114,7 +128,7 @@ export interface AuthNamespace {
   state(): Promise<AuthInfo>;
   /** Re-run the HTTP setup an offline start skipped, then report the new state. */
   retry(): Promise<AuthInfo>;
-  /** Forget the stored tokens; the next `initialize` authenticates from scratch. */
+  /** Forget the stored tokens; `retry` or the next `initialize` authenticates from scratch. */
   clear(): Promise<void>;
 }
 
@@ -138,7 +152,7 @@ export interface TelemetryNamespace {
 export interface SecureStore {
   /** Store `value` under `key`. */
   set(key: string, value: string): Promise<void>;
-  /** Read `key`, or null when absent. */
+  /** Read `key`, or null when absent. Rejects when `key` exists but cannot be read. */
   get(key: string): Promise<string | null>;
   /** Delete `key`; a missing key is a no-op. */
   delete(key: string): Promise<void>;
@@ -376,7 +390,7 @@ function osPlatform(): string {
 
 /** What the control plane did during `initialize`, kept so `auth.state()` can
  * explain a run that never reached the backend. */
-interface ControlPlaneOutcome {
+export interface ControlPlaneOutcome {
   status: AuthStatus;
   message: string;
   deviceId: string | null;
@@ -388,10 +402,25 @@ const CONTROL_PLANE_DISABLED: ControlPlaneOutcome = {
   deviceId: null,
 };
 
+/** The app called `auth.clear()`. */
+const SIGNED_OUT = { status: 'offline', message: SIGNED_OUT_MESSAGE } as const;
+
+/** An explicit environment is kept. Otherwise a key or a URL means production, and
+ * neither means keyless development, as in the other SDKs. */
+function resolveEnvironment(options: InitializeOptions): Environment {
+  if (options.environment) return options.environment;
+  const hasConnection = Boolean(options.apiKey?.trim() || options.baseUrl?.trim());
+  return hasConnection ? Environment.PRODUCTION : Environment.DEVELOPMENT;
+}
+
 /** Read an SdkInitResult the way commons means it: `httpApplicable` says whether
  * a control plane was reachable in principle, `hasCompletedHttpSetup` whether the
  * handshake actually landed, and a populated `error` means the backend refused. */
-function outcomeOf(resultBytes: Uint8Array, deviceId: string): ControlPlaneOutcome {
+function outcomeOf(
+  resultBytes: Uint8Array,
+  deviceId: string,
+  hasAccount: boolean
+): ControlPlaneOutcome {
   const result = SdkInitResult.decode(resultBytes);
   if (result.error) {
     const failure = SDKException.fromProto(result.error);
@@ -404,6 +433,15 @@ function outcomeOf(resultBytes: Uint8Array, deviceId: string): ControlPlaneOutco
   if (!result.httpApplicable) {
     return { status: 'disabled', message: result.warning, deviceId: deviceId || null };
   }
+  if (result.hasCompletedHttpSetup && !hasAccount) {
+    // Commons reports keyless development as set up, but there is no account and
+    // so no token that could be called live.
+    return {
+      status: 'disabled',
+      message: 'no apiKey: telemetry is sent without an account',
+      deviceId: deviceId || null,
+    };
+  }
   return {
     status: result.hasCompletedHttpSetup ? 'authenticated' : 'offline',
     message: result.warning,
@@ -413,51 +451,59 @@ function outcomeOf(resultBytes: Uint8Array, deviceId: string): ControlPlaneOutco
 
 /** Run the desktop two-phase init (telemetry + auth) when creds allow. Never
  * throws: the SDK stays fully usable offline, and the outcome is reported through
- * `auth.state()` rather than swallowed. */
+ * `auth.state()` rather than swallowed. `reported` gives the outcome the preload
+ * reported during this start, for a host that replaced the first one. */
 async function runControlPlane(
   backend: RaBackend,
   options: InitializeOptions,
   environment: Environment,
-  version: string
+  version: string,
+  restoring: boolean,
+  begun: HostMark | undefined,
+  reported: () => ControlPlaneOutcome | null
 ): Promise<ControlPlaneOutcome> {
-  if (!(await backend.hasControlPlane())) {
-    return {
-      ...CONTROL_PLANE_DISABLED,
-      message:
-        options.apiKey || options.baseUrl
-          ? 'apiKey/baseUrl supplied but this build has no desktop control plane ' +
-            '(RAC_DESKTOP_ADAPTER=OFF): no auth or telemetry'
-          : '',
-    };
-  }
-  const isProd = environment === Environment.PRODUCTION;
-  let baseUrl = (options.baseUrl ?? '').trim();
-  if (!baseUrl && !isProd) baseUrl = await backend.devStagingBaseUrl();
-  const apiKey = (options.apiKey ?? '').trim();
-  if (!baseUrl) return { ...CONTROL_PLANE_DISABLED, message: 'no control-plane base URL' };
-  if (isProd && !apiKey) {
-    return { ...CONTROL_PLANE_DISABLED, message: 'production needs an apiKey' };
-  }
-
-  const deviceId = await backend.devicePersistentId();
-  const platform = osPlatform();
-  const protoEnv = isProd
-    ? SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
-    : SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
-  const phase1 = SdkInitPhase1Request.encode({
-    environment: protoEnv,
-    apiKey,
-    baseUrl,
-    deviceId,
-    platform,
-    sdkVersion: version,
-  }).finish();
-  // Commons only forwards the build token in development; elsewhere it sends
-  // nothing rather than an empty credential.
-  const phase2 = SdkInitPhase2Request.encode({
-    buildToken: options.buildToken ?? '',
-  }).finish();
+  let deviceId = '';
   try {
+    if (!(await backend.hasControlPlane())) {
+      return {
+        ...CONTROL_PLANE_DISABLED,
+        message:
+          options.apiKey || options.baseUrl
+            ? 'apiKey/baseUrl supplied but this build has no desktop control plane ' +
+              '(RAC_DESKTOP_ADAPTER=OFF): no auth or telemetry'
+            : '',
+      };
+    }
+    const isProd = environment === Environment.PRODUCTION;
+    let baseUrl = (options.baseUrl ?? '').trim();
+    if (!baseUrl && !isProd) baseUrl = await backend.devStagingBaseUrl();
+    const apiKey = (options.apiKey ?? '').trim();
+    if (!baseUrl) return { ...CONTROL_PLANE_DISABLED, message: 'no control-plane base URL' };
+    if (isProd && !apiKey) {
+      return { ...CONTROL_PLANE_DISABLED, message: 'production needs an apiKey' };
+    }
+
+    deviceId = await backend.devicePersistentId();
+    const platform = osPlatform();
+    const protoEnv = isProd
+      ? SDKEnvironment.SDK_ENVIRONMENT_PRODUCTION
+      : SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT;
+    const phase1 = SdkInitPhase1Request.encode({
+      environment: protoEnv,
+      apiKey,
+      baseUrl,
+      deviceId,
+      platform,
+      sdkVersion: version,
+    }).finish();
+    // Commons only forwards the build token in development; elsewhere it sends
+    // nothing rather than an empty credential.
+    const phase2 = SdkInitPhase2Request.encode({
+      buildToken: options.buildToken ?? '',
+    }).finish();
+    // Last, because any call above may have waited for that host. It has signed in.
+    const replacement = reported();
+    if (replacement) return replacement;
     const resultBytes = await backend.configureControlPlane({
       environment: isProd ? 2 : 0,
       apiKey,
@@ -471,8 +517,10 @@ async function runControlPlane(
       appVersion: version,
       phase1Bytes: phase1,
       phase2Bytes: phase2,
+      restoring,
+      begun,
     });
-    return outcomeOf(resultBytes, deviceId);
+    return outcomeOf(resultBytes, deviceId, apiKey !== '');
   } catch (error) {
     const failure = asSDKException(error);
     return {
@@ -501,11 +549,16 @@ async function seedCatalog(backend: RaBackend): Promise<void> {
       // better failure than refusing to initialize.
     }
   }
-  // Relink the rows whose files are already on disk from a previous run. A
-  // seeded row carries no local_path (see `catalogModelInfo`), so this is what
-  // turns "declared" into "downloaded" — commons walks its own storage layout
-  // and only links a row whose declared files are all present, which is why
-  // `downloaded` now tracks bytes rather than the fact of being catalogued.
+  await findDownloadedModels(abi);
+}
+
+/** Relink the rows whose files are already on disk from a previous run. A
+ * seeded row carries no local_path (see `catalogModelInfo`), so this is what
+ * turns "declared" into "downloaded" — commons walks its own storage layout
+ * and only links a row whose declared files are all present, which is why
+ * `downloaded` now tracks bytes rather than the fact of being catalogued.
+ * It also brings back the models an earlier run registered without a catalog. */
+async function findDownloadedModels(abi: ModelAbi): Promise<void> {
   try {
     await abi.discover({
       linkDownloaded: true,
@@ -521,8 +574,57 @@ async function seedCatalog(backend: RaBackend): Promise<void> {
   }
 }
 
+/** `backend` for the calls that belong to a start: when that is over, those that wait fail at
+ * once, and no other one is sent. */
+function callsUntil(over: AbortSignal, backend: RaBackend): RaBackend {
+  // Not a proxy of `backend` itself: one that is frozen allows no other functions.
+  return new Proxy({} as RaBackend, {
+    get(_, name) {
+      const operation: unknown = Reflect.get(backend, name);
+      if (typeof operation !== 'function') return operation;
+      return async (...args: unknown[]): Promise<unknown> => {
+        over.throwIfAborted();
+        let end = (): void => {};
+        const ended = new Promise<never>((_, reject) => {
+          end = () => reject(over.reason);
+        });
+        over.addEventListener('abort', end);
+        try {
+          return await Promise.race([operation.apply(backend, args), ended]);
+        } finally {
+          over.removeEventListener('abort', end);
+        }
+      };
+    },
+  });
+}
+
+/** The public surface, plus what the preload needs when it replaces a host. */
+export interface Facade {
+  api: RunAnywhereApi;
+  /** Where the host stood when this facade started it, and how the sign-in went. */
+  started(): HostStart;
+  /** Go on with a host that another facade started: keep how the sign-in went, and tell
+   * the app when it failed. */
+  continueFrom(start: HostStart): void;
+  /** Another window shut the host down, so the app has to call `initialize` again. With `run`,
+   * only a start that belongs to it is forgotten. Answers whether there was one. */
+  forgetStart(run?: string): boolean;
+}
+
+interface HostStart {
+  begun: HostMark | undefined;
+  controlPlane: ControlPlaneOutcome;
+}
+
 /** Build the public surface over `backend`. */
 export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
+  return createFacade(backend).api;
+}
+
+/** With `restoring`, `initialize` runs the start of an earlier host again: when the app has
+ * signed out since, the sign-in waits for `auth.retry()`. */
+export function createFacade(backend: RaBackend, { restoring = false } = {}): Facade {
   // Audio DSP + embeddings math are owned by whichever process holds the
   // native addon. Binding here means preload/RpcBackend never resolveAddon.
   bindAudioBackend(backend);
@@ -533,24 +635,61 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   let version = '';
   let deviceId = '';
   let environment: Environment = Environment.PRODUCTION;
+  const order = new StartOrder();
   let initializing: Promise<void> | null = null;
-  let controlPlane: ControlPlaneOutcome = CONTROL_PLANE_DISABLED;
+  let resetting: Promise<void> | null = null;
+  /** How the last sign-in went; null until there was one. */
+  let controlPlane: ControlPlaneOutcome | null = null;
+  /** Aborted when the last start is over. */
+  let lastStart = new AbortController();
+  /** Where the host stood when the last start began, when the host tells. */
+  let begun: HostMark | undefined;
+  /** The runs that other windows ended while the host has not told a start of its run yet. */
+  const endedRuns = new Set<string>();
+  let isShuttingDown = false;
   let baseDir: string | undefined;
+  let hasAccount = false;
 
   const requireReady = (): void => {
     if (!ready) throw SDKException.notInitialized('RunAnywhere');
   };
 
+  function reportControlPlane(outcome: ControlPlaneOutcome): void {
+    controlPlane = outcome;
+    if (outcome.message === SIGNED_OUT_MESSAGE) return; // the app asked for it
+    if (outcome.status === 'offline' || outcome.status === 'rejected') {
+      hub.emit({ type: 'authFailed', status: outcome.status, message: outcome.message });
+    }
+  }
+
   // baseDir is read through a function because the namespaces are built before
   // `initialize` has been told where the store is.
   const deps = { backend, hub, requireReady, baseDir: () => baseDir };
+
+  /** A namespace whose calls belong to the start in which the app makes them, with every step:
+   * when that start is over a call asks the host for nothing more. */
+  function perStart<T extends object>(create: (startDeps: AssetDeps) => T): T {
+    const createNow = () => {
+      const over = lastStart.signal;
+      return { over, namespace: create({ ...deps, backend: callsUntil(over, backend), over }) };
+    };
+    let made = createNow();
+    const callNow = (name: string, args: unknown[]): unknown => {
+      if (made.over !== lastStart.signal) made = createNow();
+      return (Reflect.get(made.namespace, name) as (...a: unknown[]) => unknown)(...args);
+    };
+    const names = Object.keys(made.namespace);
+    const calls = names.map((name) => [name, (...args: unknown[]) => callNow(name, args)]);
+    return Object.fromEntries(calls) as T;
+  }
+
   // Only for `componentLifecycleSnapshot`, which Swift puts on the facade rather
   // than on `models`; everything else about the registry goes through `models`.
   const modelAbi = new ModelAbi(backend);
   // `models` comes first because the llm namespace loads through it: commons
   // reads the language model out of its lifecycle store, and putting it there is
   // the models namespace's job.
-  const models = createModelsNamespace(deps);
+  const models = perStart(createModelsNamespace);
   const loadModel = async (id: string): Promise<void> => {
     await models.load(id);
   };
@@ -564,8 +703,8 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
   const images = createImagesNamespace(deps);
   const diarization = createDiarizationNamespace(deps);
   const segmentation = createSegmentationNamespace(deps);
-  const rag = createRagNamespace(deps);
-  const lora = createLoraNamespace({ ...deps, models });
+  const rag = perStart(createRagNamespace);
+  const lora = perStart((startDeps) => createLoraNamespace({ ...startDeps, models }));
   const storage = createStorageNamespace(deps);
   // Diagnostics are usable before `initialize()`: a level set now is the level
   // the native load itself logs at, which is exactly when a start-up failure
@@ -579,21 +718,37 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
     llmCancel: () => backend.llmCancelProto().then(() => undefined),
   });
 
-  async function initialize(options: InitializeOptions = {}): Promise<void> {
+  const initialize = (options: InitializeOptions = {}): Promise<void> =>
+    order.start(() => start(options));
+
+  async function start(options: InitializeOptions): Promise<void> {
     if (ready) return;
     if (initializing) return initializing;
-    environment = options.environment ?? Environment.PRODUCTION;
+    environment = resolveEnvironment(options);
     baseDir = options.baseDir;
+    hasAccount = Boolean(options.apiKey?.trim());
+    controlPlane = null;
+    lastStart = new AbortController();
+    const { signal } = lastStart;
+    const host = callsUntil(signal, backend);
     initializing = (async () => {
-      await backend.initialize({ baseDir: options.baseDir, secureDir: options.secureDir });
-      version = await backend.version();
+      const mark = await host.initialize({
+        baseDir: options.baseDir,
+        secureDir: options.secureDir,
+        ...(restoring && { restoring }),
+      });
+      begun = mark ?? undefined;
+      const hasEnded = begun !== undefined && endedRuns.has(begun.run);
+      endedRuns.clear();
+      if (hasEnded) throw startUndone();
+      version = await host.version();
       // A token a previous run stored is re-applied before anything can reach
       // HuggingFace, so a gated model still downloads on a cold start instead of
       // making the app ask for the token again. Nothing stored leaves commons on
       // its own environment fallback, which is the right default.
       try {
-        const storedToken = await backend.secureGet(HF_TOKEN_KEY);
-        if (storedToken) await backend.hfTokenSet(storedToken);
+        const storedToken = await host.secureGet(HF_TOKEN_KEY);
+        if (storedToken) await host.hfTokenSet(storedToken);
       } catch {
         // No keystore, or an addon predating the binding: public repos still
         // download, and setHfToken() reports the real reason if one is set.
@@ -601,7 +756,8 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
       // The app's staged catalog becomes registry rows here, before anything can
       // list or load. Commons' registry is in-memory per process, so this runs on
       // every start — the same reseed Swift does in ModelCatalogBootstrap.
-      await seedCatalog(backend);
+      await seedCatalog(host);
+      await requireSameRun(host, signal);
       // READY IS SET HERE, AFTER SEEDING — not before it.
       //
       // `ready` was set immediately after `backend.version()`, which made
@@ -621,7 +777,7 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
       ready = true;
       // Commons owns the stable install identifier even when no control plane is configured.
       try {
-        deviceId = await backend.devicePersistentId();
+        deviceId = await host.devicePersistentId();
       } catch {
         // A secure store that is unavailable must not block local inference.
         deviceId = '';
@@ -630,33 +786,82 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
       // persistent device id commons mints (what the backend keys on) over the
       // locally-minted fallback above. Never blocks local inference — a failure
       // lands in `auth.state()` instead of being swallowed.
-      controlPlane = await runControlPlane(backend, options, environment, version);
-      if (controlPlane.deviceId) deviceId = controlPlane.deviceId;
-      if (controlPlane.status === 'offline' || controlPlane.status === 'rejected') {
-        hub.emit({
-          type: 'authFailed',
-          status: controlPlane.status,
-          message: controlPlane.message,
-        });
-      }
+      const outcome = await runControlPlane(
+        host,
+        options,
+        environment,
+        version,
+        restoring,
+        begun,
+        () => controlPlane
+      );
+      // Phase 2 does it too, but it does not run when the app signed out or the start failed.
+      if (restoring) await findDownloadedModels(modelAbi);
+      if (outcome.deviceId) deviceId = outcome.deviceId;
+      await requireSameRun(host, signal);
+      // A host that replaced the first one has signed in itself.
+      if (!controlPlane) reportControlPlane(outcome);
       hub.emit({ type: 'ready' });
     })();
     try {
       await initializing;
+    } catch (error) {
+      forgetStart();
+      throw error;
     } finally {
       initializing = null;
     }
   }
 
-  async function reset(): Promise<void> {
-    if (!ready) return;
-    await backend.unload();
-    await backend.shutdown();
+  const startUndone = (): SDKException =>
+    SDKException.invalidState(
+      'the SDK was shut down meanwhile, for example by another window: call initialize() again'
+    );
+
+  /** Another window can shut the host down at any moment of a start, which undoes the start. */
+  async function requireSameRun(host: RaBackend, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (!begun) return; // the host tells nothing about its runs
+    // When the host dies in this call, the second one waits for the next host.
+    const runNow = await host.hostRun?.().catch(() => host.hostRun?.());
+    if (runNow !== begun?.run) throw startUndone();
+  }
+
+  function forgetStart(): void {
+    lastStart.abort(startUndone());
+    lastStart = new AbortController(); // for calls that need no start, like models.register()
+    begun = undefined;
     ready = false;
     version = '';
     deviceId = '';
-    controlPlane = CONTROL_PLANE_DISABLED;
-    hub.clear();
+    controlPlane = null;
+  }
+
+  /** Calls at the same moment share one shutdown, so none of them undoes a start after it. */
+  const reset = (): Promise<void> =>
+    order.end(() => (resetting ??= shutDown().finally(() => (resetting = null))));
+
+  async function shutDown(): Promise<void> {
+    // The sign-in of a start can still run while a later `initialize` is over already.
+    await initializing?.catch(() => {});
+    if (!ready) return;
+    const { signal } = lastStart;
+    try {
+      await callsUntil(signal, backend).unload();
+    } catch (error) {
+      if (signal.aborted) return; // another window has shut the host down
+      throw error;
+    }
+    isShuttingDown = true;
+    lastStart.abort(startUndone()); // before the host begins its next run
+    try {
+      await backend.shutdown();
+    } finally {
+      isShuttingDown = false;
+      // One that failed ended the run as well.
+      forgetStart();
+      hub.clear();
+    }
   }
 
   const secure: SecureStore = {
@@ -667,37 +872,54 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
 
   async function setHfToken(token: string | null): Promise<void> {
     requireReady();
+    const host = callsUntil(lastStart.signal, backend);
     const normalized = token === null ? null : token.trim();
     // The backend applies it to both transfer paths before anything is
     // persisted, so a rejected addon binding fails here rather than leaving a
     // stored token that nothing is using.
-    await backend.hfTokenSet(normalized);
+    await host.hfTokenSet(normalized);
     // A cleared token forgets the stored one rather than persisting the
     // clearing: the next run then resolves the environment chain again, which
     // is what a machine-wide `hf auth login` is supposed to mean.
     if (!normalized) {
-      await backend.secureDelete(HF_TOKEN_KEY);
+      await host.secureDelete(HF_TOKEN_KEY);
       return;
     }
-    await backend.secureSet(HF_TOKEN_KEY, normalized);
+    await host.secureSet(HF_TOKEN_KEY, normalized);
   }
 
   /** Commons' live token state wins over whatever initialize saw: a token loaded
    * from the previous run is real even when this run never reached the network. */
-  async function authInfo(): Promise<AuthInfo> {
-    const state: AuthState = await backend.authState();
-    const status: AuthStatus = state.authenticated ? 'authenticated' : controlPlane.status;
-    return { ...state, status, message: state.authenticated ? '' : controlPlane.message };
+  async function authInfo(host = backend): Promise<AuthInfo> {
+    const state: AuthState = await host.authState();
+    if (state.authenticated) return { ...state, status: 'authenticated', message: '' };
+    const { status, message } = controlPlane ?? CONTROL_PLANE_DISABLED;
+    if (status === 'authenticated') {
+      return { ...state, status: 'offline', message: 'the access token could not be renewed' };
+    }
+    return { ...state, status, message };
+  }
+
+  async function signOut(): Promise<void> {
+    await initializing?.catch(() => {});
+    requireReady();
+    await backend.clearAuth();
+    if (controlPlane && controlPlane.status !== 'disabled') {
+      controlPlane = { ...controlPlane, ...SIGNED_OUT };
+    }
   }
 
   const auth: AuthNamespace = {
-    state: authInfo,
+    state: () => authInfo(),
     async retry() {
       requireReady();
-      if (controlPlane.status === 'disabled') return authInfo();
+      if (!controlPlane || controlPlane.status === 'disabled') return authInfo();
+      const { signal } = lastStart;
+      const host = callsUntil(signal, backend);
       try {
-        controlPlane = outcomeOf(await backend.retryControlPlane(), deviceId);
+        controlPlane = outcomeOf(await host.retryControlPlane(), deviceId, hasAccount);
       } catch (error) {
+        if (signal.aborted) throw error; // a shutdown says nothing about the account
         const failure = asSDKException(error);
         controlPlane = {
           status: failure.category === ErrorCategory.ERROR_CATEGORY_NETWORK ? 'offline' : 'rejected',
@@ -705,19 +927,18 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
           deviceId: deviceId || null,
         };
       }
-      return authInfo();
+      return authInfo(host);
     },
-    async clear() {
-      requireReady();
-      await backend.clearAuth();
-    },
+    // The sign-in of a start that is still running or due would undo it. After a shutdown there
+    // is nothing to sign out of, and the account of a run that is ending is not touched.
+    clear: () => order.afterAll(signOut),
   };
 
   const telemetry: TelemetryNamespace = {
     flush: () => backend.telemetryFlush(),
   };
 
-  return {
+  const api: RunAnywhereApi = {
     initialize,
     reset,
     get isReady() {
@@ -763,5 +984,20 @@ export function createRunAnywhere(backend: RaBackend): RunAnywhereApi {
     audio,
     image,
     ragDocument,
+  };
+  return {
+    api,
+    started: () => ({ begun, controlPlane: controlPlane ?? CONTROL_PLANE_DISABLED }),
+    continueFrom(start) {
+      begun = start.begun;
+      reportControlPlane(start.controlPlane);
+    },
+    forgetStart(run = begun?.run) {
+      if (isShuttingDown) return false; // this window needs no word of its own shutdown
+      if (initializing && !begun && run !== undefined) endedRuns.add(run);
+      if (begun?.run !== run) return false;
+      forgetStart();
+      return true;
+    },
   };
 }

@@ -3,30 +3,36 @@
  * @brief Authentication state management implementation
  */
 
+#include "auth_session_internal.h"
+
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 
+#include "../device/rac_device_live_state_internal.h"
+#include "core/internal/sdk_state_internal.h"
+#include "infrastructure/device/device_registration_internal.h"
+#include "infrastructure/events/sdk_event_publish.h"
+#include "infrastructure/telemetry/telemetry_manager_internal.h"
 #include "rac/core/rac_error.h"
 #include "rac/core/rac_logger.h"
+#include "rac/core/rac_sdk_state.h"
 #include "rac/core/rac_types.h"
+#include "rac/foundation/rac_sha256.h"
+#include "rac/infrastructure/device/rac_device_manager.h"
 #include "rac/infrastructure/events/rac_sdk_event_stream.h"
 #include "rac/infrastructure/network/rac_api_types.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
-
-#include "rac/core/rac_sdk_state.h"
-#include "rac/infrastructure/device/rac_device_manager.h"
-
-#include "../device/rac_device_live_state_internal.h"
 
 // =============================================================================
 // Global State
 // =============================================================================
 
-// commons-005: every read/write of g_auth_state, g_storage, g_storage_available
-// must hold g_auth_mutex. Refresh fires asynchronously from a timer; sign-out
+// commons-005: every read/write of g_auth_state, g_storage, g_storage_available,
+// g_session must hold g_auth_mutex. Refresh fires asynchronously from a timer; sign-out
 // can happen from any UI thread; HTTP layer reads token on every request.
 // Without this lock, rac_auth_clear() can free strings still pointed at by
 // callers, and concurrent writes corrupt the state struct.
@@ -34,6 +40,15 @@ static std::mutex g_auth_mutex;
 static rac_auth_state_t g_auth_state = {};
 static rac_secure_storage_t g_storage = {};
 static bool g_storage_available = false;
+static uint64_t g_session = 0;         // the id of rac::auth::Session
+static std::string g_session_backend;  // what that session talks to, see current_backend()
+static std::string g_account;          // whose tokens g_auth_state holds, see current_account()
+static thread_local uint64_t t_bound_session = 0;  // see rac_auth_bind_session()
+
+// Caller must hold g_auth_mutex. Whether the session this thread is bound to has ended.
+static bool bound_session_ended_locked() {
+    return t_bound_session != 0 && t_bound_session != g_session;
+}
 
 // =============================================================================
 // Helpers
@@ -58,6 +73,29 @@ static void free_auth_state_strings_locked() {
 static void reset_auth_state_locked() {
     free_auth_state_strings_locked();
     memset(&g_auth_state, 0, sizeof(g_auth_state));
+    g_account.clear();
+    ++g_session;
+}
+
+std::string rac::auth::account_id(const std::string& base_url, const std::string& api_key) {
+    return runanywhere::sha256_hex(base_url + '\n' + api_key);
+}
+
+std::string rac::auth::current_backend() {
+    const rac::state::Backend backend = rac::state::backend();
+    return account_id(backend.base_url, backend.api_key);
+}
+
+// The account this run signs in to. Tokens of one account must never reach another backend.
+// Empty when the SDK runs without a key.
+static std::string current_account() {
+    const rac::state::Backend backend = rac::state::backend();
+    return backend.api_key.empty() ? "" : rac::auth::account_id(backend.base_url, backend.api_key);
+}
+
+// Caller must hold g_auth_mutex.
+static rac::auth::Session current_session_locked() {
+    return {g_session, rac::auth::current_backend(), rac::telemetry::current_run()};
 }
 
 static int64_t current_time_seconds() {
@@ -78,22 +116,22 @@ static const char* auth_subject_id(const rac_auth_response_t* response) {
     return nullptr;
 }
 
-static void publish_auth_success_event(const rac_auth_response_t* response, bool refresh) {
+static void publish_auth_success_event(uint32_t run, const rac_auth_response_t* response,
+                                       bool refresh) {
     const char* operation = refresh ? "auth.refresh" : "auth.authenticate";
     if (refresh) {
-        rac::events::publish_auth_token_refreshed(auth_subject_id(response), "runanywhere", "sdk",
-                                                  operation,
+        rac::events::publish_auth_token_refreshed(run, auth_subject_id(response), "runanywhere",
+                                                  "sdk", operation,
                                                   response ? response->device_id : nullptr);
     } else {
-        rac::events::publish_auth_succeeded(auth_subject_id(response), "runanywhere", "sdk",
+        rac::events::publish_auth_succeeded(run, auth_subject_id(response), "runanywhere", "sdk",
                                             operation, response ? response->device_id : nullptr);
     }
 }
 
-static void publish_auth_failure_event(const char* message, bool refresh,
+static void publish_auth_failure_event(uint32_t run, const char* message, bool refresh,
                                        rac_result_t code = RAC_ERROR_AUTHENTICATION_FAILED) {
-    rac::events::publish_auth_failed(code, message ? message : "Authentication failed",
-                                     "runanywhere", "sdk",
+    rac::events::publish_auth_failed(run, code, message, "runanywhere", "sdk",
                                      refresh ? "auth.refresh" : "auth.authenticate");
 }
 
@@ -102,6 +140,19 @@ static void publish_auth_failure_event(const char* message, bool refresh,
 static bool is_authenticated_locked() {
     return g_auth_state.is_authenticated && g_auth_state.access_token != nullptr &&
            g_auth_state.access_token[0] != '\0';
+}
+
+// What RAC_KEY_ACCOUNT holds: the account, and a hash of the credentials stored with it. Each is
+// a write of its own, so two processes that share the storage can leave the credentials of one
+// account with the name of another.
+static std::string account_record(const std::string& account,
+                                  std::initializer_list<const char*> credentials) {
+    std::string stored_together = account;
+    for (const char* value : credentials) {
+        stored_together += '\n';
+        stored_together += value ? value : "";
+    }
+    return account + ':' + runanywhere::sha256_hex(stored_together);
 }
 
 // Caller must hold g_auth_mutex. Mirrors rac_auth_save_tokens(); extracted so
@@ -128,6 +179,10 @@ static int save_tokens_locked() {
     persist(RAC_KEY_DEVICE_ID, g_auth_state.device_id);
     persist(RAC_KEY_USER_ID, g_auth_state.user_id);
     persist(RAC_KEY_ORGANIZATION_ID, g_auth_state.organization_id);
+    const std::string record = account_record(
+        g_account, {g_auth_state.access_token, g_auth_state.refresh_token, g_auth_state.device_id,
+                    g_auth_state.user_id, g_auth_state.organization_id});
+    persist(RAC_KEY_ACCOUNT, g_account.empty() ? nullptr : record.c_str());
 
     return result;
 }
@@ -150,6 +205,7 @@ static rac_result_t delete_stored_auth_locked() {
     delete_key(RAC_KEY_DEVICE_ID);
     delete_key(RAC_KEY_USER_ID);
     delete_key(RAC_KEY_ORGANIZATION_ID);
+    delete_key(RAC_KEY_ACCOUNT);
     return result;
 }
 
@@ -159,7 +215,13 @@ static rac_result_t delete_stored_auth_locked() {
 
 void rac_auth_init(const rac_secure_storage_t* storage) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (bound_session_ended_locked()) {
+        return;
+    }
     reset_auth_state_locked();
+    if (t_bound_session != 0) {
+        t_bound_session = g_session;
+    }
 
     if (storage && storage->store && storage->retrieve && storage->delete_key) {
         g_storage = *storage;
@@ -323,7 +385,8 @@ char* rac_auth_build_refresh_request(void) {
 // =============================================================================
 
 // Caller must hold g_auth_mutex.
-static int update_auth_state_from_response_locked(const rac_auth_response_t* response) {
+static int update_auth_state_from_response_locked(const rac_auth_response_t* response,
+                                                  const std::string& account) {
     if (!response || !response->access_token || !response->refresh_token) {
         return -1;
     }
@@ -352,38 +415,50 @@ static int update_auth_state_from_response_locked(const rac_auth_response_t* res
     // Calculate expiry timestamp
     g_auth_state.token_expires_at = current_time_seconds() + response->expires_in;
     g_auth_state.is_authenticated = true;
+    g_account = account;
 
     return 0;
 }
 
-static int handle_auth_response(const char* json, bool refresh) {
-    if (!json) {
-        publish_auth_failure_event("Authentication response body is missing", refresh);
+rac_result_t rac::auth::handle_token_response(const char* json, bool refresh,
+                                              const Session& session,
+                                              const std::function<void()>& before_callbacks) {
+    const auto refuse = [&](const char* message) -> rac_result_t {
+        if (session != current_session()) {
+            return RAC_ERROR_CANCELLED;
+        }
+        before_callbacks();
+        publish_auth_failure_event(session.run, message, refresh);
         return -1;
+    };
+    if (!json) {
+        return refuse("Authentication response body is missing");
     }
 
     rac_auth_response_t response = {};
     if (rac_auth_response_from_json(json, &response) != 0) {
-        publish_auth_failure_event("Authentication response is invalid", refresh);
-        return -1;
+        return refuse("Authentication response is invalid");
     }
 
     // Registration heal: the authenticate response reports
     // device_registered=false when the backend only holds a placeholder row
-    // for this device. Flag the device manager so the phase-2 registration
-    // runs even when the platform-persisted is_registered flag says otherwise.
-    // Absent field (older backends) means no override.
+    // for this device. Absent field (older backends) means no override.
     const bool server_unregistered =
         !refresh && (strstr(json, "\"device_registered\":false") != nullptr ||
                      strstr(json, "\"device_registered\": false") != nullptr);
-    if (server_unregistered) {
-        rac_device_manager_notify_server_unregistered();
-    }
 
     int result;
+    bool renewed;
     {
         std::lock_guard<std::mutex> lock(g_auth_mutex);
-        result = update_auth_state_from_response_locked(&response);
+        if (session != current_session_locked()) {
+            rac_auth_response_free(&response);
+            return RAC_ERROR_CANCELLED;
+        }
+        renewed = is_authenticated_locked();
+        // The session's backend, not the current one: another thread can switch right now.
+        result = update_auth_state_from_response_locked(
+            &response, current_account().empty() ? "" : session.backend);
 
         // Save to secure storage atomically while still holding the lock so
         // we cannot race a concurrent rac_auth_clear() between the in-memory
@@ -400,26 +475,39 @@ static int handle_auth_response(const char* json, bool refresh) {
         }
     }
 
+    before_callbacks();
+
+    // Flag the device manager so the phase-2 registration runs even when the
+    // platform-persisted is_registered flag says otherwise.
+    if (server_unregistered) {
+        rac_device_manager_notify_server_unregistered();
+    }
+
     // Publish events outside the lock (lock-copy-dispatch) — subscribers may
     // re-enter auth APIs (e.g. to log token state) so holding the mutex would
     // deadlock.
     if (result == RAC_SUCCESS) {
-        publish_auth_success_event(&response, refresh);
-        // A token is now available — drain telemetry batches deferred by the
-        // pre-auth flush gate (see rac_telemetry_manager_flush).
-        rac_events_flush_telemetry_sink();
+        publish_auth_success_event(session.run, &response, refresh);
+        // The first token: drain telemetry batches deferred by the pre-auth
+        // flush gate (see rac_telemetry_manager_flush). Not after a renewal: a
+        // batch can be what asked for it, and one more would ask again.
+        if (!renewed) {
+            rac_events_flush_telemetry_sink();
+        }
         // The freshly minted token is now available: run the forced
         // registration immediately so the server's placeholder row upgrades
         // this session instead of on the next launch.
+        // A registration that is running already sends with this token.
         if (server_unregistered) {
-            (void)rac_device_manager_register_if_needed(rac_state_get_environment(), nullptr);
+            (void)rac::device::register_unless_busy(session, rac_state_get_environment());
         }
     } else {
         if (result == RAC_ERROR_SECURE_STORAGE_FAILED) {
-            publish_auth_failure_event("Failed to persist authentication state", refresh,
-                                       RAC_ERROR_SECURE_STORAGE_FAILED);
+            publish_auth_failure_event(session.run, "Failed to persist authentication state",
+                                       refresh, RAC_ERROR_SECURE_STORAGE_FAILED);
         } else {
-            publish_auth_failure_event("Failed to update authentication state", refresh);
+            publish_auth_failure_event(session.run, "Failed to update authentication state",
+                                       refresh);
         }
     }
 
@@ -428,12 +516,25 @@ static int handle_auth_response(const char* json, bool refresh) {
 }
 
 int rac_auth_handle_authenticate_response(const char* json) {
-    return handle_auth_response(json, false);
+    return rac::auth::handle_token_response(json, false, rac::auth::current_session(), [] {});
 }
 
 int rac_auth_handle_refresh_response(const char* json) {
     // Same response format as authenticate; event semantics are distinct.
-    return handle_auth_response(json, true);
+    return rac::auth::handle_token_response(json, true, rac::auth::current_session(), [] {});
+}
+
+uint64_t rac_auth_get_session_id(void) {
+    return rac::auth::current_session().id;
+}
+
+rac_result_t rac_auth_handle_session_response(uint64_t session_id, const char* json,
+                                              rac_bool_t is_refresh) {
+    const rac::auth::Session session = rac::auth::current_session();
+    if (session.id != session_id) {
+        return RAC_ERROR_CANCELLED;
+    }
+    return rac::auth::handle_token_response(json, is_refresh == RAC_TRUE, session, [] {});
 }
 
 // =============================================================================
@@ -478,12 +579,96 @@ rac_result_t rac_auth_clear(void) {
     return delete_stored_auth_locked();
 }
 
+rac_result_t rac_auth_clear_session(uint64_t session_id) {
+    const rac::auth::Session session = rac::auth::current_session();
+    return session.id == session_id ? rac::auth::drop_tokens(session) : RAC_ERROR_CANCELLED;
+}
+
+void rac_auth_bind_session(uint64_t session_id) {
+    t_bound_session = session_id;
+}
+
+rac::auth::Session rac::auth::current_session() {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    return current_session_locked();
+}
+
+// Caller must hold g_auth_mutex.
+static void use_backend_locked(const std::string& backend) {
+    if (g_session_backend != backend) {
+        g_session_backend = backend;
+        ++g_session;  // also before the first sign-in: its answer may still be on the way
+    }
+}
+
+// Caller must hold g_auth_mutex. `account` is empty for a run without a key. The stored tokens
+// stay, with the name of their account: the storage can still be the one of an older start, and
+// Flutter's must not be called from another isolate. Loading them for another account deletes
+// them, and the next sign-in replaces them.
+static void forget_other_accounts_locked(const std::string& account) {
+    if (is_authenticated_locked() && (account.empty() || g_account != account)) {
+        reset_auth_state_locked();
+    }
+}
+
+void rac::auth::change_account(const std::string& base_url, const std::string& api_key,
+                               const std::function<void()>& set_state) {
+    const std::string backend = account_id(base_url, api_key);
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    use_backend_locked(backend);
+    forget_other_accounts_locked(api_key.empty() ? "" : backend);
+    set_state();
+}
+
+rac::auth::Session rac::auth::start_session() {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    const std::string backend = current_backend();
+    use_backend_locked(backend);
+    const std::string account = current_account();
+    // Before the state is set there is no account yet, and loaded tokens wait for it.
+    if (!account.empty() || rac_state_is_initialized()) {
+        forget_other_accounts_locked(account);
+    }
+    // One that ended is no current session, so nothing is sent or stored for it.
+    const uint64_t id = t_bound_session != 0 ? t_bound_session : g_session;
+    return {id, backend, rac::telemetry::current_run()};
+}
+
+const char* rac::auth::access_token(const Session& session) {
+    static thread_local std::string tl_access_token;
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (session != current_session_locked() || !is_authenticated_locked()) {
+        return nullptr;
+    }
+    tl_access_token = g_auth_state.access_token;
+    return tl_access_token.c_str();
+}
+
+rac_result_t rac::auth::drop_tokens(const Session& session) {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (session != current_session_locked()) {
+        return RAC_ERROR_CANCELLED;
+    }
+    reset_auth_state_locked();
+    return delete_stored_auth_locked();
+}
+
 // =============================================================================
 // Persistence
 // =============================================================================
 
 int rac_auth_load_stored_tokens(void) {
     std::lock_guard<std::mutex> lock(g_auth_mutex);
+    if (bound_session_ended_locked()) {
+        return RAC_ERROR_CANCELLED;
+    }
+
+    // Platforms that restore after the state is set: a keyless development run
+    // is anonymous, so an account from an earlier run must not come back.
+    if (rac_state_is_initialized() &&
+        !rac_env_auth_expected(rac_state_get_environment(), rac_state_get_api_key())) {
+        return RAC_ERROR_FILE_NOT_FOUND;
+    }
 
     if (!g_storage_available) {
         return RAC_ERROR_NOT_SUPPORTED;
@@ -494,6 +679,7 @@ int rac_auth_load_stored_tokens(void) {
     char* loaded_device_id = nullptr;
     char* loaded_user_id = nullptr;
     char* loaded_organization_id = nullptr;
+    char* loaded_record = nullptr;
 
     const auto free_loaded = [&]() {
         free(loaded_access_token);
@@ -501,10 +687,12 @@ int rac_auth_load_stored_tokens(void) {
         free(loaded_device_id);
         free(loaded_user_id);
         free(loaded_organization_id);
+        free(loaded_record);
     };
 
     const auto retrieve = [&](const char* key, bool required, char** out_value) -> int {
-        char buffer[2048] = {};
+        // More than a server takes in a header, so a token that works fits
+        char buffer[16 * 1024] = {};
         const int result = g_storage.retrieve(key, buffer, sizeof(buffer), g_storage.context);
 
         if (result > 0) {
@@ -545,9 +733,30 @@ int rac_auth_load_stored_tokens(void) {
     if (result == RAC_SUCCESS) {
         result = retrieve(RAC_KEY_ORGANIZATION_ID, false, &loaded_organization_id);
     }
+    if (result == RAC_SUCCESS) {
+        result = retrieve(RAC_KEY_ACCOUNT, false, &loaded_record);
+    }
     if (result != RAC_SUCCESS) {
         free_loaded();
         return result;
+    }
+
+    const std::string record = loaded_record ? loaded_record : "";
+    const std::string account = record.substr(0, record.find(':'));
+    const bool stored_together =
+        record.empty() ||
+        record ==
+            account_record(account, {loaded_access_token, loaded_refresh_token, loaded_device_id,
+                                     loaded_user_id, loaded_organization_id});
+    if (!stored_together) {
+        // Nothing is deleted: another process may be storing them right now.
+        free_loaded();
+        return RAC_ERROR_FILE_NOT_FOUND;
+    }
+    if (rac_state_is_initialized() && account != current_account()) {
+        free_loaded();
+        (void)delete_stored_auth_locked();  // the next sign-in replaces what is left
+        return RAC_ERROR_FILE_NOT_FOUND;
     }
 
     // Commit only after every read succeeds or cleanly misses. A transient
@@ -559,6 +768,8 @@ int rac_auth_load_stored_tokens(void) {
     g_auth_state.device_id = loaded_device_id;
     g_auth_state.user_id = loaded_user_id;
     g_auth_state.organization_id = loaded_organization_id;
+    free(loaded_record);
+    g_account = account;
     g_auth_state.is_authenticated = true;
     // Token expiry is unknown when loading, so it will trigger refresh on first use.
     g_auth_state.token_expires_at = 0;

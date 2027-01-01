@@ -85,16 +85,17 @@ void emit_sdk_init_completed(double duration_ms);
 void emit_sdk_init_failed(rac_result_t error_code, const char* error_message);
 void emit_sdk_models_loaded(int32_t count, double duration_ms);
 
-// Model download / extraction / deletion.
+// Model download / extraction / deletion. `run` is the rac_telemetry_current_run() in which the
+// download began: one that ends after a start with another account is not counted for that.
 void emit_model_download_started(const char* model_id, int64_t total_bytes,
-                                 const char* archive_type);
+                                 const char* archive_type, uint32_t run);
 void emit_model_download_progress(const char* model_id, double progress, int64_t bytes_downloaded,
                                   int64_t total_bytes);
 void emit_model_download_completed(const char* model_id, int64_t size_bytes, double duration_ms,
-                                   const char* archive_type);
+                                   const char* archive_type, uint32_t run);
 void emit_model_download_failed(const char* model_id, rac_result_t error_code,
-                                const char* error_message);
-void emit_model_download_cancelled(const char* model_id);
+                                const char* error_message, uint32_t run);
+void emit_model_download_cancelled(const char* model_id, uint32_t run);
 void emit_model_extraction_started(const char* model_id, const char* archive_type);
 void emit_model_extraction_progress(const char* model_id, double progress);
 void emit_model_extraction_completed(const char* model_id, int64_t size_bytes, double duration_ms);

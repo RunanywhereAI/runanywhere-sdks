@@ -161,6 +161,30 @@ int main() {
           "state shutdown before initialization emits no SDKEvent");
     rac_proto_buffer_free(&uninitialized_shutdown_poll);
 
+    // The C++ functions of the installed header, for a caller that starts without phase 1.
+    rac_sdk_event_clear_queue();
+    CHECK(rac::events::publish_initialization_started() == RAC_SUCCESS &&
+              rac::events::publish_initialization_completed() == RAC_SUCCESS &&
+              rac::events::publish_initialization_completed(12) == RAC_SUCCESS,
+          "the public lifecycle publishers succeed");
+    runanywhere::v1::SDKEvent public_started;
+    runanywhere::v1::SDKEvent without_duration;
+    runanywhere::v1::SDKEvent with_duration;
+    CHECK(poll_event(&public_started) && public_started.initialization().stage() ==
+                                             runanywhere::v1::INITIALIZATION_STAGE_STARTED,
+          "the app hears of the start");
+    CHECK(poll_event(&without_duration) && without_duration.initialization().stage() ==
+                                               runanywhere::v1::INITIALIZATION_STAGE_COMPLETED,
+          "then that it is complete");
+    CHECK(without_duration.properties_size() == 0, "without a duration when there is none");
+    CHECK(poll_event(&with_duration) && with_duration.initialization().stage() ==
+                                            runanywhere::v1::INITIALIZATION_STAGE_COMPLETED,
+          "and once more");
+    CHECK(with_duration.properties_size() == 1 &&
+              with_duration.properties().begin()->first == "duration_ms" &&
+              with_duration.properties().begin()->second == "12",
+          "with the duration");
+
     // Single-source lifecycle contract: rac_state_initialize emits nothing —
     // the STARTED/COMPLETED pair is published once by rac_sdk_init_phase1_proto
     // (sdk_init.cpp), which owns the whole Phase-1 span and the duration_ms

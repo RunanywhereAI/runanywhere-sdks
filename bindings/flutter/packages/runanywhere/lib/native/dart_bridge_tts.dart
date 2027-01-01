@@ -20,7 +20,8 @@ import 'package:runanywhere/generated/tts_options.pb.dart'
         TTSServiceState,
         TTSStreamEvent,
         TTSSynthesisRequest,
-        TTSVoiceInfo;
+        TTSVoiceInfo,
+        TTSVoiceList;
 import 'package:runanywhere/generated/tts_options.pbenum.dart'
     show TTSStreamEventKind;
 import 'package:runanywhere/native/dart_bridge_proto_utils.dart';
@@ -423,47 +424,19 @@ class DartBridgeTTS {
     );
   }
 
-  /// Enumerate voices via the generated-proto ABI.
-  Future<List<TTSVoiceInfo>> listVoicesProto() async {
-    final handle = getHandle();
-    final fn = RacNative.bindings.rac_tts_component_list_voices_proto;
+  /// Voices of the lifecycle-loaded TTS model.
+  List<TTSVoiceInfo> listVoicesLifecycleProto() {
+    final fn = RacNative.bindings.rac_tts_list_voices_lifecycle_proto;
     if (fn == null) {
       throw UnsupportedError(
-        'rac_tts_component_list_voices_proto is unavailable',
+        'rac_tts_list_voices_lifecycle_proto is unavailable',
       );
     }
-
-    final voices = <TTSVoiceInfo>[];
-    NativeCallable<RacTtsProtoVoiceCallbackNative>? callback;
-
-    try {
-      // `isolateLocal` (not `.listener`): `rac_tts_component_list_voices_proto`
-      // is a single synchronous enumeration on the calling thread — it invokes
-      // the callback inline once per voice (tts_component.cpp) and returns. With
-      // `.listener` the callbacks queue onto the event loop and run on a future
-      // microtask, so `return voices` below captures an empty list (and the
-      // stack-local proto buffer is freed by then). `isolateLocal` fires inline
-      // so voices accumulate synchronously before `fn(...)` returns.
-      callback = NativeCallable<RacTtsProtoVoiceCallbackNative>.isolateLocal((
-        Pointer<Uint8> bytesPtr,
-        int bytesLen,
-        Pointer<Void> _,
-      ) {
-        if (bytesPtr == nullptr || bytesLen <= 0) return;
-        final copy = Uint8List.fromList(bytesPtr.asTypedList(bytesLen));
-        voices.add(TTSVoiceInfo.fromBuffer(copy));
-      });
-      final rc = fn(handle, callback.nativeFunction, nullptr);
-      if (rc != RAC_SUCCESS) {
-        throw StateError(
-          'rac_tts_component_list_voices_proto failed: '
-          '${RacResultCodes.message(rc)}',
-        );
-      }
-      return voices;
-    } finally {
-      callback?.close();
-    }
+    return DartBridgeProtoUtils.callOut<TTSVoiceList>(
+      invoke: fn,
+      decode: TTSVoiceList.fromBuffer,
+      symbol: 'rac_tts_list_voices_lifecycle_proto',
+    ).voices;
   }
 
   /// Synthesize speech with serialized runanywhere.v1.TTSOptions.

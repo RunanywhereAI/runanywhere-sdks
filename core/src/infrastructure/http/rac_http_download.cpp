@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -149,15 +150,17 @@ rac_bool_t on_chunk(const uint8_t* chunk, size_t chunk_len, uint64_t /*total_wri
                     uint64_t content_length, void* user) {
     auto* ctx = static_cast<dl_ctx*>(user);
 
-    ctx->out_file->write(reinterpret_cast<const char*>(chunk),
-                         static_cast<std::streamsize>(chunk_len));
-    if (!ctx->out_file->good()) {
-        ctx->io_error = true;
-        return RAC_FALSE;  // cancel → stream returns RAC_ERROR_CANCELLED
-    }
-    ctx->bytes_written += chunk_len;
-    if (ctx->hashing) {
-        sha256_update(ctx->hasher, chunk, chunk_len);
+    if (chunk_len > 0) {  // 0: the transport only asks whether to go on
+        ctx->out_file->write(reinterpret_cast<const char*>(chunk),
+                             static_cast<std::streamsize>(chunk_len));
+        if (!ctx->out_file->good()) {
+            ctx->io_error = true;
+            return RAC_FALSE;  // cancel → stream returns RAC_ERROR_CANCELLED
+        }
+        ctx->bytes_written += chunk_len;
+        if (ctx->hashing) {
+            sha256_update(ctx->hasher, chunk, chunk_len);
+        }
     }
 
     if (ctx->progress_cb) {
@@ -170,6 +173,53 @@ rac_bool_t on_chunk(const uint8_t* chunk, size_t chunk_len, uint64_t /*total_wri
         }
     }
     return RAC_TRUE;
+}
+
+// =============================================================================
+// Reading what is on the disk.
+// =============================================================================
+
+/** Asks the app whether to go on while no bytes come. Each time it gets a progress event. */
+class CancelCheck {
+   public:
+    CancelCheck(const dl_ctx& ctx, uint64_t bytes_on_disk)
+        : ctx_(ctx), bytes_on_disk_(bytes_on_disk) {}
+
+    bool is_cancelled() {
+        const auto now = std::chrono::steady_clock::now();
+        if (!ctx_.progress_cb || now < next_) {
+            return false;
+        }
+        next_ = now + std::chrono::milliseconds(250);
+        return ctx_.progress_cb(bytes_on_disk_, 0, ctx_.progress_user_data) == RAC_FALSE;
+    }
+
+   private:
+    const dl_ctx& ctx_;
+    const uint64_t bytes_on_disk_;
+    std::chrono::steady_clock::time_point next_;  // the first one is at once
+};
+
+/** Starts the checksum again with the first `length` bytes of `path`. A cancel ends it. */
+rac_http_download_status_t hash_file(const fs::path& path, uint64_t length, const dl_ctx& ctx) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return RAC_HTTP_DL_FILE_ERROR;
+    }
+    sha256_init(ctx.hasher);
+    CancelCheck check(ctx, length);
+    std::vector<uint8_t> buffer(static_cast<size_t>(64) * 1024);
+    for (uint64_t left = length; left > 0 && in.good();) {
+        if (check.is_cancelled()) {
+            return RAC_HTTP_DL_CANCELLED;
+        }
+        const auto wanted = static_cast<std::streamsize>(std::min<uint64_t>(buffer.size(), left));
+        in.read(reinterpret_cast<char*>(buffer.data()), wanted);
+        const auto count = static_cast<size_t>(in.gcount());
+        sha256_update(ctx.hasher, buffer.data(), count);
+        left -= count;
+    }
+    return RAC_HTTP_DL_OK;
 }
 
 // =============================================================================
@@ -356,25 +406,19 @@ rac_http_download_execute(const rac_http_download_request_t* req,
     // the rest. Otherwise the final digest wouldn't cover the whole
     // file.
     sha256_ctx hasher;
-    bool do_hash = (req->expected_sha256_hex != nullptr && req->expected_sha256_hex[0] != '\0');
+    const bool do_hash =
+        (req->expected_sha256_hex != nullptr && req->expected_sha256_hex[0] != '\0');
+    dl_ctx ctx{};
+    ctx.out_file = &out;
+    ctx.hasher = do_hash ? &hasher : nullptr;
+    ctx.hashing = do_hash;
+    ctx.resume_prefix = effective_resume_from;
+    ctx.progress_cb = progress_cb;
+    ctx.progress_user_data = progress_user_data;
     if (do_hash) {
-        sha256_init(&hasher);
-        if (effective_resume_from > 0) {
-            std::ifstream in(part_path, std::ios::binary);
-            if (!in.is_open()) {
-                return RAC_HTTP_DL_FILE_ERROR;
-            }
-            std::vector<uint8_t> buf(static_cast<size_t>(64) * 1024);
-            uint64_t remaining = effective_resume_from;
-            while (remaining > 0 && in.good()) {
-                size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf.size(), remaining));
-                in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
-                std::streamsize read_n = in.gcount();
-                if (read_n <= 0)
-                    break;
-                sha256_update(&hasher, buf.data(), static_cast<size_t>(read_n));
-                remaining -= static_cast<uint64_t>(read_n);
-            }
+        const rac_http_download_status_t hashed = hash_file(part_path, effective_resume_from, ctx);
+        if (hashed != RAC_HTTP_DL_OK) {
+            return hashed;
         }
     }
 
@@ -388,15 +432,6 @@ rac_http_download_execute(const rac_http_download_request_t* req,
     http_req.follow_redirects = RAC_TRUE;
 
     // ---- Drive the transfer ----------------------------------------
-    dl_ctx ctx{};
-    ctx.out_file = &out;
-    ctx.hasher = do_hash ? &hasher : nullptr;
-    ctx.hashing = do_hash;
-    ctx.bytes_written = 0;
-    ctx.resume_prefix = effective_resume_from;
-    ctx.progress_cb = progress_cb;
-    ctx.progress_user_data = progress_user_data;
-
     rac_http_response_t resp_meta{};
     rac_result_t rc;
     if (effective_resume_from > 0) {
@@ -556,16 +591,10 @@ rac_http_download_execute(const rac_http_download_request_t* req,
         if (do_hash) {
             // The running digest covers the rehydrated prefix plus the
             // discarded stub body; recompute it over the actual payload.
-            sha256_init(&hasher);
-            std::ifstream rehash(part_path, std::ios::binary);
-            std::vector<uint8_t> hbuf(static_cast<size_t>(64) * 1024);
-            while (rehash.good()) {
-                rehash.read(reinterpret_cast<char*>(hbuf.data()),
-                            static_cast<std::streamsize>(hbuf.size()));
-                std::streamsize n = rehash.gcount();
-                if (n <= 0)
-                    break;
-                sha256_update(&hasher, hbuf.data(), static_cast<size_t>(n));
+            const rac_http_download_status_t hashed =
+                hash_file(part_path, effective_resume_from, ctx);
+            if (hashed != RAC_HTTP_DL_OK) {
+                return hashed;
             }
         }
         RAC_LOG_INFO(kTag,
@@ -698,16 +727,9 @@ rac_http_download_execute(const rac_http_download_request_t* req,
         // the full payload (not the resume tail), so the running digest is
         // wrong; recompute it from scratch over the on-disk bytes.
         if (do_hash) {
-            sha256_init(&hasher);
-            std::ifstream rehash(part_path, std::ios::binary);
-            std::vector<uint8_t> hbuf(static_cast<size_t>(64) * 1024);
-            while (rehash.good()) {
-                rehash.read(reinterpret_cast<char*>(hbuf.data()),
-                            static_cast<std::streamsize>(hbuf.size()));
-                std::streamsize n = rehash.gcount();
-                if (n <= 0)
-                    break;
-                sha256_update(&hasher, hbuf.data(), static_cast<size_t>(n));
+            const rac_http_download_status_t hashed = hash_file(part_path, ctx.bytes_written, ctx);
+            if (hashed != RAC_HTTP_DL_OK) {
+                return hashed;
             }
         }
 

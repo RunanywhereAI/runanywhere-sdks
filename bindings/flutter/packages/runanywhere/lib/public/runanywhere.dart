@@ -19,10 +19,10 @@ import 'package:runanywhere/generated/ra_defaults_pool.dart';
 import 'package:runanywhere/generated/sdk_init.pb.dart' show SdkInitResult;
 import 'package:runanywhere/native/dart_bridge.dart';
 import 'package:runanywhere/native/dart_bridge_device.dart';
+import 'package:runanywhere/native/dart_bridge_environment.dart';
 import 'package:runanywhere/native/dart_bridge_hf_auth.dart';
 import 'package:runanywhere/native/dart_bridge_model_registry.dart';
 import 'package:runanywhere/native/dart_bridge_sdk_init.dart';
-import 'package:runanywhere/native/dart_bridge_state.dart';
 import 'package:runanywhere/native/dart_bridge_telemetry.dart';
 import 'package:runanywhere/public/api/internal/sdk_event_mapper.dart';
 import 'package:runanywhere/public/api/namespaces/embeddings.dart';
@@ -312,16 +312,18 @@ abstract final class RunAnywhere {
   ) {
     final key = (apiKey ?? '').trim();
     final url = (baseUrl ?? '').trim();
-    if (url.isEmpty) {
-      // Commons resolves the baked control-plane URL for the environment; the
-      // development placeholder keeps its validated shape.
-      return SDKInitParams(
-        apiKey: key,
-        baseURL: Uri.parse(RADefaultsEnvironment.developmentPlaceholderUrl),
-        environment: environment,
-      );
+    // Without a key or a URL there is nothing to authenticate against, so the
+    // call means keyless development. `SDKInitParams` refuses an unspecified
+    // environment, so that one is left to it.
+    if (url.isEmpty &&
+        (key.isEmpty ||
+            environment == SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT) &&
+        environment != SDKEnvironment.SDK_ENVIRONMENT_UNSPECIFIED) {
+      return SDKInitParams.forDevelopment(apiKey: key);
     }
-    final parsed = Uri.tryParse(url);
+    final parsed = Uri.tryParse(
+      url.isEmpty ? RADefaultsEnvironment.productionBaseUrl : url,
+    );
     if (parsed == null) {
       throw SDKException.validationFailed(
         'Invalid base URL: $url',
@@ -364,7 +366,7 @@ abstract final class RunAnywhere {
 
       // Remote setup (auth, device registration, assignment fetch) retries in
       // the background; local inference does not wait for the network.
-      final remote = _dispatchRemoteServices(params, deviceId, logger);
+      final remote = _dispatchRemoteServices(params, logger);
       unawaited(
         remote.catchError((Object _, StackTrace _) {
           logger.warning('Remote service setup failed (non-critical)');
@@ -388,10 +390,14 @@ abstract final class RunAnywhere {
     SDKInitParams params,
     String deviceId,
   ) async {
-    final effectiveBaseURL =
-        DartBridgeState.instance.baseURL ?? params.baseURL.toString();
+    // The backend of this isolate, also when another one has started commons with
+    // another URL by now. Without a backend the adapter stays off.
+    final baseURL = DartBridgeDevConfig.resolveBaseUrl(
+      params.environment,
+      params.baseURL.toString(),
+    );
     HTTPClientAdapter.shared.configure(
-      baseURL: effectiveBaseURL,
+      baseURL: baseURL,
       apiKey: params.apiKey,
       environment: params.environment,
     );
@@ -399,19 +405,16 @@ abstract final class RunAnywhere {
     await DartBridgeTelemetry.initialize(
       environment: params.environment,
       deviceId: deviceId,
-      baseURL: HTTPClientAdapter.shared.isConfigured
-          ? params.baseURL.toString()
-          : null,
+      baseURL: baseURL,
     );
     await DartBridgeModelRegistry.instance.initialize();
   }
 
   static Future<void> _dispatchRemoteServices(
     SDKInitParams params,
-    String deviceId,
     SDKLogger logger,
   ) {
-    final future = _runRemoteServices(params, deviceId, logger);
+    final future = _runRemoteServices(params, logger);
     _remoteServicesFuture = future;
     unawaited(_clearWhenSettled(future, () => _remoteServicesFuture, () {
       _remoteServicesFuture = null;
@@ -421,14 +424,9 @@ abstract final class RunAnywhere {
 
   static Future<void> _runRemoteServices(
     SDKInitParams params,
-    String deviceId,
     SDKLogger logger,
   ) async {
-    final result = await DartBridge.initializeServices(
-      apiKey: params.apiKey,
-      baseURL: params.baseURL.toString(),
-      deviceId: deviceId,
-    );
+    final result = await DartBridge.initializeServices();
     _hasCompletedHttpSetup = _isHttpSetupComplete(result);
     _httpSetupApplicable = result?.httpApplicable ?? true;
     logger.info('Remote services ready (${params.environment.description})');
@@ -447,7 +445,7 @@ abstract final class RunAnywhere {
     if (DartBridge.servicesInitialized &&
         !_hasCompletedHttpSetup &&
         _httpSetupApplicable) {
-      _retryHttpSetup();
+      await _retryHttpSetup();
       return;
     }
     final inFlight = _remoteServicesFuture;
@@ -459,11 +457,7 @@ abstract final class RunAnywhere {
     if (params == null) {
       throw SDKException.notInitialized();
     }
-    await _dispatchRemoteServices(
-      params,
-      await DartBridgeDevice.instance.getDeviceId(),
-      SDKLogger('RunAnywhere.Services'),
-    );
+    await _dispatchRemoteServices(params, SDKLogger('RunAnywhere.Services'));
   }
 
   static bool _isHttpSetupComplete(SdkInitResult? result) {
@@ -477,13 +471,19 @@ abstract final class RunAnywhere {
     return false;
   }
 
-  static void _retryHttpSetup() {
+  static Future<void> _retryHttpSetup() async {
     final logger = SDKLogger('RunAnywhere.HTTPRetry');
     try {
-      final proto = DartBridgeSdkInit.retryHTTP();
+      // Commons would send the refresh token of a running renewal again.
+      final proto = await DartBridge.auth.whenNotRenewing(
+        () => DartBridge.isInitialized // false when a shutdown began meanwhile
+            ? DartBridgeSdkInit.retryHTTP()
+            : throw SDKException.notInitialized(),
+      );
       _hasCompletedHttpSetup = _isHttpSetupComplete(proto);
       _httpSetupApplicable = proto.httpApplicable;
     } catch (_) {
+      if (!DartBridge.isInitialized) throw SDKException.notInitialized();
       logger.debug('HTTP retry failed');
     }
   }

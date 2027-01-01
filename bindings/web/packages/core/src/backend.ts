@@ -73,6 +73,7 @@ export {
   mustUseOnnxBackendWorker,
 } from './runtime/BackendWorkerModelOwnership.js';
 export { runBackendWorker } from './runtime/BackendWorker.js';
+export type { TelemetryModule } from './Adapters/TelemetryAdapter.js';
 export type {
   BackendWorkerHandlers,
   BackendWorkerScope,

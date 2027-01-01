@@ -37,6 +37,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -60,6 +61,7 @@
 
 // Include runanywhere-commons C API headers
 #include "request_cancellation_relay.h"
+#include "telemetry_http_method.h"
 
 #include "../features/vlm/rac_vlm_lifecycle_bridge.h"
 #include "../infrastructure/device/rac_device_live_state_internal.h"
@@ -3476,7 +3478,8 @@ static void jni_telemetry_http_callback(void* user_data, const char* endpoint,
     env->CallVoidMethod(g_telemetry_jni_state.http_callback_obj,
                         g_telemetry_jni_state.http_callback_method, jEndpoint, jBody,
                         static_cast<jint>(json_length),
-                        requires_auth == RAC_TRUE ? JNI_TRUE : JNI_FALSE);
+                        requires_auth == RAC_TRUE ? JNI_TRUE : JNI_FALSE,
+                        static_cast<jint>(rac_telemetry_current_batch_id()));
 
     // Check for Java exception after CallVoidMethod
     if (env->ExceptionCheck()) {
@@ -3588,11 +3591,7 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerSetH
         return;
     }
 
-    jmethodID method =
-        env->GetMethodID(cls, "onHttpRequest", "(Ljava/lang/String;Ljava/lang/String;IZ)V");
-    if (env->ExceptionCheck() == JNI_TRUE) {
-        env->ExceptionClear();
-    }
+    jmethodID method = rac::jni::find_telemetry_http_method(env, cls);
     env->DeleteLocalRef(cls);
 
     if (method == nullptr) {
@@ -3632,6 +3631,24 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerFlus
 
     return static_cast<jint>(
         rac_telemetry_manager_flush(reinterpret_cast<rac_telemetry_manager_t*>(handle)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racTelemetryManagerHttpComplete(
+    JNIEnv* env, jclass clazz, jlong handle, jint batchId, jstring error) {
+    std::string errorStorage;
+    const char* errorMessage = getNullableCString(env, error, errorStorage);
+
+    // A POST can outlive its manager: the lock keeps teardown from freeing it
+    // mid-call, and a completion for a retired manager is dropped.
+    std::lock_guard<std::mutex> lock(g_telemetry_jni_state.mtx);
+    if (handle == 0 ||
+        reinterpret_cast<rac_telemetry_manager_t*>(handle) != g_telemetry_jni_state.manager) {
+        return;
+    }
+    rac_telemetry_manager_http_complete_batch(
+        g_telemetry_jni_state.manager, static_cast<uint32_t>(batchId),
+        error == nullptr ? RAC_TRUE : RAC_FALSE, errorMessage);
 }
 
 // =============================================================================
@@ -3717,7 +3734,8 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAnalyticsEventEmitDo
 
     switch (eventType) {
         case kEvtModelDownloadStarted:
-            rac::events::emit_model_download_started(modelIdPtr, totalBytes, archiveTypePtr);
+            rac::events::emit_model_download_started(modelIdPtr, totalBytes, archiveTypePtr,
+                                                     rac_telemetry_current_run());
             break;
         case kEvtModelDownloadProgress:
             rac::events::emit_model_download_progress(modelIdPtr, progress, bytesDownloaded,
@@ -3725,14 +3743,15 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAnalyticsEventEmitDo
             break;
         case kEvtModelDownloadCompleted:
             rac::events::emit_model_download_completed(modelIdPtr, sizeBytes, durationMs,
-                                                       archiveTypePtr);
+                                                       archiveTypePtr, rac_telemetry_current_run());
             break;
         case kEvtModelDownloadFailed:
-            rac::events::emit_model_download_failed(
-                modelIdPtr, static_cast<rac_result_t>(errorCode), errorMsgPtr);
+            rac::events::emit_model_download_failed(modelIdPtr,
+                                                    static_cast<rac_result_t>(errorCode),
+                                                    errorMsgPtr, rac_telemetry_current_run());
             break;
         case kEvtModelDownloadCancelled:
-            rac::events::emit_model_download_cancelled(modelIdPtr);
+            rac::events::emit_model_download_cancelled(modelIdPtr, rac_telemetry_current_run());
             break;
         case kEvtModelExtractionStarted:
             rac::events::emit_model_extraction_started(modelIdPtr, archiveTypePtr);
@@ -5135,6 +5154,31 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthGetOrganizationI
     return id ? env->NewStringUTF(id) : nullptr;
 }
 
+namespace {
+// The session that the last sign-in or renewal request was built in. Its answer is dropped
+// when the app signed out or switched the account meanwhile.
+constexpr uint64_t kNoAuthRequest = UINT64_MAX;
+std::atomic<uint64_t> g_auth_request_session{kNoAuthRequest};
+
+// Takes `json`. A request that could not be built leaves the last one as it is.
+jstring to_auth_request(JNIEnv* env, uint64_t session, char* json) {
+    if (!json) {
+        return nullptr;
+    }
+    g_auth_request_session = session;
+    jstring out = env->NewStringUTF(json);
+    free(json);  // C ABI says caller frees
+    return out;
+}
+
+jint handle_auth_response(JNIEnv* env, jstring jsonResponse, rac_bool_t is_refresh) {
+    const std::string json = getCString(env, jsonResponse);
+    const uint64_t session = g_auth_request_session.load();
+    return rac_auth_handle_session_response(
+        session == kNoAuthRequest ? rac_auth_get_session_id() : session, json.c_str(), is_refresh);
+}
+}  // namespace
+
 JNIEXPORT jstring JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildAuthenticateRequest(
     JNIEnv* env, jclass /*cls*/, jstring apiKey, jstring baseUrl, jstring deviceId,
@@ -5156,37 +5200,27 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildAuthenticat
     cfg.platform = platformStr.empty() ? nullptr : platformStr.c_str();
     cfg.sdk_version = sdkVersionStr.empty() ? nullptr : sdkVersionStr.c_str();
 
-    char* json = rac_auth_build_authenticate_request(&cfg);
-    if (!json)
-        return nullptr;
-    jstring out = env->NewStringUTF(json);
-    free(json);  // C ABI says caller frees
-    return out;
+    const uint64_t session = rac_auth_get_session_id();
+    return to_auth_request(env, session, rac_auth_build_authenticate_request(&cfg));
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthBuildRefreshRequest(
     JNIEnv* env, jclass /*cls*/) {
-    char* json = rac_auth_build_refresh_request();
-    if (!json)
-        return nullptr;
-    jstring out = env->NewStringUTF(json);
-    free(json);
-    return out;
+    const uint64_t session = rac_auth_get_session_id();
+    return to_auth_request(env, session, rac_auth_build_refresh_request());
 }
 
 JNIEXPORT jint JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthHandleAuthenticateResponse(
     JNIEnv* env, jclass /*cls*/, jstring jsonResponse) {
-    std::string json = getCString(env, jsonResponse);
-    return static_cast<jint>(rac_auth_handle_authenticate_response(json.c_str()));
+    return handle_auth_response(env, jsonResponse, RAC_FALSE);
 }
 
 JNIEXPORT jint JNICALL
 Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racAuthHandleRefreshResponse(
     JNIEnv* env, jclass /*cls*/, jstring jsonResponse) {
-    std::string json = getCString(env, jsonResponse);
-    return static_cast<jint>(rac_auth_handle_refresh_response(json.c_str()));
+    return handle_auth_response(env, jsonResponse, RAC_TRUE);
 }
 
 // Returns a 2-element String[]: [token-or-null, "true"/"false" needs_refresh].
@@ -9052,6 +9086,14 @@ Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSdkRetryHttpProto(JN
     rac_proto_buffer_init(&result);
     rac_result_t rc = rac_sdk_retry_http_proto(&result);
     return makeProtoCallResult(env, rc, &result, "racSdkRetryHttpProto");
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_runanywhere_sdk_native_bridge_RunAnywhereBridge_racSdkGetFreshAccessToken(JNIEnv* env,
+                                                                                   jclass clazz) {
+    (void)clazz;
+    const char* token = rac_sdk_get_fresh_access_token();
+    return token ? env->NewStringUTF(token) : nullptr;
 }
 
 }  // extern "C"

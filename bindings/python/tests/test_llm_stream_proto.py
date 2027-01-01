@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Callable, List, Optional
 
 from runanywhere._handles import LLMModel
@@ -125,6 +126,20 @@ def test_iter_proto_wires_reasoning_off_and_grammar() -> None:
     )
     assert any(d.text == "ok" and not d.is_terminal for d in deltas)
     assert any(d.is_terminal for d in deltas)
+
+
+def test_a_stream_that_has_ended_cancels_nothing() -> None:
+    core = _RecordingProtoCore()
+    model = LLMModel(core, handle=1)
+
+    async def drain() -> None:
+        async for _delta in model.agenerate("hello", {}):
+            pass
+
+    list(model.generate("hello", {}))
+    asyncio.run(drain())
+    model.cancel()
+    assert not core.cancelled, "the core can generate for another model by now"
 
 
 def test_iter_proto_wires_structured_schema() -> None:

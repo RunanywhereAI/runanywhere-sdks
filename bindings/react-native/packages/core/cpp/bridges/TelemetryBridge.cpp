@@ -305,14 +305,10 @@ static void telemetryHttpCallback(void *userData, const char *endpoint,
   const bool requiresAuthBool = requiresAuth == RAC_TRUE;
 
   {
-    // Effective config from commons state (baked OSS URL fills development when empty)
-    // overrides whatever the app passed (baked URL, keyless), dev/prod use the
-    // effective URL falling back to the SDK-initialization value. There is no
-    // direct-to-datastore path — the backend is always reached through this URL.
+    // Commons owns the backend URL; it fills in the baked URL when the app gave
+    // none in development.
     const char *stateURL = rac_state_get_base_url();
-    baseURL = (stateURL != nullptr && stateURL[0] != '\0')
-                  ? config::trim(stateURL)
-                  : config::trim(InitBridge::shared().getBaseURL());
+    baseURL = config::trim(stateURL != nullptr ? stateURL : "");
 
     accessToken = AuthBridge::shared().getAccessToken();
     if (!config::isUsableSecret(accessToken)) {
@@ -327,12 +323,31 @@ static void telemetryHttpCallback(void *userData, const char *endpoint,
          apiKey.empty() ? "absent" : "present",
          accessToken.empty() ? "absent" : "present", requiresAuthBool);
 
+    // After the URL, the key and the token were read: they are from the account
+    // of the batch. Another thread can start the SDK with a different one.
+    if (rac_telemetry_current_batch_run() != rac_telemetry_current_run()) {
+      LOGI("Telemetry not sent: the account changed");
+      rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
+                                          "The account changed");
+      return;
+    }
+
     // Keyless staging is valid: the request goes out unauthenticated and
     // the backend attributes it to the PUBLIC org. Only a usable URL is
     // mandatory.
     if (!config::isUsableHttpUrl(baseURL)) {
-      LOGI("Skipping telemetry/device registration: no usable config");
-      rac_telemetry_manager_http_complete(manager, RAC_TRUE, "{}", nullptr);
+      LOGI("Telemetry not sent: no usable backend URL");
+      rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
+                                          "No usable backend URL");
+      return;
+    }
+
+    // Renewal and sign-in failed. Without a token the backend could count the
+    // batch as anonymous; the core sends it again later.
+    if (requiresAuthBool && accessToken.empty()) {
+      LOGI("Telemetry not sent: not signed in");
+      rac_telemetry_manager_http_complete(manager, RAC_FALSE, nullptr,
+                                          "Not signed in");
       return;
     }
 

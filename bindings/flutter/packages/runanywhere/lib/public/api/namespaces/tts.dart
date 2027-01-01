@@ -127,16 +127,12 @@ class TtsApi {
 
   /// Voices the loaded model offers.
   ///
-  /// `TTSServiceState.voices` was deleted outright
-  /// (idl/tts_options.proto: "use the list-voices verb") — this now calls
-  /// the dedicated `rac_tts_component_list_voices_proto` ABI directly.
-  ///
   /// Throws [SDKException] when the SDK is not initialized.
   Future<List<Voice>> voices() async {
     if (!DartBridge.isInitialized) {
       throw SDKException.notInitialized();
     }
-    final voices = await DartBridgeTTS.shared.listVoicesProto();
+    final voices = DartBridgeTTS.shared.listVoicesLifecycleProto();
     return List<Voice>.unmodifiable(voices.map(Voice.fromProto));
   }
 

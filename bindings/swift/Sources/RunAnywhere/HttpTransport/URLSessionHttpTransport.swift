@@ -243,6 +243,7 @@ private struct RequestSnapshot {
     let headers: [(name: String, value: String)]
     let body: Data?
     let timeoutMs: Int32
+    let followRedirects: Bool
 
     init?(_ req: rac_http_request_t) {
         guard let methodPtr = req.method, let urlPtr = req.url else {
@@ -273,6 +274,7 @@ private struct RequestSnapshot {
         self.headers = headerList
         self.body = bodyData
         self.timeoutMs = req.timeout_ms
+        self.followRedirects = req.follow_redirects == RAC_TRUE
     }
 
     func makeURLRequest(additionalRangeFromByte: UInt64 = 0) -> URLRequest {
@@ -360,51 +362,6 @@ private enum ResponseWriter {
     }
 }
 
-// MARK: - Redirect authorization policy
-
-private enum RedirectAuthorizationPolicy {
-    static func sanitizedRedirectRequest(
-        for task: URLSessionTask,
-        response: HTTPURLResponse,
-        newRequest request: URLRequest
-    ) -> URLRequest {
-        let sourceHost = response.url?.host?.lowercased()
-            ?? task.currentRequest?.url?.host?.lowercased()
-            ?? task.originalRequest?.url?.host?.lowercased()
-        let destinationHost = request.url?.host?.lowercased()
-
-        guard
-            let sourceHost,
-            let destinationHost,
-            sourceHost != destinationHost
-        else {
-            return request
-        }
-
-        var sanitized = request
-        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-        return sanitized
-    }
-}
-
-private final class RedirectSanitizingDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(
-            RedirectAuthorizationPolicy.sanitizedRedirectRequest(
-                for: task,
-                response: response,
-                newRequest: request
-            )
-        )
-    }
-}
-
 // MARK: - RequestExecutor
 
 /// Sendable snapshot produced by URLSession before the waiting C adapter
@@ -461,6 +418,9 @@ private enum RequestExecutor { // swiftlint:disable:this unused_declaration
             result.withLock { $0 = snapshot }
             semaphore.signal()
         }
+        if !snapshot.followRedirects {
+            task.delegate = RedirectRefusingDelegate()
+        }
         task.resume()
         semaphore.wait()
 
@@ -505,7 +465,8 @@ private enum RequestExecutor { // swiftlint:disable:this unused_declaration
         let delegate = StreamDelegate(
             chunkFn: chunkFn,
             chunkUserData: chunkUserData,
-            resumeFromByte: resumeFromByte
+            resumeFromByte: resumeFromByte,
+            followRedirects: snapshot.followRedirects
         )
 
         // Prefer a host-provided streaming session (useful for apps
@@ -665,6 +626,7 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
     private let chunkFn: rac_http_body_chunk_fn
     private let chunkUserData: UnsafeMutableRawPointer?
     private let resumeFromByte: UInt64
+    private let followRedirects: Bool
     let completion = DispatchSemaphore(value: 0)
 
     // Populated on the delegate queue; read on the caller thread after
@@ -684,11 +646,13 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
     init(
         chunkFn: @escaping rac_http_body_chunk_fn,
         chunkUserData: UnsafeMutableRawPointer?,
-        resumeFromByte: UInt64 = 0
+        resumeFromByte: UInt64,
+        followRedirects: Bool
     ) {
         self.chunkFn = chunkFn
         self.chunkUserData = chunkUserData
         self.resumeFromByte = resumeFromByte
+        self.followRedirects = followRedirects
     }
 
     func urlSession(
@@ -760,6 +724,10 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        guard followRedirects else {
+            completionHandler(nil)
+            return
+        }
         completionHandler(
             RedirectAuthorizationPolicy.sanitizedRedirectRequest(
                 for: task,

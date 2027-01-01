@@ -49,7 +49,7 @@ extern "C" {
  * @param api_key The API key (copied internally)
  * @param base_url The base URL (copied internally)
  * @param device_id The persistent device ID (copied internally)
- * @return RAC_SUCCESS on success
+ * @return RAC_SUCCESS on success, RAC_ERROR_INVALID_STATE while rac_shutdown() runs
  */
 RAC_API rac_result_t rac_state_initialize(rac_environment_t env, const char* api_key,
                                           const char* base_url, const char* device_id);

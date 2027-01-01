@@ -17,7 +17,7 @@
 # Note: cpp-desktop kits are published ahead of SDK releases, so this version
 # can trail them. The next SDK release must go above the highest published
 # cpp-desktop-v* kit tag, or its version will collide with that tag.
-PROJECT_VERSION=0.20.37
+PROJECT_VERSION=0.21.0
 
 # =============================================================================
 # Platform Deployment Targets

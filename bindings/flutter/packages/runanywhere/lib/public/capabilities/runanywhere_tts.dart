@@ -280,18 +280,15 @@ class RunAnywhereTTS {
 
   /// List available TTS voice ids.
   ///
-  /// `TTSServiceState.voices` was deleted outright (idl/tts_options.proto:
-  /// "use the list-voices verb") — prefers the dedicated
-  /// `rac_tts_component_list_voices_proto` ABI (`DartBridgeTTS.listVoicesProto`);
-  /// falls back to the model registry when that ABI is unavailable.
+  /// Falls back to the registered speech models when no voice is loaded.
   Future<List<String>> availableVoices() async {
     try {
-      final voices = await DartBridgeTTS.shared.listVoicesProto();
+      final voices = DartBridgeTTS.shared.listVoicesLifecycleProto();
       if (voices.isNotEmpty) {
         return voices.map((v) => v.id).toList(growable: false);
       }
     } catch (_) {
-      // Older commons binaries without the list-voices ABI fall through.
+      // No voice is loaded.
     }
     final result = await RunAnywhereModels.shared.list(
       query: model_pb.ModelQuery(category: _ttsCategory),

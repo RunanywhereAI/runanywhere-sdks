@@ -43,6 +43,8 @@ export interface DataDeps {
   backend: RaBackend;
   hub: SdkEventHub;
   requireReady(): void;
+  /** Aborted when the start that `backend` belongs to is over. */
+  over?: AbortSignal;
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +461,7 @@ export function createRagNamespace(deps: DataDeps): RagNamespace {
         async close() {
           if (closed) return;
           closed = true;
+          if (deps.over?.aborted) return; // the shutdown closed it
           await deps.backend.ragClose(handle);
         },
       };

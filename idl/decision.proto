@@ -36,8 +36,8 @@ enum DecisionQuestionType {
     // per-option probabilities.
     DECISION_QUESTION_TYPE_CHOICE      = 1;
 
-    // Yes / no / unknown over the listed options. The answer carries the
-    // probability of the "true" option.
+    // Yes or no, as exactly two options. The answer carries the probability of
+    // the "true" option.
     DECISION_QUESTION_TYPE_NOUL        = 2;
 
     // A level on an ordered scale. The answer carries the expected level index
@@ -49,7 +49,7 @@ enum DecisionQuestionType {
 message DecisionOption {
     // Stable identifier echoed back in the answer. For CHOICE this is the
     // option's semantic key ("billing", "technical"); for NOUL the conventional
-    // keys are "true" / "false" / "unknown"; for SCORE the key is the level.
+    // keys are "true" / "false"; for SCORE the key is the level.
     string key = 1;
 
     // Human-readable text for this option, read by the model as the option's

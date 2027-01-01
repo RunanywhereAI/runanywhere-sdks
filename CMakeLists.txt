@@ -52,8 +52,7 @@ project(runanywhere
 #             OBJC enabled, the Makefiles/Ninja generators have no Objective-C
 #             language and fall back to compiling .m as Objective-C++ (clang++
 #             -std=c++17), which rejects those conversions and breaks the Metal
-#             build. (The Xcode generator used for the iOS presets maps .m->OBJC
-#             natively, which is why device builds were unaffected.)
+#             build.
 # `enable_language` inside a subdirectory doesn't populate the CMAKE_OBJC*_*
 # toolchain variables the generator needs — it must run before subdirectories.
 if(APPLE)
@@ -191,9 +190,10 @@ list(APPEND CMAKE_MODULE_PATH
 )
 
 # Shared cmake/ helper modules. The includes are OPTIONAL so a missing
-# helper degrades gracefully rather than failing configure.
+# helper degrades gracefully rather than failing configure. The sanitizer one is
+# required: skipping it would leave a sanitizer build running without one.
 include(platform   OPTIONAL)   # rac_detect_platform()
-include(sanitizers OPTIONAL)   # rac_apply_sanitizer()
+include(sanitizers)            # rac_enable_sanitizer()
 include(plugins    OPTIONAL)   # rac_add_engine_plugin() / rac_force_load()
 include(protobuf   OPTIONAL)   # RAC_HAVE_PROTOBUF / RAC_ABSL_LIBS
 
@@ -222,6 +222,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(WIN32)
     add_compile_definitions(_USE_MATH_DEFINES)
 endif()
+
+rac_enable_sanitizer()
 
 # =============================================================================
 # Subdirectories
@@ -366,6 +368,7 @@ if(RAC_BUILD_TESTS)
         rac_add_llamacpp_unit_test(llamacpp_decision_prompt)
         rac_add_llamacpp_unit_test(llamacpp_embedding_prefix engines/llamacpp/embedding_windows.cpp)
         rac_add_llamacpp_unit_test(llamacpp_sampling_options)
+        rac_add_llamacpp_unit_test(llamacpp_token_text)
         # pplx-decider-joint: the request text helpers always; real decisions
         # when RAC_TEST_PPLX_DECIDER_MODEL names a v1.2 GGUF.
         rac_add_llamacpp_unit_test(decision_pplx)

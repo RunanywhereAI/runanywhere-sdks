@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager, suppress
 from typing import Iterable, Iterator, List, Optional
 
 import numpy as np
@@ -18,6 +19,12 @@ from ..results import AudioFrame, Segment, VadResult, VadStream
 __all__ = ["vad"]
 
 _SAMPLE_RATE = STT_SAMPLE_RATE
+# 100 ms, the frame length of the detector.
+_FRAME_SAMPLES = _SAMPLE_RATE // 10
+_FRAME_BYTES = _FRAME_SAMPLES * 2  # PCM16
+# RAC_VAD_CALIBRATION_FRAMES_NEEDED: with these frames the built-in detector measures the noise.
+_NOISE_FRAMES = 20
+_NOISE_SAMPLES = _SAMPLE_RATE // 20
 
 
 def _vad_options_bytes(options: Optional[VadOptions]) -> bytes:
@@ -97,7 +104,11 @@ class _CommonsVadStream(VadStream):
     def __init__(self, format: AudioFormatSpec, options: Optional[VadOptions]) -> None:
         self._format = format
         opts = options or VadOptions()
-        self._detector = runtime.vad(opts.model, opts.activation_threshold)
+        self._detector = (
+            runtime.vad(threshold=opts.activation_threshold)
+            if opts.model is None
+            else runtime.model_detector(opts.model, opts.activation_threshold)
+        )
         self._core = self._detector._core
         self._handle = self._detector._handle
         self._queue: List[VadEvent] = []
@@ -163,12 +174,49 @@ class _CommonsVadStream(VadStream):
             pass
 
 
+def _noise_in(samples: np.ndarray) -> np.ndarray:
+    """The 50 ms of a recording that are louder than only a tenth of the others.
+
+    That is the noise between the words, also when somebody speaks from the start: a pause of
+    100 ms has a whole piece in it.
+    """
+    count = max(1, len(samples) // _NOISE_SAMPLES)
+    pieces = np.resize(samples, (count, _NOISE_SAMPLES))  # without the rest at the end
+    loudness = np.einsum("ij,ij->i", pieces, pieces)  # the sum of the squares of each piece
+    return pieces[np.argsort(loudness)[(count - 1) // 10]]
+
+
+@contextmanager
+def _detector_for(samples: np.ndarray, options: VadOptions) -> Iterator:
+    """The detector for one whole recording.
+
+    The built-in one calls every frame silent while it measures the noise. So each recording gets
+    its own, which hears the noise of the recording before the session starts.
+    """
+    if options.model is not None:
+        yield runtime.model_detector(options.model, options.activation_threshold)
+        return
+    with runtime.energy_detector(options.activation_threshold) as detector:
+        noise = _noise_in(samples)
+        for _ in range(_NOISE_FRAMES):
+            detector.process(noise)
+        yield detector
+
+
 def _run_session(
-    detector,
-    pcm16: bytes,
-    options: Optional[VadOptions],
+    samples: np.ndarray, options: VadOptions
 ) -> tuple[List[Segment], List[VadEvent]]:
-    """Feed one PCM buffer through a commons VAD stream session."""
+    """Feed one recording through a commons VAD stream session.
+
+    Commons gives one verdict for each feed, so the recording goes in frame by frame.
+    """
+    with _detector_for(samples, options) as detector:
+        return _feed_session(detector, _pcm16_bytes_from_float32(samples), options)
+
+
+def _feed_session(
+    detector, pcm16: bytes, options: VadOptions
+) -> tuple[List[Segment], List[VadEvent]]:
     core = detector._core
     handle = detector._handle
     segments: List[Segment] = []
@@ -194,8 +242,13 @@ def _run_session(
     core.vad_set_stream_callback(handle, _on_event)
     try:
         session_id = int(core.vad_stream_start(handle, _vad_options_bytes(options)))
-        if pcm16:
-            core.vad_stream_feed(session_id, pcm16)
+        try:
+            for start in range(0, len(pcm16), _FRAME_BYTES):
+                core.vad_stream_feed(session_id, pcm16[start : start + _FRAME_BYTES])
+        except BaseException:
+            with suppress(Exception):  # the failure of the feed says more
+                core.vad_stream_cancel(session_id)
+            raise
         core.vad_stream_stop(session_id)
     finally:
         core.vad_unset_stream_callback(handle)
@@ -211,14 +264,16 @@ class Vad:
         Endpointing (min-speech / min-silence / prefix padding) is applied by
         commons ``rac_vad_stream_*``; this method only feeds PCM and maps events.
 
+        Without ``options.model`` it is the built-in detector, also when a model is loaded. That
+        one takes the quietest tenth of the audio as the noise, so it can miss quiet speech
+        without any pause.
+
         Raises:
             SDKException: the SDK is not initialized, or the audio cannot be decoded.
         """
         opts = options or VadOptions()
-        detector = runtime.vad(opts.model, opts.activation_threshold)
-        samples = audio.samples(_SAMPLE_RATE)
-        pcm16 = _pcm16_bytes_from_float32(samples)
-        segments, _events = _run_session(detector, pcm16, opts)
+        runtime.check_detector(opts.model, opts.activation_threshold)
+        segments, _events = _run_session(audio.samples(_SAMPLE_RATE), opts)
         speech = bool(segments)
         return VadResult(
             is_speech=speech, probability=1.0 if speech else 0.0, segments=segments
@@ -236,6 +291,10 @@ class Vad:
     ) -> VadStream:
         """Open a live voice-activity stream with one audio format established up front.
 
+        The built-in detector measures the noise in the room with the first 20 pieces of audio
+        (two seconds when each has 100 ms), and reports no speech in them. The streams after it
+        use the same detector until it is unloaded.
+
         Raises:
             SDKException: ``format`` uses a container encoding — live streams take raw
                 PCM only; use :meth:`detect` for containers.
@@ -252,10 +311,11 @@ class Vad:
     ) -> Iterator[VadEvent]:
         """Emit speech-started / speech-ended events from a stream of audio chunks."""
         opts = options or VadOptions()
-        detector = runtime.vad(opts.model, opts.activation_threshold)
-        chunks = [_pcm16_bytes_from_float32(chunk.samples(_SAMPLE_RATE)) for chunk in audio]
-        pcm16 = b"".join(chunks)
-        _segments, events = _run_session(detector, pcm16, opts)
+        # Before the audio, because that can be a live source.
+        runtime.check_detector(opts.model, opts.activation_threshold)
+        chunks = [chunk.samples(_SAMPLE_RATE) for chunk in audio]
+        samples = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        _segments, events = _run_session(samples, opts)
         yield from events
 
 

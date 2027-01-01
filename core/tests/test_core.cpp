@@ -227,13 +227,13 @@ static TestResult test_shutdown_flushes_terminal_telemetry_before_lifetime_clear
 
     ShutdownTelemetryCapture state_capture;
     rac_auth_init(nullptr);
+    ASSERT_EQ(rac_state_initialize(RAC_ENV_PRODUCTION, "api-key", "https://example.invalid",
+                                   "shutdown-device"),
+              RAC_SUCCESS, "state lifetime should initialize");
     ASSERT_EQ(rac_auth_handle_authenticate_response(kAuthResponse), RAC_SUCCESS,
               "state lifetime must be authenticated before terminal flush");
     auto* state_manager = make_shutdown_telemetry_manager(&state_capture);
     ASSERT_TRUE(state_manager != nullptr, "state lifetime telemetry manager should initialize");
-    ASSERT_EQ(rac_state_initialize(RAC_ENV_PRODUCTION, "api-key", "https://example.invalid",
-                                   "shutdown-device"),
-              RAC_SUCCESS, "state lifetime should initialize");
 
     rac_shutdown();
     rac_events_set_telemetry_sink(nullptr);

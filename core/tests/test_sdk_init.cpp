@@ -19,8 +19,10 @@
 #include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/network/rac_auth_manager.h"
+#include "rac/infrastructure/network/rac_dev_config.h"
 #include "rac/infrastructure/network/rac_environment.h"
 #include "rac/lifecycle/rac_sdk_init.h"
+#include "rac/rac_defaults_generated.h"
 
 #if defined(RAC_HAVE_PROTOBUF)
 #include "errors.pb.h"
@@ -90,6 +92,47 @@ void run_phase1_development() {
     rac_proto_buffer_free(&out);
 }
 
+// Development phase 1 with `requested` as the base URL; returns the URL every
+// later request will use.
+std::string development_base_url_for(const char* requested) {
+    rac_state_shutdown();
+    rac_auth_reset();
+
+    SdkInitPhase1Request request;
+    request.set_environment(::runanywhere::v1::SDK_ENVIRONMENT_DEVELOPMENT);
+    request.set_base_url(requested);
+    request.set_device_id("dev-device-uuid");
+    std::vector<uint8_t> bytes;
+    CHECK(serialize_phase1(request, bytes), "phase1 dev base-url request serializes");
+
+    rac_proto_buffer_t out;
+    rac_proto_buffer_init(&out);
+    rac_sdk_init_phase1_proto(bytes.data(), bytes.size(), &out);
+    SdkInitResult result;
+    CHECK(parse_result(out, &result) && !result.has_error(), "phase1 dev base-url succeeds");
+    rac_proto_buffer_free(&out);
+
+    const std::string from_state = rac_state_get_base_url();
+    const rac_sdk_config_t* config = rac_sdk_get_config();
+    CHECK(config && from_state == config->base_url, "state and config agree on the base URL");
+    return from_state;
+}
+
+void run_development_base_url() {
+    std::fprintf(stdout, "-- development base URL: explicit wins, placeholder means unset --\n");
+    const char* baked = rac_dev_config_get_staging_base_url();
+    const std::string expected = rac_dev_config_is_usable_http_url(baked) ? baked : "";
+
+    CHECK(development_base_url_for("") == expected, "no URL resolves to the baked URL");
+    CHECK(development_base_url_for(RAC_DEFAULT_ENVIRONMENT_DEVELOPMENT_PLACEHOLDER_URL) == expected,
+          "the placeholder host resolves to the baked URL");
+    CHECK(development_base_url_for("http://localhost:8000") == "http://localhost:8000",
+          "an explicit development URL is kept");
+
+    // Leave the state the phase 2 case below expects: no key and no URL given.
+    development_base_url_for("");
+}
+
 void run_phase2_without_external_config() {
     std::fprintf(stdout, "-- phase2 skips control-plane setup without external config --\n");
     CHECK(rac_state_is_initialized(), "phase2 no-config prereq: development state initialized");
@@ -106,7 +149,10 @@ void run_phase2_without_external_config() {
     SdkInitResult result;
     CHECK(parse_result(out, &result), "phase2 no-config result parses");
     CHECK(result.has_error() == false, "phase2 no-config succeeds");
-    CHECK(!result.http_applicable(), "phase2 no-config reports http_applicable=false");
+    const char* base_url = rac_state_get_base_url();
+    const bool has_url = base_url && base_url[0] != '\0';
+    CHECK(result.http_applicable() == has_url,
+          "phase2 no-config is http_applicable only when a URL was baked in");
     // device_registered was deleted from SdkInitResult (idl/sdk_init.proto cut
     // it to 5 fields); device registration success has no dedicated flag now,
     // only a warning on failure, checked below.
@@ -295,6 +341,7 @@ int main() {
 #else
     run_invalid_arguments();
     run_phase1_development();
+    run_development_base_url();
     run_phase2_without_external_config();
     run_phase1_production_validation_failure();
     run_phase1_production_success();

@@ -10,16 +10,7 @@ import Foundation
 
 private enum OCRLifecycleProtoABI {
     static let readPageName = "rac_ocr_read_page_lifecycle_proto"
-    static let readPage: NativeProtoABI.ProtoRequest? = {
-        // RACommons ships as a static archive on Apple platforms. Keep a typed
-        // reference so the linker retains the OCR archive member even when
-        // RTLD_DEFAULT cannot enumerate executable symbols.
-        let linked: NativeProtoABI.ProtoRequest = rac_ocr_read_page_lifecycle_proto
-        return NativeProtoABI.load(
-            readPageName,
-            as: NativeProtoABI.ProtoRequest.self
-        ) ?? linked
-    }()
+    static let readPage = NativeProtoABI.load(readPageName, as: NativeProtoABI.ProtoRequest.self)
 }
 
 extension CppBridge {

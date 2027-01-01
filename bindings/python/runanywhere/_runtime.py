@@ -14,7 +14,9 @@ import shutil
 import sys
 import threading
 import uuid
-from typing import Callable, Dict, Optional, Tuple
+from contextlib import contextmanager, nullcontext
+from functools import partial
+from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Set, Tuple
 
 from . import _native
 from ._handles import (
@@ -30,7 +32,14 @@ from ._handles import (
     VoiceAgent,
 )
 from .catalog import CATALOG, is_catalog_id
-from .download import assert_remote_supported, model_status, models_root, resolve_model
+from .download import (
+    assert_remote_supported,
+    home_dir,
+    model_status,
+    models_root,
+    resolve_model,
+    with_projector,
+)
 from .errors import SDKException
 from .events import SdkEvent, SdkEventKind, bus
 from .inputs import InferenceFramework, ModelCategory
@@ -40,13 +49,6 @@ from .results import DownloadProgress, ModelInfo, ModelsState, ResolvedModel
 __all__ = ["Runtime", "runtime"]
 
 _LOG = logging.getLogger("runanywhere")
-
-
-def _home() -> str:
-    """The RunAnywhere home directory, overridable with ``RUNANYWHERE_HOME``."""
-    return os.environ.get("RUNANYWHERE_HOME") or os.path.join(
-        os.path.expanduser("~"), ".runanywhere"
-    )
 
 
 def _os_platform() -> str:
@@ -68,6 +70,7 @@ def _http_post(
     headers: list,
     body: bytes,
     timeout_ms: int,
+    follow_redirects: bool,
 ) -> Optional[Tuple[int, list, bytes]]:
     """stdlib-urllib HTTP transport backing the control plane (auth + telemetry).
 
@@ -75,16 +78,24 @@ def _http_post(
     including 4xx/5xx, which are real responses the caller inspects. Returns
     ``None`` on a connect/DNS/TLS/timeout failure so commons maps it to a network
     error. No third-party client: urllib only, matching the SDK's HTTP rule.
+
+    urllib repeats every header, the API key included, to a redirect target. Without
+    ``follow_redirects`` the 3xx itself is the response.
     """
     import urllib.error
     import urllib.request
 
+    class StayOnThisHost(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args):  # type: ignore[override]
+            return None
+
+    opener = urllib.request.build_opener(*(() if follow_redirects else (StayOnThisHost,)))
     request = urllib.request.Request(url, data=bytes(body) if body else None, method=method or "GET")
     for name, value in headers:
         request.add_header(name, value)
     timeout = (timeout_ms / 1000.0) if timeout_ms and timeout_ms > 0 else None
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 — configured backend URL
+        with opener.open(request, timeout=timeout) as resp:  # noqa: S310 — configured backend URL
             return (resp.status, list(resp.headers.items()), resp.read())
     except urllib.error.HTTPError as e:
         return (e.code, list(e.headers.items()) if e.headers else [], e.read() or b"")
@@ -99,6 +110,14 @@ _CATEGORY_FOR_TYPE = {
     "embedder": ModelCategory.EMBEDDING,
     "stt": ModelCategory.SPEECH_RECOGNITION,
     "tts": ModelCategory.SPEECH_SYNTHESIS,
+    "vad": ModelCategory.VOICE_ACTIVITY_DETECTION,
+    "diarization": ModelCategory.SPEAKER_DIARIZATION,
+    "segmentation": ModelCategory.SEMANTIC_SEGMENTATION,
+    "diffusion": ModelCategory.IMAGE_GENERATION,
+    # These can be registered and listed, but ``Runtime.load`` has no loader for them.
+    "multimodal": ModelCategory.MULTIMODAL,
+    "audio": ModelCategory.AUDIO,
+    "unknown": ModelCategory.UNKNOWN,
 }
 
 _FRAMEWORK_FOR_CATEGORY = {
@@ -107,23 +126,106 @@ _FRAMEWORK_FOR_CATEGORY = {
     ModelCategory.EMBEDDING: InferenceFramework.ONNX,
     ModelCategory.SPEECH_RECOGNITION: InferenceFramework.SHERPA,
     ModelCategory.SPEECH_SYNTHESIS: InferenceFramework.SHERPA,
-    ModelCategory.VOICE_ACTIVITY_DETECTION: InferenceFramework.BUILTIN,
+    ModelCategory.VOICE_ACTIVITY_DETECTION: InferenceFramework.SHERPA,
     ModelCategory.SPEAKER_DIARIZATION: InferenceFramework.ONNX,
     ModelCategory.SEMANTIC_SEGMENTATION: InferenceFramework.ONNX,
     ModelCategory.IMAGE_GENERATION: InferenceFramework.COREML,
+    ModelCategory.MULTIMODAL: InferenceFramework.LLAMACPP,
+    ModelCategory.AUDIO: InferenceFramework.UNKNOWN,
+    ModelCategory.UNKNOWN: InferenceFramework.UNKNOWN,
 }
+
+
+#: The built-in voice detector is loaded under this id, so no model can have it.
+BUILTIN_VAD_ID = "builtin-energy-vad"
+
+
+def _default_framework(category: ModelCategory, primary: str) -> InferenceFramework:
+    """The engine for the file ``primary`` when nobody names one."""
+    if category == ModelCategory.EMBEDDING and primary.lower().endswith(".gguf"):
+        return InferenceFramework.LLAMACPP
+    return _FRAMEWORK_FOR_CATEGORY[category]
+
+
+class _RuntimeLock:
+    """The runtime's re-entrant lock.
+
+    Making or freeing a voice detector, which a voice agent has too, waits until no vad stream
+    callback runs. A callback that waited for this lock meanwhile, or changed a detector itself,
+    could wait for good. It gets an error instead.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._holder: Optional[int] = None  # the thread that has the lock, and how many times
+        self._depth = 0
+        self._changing: List[int] = []  # the threads that change a detector, once for each time
+        # The native module's, once that is loaded. bool() is False.
+        self.in_vad_callback: Callable[[], bool] = bool
+
+    def refuse_a_vad_callback(self) -> None:
+        """For what a vad stream callback must not do, because its recording has not ended yet.
+
+        Raises:
+            SDKException: this thread is in a vad stream callback.
+        """
+        if self.in_vad_callback():
+            raise SDKException.invalid_state(
+                "a vad stream callback cannot start a recording with a model, or make or free a "
+                "detector or a voice agent"
+            )
+
+    @contextmanager
+    def changing_a_detector(self) -> Iterator[None]:
+        """For all that makes or frees a detector, with this lock held or without."""
+        self.refuse_a_vad_callback()
+        self._changing.append(threading.get_ident())
+        try:
+            yield
+        finally:
+            self._changing.remove(threading.get_ident())
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            timeout = 0.05 if self.in_vad_callback() else -1
+            while not self._lock.acquire(timeout=timeout):
+                if self._holder in self._changing:
+                    raise SDKException.invalid_state(
+                        "a vad stream callback cannot use the runtime while another thread makes "
+                        "or frees a detector"
+                    )
+        self._holder = threading.get_ident()
+        self._depth += 1
+
+    def __exit__(self, *_exc: object) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self._holder = None
+        self._lock.release()
+
+
+class _Session(Protocol):
+    """What has models of its own: a voice agent or a RAG session."""
+
+    model_ids: Tuple[str, ...]  # none once it is closed
 
 
 class Runtime:
     """Owns the native core's lifecycle and the resident model per category."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._lock = _RuntimeLock()
         self._core: object | None = None
+        self._is_resetting = False
         self._environment = Environment.PRODUCTION
         self._device_id: Optional[str] = None
         # category -> (model id, handle wrapper)
         self._resident: Dict[ModelCategory, Tuple[str, object]] = {}
+        self._sessions: List[_Session] = []
+        # voice agent -> the events of the models that it unloaded, until it is gone
+        self._untold: Dict[VoiceAgent, List[SdkEvent]] = {}
+        # What this package put into the registry of the core, which outlives a shutdown.
+        self.registered_ids: Set[str] = set()
 
     # -- lifecycle -----------------------------------------------------------
     def initialize(
@@ -143,10 +245,17 @@ class Runtime:
         with self._lock:
             if self._core is not None:
                 return
+            if self._is_resetting:
+                # Not a wait: the reset may wait for the caller, for example to read a stream.
+                raise SDKException.invalid_state(
+                    "reset() still shuts the runtime down: call initialize() again after it"
+                )
             core = _native.get_core()
-            base = _home()
+            base = home_dir()
             core.initialize(os.path.join(base, "secure"), base)
             self._core = core
+            # Native extensions from before this check do not have the function.
+            self._lock.in_vad_callback = getattr(core, "in_vad_callback", bool)
             self._environment = environment
             self._device_id = None
             self._configure_control_plane(core, api_key, base_url, environment)
@@ -243,18 +352,31 @@ class Runtime:
 
     def reset(self) -> None:
         """Unload every model, close the native runtime, and forget all state. Idempotent."""
-        with self._lock:
-            core = self._core
-            resident = list(self._resident.values())
-            self._resident.clear()
-            self._core = None
-        for _model_id, handle in resident:
+        with self._lock.changing_a_detector():
+            with self._lock:
+                core = self._core
+                if core is None:
+                    return
+                resident = list(self._resident.values())
+                registered = list(self.registered_ids)
+                self._resident.clear()
+                self._sessions.clear()
+                self._untold.clear()
+                self.registered_ids.clear()
+                self._core = None
+                self._is_resetting = True
             try:
-                handle.unload()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 — one bad unload must not block teardown
-                _LOG.debug("unload failed during reset", exc_info=True)
-        if core is not None:
-            core.shutdown()  # type: ignore[attr-defined]
+                cleanups = [handle.unload for _id, handle in resident]  # type: ignore[attr-defined]
+                remove = core.remove_model  # type: ignore[attr-defined]
+                cleanups += [partial(remove, model_id) for model_id in registered]
+                for clean_up in cleanups:
+                    try:
+                        clean_up()
+                    except Exception:  # noqa: BLE001 — one bad cleanup must not block teardown
+                        _LOG.debug("cleanup failed during reset", exc_info=True)
+                core.shutdown()  # type: ignore[attr-defined]
+            finally:
+                self._is_resetting = False
 
     @property
     def is_ready(self) -> bool:
@@ -279,7 +401,7 @@ class Runtime:
         with self._lock:
             if self._device_id is not None:
                 return self._device_id
-            base = _home()
+            base = home_dir()
             path = os.path.join(base, "device_id")
             try:
                 os.makedirs(base, exist_ok=True)
@@ -336,9 +458,12 @@ class Runtime:
     def resolve_for_load(self, model_id: str) -> ResolvedModel:
         """Resolve for a load, refusing a path that is not on disk.
 
-        ``resolve`` alone tolerates an absent local path (``models.register`` uses it to
-        record a model whose files arrive later); handing one to the engine would surface as
-        an opaque native failure instead.
+        The core takes the engine for a path from its registry, so what the app chose goes there
+        first. Other models are left alone: the core can know more about them than this package.
+
+        ``resolve`` alone tolerates an absent local path, as ``models.register`` does for a
+        model whose files arrive later; handing one to the engine would surface as an opaque
+        native failure instead.
 
         Raises:
             SDKException: the resolved artifact does not exist.
@@ -348,29 +473,68 @@ class Runtime:
             raise SDKException.model_not_found(
                 f"{model_id}: no file at {resolved.primary}"
             )
+        entry = CATALOG.get(model_id)
+        if entry is not None and (entry.framework is not None or entry.path is not None):
+            self.register_native(resolved, _CATEGORY_FOR_TYPE[entry.type], entry.framework)
         return resolved
 
-    def register_native(self, resolved: ResolvedModel, category: ModelCategory) -> None:
+    def register_native(
+        self,
+        resolved: ResolvedModel,
+        category: ModelCategory,
+        framework: Optional[InferenceFramework] = None,
+    ) -> None:
         """Register ``id -> path`` in the native model registry so commons can resolve it."""
-        framework = _FRAMEWORK_FOR_CATEGORY.get(category, InferenceFramework.LLAMACPP)
-        self.core().register_model(resolved.id, resolved.primary, int(framework), int(category))
+        if framework is None:
+            framework = _default_framework(category, resolved.primary)
+        core = self.core()
+        self.registered_ids.add(resolved.id)
+        core.register_model(resolved.id, resolved.primary, int(framework), int(category))
+
+    def unregister_native(self, model_id: str) -> None:
+        """Take ``model_id`` out of the native model registry. A reset has done that already."""
+        core = self._core
+        if core is not None:
+            core.remove_model(model_id)  # type: ignore[attr-defined]
+            self.registered_ids.discard(model_id)
 
     def model_info(self, model_id: str) -> ModelInfo:
         """Describe a model from the catalog plus its on-disk state."""
         entry = CATALOG.get(model_id)
-        status = model_status().get(model_id)
-        category = _CATEGORY_FOR_TYPE[entry.type] if entry is not None else ModelCategory.UNKNOWN
+        if entry is None:
+            return ModelInfo(id=model_id)
+        status = model_status(model_id, entry)
+        category = _CATEGORY_FOR_TYPE[entry.type]
+        framework = entry.framework
+        if framework is None:
+            framework = _default_framework(category, entry.primary)
         return ModelInfo(
             id=model_id,
             category=category,
-            name=(entry.label if entry is not None else None),
-            downloaded=bool(status and status.downloaded),
-            size_bytes=(status.size_bytes if status else 0),
-            local_path=os.path.join(models_root(), model_id) if status else None,
-            framework=_FRAMEWORK_FOR_CATEGORY.get(category),
+            name=entry.label,
+            downloaded=status.downloaded,
+            size_bytes=status.size_bytes,
+            local_path=entry.path or os.path.join(models_root(), model_id),
+            framework=framework,
         )
 
     # -- resident models -----------------------------------------------------
+    def categories_of_resident(self, model_id: str) -> List[ModelCategory]:
+        """The categories in which ``model_id`` is loaded: a vision model can be the LLM too."""
+        resident = list(self._resident.items())
+        return [category for category, (resident_id, _handle) in resident if resident_id == model_id]
+
+    def is_loaded(self, model_id: str) -> bool:
+        """Whether ``model_id`` is loaded, by itself or in an open voice or RAG session."""
+        return bool(self.categories_of_resident(model_id)) or any(
+            model_id in session.model_ids for session in self._sessions
+        )
+
+    def track_session(self, session: _Session) -> None:
+        """Count the models of ``session`` as loaded until it closes."""
+        with self._lock:
+            self._sessions = [s for s in self._sessions if s.model_ids] + [session]
+
     def resident_id(self, category: ModelCategory) -> Optional[str]:
         """The id of the model currently resident in ``category``, if any."""
         entry = self._resident.get(category)
@@ -380,7 +544,11 @@ class Runtime:
         """Snapshot the resident models and disk usage."""
         loaded = {cat: self.model_info(mid) for cat, (mid, _handle) in self._resident.items()}
         root = models_root()
-        used = sum(s.size_bytes for s in model_status().values())
+        used = sum(
+            model_status(model_id, entry).size_bytes
+            for model_id, entry in list(CATALOG.items())
+            if entry.path is None
+        )
         try:
             os.makedirs(root, exist_ok=True)
             free = shutil.disk_usage(root).free
@@ -390,22 +558,55 @@ class Runtime:
 
     def unload(self, category: Optional[ModelCategory] = None) -> None:
         """Unload one category's resident model, or every one when ``category`` is None."""
+        self._unload(list(ModelCategory) if category is None else [category])
+
+    def unload_model(self, model_id: str) -> None:
+        """Unload ``model_id`` in every category that has it."""
+        self._unload(self.categories_of_resident(model_id), model_id)
+
+    def unload_handle(self, category: ModelCategory, handle: object) -> None:
+        """Unload what :meth:`load` returned, unless something else took its place since."""
+        self._unload([category], handle)
+
+    def _unload(self, categories: Sequence[ModelCategory], only: Optional[object] = None) -> None:
+        frees_detector = ModelCategory.VOICE_ACTIVITY_DETECTION in categories
+        with self._lock.changing_a_detector() if frees_detector else nullcontext():
+            for event in self._release(categories, only):
+                bus.emit(event)
+
+    def _release(
+        self, categories: Sequence[ModelCategory], only: Optional[object] = None
+    ) -> List[SdkEvent]:
+        """Free the resident models of ``categories``, or the one with ``only`` as id or handle.
+
+        The caller sends the events, whose listeners can load another model.
+        """
         with self._lock:
-            targets = (
-                list(self._resident.items())
-                if category is None
-                else [(category, self._resident[category])]
-                if category in self._resident
-                else []
-            )
-            for cat, _entry in targets:
-                self._resident.pop(cat, None)
-        for cat, (model_id, handle) in targets:
-            try:
-                handle.unload()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 — teardown is best effort
-                _LOG.debug("unload failed for %s", model_id, exc_info=True)
-            bus.emit(SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=model_id, category=cat))
+            released = [
+                (cat, *self._resident.pop(cat))
+                for cat in categories
+                if cat in self._resident and (only is None or only in self._resident[cat])
+            ]
+            # The cancel of a stream stops whatever the core generates. So no other language
+            # model loads before the stream of this one has ended.
+            for cat, loaded_id, handle in released:
+                if cat == ModelCategory.LANGUAGE:
+                    self._free(loaded_id, handle)
+        # Without the lock: a detector waits for its callback, which can need the lock.
+        for cat, loaded_id, handle in released:
+            if cat != ModelCategory.LANGUAGE:
+                self._free(loaded_id, handle)
+        return [
+            SdkEvent(kind=SdkEventKind.MODEL_UNLOADED, model_id=loaded_id, category=cat)
+            for cat, loaded_id, _handle in released
+        ]
+
+    @staticmethod
+    def _free(model_id: str, handle: object) -> None:
+        try:
+            handle.unload()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — teardown is best effort
+            _LOG.debug("unload failed for %s", model_id, exc_info=True)
 
     def _put(self, category: ModelCategory, model_id: str, handle: object) -> None:
         with self._lock:
@@ -483,11 +684,12 @@ class Runtime:
             if model_id is None:
                 self._missing(ModelCategory.VISION, verb)
             self.unload(ModelCategory.VISION)
-            resolved = self.resolve_for_load(model_id)
+            resolved = with_projector(self.resolve_for_load(model_id))
             if not resolved.mmproj:
                 raise SDKException.validation_failed(
                     field_path="mmproj",
-                    message=f"{model_id} has no multimodal projector; a VLM needs one",
+                    message=f"{model_id} has no multimodal projector; a VLM needs its mmproj "
+                    "GGUF in the same folder, or in ModelRegistration.files",
                 )
             handle_id = self.core().load_vlm_model(resolved.primary, resolved.mmproj, model_id, None)
             model = VLMModel(self.core(), handle_id)
@@ -539,22 +741,62 @@ class Runtime:
             self._put(ModelCategory.SPEECH_SYNTHESIS, model_id, voice)
             return voice
 
+    def _new_detector(self, threshold: Optional[float]) -> Vad:
+        return Vad(self.core(), self.core().create_vad(threshold))
+
+    @contextmanager
+    def energy_detector(self, threshold: Optional[float] = None) -> Iterator[Vad]:
+        """A built-in detector of the caller's own, freed at the end of the block."""
+        with self._lock.changing_a_detector():
+            detector = self._new_detector(threshold)
+        try:
+            yield detector
+        finally:
+            with self._lock.changing_a_detector():
+                detector.unload()
+
+    def check_detector(self, model_id: Optional[str], threshold: Optional[float]) -> None:
+        """Fail before the audio of a recording is read, and not after. Loads the model.
+
+        Raises:
+            SDKException: the SDK is not initialized, this is a vad stream callback, the model
+                cannot be loaded, or the detector refuses the threshold.
+        """
+        self.core()
+        if model_id is not None:
+            self.model_detector(model_id, threshold)
+            return
+        with self.energy_detector(threshold):
+            pass  # making it is the check
+
+    def model_detector(self, model_id: str, threshold: Optional[float]) -> Vad:
+        """The resident detector of a model, without what the recording before left in it."""
+        self._lock.refuse_a_vad_callback()
+        detector = self.vad(model_id)
+        detector.start_recording(threshold)
+        return detector
+
     def vad(self, model_id: Optional[str] = None, threshold: Optional[float] = None) -> Vad:
         """The resident detector: the built-in energy VAD, or a model VAD when ``model_id`` is set."""
         with self._lock:
-            key = model_id or "builtin-energy-vad"
+            key = model_id or BUILTIN_VAD_ID
             handle = self._reuse(ModelCategory.VOICE_ACTIVITY_DETECTION, key)
             if handle is not None:
                 if threshold is not None:
                     handle.set_threshold(threshold)  # type: ignore[attr-defined]
                 return handle  # type: ignore[return-value]
-            self.unload(ModelCategory.VOICE_ACTIVITY_DETECTION)
-            detector = Vad(self.core(), self.core().create_vad(threshold))
-            if model_id is not None:
-                resolved = self.resolve_for_load(model_id)
-                detector.load_model(resolved.dir or resolved.primary, id=model_id)
-            self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
-            return detector
+            with self._lock.changing_a_detector():
+                self.unload(ModelCategory.VOICE_ACTIVITY_DETECTION)
+                resolved = None if model_id is None else self.resolve_for_load(model_id)
+                detector = self._new_detector(threshold)
+                if resolved is not None:
+                    try:
+                        detector.load_model(resolved.primary, id=model_id)
+                    except BaseException:
+                        detector.unload()
+                        raise
+                self._put(ModelCategory.VOICE_ACTIVITY_DETECTION, key, detector)
+                return detector
 
     def diarization(
         self, model_id: Optional[str] = None, *, verb: str = "diarizing"
@@ -639,42 +881,76 @@ class Runtime:
         tts_id: str,
     ) -> VoiceAgent:
         """Create and initialize a voice agent from STT/LLM/TTS model refs."""
-        with self._lock:
-            core = self.core()
-            if not hasattr(core, "create_voice_agent"):
-                raise SDKException.unsupported_capability(
-                    "voice.create_session",
-                    "this native/_core build predates the voice-agent bindings "
-                    "(create_voice_agent / initialize_voice_agent / process_voice_turn "
-                    "are not exported by native/module.cpp) — rebuild the native extension",
+        released: List[SdkEvent] = []
+        try:
+            with self._lock.changing_a_detector(), self._lock:
+                agent = self._start_voice_agent(stt_id, llm_id, tts_id, released)
+                self._untold[agent] = released
+                return agent
+        except BaseException:
+            for event in released:
+                bus.emit(event)
+            raise
+
+    def _tell_unloads(self, agent: VoiceAgent) -> None:
+        """Send the events of the models that ``agent`` unloaded, once.
+
+        Not while it is open: a listener can load a model again, which would take the place of
+        the agent's. Not after a reset, which tells no unload.
+        """
+        for event in self._untold.pop(agent, ()):
+            bus.emit(event)
+
+    def _start_voice_agent(
+        self, stt_id: str, llm_id: str, tts_id: str, released: List[SdkEvent]
+    ) -> VoiceAgent:
+        core = self.core()
+        if not hasattr(core, "create_voice_agent"):
+            raise SDKException.unsupported_capability(
+                "voice.create_session",
+                "this native/_core build predates the voice-agent bindings "
+                "(create_voice_agent / initialize_voice_agent / process_voice_turn "
+                "are not exported by native/module.cpp) — rebuild the native extension",
+            )
+        stt = self.resolve_for_load(stt_id)
+        llm = self.resolve_for_load(llm_id)
+        tts = self.resolve_for_load(tts_id)
+        handle_id = core.create_voice_agent()
+        agent = VoiceAgent(core, handle_id, (stt_id, llm_id, tts_id), self._tell_unloads)
+        try:
+            self.track_session(agent)
+            # Commons has one model of each kind loaded at a time, and the agent takes over.
+            released += self._release(
+                (
+                    ModelCategory.SPEECH_RECOGNITION,
+                    ModelCategory.LANGUAGE,
+                    ModelCategory.SPEECH_SYNTHESIS,
                 )
-            stt = self.resolve_for_load(stt_id)
-            llm = self.resolve_for_load(llm_id)
-            tts = self.resolve_for_load(tts_id)
-            handle_id = core.create_voice_agent()
-            try:
-                # Same path shape load_stt_model / load_tts_voice / load_model use.
-                core.initialize_voice_agent(
-                    handle_id,
-                    stt.primary,
-                    llm.primary,
-                    tts.primary,
-                    stt_id=stt_id,
-                    llm_id=llm_id,
-                    tts_id=tts_id,
-                )
-            except Exception:
-                core.destroy_voice_agent(handle_id)
-                raise
-            return VoiceAgent(core, handle_id)
+            )
+            # Same path shape load_stt_model / load_tts_voice / load_model use.
+            core.initialize_voice_agent(
+                handle_id,
+                stt.primary,
+                llm.primary,
+                tts.primary,
+                stt_id=stt_id,
+                llm_id=llm_id,
+                tts_id=tts_id,
+            )
+        except BaseException:  # Ctrl-C too, or its models would count as loaded for good
+            agent.unload()
+            raise
+        return agent
 
     def llm_if_resident(self) -> Optional[LLMModel]:
         """The resident LLM, or ``None`` — never loads one (used by ``lora.list``)."""
         entry = self._resident.get(ModelCategory.LANGUAGE)
         return entry[1] if entry else None  # type: ignore[return-value]
 
-    def load(self, model_id: str, options: Optional[LoadOptions] = None) -> ModelCategory:
-        """Load ``model_id`` into its category and return that category."""
+    def load(
+        self, model_id: str, options: Optional[LoadOptions] = None
+    ) -> Tuple[ModelCategory, object]:
+        """Load ``model_id`` into its category and return that category and the handle."""
         self.check_load_options(options)
         category = self.category_for(model_id)
         loaders = {
@@ -691,8 +967,7 @@ class Runtime:
         loader = loaders.get(category)
         if loader is None:
             raise SDKException.not_implemented(f"loading {category.name} models")
-        loader(model_id)
-        return category
+        return category, loader(model_id)
 
     def new_request_id(self) -> str:
         """A fresh id for one request, echoed back in the result and the started event."""

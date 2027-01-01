@@ -257,15 +257,16 @@ struct ToolLoopTelemetryScope {
 // Whether this turn's decoding should be grammar-constrained to the live tool set.
 // Returns false — leave decoding unconstrained — when tool calls are forbidden
 // this turn (@p none_veto = tool_choice==NONE) or this is a pure synthesis turn
-// (@p a_call_was_made and tools are not kept available). The run loop and the
-// session are parallel implementations, so both derive their grammar-clearing
-// decision from this ONE predicate to stay in lockstep.
+// (@p a_call_was_made and no further call is allowed: tools were removed or the
+// max_tool_calls budget is used up). The run loop and the session are parallel
+// implementations, so both derive their grammar-clearing decision from this ONE
+// predicate to stay in lockstep.
 inline bool tool_grammar_constrained_this_turn(bool none_veto, bool a_call_was_made,
-                                               bool keep_tools_available) {
+                                               bool more_tools_allowed) {
     if (none_veto) {
         return false;
     }
-    if (a_call_was_made && !keep_tools_available) {
+    if (a_call_was_made && !more_tools_allowed) {
         return false;
     }
     return true;

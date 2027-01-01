@@ -85,6 +85,7 @@
 #include "rac/infrastructure/model_management/rac_model_paths.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/model_management/rac_model_types.h"
+#include "rac/infrastructure/telemetry/rac_telemetry_manager.h"
 
 #ifdef RAC_HAVE_PROTOBUF
 #include "download_service.pb.h"
@@ -484,6 +485,8 @@ struct proto_download_task {
     int64_t started_at_unix_ms = 0;
     bool download_telemetry_started = false;   // model.download.started emitted once
     bool download_telemetry_finished = false;  // terminal model.download.* emitted once
+    // The rac_telemetry_current_run() of its start. The worker can go on after that run ended.
+    uint32_t telemetry_run = 0;
     // Framework + archive structure preserved from the registry at task
     // creation so the worker can (a) extract into the canonical per-model
     // folder and (b) resolve the post-extraction nested subdirectory for
@@ -1032,15 +1035,16 @@ void mark_task_stopped(const std::shared_ptr<proto_download_task>& task) {
         switch (final_state) {
             case rav1::DOWNLOAD_STATE_COMPLETED:
                 rac::events::emit_model_download_completed(model_id.c_str(), bytes, duration_ms,
-                                                           nullptr);
+                                                           nullptr, task->telemetry_run);
                 break;
             case rav1::DOWNLOAD_STATE_FAILED:
                 rac::events::emit_model_download_failed(
                     model_id.c_str(), RAC_ERROR_DOWNLOAD_FAILED,
-                    error_message.empty() ? "download failed" : error_message.c_str());
+                    error_message.empty() ? "download failed" : error_message.c_str(),
+                    task->telemetry_run);
                 break;
             case rav1::DOWNLOAD_STATE_CANCELLED:
-                rac::events::emit_model_download_cancelled(model_id.c_str());
+                rac::events::emit_model_download_cancelled(model_id.c_str(), task->telemetry_run);
                 break;
             default:
                 break;
@@ -1983,7 +1987,7 @@ void run_proto_download_worker(const std::shared_ptr<proto_download_task>& task,
     }
     if (!started_model_id.empty()) {
         rac::events::emit_model_download_started(started_model_id.c_str(), started_total_bytes,
-                                                 nullptr);
+                                                 nullptr, task->telemetry_run);
     }
 
     // Non-const: process_plan_file replaces this with the transport's own length
@@ -2407,7 +2411,7 @@ void web_download_start(const std::shared_ptr<proto_download_task>& task, int64_
     }
     if (!started_model_id.empty()) {
         rac::events::emit_model_download_started(started_model_id.c_str(), started_total_bytes,
-                                                 nullptr);
+                                                 nullptr, task->telemetry_run);
     }
 
     if (task->files.empty()) {
@@ -3350,6 +3354,8 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
         return parse_failure(out_result, "failed to parse DownloadStartRequest");
     }
 
+    // Before the plan, which can wait for the server while another account starts.
+    const uint32_t telemetry_run = rac_telemetry_current_run();
     rac::infra::model_registry::ArtifactWriteLease artifact_write;
     rav1::DownloadStartResult result;
     std::string model_id =
@@ -3422,6 +3428,15 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
                                 state == rav1::DOWNLOAD_STATE_DOWNLOADING ||
                                 state == rav1::DOWNLOAD_STATE_EXTRACTING ||
                                 state == rav1::DOWNLOAD_STATE_RESUMING;
+            if (active && existing->cancel_requested.load()) {
+                // It only ends as cancelled. A second worker would write to the same file.
+                result.set_accepted(false);
+                rac::foundation::populate_sdk_error(result.mutable_error(),
+                                                    RAC_ERROR_INVALID_STATE);
+                result.mutable_error()->set_message(
+                    "the cancelled download of this model has not stopped yet");
+                return serialize_proto_to_buffer(result, out_result);
+            }
             if (active) {
                 result.set_accepted(true);
                 result.set_task_id(existing->task_id);
@@ -3433,6 +3448,7 @@ extern "C" rac_result_t rac_download_start_proto(const uint8_t* request_bytes, s
 
     auto task = std::make_shared<proto_download_task>();
     task->model_id = model_id;
+    task->telemetry_run = telemetry_run;
 
     // Resolve the canonical per-model folder + archive structure from the
     // registry. The download plan stages archive-bearing files under the
@@ -3654,7 +3670,11 @@ extern "C" rac_result_t rac_download_cancel_proto(const uint8_t* request_bytes, 
             return serialize_proto_to_buffer(result, out_result);
         }
         task->cancel_requested.store(true);
-        task->delete_partial_on_cancel = request.delete_partial_bytes();
+        // A cancel that timed out is sent again, or the shutdown sends one. Neither takes back
+        // that the bytes have to go.
+        if (request.delete_partial_bytes()) {
+            task->delete_partial_on_cancel = true;
+        }
         was_running = task->running;
         result.set_task_id(task->task_id);
         result.set_model_id(task->model_id);

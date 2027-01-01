@@ -108,7 +108,7 @@ Layer 2: Nitro Bridge (JSI — no serialization)
 
 Layer 3: C++ Bridge Code (packages/core/cpp/)
   HybridRunAnywhereCore.cpp + extension files (+AuthDevice, +Download, +Events, +Http, +Registry, +SecureStorage, +Solutions, +Storage, +Telemetry, +Tools, +Voice)
-  cpp/bridges/ — AuthBridge, DeviceBridge, ExternalConfigGuard, FileManagerBridge, HTTPBridge, InitBridge, ModelRegistryBridge, PlatformDownloadBridge, StorageBridge, TelemetryBridge
+  cpp/bridges/ — AuthBridge, DeviceBridge, ExternalConfigGuard, FileManagerBridge, InitBridge, ModelRegistryBridge, PlatformDownloadBridge, StorageBridge, TelemetryBridge
 
 Layer 4: Platform Native Code
   iOS: PlatformAdapterBridge.m (C ABI → Swift), URLSessionHttpTransport.mm, KeychainManager.swift, HybridAudioCapture.swift/HybridAudioPlayback.swift, SDKLogger.swift
@@ -217,5 +217,5 @@ The example sets `installConfig.hoistingLimits: "workspaces"`, so its deps stay 
 - **ESLint**: `@typescript-eslint/recommended` + `prettier`, `no-console: error`, `no-explicit-any: error`
 - **Prettier**: single quotes, 2-space indent, es5 trailing commas
 - **SwiftLint** (`.swiftlint.yml`, `packages/{core,llamacpp,onnx}/ios` only — mlx/qhexrt have no iOS side): `print()`, `NSLog()`, `os_log()`, `debugPrint()`, `Logger` are all banned as lint errors; use `SDKLogger`
-- **Versioning**: core + backend packages share one semver (currently `0.20.37`), managed by Lerna with conventional commits
+- **Versioning**: core + backend packages share one semver (currently `0.21.0`), managed by Lerna with conventional commits
 - **Package naming**: Kotlin Nitro-generated code uses namespace `com.margelo.nitro.runanywhere.*`
