@@ -24,6 +24,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
+# not-a-default: gate-owned syncpack dev-tool pin (see header), not in core/VERSIONS.
 SYNCPACK_VERSION="${SYNCPACK_VERSION:-13.0.4}"
 SYNCPACKRC="${REPO_ROOT}/.syncpackrc.json"
 VERSIONS_JSON="${REPO_ROOT}/dependencies/versions.json"

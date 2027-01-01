@@ -53,6 +53,14 @@ jobs:
       # chunk size before the pool existed.
       - name: Central default pool (no re-declared defaults)
         run: bash scripts/validation/gates/check_no_hardcoded_defaults.sh
+      # Python-only. Fails the PR if a shell script under core/scripts/ or scripts/
+      # carries a `${KEY:-<version>}` fallback that disagrees with core/VERSIONS
+      # (or names a key core/VERSIONS does not define). Without it the next stale
+      # `1.12.18`-shaped fallback fails a build late with a 404.
+      - name: Script version fallbacks match core/VERSIONS
+        run: python3 scripts/validation/gates/check_script_version_fallbacks.py
+      - name: Script version fallback gate tests
+        run: python3 scripts/validation/gates/test_check_script_version_fallbacks.py
       - uses: ./.github/actions/setup-toolchain
         with:
           platform: node
