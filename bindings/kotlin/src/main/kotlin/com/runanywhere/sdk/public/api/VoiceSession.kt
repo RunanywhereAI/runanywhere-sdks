@@ -20,6 +20,8 @@ import com.runanywhere.sdk.foundation.errors.SDKException
 import com.runanywhere.sdk.generated.RADefaults
 import com.runanywhere.sdk.infrastructure.logging.SDKLogger
 import com.runanywhere.sdk.public.RunAnywhere
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -30,12 +32,13 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicReference
 import ai.runanywhere.proto.v1.TokenKind as ProtoTokenKind
 import ai.runanywhere.proto.v1.VoiceEvent as ProtoVoiceEvent
 
@@ -53,7 +56,7 @@ public class VoiceSession internal constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var runJob: Job? = null
-    private val watcherFailure = MutableStateFlow<Throwable?>(null)
+    private val runFailure = MutableStateFlow<Throwable?>(null)
 
     /**
      * The live capture/playout driver, retained so [interrupt] and the barge-in watcher can
@@ -76,26 +79,30 @@ public class VoiceSession internal constructor(
      *
      * Merges the core's own voice events with the driver's real playout phase, so
      * a subscriber is told "speaking" exactly while the reply is audible — and is
-     * told when it stops. A watcher failure also fails late collectors until
-     * the next run starts. Registration refusal throws [IllegalStateException].
+     * told when it stops. A capture or barge-in watcher failure stops the run
+     * and is delivered as [VoiceEvent.Error]; the collector stays subscribed for
+     * the next [start]. Registration refusal throws [IllegalStateException].
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     public val events: Flow<VoiceEvent> =
-        watcherFailure.flatMapLatest { failure ->
-            if (failure != null) throw failure
-            merge(
-                VoiceAgentStreamAdapter(handle).stream().mapNotNull { it.toVoiceEvent() },
-                playbackPhase,
-            )
+        runFailure.flatMapLatest { failure ->
+            if (failure != null) {
+                flowOf(failure.toVoiceError())
+            } else {
+                merge(
+                    VoiceAgentStreamAdapter(handle).stream().mapNotNull { it.toVoiceEvent() },
+                    playbackPhase,
+                )
+            }
         }
 
     /**
      * Open the microphone and begin taking turns.
      *
-     * If the barge-in watcher fails, the session stops capture and logs the failure.
-     * Calls during capture or cleanup are ignored. A new run clears the failure on [events].
-     *
-     * @throws SDKException when audio capture cannot start.
+     * A microphone start failure or barge-in watcher failure stops the run and
+     * is delivered as [VoiceEvent.Error] on [events]; it is not thrown from
+     * this call. Capture is released before the failure is published, and a
+     * later [start] begins a new run. Calls during capture or cleanup are ignored.
      */
     @Synchronized
     public fun start() {
@@ -105,28 +112,59 @@ public class VoiceSession internal constructor(
                 playbackPhase.tryEmit(VoiceEvent.AgentStateChanged(phase))
             }
         micDriver = driver
-        watcherFailure.value = null
+        runFailure.value = null
 
+        val failure = AtomicReference<Throwable?>(null)
         // The run completes only after both capture cleanup and watcher teardown.
-        runJob =
+        val run =
             scope.launch {
-                val capture = launch(Dispatchers.IO) { driver.run() }
-                VoiceAgentStreamAdapter(handle)
-                    .stream()
-                    .catch { error ->
-                        watcherFailure.value = error
-                        capture.cancelAndJoin()
-                        voiceLogger.error("Barge-in watcher failed", throwable = error)
-                    }.collect { proto ->
-                        if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
-                            return@collect
+                val failureSignal = CompletableDeferred<Throwable>()
+                val capture =
+                    launch(Dispatchers.IO) {
+                        try {
+                            driver.run()
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Throwable) {
+                            failureSignal.complete(error)
                         }
-                        voiceLogger.info("User barge-in: stopping playout, turn handed back")
-                        // The frames queued behind the onset are the rest of the user's sentence,
-                        // so they are kept — dropping them would clip the turn that caused this.
-                        micDriver?.stopPlayback(discardPendingInput = false)
                     }
+                val watcher =
+                    launch {
+                        try {
+                            VoiceAgentStreamAdapter(handle)
+                                .stream()
+                                .collect { proto ->
+                                    if (proto.interrupted?.reason != InterruptReason.INTERRUPT_REASON_USER_BARGE_IN) {
+                                        return@collect
+                                    }
+                                    voiceLogger.info("User barge-in: stopping playout, turn handed back")
+                                    // The frames queued behind the onset are the rest of the user's sentence,
+                                    // so they are kept — dropping them would clip the turn that caused this.
+                                    micDriver?.stopPlayback(discardPendingInput = false)
+                                }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Throwable) {
+                            failureSignal.complete(error)
+                        }
+                    }
+                val error = failureSignal.await()
+                failure.set(error)
+                capture.cancelAndJoin()
+                watcher.cancelAndJoin()
             }
+        runJob = run
+        run.invokeOnCompletion {
+            if (run.isCancelled) return@invokeOnCompletion
+            val error = failure.get() ?: return@invokeOnCompletion
+            voiceLogger.error("Voice session run failed", throwable = error)
+            synchronized(this) {
+                if (runJob === run) {
+                    runFailure.value = error
+                }
+            }
+        }
     }
 
     /**
@@ -279,6 +317,12 @@ public class VoiceNamespace internal constructor() {
  * (`VoiceSessionError`, field `recoverable`, no `is_` prefix) is the one
  * error payload in this domain.
  */
+private fun Throwable.toVoiceError(): VoiceEvent.Error =
+    VoiceEvent.Error(
+        message = message?.takeIf { it.isNotBlank() } ?: "Voice session failed",
+        recoverable = false,
+    )
+
 private fun ProtoVoiceEvent.toVoiceEvent(): VoiceEvent? {
     user_said?.let { return VoiceEvent.UserTranscribed(it.text, it.is_final) }
     assistant_token?.let { token ->
