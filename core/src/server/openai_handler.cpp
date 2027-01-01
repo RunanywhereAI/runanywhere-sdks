@@ -512,7 +512,8 @@ void OpenAIHandler::processNonStreaming(const httplib::Request& req, httplib::Re
                             ? std::string()
                             : translation::buildPromptFromOpenAI(
                                   request["messages"], request.value("tools", Json::array()),
-                                  request.value("tool_choice", Json("auto")));
+                                  request.value("tool_choice", Json("auto")),
+                                  request.value("parallel_tool_calls", true));
     const auto structuredRequest = translation::buildGenerateRequest(request, modelId_);
     GenerationOptions options(request, threads_);
     const auto generation = generate(
@@ -546,7 +547,8 @@ void OpenAIHandler::processStreaming(const httplib::Request&, httplib::Response&
                             ? std::string()
                             : translation::buildPromptFromOpenAI(
                                   request["messages"], request.value("tools", Json::array()),
-                                  request.value("tool_choice", Json("auto")));
+                                  request.value("tool_choice", Json("auto")),
+                                  request.value("parallel_tool_calls", true));
     const auto structuredRequest = translation::buildGenerateRequest(request, modelId_);
     const std::string id = "chatcmpl-" + translation::generateToolCallId();
     const int64_t created = timestamp();

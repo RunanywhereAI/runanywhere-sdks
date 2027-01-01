@@ -1640,6 +1640,148 @@ int test_none_followup_suppresses_tools() {
 #endif
 }
 
+// Parallel tool calls: the prompt wording switches to "one or more" only when
+// the option is on, and the bare-Pythonic grammar path keeps single-call wording.
+int test_parallel_tool_prompt_wording() {
+    // C API options path shares the same wording switch, with or without
+    // protobuf support compiled in.
+    {
+        rac_tool_calling_options_t options = RAC_TOOL_CALLING_OPTIONS_DEFAULT;
+        options.format = RAC_TOOL_FORMAT_DEFAULT;
+        options.parallel_tool_calls = RAC_TRUE;
+        char* prompt = nullptr;
+        const rac_result_t rc = rac_tool_call_build_initial_prompt(
+            "Do the thing.",
+            R"([{"name":"do_thing","description":"test tool","parameters":[]}])", &options,
+            &prompt);
+        ASSERT_EQ_INT(rc, RAC_SUCCESS);
+        ASSERT_TRUE(prompt != nullptr);
+        ASSERT_TRUE(std::strstr(prompt, "one or more tools in the same reply") != nullptr);
+        rac_free(prompt);
+
+        options.parallel_tool_calls = RAC_FALSE;
+        prompt = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_build_initial_prompt(
+                          "Do the thing.",
+                          R"([{"name":"do_thing","description":"test tool","parameters":[]}])",
+                          &options, &prompt),
+                      RAC_SUCCESS);
+        ASSERT_TRUE(prompt != nullptr);
+        ASSERT_TRUE(std::strstr(prompt, "one or more tools") == nullptr);
+        rac_free(prompt);
+    }
+#if !defined(RAC_HAVE_PROTOBUF)
+    return 0;
+#else
+    const auto build = [](runanywhere::v1::ToolChoiceMode choice,
+                          runanywhere::v1::ToolCallFormatName format, bool parallel) {
+        runanywhere::v1::ToolPromptFormatRequest req;
+        req.set_user_prompt("Do the thing.");
+        auto* opt = req.mutable_options();
+        opt->set_format(format);
+        opt->set_tool_choice(choice);
+        opt->set_parallel_tool_calls(parallel);
+        *opt->add_tools() = make_named_tool("do_thing");
+        if (choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+            opt->set_forced_tool_name("do_thing");
+        }
+        return req;
+    };
+    const auto has = [](const std::string& prompt, const char* text) {
+        return prompt.find(text) != std::string::npos;
+    };
+
+    // AUTO default format.
+    {
+        const std::string on = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_AUTO, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            true));
+        const std::string off = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_AUTO, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            false));
+        ASSERT_TRUE(has(on, "one or more tools in the same reply"));
+        ASSERT_TRUE(!has(on, "exactly one"));
+        ASSERT_TRUE(!off.empty());
+        ASSERT_TRUE(!has(off, "one or more"));
+    }
+    // REQUIRED default format.
+    {
+        const std::string on = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            true));
+        const std::string off = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            false));
+        ASSERT_TRUE(has(on, "You must call one or more tools now."));
+        ASSERT_TRUE(!has(on, "exactly one"));
+        ASSERT_TRUE(has(off, "You must call exactly one tool now."));
+        ASSERT_TRUE(!has(off, "one or more"));
+    }
+    // SPECIFIC default format.
+    {
+        const std::string on = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            true));
+        const std::string off = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            false));
+        ASSERT_TRUE(has(on, "Output one or more tool calls now."));
+        ASSERT_TRUE(!has(on, "exactly one"));
+        ASSERT_TRUE(has(off, "Output exactly one tool call now."));
+        ASSERT_TRUE(!has(off, "one or more"));
+    }
+    // LFM2 format gets the parallel wording too.
+    {
+        const std::string on = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_AUTO, runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2,
+            true));
+        const std::string off = format_prompt_via_proto(build(
+            runanywhere::v1::TOOL_CHOICE_MODE_AUTO, runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2,
+            false));
+        ASSERT_TRUE(has(on, "one or more tools in the same reply"));
+        ASSERT_TRUE(!has(on, "exactly one"));
+        ASSERT_TRUE(!off.empty());
+        ASSERT_TRUE(has(off, "<|tool_call_start|>"));
+        ASSERT_TRUE(!has(off, "one or more"));
+
+        // The definitions-based format prompt still carries the original
+        // single-call wording for LFM2.
+        rac_tool_parameter_t param = {"q", RAC_TOOL_PARAM_STRING, "query", RAC_TRUE, nullptr};
+        rac_tool_definition_t tool = {"do_thing", "test tool", &param, 1, nullptr};
+        char* definition_prompt = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_format_prompt_with_format(&tool, 1, RAC_TOOL_FORMAT_LFM2,
+                                                              &definition_prompt),
+                      RAC_SUCCESS);
+        ASSERT_TRUE(definition_prompt != nullptr);
+        ASSERT_TRUE(std::strstr(definition_prompt,
+                                "To call a tool, output exactly one call in this format:") !=
+                    nullptr);
+        rac_free(definition_prompt);
+    }
+    // Bare-Pythonic grammar path stays single-call even when the option is on.
+    {
+        runanywhere::v1::ToolPromptFormatRequest req = build(
+            runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED, runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON,
+            true);
+        std::string bytes;
+        ASSERT_TRUE(req.SerializeToString(&bytes));
+        rac_proto_buffer_t result_bytes{};
+        rac_proto_buffer_init(&result_bytes);
+        const rac_result_t rc = rac_tool_call_format_prompt_grammar_proto(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &result_bytes);
+        ASSERT_EQ_INT(rc, RAC_SUCCESS);
+        ASSERT_TRUE(result_bytes.data != nullptr);
+        runanywhere::v1::ToolPromptFormatResult result;
+        ASSERT_TRUE(
+            result.ParseFromArray(result_bytes.data, static_cast<int>(result_bytes.size)));
+        ASSERT_TRUE(has(result.formatted_prompt(), "You must call exactly one tool now."));
+        ASSERT_TRUE(!has(result.formatted_prompt(), "one or more"));
+        rac_proto_buffer_free(&result_bytes);
+    }
+    return 0;
+#endif
+}
+
 struct TestCase {
     const char* name;
     int (*fn)();
@@ -1688,6 +1830,7 @@ int main(int argc, char** argv) {
         {.name = "pythonic_prompt_render", .fn = test_pythonic_prompt_render},
         {.name = "required_appends_firm_directive", .fn = test_required_appends_firm_directive},
         {.name = "none_followup_suppresses_tools", .fn = test_none_followup_suppresses_tools},
+        {.name = "parallel_tool_prompt_wording", .fn = test_parallel_tool_prompt_wording},
         {.name = "tool_result_loop", .fn = test_tool_result_loop},
         {.name = "validate_tool_call_definitions", .fn = test_validate_tool_call_definitions},
         {.name = "validate_tool_call_json_definitions",

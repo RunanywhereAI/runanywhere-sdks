@@ -38,10 +38,13 @@ using Json = nlohmann::json;
  *
  * @param messages OpenAI messages array
  * @param tools OpenAI tools array (can be empty)
+ * @param toolChoice OpenAI tool_choice value
+ * @param parallelToolCalls Whether the request allows multiple tool calls
  * @return Formatted prompt string for LLM
  */
 std::string buildPromptFromOpenAI(const Json& messages, const Json& tools,
-                                  const Json& toolChoice = "auto");
+                                  const Json& toolChoice = "auto",
+                                  bool parallelToolCalls = true);
 
 /** Convert one validated OpenAI request to the canonical generation envelope. */
 runanywhere::v1::LLMGenerateRequest buildGenerateRequest(const Json& request,

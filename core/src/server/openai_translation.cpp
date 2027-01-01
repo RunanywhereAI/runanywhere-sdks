@@ -101,7 +101,8 @@ std::string buildSimplePrompt(const Json& messages) {
     return prompt.str();
 }
 
-std::string buildPromptFromOpenAI(const Json& messages, const Json& tools, const Json& toolChoice) {
+std::string buildPromptFromOpenAI(const Json& messages, const Json& tools, const Json& toolChoice,
+                                  bool parallelToolCalls) {
     const std::string conversation = buildSimplePrompt(messages);
     if (tools.empty() || toolChoice == "none") {
         return conversation;
@@ -111,7 +112,7 @@ std::string buildPromptFromOpenAI(const Json& messages, const Json& tools, const
     auto* options = request.mutable_options();
     options->set_format(runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON);
     options->set_auto_execute(false);
-    options->set_parallel_tool_calls(true);
+    options->set_parallel_tool_calls(parallelToolCalls);
     if (toolChoice == "required") {
         options->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED);
     } else if (toolChoice.is_object()) {

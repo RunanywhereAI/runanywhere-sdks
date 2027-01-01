@@ -333,6 +333,25 @@ void test_validation_and_choices() {
     check(fixture.post(toolRequest())->status == 500, "incomplete tool call fails explicitly");
 }
 
+void test_legacy_prompt_respects_parallel_tool_calls() {
+    for (bool stream : {false, true}) {
+        Fixture fixture(false);
+        auto request = toolRequest(stream);
+        request["parallel_tool_calls"] = false;
+        auto response = fixture.post(request);
+        check(response && response->status == 200, "legacy parallel-disabled request succeeds");
+        check(fixture.backend.prompt.find("one or more") == std::string::npos,
+              "legacy prompt avoids parallel wording when disabled");
+
+        request["parallel_tool_calls"] = true;
+        response = fixture.post(request);
+        check(response && response->status == 200, "legacy parallel-enabled request succeeds");
+        check(fixture.backend.prompt.find("one or more tools in the same reply") !=
+                  std::string::npos,
+              "legacy prompt uses parallel wording when enabled");
+    }
+}
+
 void test_invalid_utf8_output() {
     const std::string invalid = std::string("bad \xC3\x28 byte");
     const std::string repaired = std::string("bad \xEF\xBF\xBD( byte");
@@ -547,6 +566,7 @@ int main() {
         test_conversation_and_tools();
         test_text_options_and_errors();
         test_validation_and_choices();
+        test_legacy_prompt_respects_parallel_tool_calls();
         test_invalid_utf8_output();
         test_structured_history_and_fallback();
         test_null_nested_optional_fields();
