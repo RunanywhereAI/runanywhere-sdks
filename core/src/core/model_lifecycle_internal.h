@@ -272,10 +272,9 @@ make_load_result(bool success, const std::string& model_id, runanywhere::v1::Mod
                  int64_t loaded_at_ms, const std::string& error,
                  const LoadPlacement& placement = {}, const std::vector<std::string>& warnings = {});
 
-// Build a LoadPlacement snapshot from a resident LoadedModel, for the
-// "already loaded" fast-path and create-then-swap "preserved" branches in
-// rac_model_lifecycle_load_proto — both report a PREVIOUSLY loaded model's
-// truth rather than the current request's.
+// Build a LoadPlacement snapshot from a resident LoadedModel. The reuse fast
+// path fills requested_backend and fallback_reason for the current request; the
+// create-then-swap "preserved" branches keep the earlier load's values.
 LoadPlacement placement_from_loaded(const LoadedModel& loaded);
 
 bool matches_current_filter(const LoadedModel& loaded, bool has_category,

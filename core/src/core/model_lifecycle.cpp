@@ -557,40 +557,84 @@ bool is_lora_adapter_artifact(const runanywhere::v1::ModelInfo& model) {
     return false;
 }
 
+// One framework a load asked for, in priority order. `preference_index` is the
+// entry's index in ModelLoadRequest.backend_preferences(), or -1 for the
+// primary framework (request.framework / model.preferred_framework / catalog).
+struct RequestedFramework {
+    runanywhere::v1::InferenceFramework framework;
+    int preference_index;
+};
+
+// Frameworks a load asked for: the primary first, then each
+// backend_preferences entry. UNSPECIFIED names no engine, so it is skipped
+// rather than counted as a choice — without a primary framework the first real
+// preference is the primary.
+std::vector<RequestedFramework>
+requested_frameworks(runanywhere::v1::InferenceFramework framework,
+                     const runanywhere::v1::ModelLoadRequest& request) {
+    std::vector<RequestedFramework> requested;
+    if (framework != runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED) {
+        requested.push_back({framework, -1});
+    }
+    for (int i = 0; i < request.backend_preferences_size(); ++i) {
+        const auto preference = request.backend_preferences(i);
+        if (preference != runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED) {
+            requested.push_back({preference, i});
+        }
+    }
+    return requested;
+}
+
+// How the engine that serves a load relates to the frameworks the load asked
+// for. `matched_index` is the position in the requested list of the framework
+// whose engine is `engine_name`, or -1 when the engine serves none of them.
+// `fallback` is true when the engine is not the primary requested framework:
+// a later preference was used, or the engine serves none of the requested
+// frameworks at all. Nothing requested means nothing to fall back from.
+struct RequestedFrameworkMatch {
+    int matched_index{-1};
+    bool fallback{false};
+};
+
+RequestedFrameworkMatch match_requested_framework(const std::vector<RequestedFramework>& requested,
+                                                  const std::string& engine_name) {
+    namespace detail = rac::core::model_lifecycle::detail;
+    RequestedFrameworkMatch match;
+    if (requested.empty() || engine_name.empty()) {
+        return match;
+    }
+    for (size_t i = 0; i < requested.size(); ++i) {
+        const char* engine = detail::engine_name_for_framework(requested[i].framework);
+        if (engine && engine_name == engine) {
+            match.matched_index = static_cast<int>(i);
+            match.fallback = i > 0;
+            return match;
+        }
+    }
+    match.fallback = true;
+    return match;
+}
+
 // The reuse fast path reports the resident model's placement, but the fallback
 // reason must describe the current request rather than the one that first
 // loaded the model.
-std::string fallback_reason_for_resident(
-    const runanywhere::v1::ModelLoadRequest& request,
-    runanywhere::v1::InferenceFramework framework,
-    const rac::core::model_lifecycle::detail::LoadedModel& resident) {
-    namespace detail = rac::core::model_lifecycle::detail;
-    using runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED;
-    if (framework == INFERENCE_FRAMEWORK_UNSPECIFIED ||
-        (!request.has_framework() && request.backend_preferences_size() == 0)) {
-        return {};
-    }
+std::string
+fallback_reason_for_resident(const runanywhere::v1::ModelLoadRequest& request,
+                             runanywhere::v1::InferenceFramework framework,
+                             const rac::core::model_lifecycle::detail::LoadedModel& resident) {
+    const std::vector<RequestedFramework> requested = requested_frameworks(framework, request);
     const std::string& engine = resident.actual_device_id;
-    if (engine.empty()) {
+    const RequestedFrameworkMatch match = match_requested_framework(requested, engine);
+    if (!match.fallback) {
         return {};
     }
-    const char* requested_engine = detail::engine_name_for_framework(framework);
-    if (requested_engine && engine == requested_engine) {
-        return {};
+    const std::string primary = runanywhere::v1::InferenceFramework_Name(requested[0].framework);
+    if (match.matched_index > 0) {
+        return "requested framework '" + primary + "' is not served by the resident engine '" +
+               engine + "'; the resident engine matches backend_preferences[" +
+               std::to_string(requested[match.matched_index].preference_index) + "] instead";
     }
-    for (int i = 0; i < request.backend_preferences_size(); ++i) {
-        const char* pref_engine =
-            detail::engine_name_for_framework(request.backend_preferences(i));
-        if (pref_engine && engine == pref_engine) {
-            return "requested framework '" +
-                   runanywhere::v1::InferenceFramework_Name(framework) +
-                   "' is not served by the resident engine '" + engine +
-                   "'; the resident engine matches backend_preferences[" + std::to_string(i) +
-                   "] instead";
-        }
-    }
-    return "requested framework '" + runanywhere::v1::InferenceFramework_Name(framework) +
-           "' is not served by the resident engine '" + engine +
+    return "requested framework '" + primary + "' is not served by the resident engine '" + engine +
            "'; reusing the resident backend";
 }
 #endif  // RAC_HAVE_PROTOBUF
@@ -965,31 +1009,25 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
     // load meant for llamacpp). Candidate order: the resolved framework
     // (request.framework() / model's catalog framework) first, then each
     // backend_preferences() entry in the caller's listed order — this is the
-    // field's actual wiring, not just wire storage. Fall back to plain
+    // field's actual wiring, not just wire storage — with UNSPECIFIED skipped,
+    // so the first real preference is the primary choice. Fall back to plain
     // priority selection only when NONE of the candidates have a registered
     // engine, exactly as before this change.
-    std::vector<InferenceFramework> pin_candidates;
-    pin_candidates.push_back(framework);
-    for (int i = 0; i < request.backend_preferences_size(); ++i) {
-        pin_candidates.push_back(request.backend_preferences(i));
-    }
+    const std::vector<RequestedFramework> requested = requested_frameworks(framework, request);
 
     const rac_engine_vtable_t* vt = nullptr;
-    int pinned_candidate_index = -1;
-    for (size_t i = 0; i < pin_candidates.size(); ++i) {
-        const char* engine_hint = detail::engine_name_for_framework(pin_candidates[i]);
+    for (const auto& candidate : requested) {
+        const char* engine_hint = detail::engine_name_for_framework(candidate.framework);
         if (!engine_hint) {
             continue;
         }
         vt = rac_plugin_find_for_engine(primitive, engine_hint);
         if (vt) {
-            pinned_candidate_index = static_cast<int>(i);
             RAC_LOG_INFO("model_lifecycle", "Pinned engine '%s' for framework %s", engine_hint,
-                         runanywhere::v1::InferenceFramework_Name(pin_candidates[i]).c_str());
+                         runanywhere::v1::InferenceFramework_Name(candidate.framework).c_str());
             break;
         }
     }
-    const bool used_priority_fallback = (vt == nullptr);
     if (!vt) {
         vt = rac_plugin_find(primitive);
     }
@@ -1015,19 +1053,22 @@ rac_result_t rac_model_lifecycle_load_proto(rac_model_registry_handle_t registry
     detail::LoadPlacement placement;
     placement.requested_backend = framework;
     if (vt) {
-        if (used_priority_fallback &&
-            framework != runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED) {
-            placement.fallback_reason =
-                "no registered engine for the requested/preferred "
-                "framework(s); used '" +
-                std::string(vt->metadata.name ? vt->metadata.name : "?") +
-                "' via plain priority order instead";
-        } else if (pinned_candidate_index > 0) {
-            placement.fallback_reason =
-                "primary framework '" + runanywhere::v1::InferenceFramework_Name(framework) +
-                "' has no registered engine; used backend_preferences[" +
-                std::to_string(pinned_candidate_index - 1) + "] ('" +
-                std::string(vt->metadata.name ? vt->metadata.name : "?") + "') instead";
+        const std::string engine = vt->metadata.name ? vt->metadata.name : "";
+        const RequestedFrameworkMatch match = match_requested_framework(requested, engine);
+        if (match.fallback) {
+            const std::string primary =
+                runanywhere::v1::InferenceFramework_Name(requested[0].framework);
+            if (match.matched_index > 0) {
+                placement.fallback_reason =
+                    "primary framework '" + primary +
+                    "' has no registered engine; used backend_preferences[" +
+                    std::to_string(requested[match.matched_index].preference_index) + "] ('" +
+                    engine + "') instead";
+            } else {
+                placement.fallback_reason = "no registered engine for the requested framework '" +
+                                            primary + "'; used '" + engine +
+                                            "' via plain priority order instead";
+            }
         }
     }
 

@@ -696,8 +696,8 @@ int test_reused_model_reports_current_fallback_reason(rac_model_registry_handle_
     load_result.Clear();
     CHECK(rc == RAC_SUCCESS && parse_buffer(out, &load_result) && load_result.has_error() == false,
           "repeat load without a backend request succeeds");
-    CHECK(load_result.fallback_reason().empty(),
-          "repeat load without a backend request clears fallback_reason");
+    CHECK(load_result.fallback_reason().find("INFERENCE_FRAMEWORK_ONNX") != std::string::npos,
+          "repeat load without a backend request reports the catalog framework fallback");
     CHECK(load_result.requested_backend() == runanywhere::v1::INFERENCE_FRAMEWORK_ONNX,
           "repeat load without a backend request preserves the catalog requested_backend");
     rac_proto_buffer_free(&out);
@@ -756,6 +756,159 @@ int test_reused_model_reports_current_fallback_reason(rac_model_registry_handle_
     rac_plugin_unregister("mlx");
     rac_plugin_unregister("llamacpp");
     rac_model_lifecycle_reset();
+    return 0;
+}
+
+// A repeat load has to report a fallback exactly when the first load did.
+// UNSPECIFIED is not a framework any engine can match, so the first real
+// preference is the primary choice in both paths.
+int test_repeat_load_fallback_reason_matches_first_load(rac_model_registry_handle_t registry) {
+    g_create_count = g_initialize_count = g_cleanup_count = g_destroy_count = 0;
+    g_last_llm_engine.clear();
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    (void)rac_plugin_unregister("llamacpp");
+    (void)rac_plugin_unregister("mlx");
+
+    rac_llm_service_ops_t llama_ops{};
+    llama_ops.create = llamacpp_llm_create;
+    llama_ops.initialize = dummy_llm_initialize;
+    llama_ops.cleanup = dummy_llm_cleanup;
+    llama_ops.destroy = dummy_llm_destroy;
+    auto llama_vtable = make_named_llm_vtable("llamacpp", 100, &llama_ops);
+    CHECK(rac_plugin_register(&llama_vtable) == RAC_SUCCESS,
+          "repeat-fallback LLM plugin registers");
+
+    runanywhere::v1::ModelInfo unspecified_model = build_llm_model();
+    unspecified_model.set_id("lifecycle.fallback.unspecified");
+    unspecified_model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED);
+    CHECK(register_model(registry, unspecified_model), "unspecified-framework model registers");
+
+    runanywhere::v1::ModelInfo catalog_model = build_llm_model();
+    catalog_model.set_id("lifecycle.fallback.catalog");
+    catalog_model.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_ONNX);
+    CHECK(register_model(registry, catalog_model), "catalog-framework model registers");
+
+    runanywhere::v1::ModelInfo llama_model = build_llm_model();
+    llama_model.set_id("lifecycle.fallback.llama");
+    CHECK(register_model(registry, llama_model), "llama.cpp model registers");
+
+    auto load = [&](const runanywhere::v1::ModelLoadRequest& request,
+                    runanywhere::v1::ModelLoadResult* result) {
+        std::vector<uint8_t> bytes;
+        if (!serialize(request, &bytes))
+            return false;
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        const rac_result_t rc =
+            rac_model_lifecycle_load_proto(registry, bytes.data(), bytes.size(), &out);
+        const bool ok = rc == RAC_SUCCESS && parse_buffer(out, result);
+        rac_proto_buffer_free(&out);
+        return ok;
+    };
+
+    // UNSPECIFIED framework with a matching preference: the preference is the
+    // primary choice, so neither load reports a fallback.
+    runanywhere::v1::ModelLoadRequest request;
+    request.set_model_id("lifecycle.fallback.unspecified");
+    request.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED);
+    request.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    runanywhere::v1::ModelLoadResult result;
+    CHECK(load(request, &result) && result.has_error() == false && g_last_llm_engine == "llamacpp",
+          "unspecified framework with matching preference loads on llama.cpp");
+    CHECK(result.fallback_reason().empty(),
+          "unspecified framework with matching preference reports no fallback");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "repeating unspecified framework with matching preference succeeds");
+    CHECK(result.fallback_reason().empty(),
+          "repeat load with unspecified framework and matching preference reports no fallback");
+    rac_sdk_event_clear_queue();
+
+    // UNSPECIFIED framework with [MLX] on a llama.cpp model: MLX is the primary
+    // choice, so both loads name MLX in the fallback reason.
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    request.Clear();
+    request.set_model_id("lifecycle.fallback.unspecified");
+    request.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED);
+    request.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_MLX);
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "unspecified framework with missing MLX preference loads");
+    CHECK(result.fallback_reason().find("INFERENCE_FRAMEWORK_MLX") != std::string::npos,
+          "first load with unspecified framework and missing MLX preference names MLX");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "repeating unspecified framework with missing MLX preference succeeds");
+    CHECK(result.fallback_reason().find("INFERENCE_FRAMEWORK_MLX") != std::string::npos,
+          "repeat load with unspecified framework and missing MLX preference names MLX");
+    rac_sdk_event_clear_queue();
+
+    // UNSPECIFIED framework with [MLX, LLAMA_CPP]: the second preference is
+    // used and MLX, not UNSPECIFIED, is the primary framework in the reason.
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    request.Clear();
+    request.set_model_id("lifecycle.fallback.unspecified");
+    request.set_framework(runanywhere::v1::INFERENCE_FRAMEWORK_UNSPECIFIED);
+    request.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_MLX);
+    request.add_backend_preferences(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP);
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "unspecified framework with second preference loads");
+    CHECK(result.fallback_reason().find("INFERENCE_FRAMEWORK_MLX") != std::string::npos &&
+              result.fallback_reason().find("backend_preferences[1]") != std::string::npos,
+          "first load with unspecified framework names MLX and the second preference");
+    CHECK(result.fallback_reason().find("UNSPECIFIED") == std::string::npos,
+          "first load fallback reason never names UNSPECIFIED");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "repeating unspecified framework with second preference succeeds");
+    CHECK(result.fallback_reason().find("INFERENCE_FRAMEWORK_MLX") != std::string::npos &&
+              result.fallback_reason().find("backend_preferences[1]") != std::string::npos,
+          "repeat load with unspecified framework names MLX and the second preference");
+    rac_sdk_event_clear_queue();
+
+    // Catalog ONNX framework with no backend request: both loads report the
+    // same fallback to llama.cpp.
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    request.Clear();
+    request.set_model_id("lifecycle.fallback.catalog");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "catalog-framework model loads without a backend request");
+    CHECK(result.fallback_reason().find("INFERENCE_FRAMEWORK_ONNX") != std::string::npos,
+          "first load without a backend request reports the catalog framework fallback");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "repeating catalog-framework load without a backend request succeeds");
+    CHECK(result.fallback_reason().find("INFERENCE_FRAMEWORK_ONNX") != std::string::npos,
+          "repeat load without a backend request reports the catalog framework fallback");
+    CHECK(result.requested_backend() == runanywhere::v1::INFERENCE_FRAMEWORK_ONNX,
+          "repeat load without a backend request reports the catalog requested_backend");
+    rac_sdk_event_clear_queue();
+
+    // Catalog llama.cpp framework with no backend request: neither load reports
+    // a fallback.
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
+    request.Clear();
+    request.set_model_id("lifecycle.fallback.llama");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false && g_last_llm_engine == "llamacpp",
+          "catalog llama.cpp model loads without a backend request");
+    CHECK(result.fallback_reason().empty(), "first load on the catalog engine reports no fallback");
+    result.Clear();
+    CHECK(load(request, &result) && result.has_error() == false,
+          "repeating catalog llama.cpp load succeeds");
+    CHECK(result.fallback_reason().empty(),
+          "repeat load on the catalog engine reports no fallback");
+
+    rac_plugin_unregister("llamacpp");
+    rac_model_lifecycle_reset();
+    rac_sdk_event_clear_queue();
     return 0;
 }
 
@@ -1232,6 +1385,7 @@ int main() {
         test_success_current_snapshot_unload_events(registry);
         test_foundation_model_pins_platform_over_mlx(registry);
         test_reused_model_reports_current_fallback_reason(registry);
+        test_repeat_load_fallback_reason_matches_first_load(registry);
         test_vlm_lifecycle_resolved_artifacts(registry);
         test_load_replaces_previous_model(registry);
         test_resident_context_length_change_reloads_model(registry);
