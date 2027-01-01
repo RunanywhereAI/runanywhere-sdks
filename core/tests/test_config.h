@@ -93,7 +93,7 @@ inline std::string get_tts_model_path() {
     const char* env = std::getenv("RAC_TEST_TTS_MODEL");
     if (env && env[0] != '\0')
         return std::string(env);
-    return get_model_dir() + "/ONNX/vits-piper-en_US-lessac-medium";
+    return get_model_dir() + "/ONNX/vits-piper-en_US-ljspeech-medium";
 }
 
 // =============================================================================
