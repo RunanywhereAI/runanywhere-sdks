@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_logger.h"
 #include "rac/infrastructure/model_management/rac_model_compatibility.h"
 #include "rac/infrastructure/model_management/rac_model_paths.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
@@ -54,6 +55,9 @@ rac_model_registry_handle_t create_registry() {
 }
 
 #ifdef RAC_HAVE_PROTOBUF
+
+using rac::infra::model_registry::detail::RefreshWarningCollector;
+using rac::infra::model_registry::detail::report_refresh_listing_failure;
 
 runanywhere::v1::ModelInfo build_full_model_proto(const std::string& id, const std::string& name,
                                                   const std::string& local_path) {
@@ -1106,16 +1110,55 @@ struct RefreshRescanFixture {
     }
 };
 
+bool listing_warning_matches(const std::string& warning, const std::string& path,
+                             rac_result_t rc) {
+    const std::string rc_text = "rc=" + std::to_string(rc) + ")";
+    return warning.find(path) != std::string::npos && warning.find(rc_text) != std::string::npos;
+}
+
 bool has_listing_warning(const runanywhere::v1::ModelRegistryRefreshResult& result,
                          const std::string& path, rac_result_t rc) {
-    const std::string rc_text = "rc=" + std::to_string(rc) + ")";
     for (const std::string& warning : result.warnings()) {
-        if (warning.find(path) != std::string::npos && warning.find(rc_text) != std::string::npos) {
+        if (listing_warning_matches(warning, path, rc)) {
             return true;
         }
     }
     return false;
 }
+
+struct ListingWarningLogCapture {
+    const rac_platform_adapter_t* previous = rac_get_platform_adapter();
+    rac_platform_adapter_t adapter{};
+    std::vector<std::string> messages;
+
+    ListingWarningLogCapture() {
+        adapter.user_data = this;
+        adapter.log = [](rac_log_level_t level, const char* category, const char* message,
+                         void* data) {
+            auto& self = *static_cast<ListingWarningLogCapture*>(data);
+            if (level == RAC_LOG_WARNING && category &&
+                std::strcmp(category, "ModelRegistry") == 0 && message) {
+                self.messages.emplace_back(message);
+            }
+        };
+        rac_set_platform_adapter(&adapter);
+    }
+
+    ~ListingWarningLogCapture() {
+        static const rac_platform_adapter_t empty{};
+        rac_set_platform_adapter(previous ? previous : &empty);
+    }
+
+    std::vector<std::string> listing_warnings() const {
+        std::vector<std::string> filtered;
+        for (const std::string& message : messages) {
+            if (message.find("refresh skipped folder") != std::string::npos) {
+                filtered.push_back(message);
+            }
+        }
+        return filtered;
+    }
+};
 
 int test_prune_missing_and_existing_single_files() {
     PruneFixture fixture;
@@ -1641,6 +1684,65 @@ int test_refresh_rescan_warnings_coexist_and_do_not_leak_between_requests() {
     return 0;
 }
 
+int test_refresh_listing_warnings_order_deterministically() {
+    ListingWarningLogCapture logs;
+    RefreshWarningCollector collector;
+    // Numeric rc order: PERMISSION_DENIED (-186) < FILE_READ_FAILED (-184)
+    // < STORAGE_FULL (-181); collect in reverse path/rc order.
+    ASSERT_TRUE(collector.add_listing_failure("/models/zeta", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/alpha", RAC_ERROR_STORAGE_FULL));
+    ASSERT_TRUE(collector.add_listing_failure("/models/alpha", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/alpha", RAC_ERROR_FILE_READ_FAILED));
+    report_refresh_listing_failure(&collector, "/models/beta", RAC_ERROR_STORAGE_FULL);
+
+    collector.finalize();
+    const auto& warnings = collector.warnings();
+    ASSERT_EQ(warnings.size(), 5U);
+    ASSERT_TRUE(listing_warning_matches(warnings[0], "/models/alpha", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(listing_warning_matches(warnings[1], "/models/alpha", RAC_ERROR_FILE_READ_FAILED));
+    ASSERT_TRUE(listing_warning_matches(warnings[2], "/models/alpha", RAC_ERROR_STORAGE_FULL));
+    ASSERT_TRUE(listing_warning_matches(warnings[3], "/models/beta", RAC_ERROR_STORAGE_FULL));
+    ASSERT_TRUE(listing_warning_matches(warnings[4], "/models/zeta", RAC_ERROR_PERMISSION_DENIED));
+
+    const std::vector<std::string> logged = logs.listing_warnings();
+    ASSERT_EQ(logged.size(), warnings.size());
+    for (size_t i = 0; i < warnings.size(); ++i) {
+        ASSERT_TRUE(logged[i].rfind(warnings[i], 0) == 0);
+    }
+
+    const std::vector<std::string> expected = collector.warnings();
+    collector.finalize();
+    ASSERT_TRUE(collector.warnings() == expected);
+    ASSERT_EQ(logs.listing_warnings().size(), expected.size());
+    return 0;
+}
+
+int test_refresh_listing_warnings_dedup_and_ignore_missing() {
+    RefreshWarningCollector collector;
+    ASSERT_TRUE(collector.add_listing_failure("/models/a", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(!collector.add_listing_failure("/models/a", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/a", RAC_ERROR_FILE_READ_FAILED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/b", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(!collector.add_listing_failure("/models/a", RAC_ERROR_FILE_NOT_FOUND));
+    ASSERT_TRUE(!collector.add_listing_failure("/models/a", RAC_ERROR_DIRECTORY_NOT_FOUND));
+
+    report_refresh_listing_failure(&collector, "/models/a", RAC_ERROR_PERMISSION_DENIED);
+    report_refresh_listing_failure(nullptr, "/models/c", RAC_ERROR_FILE_READ_FAILED);
+    report_refresh_listing_failure(&collector, "/models/missing", RAC_ERROR_FILE_NOT_FOUND);
+
+    collector.finalize();
+    const auto& warnings = collector.warnings();
+    ASSERT_EQ(warnings.size(), 3U);
+    ASSERT_TRUE(listing_warning_matches(warnings[0], "/models/a", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(listing_warning_matches(warnings[1], "/models/a", RAC_ERROR_FILE_READ_FAILED));
+    ASSERT_TRUE(listing_warning_matches(warnings[2], "/models/b", RAC_ERROR_PERMISSION_DENIED));
+
+    RefreshWarningCollector empty;
+    empty.finalize();
+    ASSERT_TRUE(empty.warnings().empty());
+    return 0;
+}
+
 int test_update_missing_and_invalid_bytes() {
     rac_model_registry_handle_t registry = create_registry();
     ASSERT_TRUE(registry != nullptr);
@@ -1751,6 +1853,8 @@ int main() {
         RUN(test_refresh_rescan_healthy_sibling_survives_failed_sibling);
         RUN(test_refresh_rescan_prune_guard_preserves_model_on_listing_failure);
         RUN(test_refresh_rescan_warnings_coexist_and_do_not_leak_between_requests);
+        RUN(test_refresh_listing_warnings_order_deterministically);
+        RUN(test_refresh_listing_warnings_dedup_and_ignore_missing);
 #else
         RUN(test_proto_abi_reports_unavailable_without_protobuf);
 #endif

@@ -42,7 +42,7 @@
 #include <mutex>
 #include <new>
 #include <string>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "rac/core/rac_error.h"
@@ -91,22 +91,31 @@ inline bool is_missing_directory_result(rac_result_t rc) {
 // Request-scoped collector for non-missing directory-listing failures observed
 // while one refresh request runs. Shared by the manifest-restore and
 // adapter-rescan phases so a path+rc observed by both is recorded once, with
-// no global state or public ABI change.
+// no global state or public ABI change. Entries are keyed by (path, numeric rc)
+// so the finalized warnings and logs are emitted in deterministic (path, rc)
+// order regardless of filesystem traversal order.
 class RefreshWarningCollector {
    public:
+    using ListingFailureKey = std::pair<std::string, rac_result_t>;
+
     // Records a warning for a non-missing listing failure. Returns true when it
     // was newly added, false for a confirmed-missing result or a duplicate.
     bool add_listing_failure(const std::string& path, rac_result_t rc);
+    // Logs collected warnings once in deterministic (path, numeric rc) order
+    // and publishes them through warnings(). Idempotent; a no-op when empty.
+    void finalize();
     const std::vector<std::string>& warnings() const { return warnings_; }
 
    private:
+    std::map<ListingFailureKey, std::string> pending_;
     std::vector<std::string> warnings_;
-    std::unordered_set<std::string> seen_;
+    bool finalized_ = false;
 };
 
-// Records a non-missing directory-listing failure for `path` in `collector` and
-// logs it when newly added. Does nothing when `collector` is null or the path is
-// missing, keeping prune and discovery paths silent.
+// Records a non-missing directory-listing failure for `path` in `collector`.
+// Does nothing when `collector` is null or the path is missing, keeping prune
+// and discovery paths silent. Warnings are logged when `collector->finalize()`
+// runs.
 void report_refresh_listing_failure(RefreshWarningCollector* collector, const std::string& path,
                                     rac_result_t rc);
 

@@ -71,12 +71,24 @@ bool RefreshWarningCollector::add_listing_failure(const std::string& path, rac_r
     if (is_missing_directory_result(rc)) {
         return false;
     }
-    std::string warning = format_listing_failure_warning(path, rc);
-    if (!seen_.insert(warning).second) {
+    const ListingFailureKey key{path, rc};
+    if (pending_.find(key) != pending_.end()) {
         return false;
     }
-    warnings_.push_back(std::move(warning));
-    return true;
+    return pending_.emplace(key, format_listing_failure_warning(path, rc)).second;
+}
+
+void RefreshWarningCollector::finalize() {
+    if (finalized_) {
+        return;
+    }
+    finalized_ = true;
+    warnings_.reserve(pending_.size());
+    for (const auto& entry : pending_) {
+        const std::string& warning = entry.second;
+        warnings_.push_back(warning);
+        RAC_LOG_WARNING("ModelRegistry", "%s", warning.c_str());
+    }
 }
 
 void report_refresh_listing_failure(RefreshWarningCollector* collector, const std::string& path,
@@ -84,10 +96,7 @@ void report_refresh_listing_failure(RefreshWarningCollector* collector, const st
     if (!collector || is_missing_directory_result(rc)) {
         return;
     }
-    if (!collector->add_listing_failure(path, rc)) {
-        return;
-    }
-    RAC_LOG_WARNING("ModelRegistry", "%s", collector->warnings().back().c_str());
+    collector->add_listing_failure(path, rc);
 }
 
 // List a directory through the platform adapter using the POSIX two-call
@@ -742,6 +751,10 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
             manifest_restored = restore_models_from_folder_manifests(handle, &listing_warnings);
             adapter_rescan_linked = rescan_local_via_platform_adapter(handle, &listing_warnings);
             adapter_rescan_ran = true;
+            // Emit warning logs before the rescan summary and any later
+            // cancellation early-return so each collected warning is logged
+            // exactly once in deterministic order.
+            listing_warnings.finalize();
             // discovered_count/updated_count (derivations of these two
             // figures) were reserved off ModelRegistryRefreshResult; log
             // them instead of silently dropping the diagnostic.
@@ -809,6 +822,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
         result.add_warnings(
             "catalog_uri transport is platform-owned and was not executed by commons");
     }
+    listing_warnings.finalize();
     for (const std::string& warning : listing_warnings.warnings()) {
         result.add_warnings(warning);
     }
