@@ -860,8 +860,7 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
     MtmdBitmapPtr bitmap;
 
     if (image && backend->mtmd_ctx) {
-        const bool from_file =
-            image->format == RAC_VLM_IMAGE_FORMAT_FILE_PATH && image->file_path;
+        const bool from_file = image->format == RAC_VLM_IMAGE_FORMAT_FILE_PATH && image->file_path;
         if (from_file || (image->format == RAC_VLM_IMAGE_FORMAT_BASE64 && image->base64_data)) {
             mtmd_helper_bitmap_wrapper loaded{};
             if (from_file) {
