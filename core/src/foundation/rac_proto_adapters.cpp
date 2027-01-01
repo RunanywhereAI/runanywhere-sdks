@@ -87,6 +87,24 @@ char* copy_string_required(const ::std::string& s) {
     return rac_strdup(s.c_str());
 }
 
+::std::string encode_base64(const ::std::string& bytes) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    ::std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const auto byte = [&](size_t offset) -> uint32_t {
+            return i + offset < bytes.size() ? static_cast<uint8_t>(bytes[i + offset]) : 0;
+        };
+        const uint32_t group = byte(0) << 16 | byte(1) << 8 | byte(2);
+        out += kAlphabet[group >> 18];
+        out += kAlphabet[group >> 12 & 63];
+        out += i + 1 < bytes.size() ? kAlphabet[group >> 6 & 63] : '=';
+        out += i + 2 < bytes.size() ? kAlphabet[group & 63] : '=';
+    }
+    return out;
+}
+
 uint8_t* copy_bytes(const ::std::string& bytes) {
     if (bytes.empty())
         return nullptr;
@@ -712,15 +730,21 @@ rac_result_t rac_vlm_image_from_proto(const ::runanywhere::v1::VLMImage& in,
         out->data_size = in.base64().size();
     } else if (in.has_data()) {
         // `data` (renamed from `encoded`) carries compressed JPEG/PNG/WEBP
-        // container bytes. The C ABI has no carrier for those containers.
-        // Coercing them into RGB_PIXELS would silently feed container bytes
-        // into mtmd_bitmap_init (which expects width*height*3 raw pixels)
-        // and crash the engine. Mirror the BASE64 hotspot fix — refuse at
-        // the proto boundary so the caller sees a clean decoding error
-        // instead of a backend crash. SDKs must decode containers to
-        // RAW_RGB or supply a file path before calling C.
-        return set_vlm_image_error(out_error, RAC_ERROR_DECODING_ERROR,
-                                   "VLMImage.data requires decoding before native VLM dispatch");
+        // container bytes. They must not go out as RGB_PIXELS, which the
+        // engine reads as width*height*3 raw pixels. BASE64 is the form the
+        // C ABI has for a container, and the engine decodes it.
+        if (in.data().empty()) {
+            return set_vlm_image_error(out_error, RAC_ERROR_INVALID_ARGUMENT,
+                                       "VLMImage.data is empty");
+        }
+        const ::std::string encoded = encode_base64(in.data());
+        out->format = RAC_VLM_IMAGE_FORMAT_BASE64;
+        out->base64_data = copy_string_required(encoded);
+        if (!out->base64_data) {
+            return set_vlm_image_error(out_error, RAC_ERROR_OUT_OF_MEMORY,
+                                       "failed to allocate VLMImage.data");
+        }
+        out->data_size = encoded.size();
     } else {
         // No source set — leave pointers NULL and pick FILE_PATH as the
         // safest default (matches RAC_VLM_IMAGE_FORMAT_FILE_PATH = 0).
