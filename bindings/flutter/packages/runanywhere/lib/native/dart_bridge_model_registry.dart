@@ -587,7 +587,11 @@ class DartBridgeModelRegistry {
             symbol: 'rac_model_registry_refresh_proto',
           );
       for (final warning in result.warnings) {
-        _logger.warning('rac_model_registry_refresh_proto: $warning');
+        try {
+          _logger.warning('rac_model_registry_refresh_proto: $warning');
+        } catch (_) {
+          // Logging failures must not alter the refresh result.
+        }
       }
       return !result.hasError();
     } catch (e) {

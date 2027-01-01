@@ -18,6 +18,7 @@
  */
 #include "HybridRunAnywhereCore+Common.hpp"
 #include "bridges/ProtoWire.hpp"
+#include "rac/core/rac_logger.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/model_management/rac_model_types.h"
@@ -469,37 +470,43 @@ void logRefreshResultWarnings(const uint8_t *data, size_t size) {
   while (cursor < end) {
     uint64_t tag = 0;
     if (!proto_wire::readVarint(cursor, end, tag)) {
-      LOGW("refreshModelRegistry: truncated ModelRegistryRefreshResult tag");
+      RAC_LOG_WARNING("ModelRegistry",
+                      "refreshModelRegistry: truncated ModelRegistryRefreshResult tag");
       return;
     }
     const uint64_t rawFieldNumber = tag >> 3;
     const uint32_t wireType = static_cast<uint32_t>(tag & 0x07);
     if (rawFieldNumber == 0 || rawFieldNumber > 0x1FFFFFFFULL) {
-      LOGW("refreshModelRegistry: malformed ModelRegistryRefreshResult field");
+      RAC_LOG_WARNING("ModelRegistry",
+                      "refreshModelRegistry: malformed ModelRegistryRefreshResult field");
       return;
     }
     const uint32_t fieldNumber = static_cast<uint32_t>(rawFieldNumber);
     if (wireType == 2) {
       uint64_t length = 0;
       if (!proto_wire::readVarint(cursor, end, length)) {
-        LOGW("refreshModelRegistry: truncated ModelRegistryRefreshResult field");
+        RAC_LOG_WARNING("ModelRegistry",
+                        "refreshModelRegistry: truncated ModelRegistryRefreshResult field");
         return;
       }
       if (length > static_cast<uint64_t>(end - cursor)) {
-        LOGW("refreshModelRegistry: ModelRegistryRefreshResult field exceeds payload");
+        RAC_LOG_WARNING(
+            "ModelRegistry",
+            "refreshModelRegistry: ModelRegistryRefreshResult field exceeds payload");
         return;
       }
       if (fieldNumber == 8) { // repeated string warnings
         const std::string warning(reinterpret_cast<const char *>(cursor),
                                   static_cast<size_t>(length));
-        LOGW("refreshModelRegistry: %s", warning.c_str());
+        RAC_LOG_WARNING("ModelRegistry", "refreshModelRegistry: %s", warning.c_str());
       }
       cursor += length;
       continue;
     }
     if (!proto_wire::skipField(wireType, cursor, end)) {
-      LOGW("refreshModelRegistry: malformed ModelRegistryRefreshResult field %u",
-           fieldNumber);
+      RAC_LOG_WARNING("ModelRegistry",
+                      "refreshModelRegistry: malformed ModelRegistryRefreshResult field %u",
+                      fieldNumber);
       return;
     }
   }
@@ -549,7 +556,8 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereCore::refreshModelRegistry(
         try {
           logRefreshResultWarnings(out.data, out.size);
         } catch (const std::bad_alloc &) {
-          LOGW("refreshModelRegistry: could not process result warnings");
+          RAC_LOG_WARNING("ModelRegistry",
+                          "refreshModelRegistry: could not process result warnings");
         }
         return true;
       });

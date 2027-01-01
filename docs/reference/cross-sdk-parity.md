@@ -38,15 +38,16 @@ operation.
 warnings for diagnostic conditions such as missing platform filesystem callbacks for a requested
 stage, deferred orphan pruning, or platform-owned `catalog_uri` transport that was not executed.
 The public refresh verbs return `Void`/`Unit`/`None` and do not expose the native result;
-bindings log every native warning at warning level: Swift (`SDKLogger` in
+bindings log decoded native warnings at warning level: Swift (`SDKLogger` in
 `CppBridge.ModelRegistry.refresh`), Kotlin (`SDKLogger` through the CppBridge log path), Flutter
-(`SDKLogger` in the Dart registry bridge), React Native (native `LOGW` after decoding the result
-before releasing it), Web (adapter logger), Electron (`console.warn`), and Python
-(`logging.warning`). Internal bridge refresh methods vary: Swift, Kotlin, and Electron return the
-decoded native result, while Flutter, React Native, Web, and Python return only a success status
-or no value. Refresh errors remain binding-specific: adapters may log or contain operational
-failures, result-level `error` is not surfaced by the Swift/Kotlin public verbs, and Kotlin
-native proto failures can propagate as `SDKException`.
+(`SDKLogger` in the Dart registry bridge), React Native (the SDK-controlled warning logger after
+decoding the result before releasing it), Web (adapter logger), Electron (`console.warn`), and
+Python (`logging.warning` when the optional protobuf dependency is installed). Internal bridge
+refresh methods vary: Swift, Kotlin, and Electron return the decoded native result, while
+Flutter, React Native, Web, and Python return only a success status or no value. Refresh errors
+remain binding-specific: adapters may log or contain operational failures, result-level `error`
+is not surfaced by the Swift/Kotlin public verbs, and Kotlin native proto failures can propagate
+as `SDKException`.
 
 With `prune_orphans`, commons clears download state for models whose recorded path no longer
 exists, or still exists but holds no finished artifact or fails the completeness check (never
