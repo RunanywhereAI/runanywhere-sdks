@@ -147,6 +147,32 @@ int main() {
         CHECK(has(cap.body, "tokens_per_second"), "llm: tokens_per_second present");
     }
 
+    // --- os_version: the backend refuses a batch with more than 20 characters -
+    {
+        v1::SDKEvent ev;
+        envelope(&ev, v1::SDK_COMPONENT_LLM);
+        auto* g = ev.mutable_generation();
+        g->set_kind(v1::GENERATION_EVENT_KIND_COMPLETED);
+        g->set_model_id("qwen3-0.6b");
+
+        rac_telemetry_manager_set_device_info(mgr, "Mac", "Version 27.3.1 (Build 26C91)");
+        track(mgr, &cap, ev);
+        CHECK(has(cap.body, "\"os_version\":\"Version 27.3.1 (Buil\""),
+              "os_version: cut to 20 characters");
+
+        rac_telemetry_manager_set_device_info(mgr, "Mac", "12345678901234567890");
+        track(mgr, &cap, ev);
+        CHECK(has(cap.body, "\"os_version\":\"12345678901234567890\""),
+              "os_version: 20 characters are kept");
+
+        // Byte 20 is in the middle of the two-byte character.
+        rac_telemetry_manager_set_device_info(mgr, "Mac", "1234567890123456789\xC3\xA9");
+        track(mgr, &cap, ev);
+        CHECK(has(cap.body, "\"os_version\":\"1234567890123456789\""),
+              "os_version: no character is cut in half");
+        rac_telemetry_manager_set_device_info(mgr, nullptr, nullptr);
+    }
+
     // --- STT with NaN confidence: JSON must stay valid (no "nan") -----------
     {
         v1::SDKEvent ev;
