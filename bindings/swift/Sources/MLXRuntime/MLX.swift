@@ -866,10 +866,19 @@ private final class MLXSession: @unchecked Sendable {
         switch kind {
         case .llm:
             await registerRunAnywhereNemotronModelType()
-            let container = try await LLMModelFactory.shared.loadContainer(
-                from: directory,
-                using: tokenizerLoader
-            )
+            // LFM3 Omni answers text prompts too, but only the VLM factory knows its model type.
+            let container: ModelContainer
+            if MLXTextDecisionCheckpoint.modelType(at: directory) == "lfm3_omni" {
+                container = try await VLMModelFactory.shared.loadContainer(
+                    from: directory,
+                    using: tokenizerLoader
+                )
+            } else {
+                container = try await LLMModelFactory.shared.loadContainer(
+                    from: directory,
+                    using: tokenizerLoader
+                )
+            }
             await leaveThinkingToCommons(container)
             modelLock.withLock {
                 $0.generationContainer = container

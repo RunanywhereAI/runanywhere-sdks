@@ -289,6 +289,7 @@ set(LLAMACPP_BACKEND_SOURCES
 
 set(LLAMACPP_BACKEND_HEADERS
     chat_format.h
+    d1_choice_labels.h
     embedding_prefix.h
     embedding_windows.h
     llamacpp_backend.h

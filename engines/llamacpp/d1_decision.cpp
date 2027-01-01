@@ -2,12 +2,12 @@
 
 #include "chat.h"
 #include "common.h"
+#include "d1_choice_labels.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <map>
 #include <new>
@@ -170,18 +170,6 @@ int noul_polarity(const char* key) {
     return -1;
 }
 
-std::string choice_label(const std::string& key, size_t index, size_t count) {
-    if (key.size() == 1 && std::isalpha(static_cast<unsigned char>(key[0]))) {
-        return key;
-    }
-    if (count <= 26) {
-        return std::string(1, static_cast<char>('A' + index));
-    }
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "%02zu", index);
-    return buf;
-}
-
 std::vector<llama_token> label_group(const llama_vocab* vocab, rac_decision_question_type_t type,
                                      const std::string& key, const std::string& code) {
     if (type == RAC_DECISION_QUESTION_CHOICE || type == RAC_DECISION_QUESTION_SCORE) {
@@ -258,12 +246,19 @@ std::vector<float> score_lfm2(llama_model* model, llama_context* ctx, const llam
         });
     }
 
+    std::vector<std::string> keys;
+    for (const size_t index : order) {
+        const char* key = question.options[index].key;
+        keys.emplace_back(key != nullptr ? key : "");
+    }
+    const std::vector<std::string> codes = runanywhere::llamacpp_internal::choice_labels(keys);
+
     common_json options = common_json::array();
     std::vector<std::vector<llama_token>> groups;
     for (size_t slot = 0; slot < order.size(); ++slot) {
         const rac_decision_option_t& option = question.options[order[slot]];
-        const std::string key = option.key != nullptr ? option.key : "";
-        const std::string code = choice_label(key, slot, question.option_count);
+        const std::string& key = keys[slot];
+        const std::string& code = codes[slot];
         common_json row = common_json::object();
         row["key"] = key;
         row["description"] = option.description != nullptr ? option.description : nullptr;
@@ -969,7 +964,8 @@ void rac_llamacpp_pplx_option_rows(const rac_decision_question_t& question,
 rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
     const std::string key = meta_str(model, "general.architecture") + ".decision.type";
     const std::string type = meta_str(model, key);
-    if (type == "lfm2-d1") {
+    // lfm3-d1 answers in the same format as lfm2-d1, so it is scored the same way.
+    if (type == "lfm2-d1" || type == "lfm3-d1") {
         return rac_llamacpp_d1_kind::lfm2;
     }
     if (type == "lfm2-d1-omni") {

@@ -110,6 +110,10 @@ enum MLXTextDecisionCheckpoint {
         }
     }
 
+    static func modelType(at directory: URL) -> String? {
+        config(at: directory)?.modelType
+    }
+
     static func glinerMaxTokens(at directory: URL) -> Int {
         let limit = config(at: directory)?.encoderMaxPositionEmbeddings ?? 512
         return max(limit, 1)
