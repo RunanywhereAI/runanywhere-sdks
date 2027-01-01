@@ -260,6 +260,10 @@ static const char* expected_json_root_name(const char* json_schema) {
     }
 
     const auto type_it = schema.find("type");
+    if (type_it != schema.end() && type_it->is_array()) {
+        // A union such as ["string", "null"] has no single pair of delimiters.
+        return nullptr;
+    }
     if (type_it != schema.end() && type_it->is_string()) {
         const std::string type = type_it->get<std::string>();
         if (type == "array") {
@@ -275,6 +279,21 @@ static const char* expected_json_root_name(const char* json_schema) {
     }
 
     return "object";
+}
+
+static rac_result_t prepare_json_value_prompt(const char* schema, const char* original_prompt,
+                                              char** out_prompt) {
+    std::string prompt = "You are a JSON generator that outputs ONLY valid JSON.\n\n";
+    if (original_prompt) {
+        prompt += original_prompt;
+        prompt += "\n\n";
+    }
+    prompt +=
+        "Return exactly one JSON value matching the schema, with no other text.\n"
+        "JSON Schema:\n";
+    prompt += schema;
+    *out_prompt = dup_owned_string(prompt);
+    return *out_prompt ? RAC_SUCCESS : RAC_ERROR_OUT_OF_MEMORY;
 }
 
 static const char* expected_start_token(const char* root_name) {
@@ -616,6 +635,9 @@ extern "C" rac_result_t rac_structured_output_get_system_prompt(const char* json
 
     const char* schema = json_schema ? json_schema : "{}";
     const char* root_name = expected_json_root_name(schema);
+    if (!root_name) {
+        return prepare_json_value_prompt(schema, nullptr, out_prompt);
+    }
     const char* start_token = expected_start_token(root_name);
     const char* end_token = expected_end_token(root_name);
 
@@ -684,6 +706,9 @@ extern "C" rac_result_t rac_structured_output_prepare_prompt(
 
     const char* schema = config->json_schema ? config->json_schema : "{}";
     const char* root_name = expected_json_root_name(schema);
+    if (!root_name) {
+        return prepare_json_value_prompt(schema, original_prompt, out_prompt);
+    }
     const char* start_token = expected_start_token(root_name);
     const char* end_token = expected_end_token(root_name);
 
@@ -995,7 +1020,8 @@ extern "C" rac_result_t rac_structured_output_prepare_prompt_proto(
         }
         if (options.has_grammar() && !options.grammar().empty()) {
             result.set_grammar(options.grammar());
-        } else if (options.has_schema() && !options.schema().empty()) {
+        } else if (options.has_schema() && !options.schema().empty() &&
+                   options.mode() != runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY) {
             std::string gbnf;
             std::string err;
             if (!rac::llm::json_schema_to_gbnf(options.schema(), &gbnf, &err)) {

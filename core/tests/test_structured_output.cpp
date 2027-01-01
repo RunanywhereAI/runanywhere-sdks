@@ -276,6 +276,48 @@ int test_prepare_prompt_proto_rejects_schema_compile_errors() {
     return 0;
 }
 
+int test_prepare_prompt_proto_nullable_schema_by_mode() {
+    runanywhere::v1::StructuredOutputParseRequest request;
+    request.set_text("Return a value");
+    auto* options = request.mutable_options();
+    options->set_schema(R"({"type":["string","null"]})");
+    options->set_include_schema_in_prompt(true);
+
+    for (auto mode : {runanywhere::v1::STRUCTURED_OUTPUT_MODE_CONSTRAINED,
+                      runanywhere::v1::STRUCTURED_OUTPUT_MODE_REPAIR,
+                      runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY}) {
+        options->set_mode(mode);
+        const std::string bytes = request.SerializeAsString();
+        rac_proto_buffer_t result_bytes{};
+        const rac_result_t rc = rac_structured_output_prepare_prompt_proto(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &result_bytes);
+        ASSERT_EQ_INT(rc, RAC_SUCCESS);
+        ASSERT_EQ_INT(result_bytes.status, RAC_SUCCESS);
+        runanywhere::v1::StructuredOutputPromptResult result;
+        ASSERT_TRUE(result.ParseFromArray(result_bytes.data, static_cast<int>(result_bytes.size)));
+        rac_proto_buffer_free(&result_bytes);
+
+        ASSERT_TRUE(!result.has_grammar());
+        if (mode == runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY) {
+            ASSERT_TRUE(!result.has_error());
+            ASSERT_EQ_STR(result.json_schema().c_str(), options->schema().c_str());
+            ASSERT_SUBSTR(result.prepared_prompt().c_str(), options->schema().c_str());
+            ASSERT_SUBSTR(result.system_prompt().c_str(), options->schema().c_str());
+            ASSERT_SUBSTR(result.prepared_prompt().c_str(), "Return a value");
+            for (const auto* prompt : {&result.prepared_prompt(), &result.system_prompt()}) {
+                ASSERT_TRUE(prompt->find("JSON object") == std::string::npos);
+                ASSERT_TRUE(prompt->find("begin with the character {") == std::string::npos);
+                ASSERT_TRUE(prompt->find("with { and end with }") == std::string::npos);
+                ASSERT_SUBSTR(prompt->c_str(), "JSON value");
+            }
+        } else {
+            ASSERT_EQ_INT(result.error().code(), runanywhere::v1::ERROR_CODE_INVALID_ARGUMENT);
+            ASSERT_EQ_INT(result.error().c_abi_code(), RAC_ERROR_INVALID_ARGUMENT);
+        }
+    }
+    return 0;
+}
+
 int test_prepare_prompt_proto_rejects_invalid_transport() {
     const uint8_t bytes[] = {0xff};
     rac_proto_buffer_t result{};
@@ -393,6 +435,8 @@ int main() {
          .fn = test_prepare_prompt_proto_defaults_schema_into_prompt},
         {.name = "prepare_prompt_proto_rejects_schema_compile_errors",
          .fn = test_prepare_prompt_proto_rejects_schema_compile_errors},
+        {.name = "prepare_prompt_proto_nullable_schema_by_mode",
+         .fn = test_prepare_prompt_proto_nullable_schema_by_mode},
         {.name = "prepare_prompt_proto_rejects_invalid_transport",
          .fn = test_prepare_prompt_proto_rejects_invalid_transport},
         {.name = "prepare_prompt_proto_preserves_constraints",
