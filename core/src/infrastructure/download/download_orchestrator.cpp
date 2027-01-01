@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -976,6 +977,45 @@ int64_t file_size_or_zero(const std::string& path) {
     return static_cast<int64_t>(size);
 }
 
+// Hex SHA-256 of a file on disk, read in chunks so a multi-GB model is never
+// loaded into memory. Returns an empty string when the file cannot be read.
+std::string file_sha256_hex(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    runanywhere::sha256_ctx ctx;
+    runanywhere::sha256_init(&ctx);
+    std::array<char, 64 * 1024> buffer{};
+    while (in) {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize n = in.gcount();
+        if (n > 0) {
+            runanywhere::sha256_update(&ctx, reinterpret_cast<const uint8_t*>(buffer.data()),
+                                       static_cast<size_t>(n));
+        }
+    }
+    if (!in.eof()) {
+        return {};
+    }
+    uint8_t digest[32];
+    runanywhere::sha256_final(&ctx, digest);
+    return runanywhere::bytes_to_hex(digest, sizeof(digest));
+}
+
+bool sha256_hex_equal(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // In-flight partials are written by rac_http_download to "<final>.part" and
 // atomically renamed to "<final>" only after checksum/size validation. The
 // suffix is shared with the folder deleter (which reclaims the sidecar) and the
@@ -1475,8 +1515,21 @@ plan_file_step process_plan_file(const std::shared_ptr<proto_download_task>& tas
     // are already correct. When the on-disk size matches the plan's expected
     // size exactly, skip the network and fall through to extraction/finalize.
     const int64_t existing_final_bytes = file_size_or_zero(file.destination_path);
-    const bool already_complete =
+    bool already_complete =
         file.expected_bytes > 0 && existing_final_bytes == file.expected_bytes;
+    // Same size does not mean same bytes: a retrained file, or a rebuilt bundle
+    // with the same shape, keeps its size. When the plan carries a checksum,
+    // verify the local file before trusting it; a mismatch is deleted so the
+    // fetch below starts clean instead of resuming from EOF.
+    if (already_complete && !file.checksum_sha256.empty() &&
+        !sha256_hex_equal(file_sha256_hex(file.destination_path), file.checksum_sha256)) {
+        RAC_LOG_WARNING(LOG_TAG,
+                        "File %zu (%s) matches the expected size but not the checksum — re-downloading",
+                        i, file.storage_key.c_str());
+        std::error_code ec;
+        fs::remove(file.destination_path, ec);
+        already_complete = false;
+    }
     if (already_complete) {
         RAC_LOG_INFO(LOG_TAG,
                      "File %zu (%s) already complete on disk (%lld bytes) — skipping fetch", i,
@@ -2320,8 +2373,14 @@ void web_download_start_file(web_download_driver* drv) {
     // A previous attempt may already have landed this file completely; skip the
     // fetch and run the success tail directly (extraction + advance).
     const int64_t existing_final_bytes = file_size_or_zero(file.destination_path);
-    const bool already_complete =
+    bool already_complete =
         file.expected_bytes > 0 && existing_final_bytes == file.expected_bytes;
+    if (already_complete && !file.checksum_sha256.empty() &&
+        !sha256_hex_equal(file_sha256_hex(file.destination_path), file.checksum_sha256)) {
+        std::error_code ec;
+        fs::remove(file.destination_path, ec);
+        already_complete = false;
+    }
     if (already_complete) {
         web_download_on_complete(RAC_SUCCESS, file.destination_path.c_str(), drv);
         return;
