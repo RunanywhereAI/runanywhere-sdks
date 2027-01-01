@@ -1,3 +1,7 @@
+## [0.21.1] - 2027-01-01
+
+- Version bump to keep the backend package in lockstep with the React Native fix release. No change in this package.
+
 ## [0.21.0] - 2026-12-31
 
 - MLX 0.33, with LFM3 Omni.

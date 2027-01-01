@@ -6,11 +6,11 @@
 
 ## Installation
 
-Add the Swift package and include the `RunAnywhereONNX` product (pin `0.21.0`):
+Add the Swift package and include the `RunAnywhereONNX` product (pin `0.21.1`):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/RunanywhereAI/runanywhere-swift.git", exact: "0.21.0"),
+    .package(url: "https://github.com/RunanywhereAI/runanywhere-swift.git", exact: "0.21.1"),
 ],
 targets: [
     .target(

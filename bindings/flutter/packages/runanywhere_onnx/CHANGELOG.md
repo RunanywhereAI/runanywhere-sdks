@@ -5,6 +5,10 @@ All notable changes to the RunAnywhere ONNX Backend will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.1] - 2027-01-01
+
+- Version bump to keep the backend package in lockstep with the React Native fix release. No change in this package.
+
 ## [0.21.0] - 2026-12-31
 
 - Fixed: unregistering reports a runtime that is still in use.
