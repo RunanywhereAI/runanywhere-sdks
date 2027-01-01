@@ -430,6 +430,37 @@ void test_invalid_utf8_output() {
         auto response = fixture.post(toolRequest());
         check(response && response->status == 500, "colliding repaired keys in bare call fail");
     }
+    // A later call without closing tags, a tag joined after an earlier call is
+    // removed, and a call inside a root array are all scanned before repair.
+    {
+        Fixture fixture;
+        fixture.backend.output =
+            std::string("<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"
+                        "<tool_call>{\"function\":{\"name\":\"read_file\",\"arguments\":"
+                        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}");
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 500,
+              "colliding repaired keys in a call without closing tags fail");
+    }
+    {
+        Fixture fixture;
+        fixture.backend.output = std::string(
+            "<tool_<tool_call>{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"
+            "</tool_call>call>{\"function\":{\"name\":\"read_file\",\"arguments\":"
+            "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}</tool_call>");
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 500,
+              "colliding repaired keys after a joined tag fail");
+    }
+    {
+        Fixture fixture;
+        fixture.backend.output =
+            std::string("<tool_call>[{\"function\":{\"name\":\"read_file\",\"arguments\":"
+                        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]</tool_call>");
+        auto response = fixture.post(toolRequest());
+        check(response && response->status == 500,
+              "colliding repaired keys in a root-array call fail");
+    }
 }
 
 void test_structured_history_and_fallback() {

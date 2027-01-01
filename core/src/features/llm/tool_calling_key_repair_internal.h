@@ -91,6 +91,47 @@ inline size_t unquoted_key_colon(const std::string& text, size_t pos, std::strin
     return j;
 }
 
+/**
+ * Mirror of the parser's find_matching_brace: @p start_pos must hold '{', braces
+ * inside strings are ignored, and @p out_end receives the matching '}'. The
+ * parser falls back to this when a <tool_call> has no closing tag.
+ */
+inline bool find_matching_brace_at(const std::string& text, size_t start_pos, size_t* out_end) {
+    if (start_pos >= text.size() || text[start_pos] != '{') {
+        return false;
+    }
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (size_t i = start_pos; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (ch == '"') {
+            in_string = !in_string;
+            continue;
+        }
+        if (!in_string) {
+            if (ch == '{') {
+                ++depth;
+            } else if (ch == '}') {
+                --depth;
+                if (depth == 0) {
+                    *out_end = i;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /** Appends one code point as UTF-8. */
 inline void append_utf8(unsigned int codepoint, std::string* out) {
     if (codepoint < 0x80) {
@@ -228,8 +269,17 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         // Arrays: the root call's `tool_calls` array. The parser unwraps a lone
         // call, and several under parallel_tool_calls, so every element counts.
         bool elements_are_wrappers = false;
+        // Arrays: a root array's elements. extract_json_value counts only
+        // braces, so the parser reads top-level keys inside them just as it
+        // does in the root object; nested arrays keep that level.
+        bool elements_are_root_calls = false;
         bool element_names_call = false;
         bool element_collides = false;
+        bool element_direct_names_call = false;
+        bool element_direct_collides = false;
+        bool element_has_envelope = false;
+        bool element_envelope_collides = false;
+        bool element_calls_collides = false;
 
         // Objects: the parser level this object is reached at, and the tool
         // alias it was reached through when it is an envelope.
@@ -282,6 +332,31 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                 parent->calls_match = parent->calls_match || frame.element_names_call;
                 parent->calls_collide = parent->calls_collide || frame.element_collides;
             }
+            if (frame.elements_are_root_calls) {
+                if (parent != nullptr) {
+                    parent->element_direct_names_call =
+                        parent->element_direct_names_call || frame.element_direct_names_call;
+                    parent->element_direct_collides =
+                        parent->element_direct_collides || frame.element_direct_collides;
+                    parent->element_has_envelope =
+                        parent->element_has_envelope || frame.element_has_envelope;
+                    parent->element_envelope_collides =
+                        parent->element_envelope_collides || frame.element_envelope_collides;
+                    parent->element_calls_collides =
+                        parent->element_calls_collides || frame.element_calls_collides;
+                } else {
+                    if (frame.element_direct_collides) {
+                        return true;
+                    }
+                    if (frame.element_direct_names_call) {
+                        return false;
+                    }
+                    if (frame.element_has_envelope) {
+                        return frame.element_envelope_collides;
+                    }
+                    return frame.element_calls_collides;
+                }
+            }
             return false;
         }
         bool names_call = false;
@@ -305,6 +380,21 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
         }
         switch (frame.nesting) {
             case Nesting::kRoot:
+                if (parent != nullptr && parent->is_array && parent->elements_are_root_calls) {
+                    if (frame.names_call) {
+                        parent->element_direct_names_call = true;
+                        parent->element_direct_collides =
+                            parent->element_direct_collides || collides;
+                    } else if (frame.envelope_match != kAbsent) {
+                        parent->element_has_envelope = true;
+                        parent->element_envelope_collides =
+                            parent->element_envelope_collides || collides;
+                    } else if (frame.calls_match) {
+                        parent->element_calls_collides =
+                            parent->element_calls_collides || collides;
+                    }
+                    return false;
+                }
                 return collides;
             case Nesting::kEnvelope:
                 if (parent != nullptr) {
@@ -378,8 +468,13 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
             } else {
                 Container& parent = containers.back();
                 if (parent.is_array) {
-                    frame.nesting = parent.elements_are_wrappers ? Nesting::kArrayElement
-                                                                 : Nesting::kData;
+                    if (parent.elements_are_wrappers) {
+                        frame.nesting = Nesting::kArrayElement;
+                    } else if (parent.elements_are_root_calls) {
+                        frame.nesting = Nesting::kRoot;
+                    } else {
+                        frame.nesting = Nesting::kData;
+                    }
                 } else {
                     const int alias = alias_rank(kToolNameKeys, last_key);
                     if ((parent.nesting == Nesting::kRoot ||
@@ -413,11 +508,18 @@ inline bool scan_repaired_key_collision(const std::string& text, bool first_obje
                 !containers.empty() && !containers.back().is_array &&
                 containers.back().nesting == Nesting::kRoot &&
                 ascii_lower(last_key) == "tool_calls";
+            if (containers.empty()) {
+                frame.elements_are_root_calls = !root_is_data;
+            } else if (containers.back().is_array) {
+                frame.elements_are_root_calls = containers.back().elements_are_root_calls;
+            }
             containers.push_back(std::move(frame));
             last_key.clear();
         } else if (text[i] == ']') {
             if (!containers.empty() && containers.back().is_array) {
-                close_innermost();
+                if (close_innermost()) {
+                    return true;
+                }
             }
             last_key.clear();
         } else if (text[i] == ',') {
@@ -534,31 +636,64 @@ inline bool has_repaired_key_collision(const std::string& text, bool first_objec
 
 /**
  * Generation must check before sanitizing output for the protobuf boundary.
- * Every default envelope is scanned, not just the first: with
- * `parallel_tool_calls` later envelopes are dispatched too, and their colliding
- * keys must not be repaired out of sight before parsing.
+ * Every default envelope the parser would extract is scanned, not just the
+ * first: with `parallel_tool_calls` later envelopes are dispatched too, and
+ * their colliding keys must not be repaired out of sight before parsing.
+ *
+ * Each pass mirrors parse_default_format: the body runs to the closing tag, or
+ * to the brace-matched `}` when the closing tag is missing, and the text
+ * around the call is concatenated and trimmed to become the next pass's input.
+ * A later call can therefore appear without its own closing tag, or under a
+ * `<tool_call>` tag that only exists once an earlier call's text is removed.
  */
 inline bool default_call_has_repaired_key_collision(const std::string& text) {
+    if (rac::llm::sanitize_utf8(text) == text) {
+        return false;
+    }
     constexpr const char* start_tag = "<tool_call>";
     constexpr const char* end_tag = "</tool_call>";
     const size_t start_tag_len = std::char_traits<char>::length(start_tag);
     const size_t end_tag_len = std::char_traits<char>::length(end_tag);
-    size_t cursor = 0;
+    std::string remaining = text;
     for (;;) {
-        const size_t start = text.find(start_tag, cursor);
+        const size_t start = remaining.find(start_tag);
         if (start == std::string::npos) {
             return false;
         }
         const size_t body = start + start_tag_len;
-        const size_t end = text.find(end_tag, body);
-        const size_t len = end == std::string::npos ? std::string::npos : end - body;
-        if (has_repaired_key_collision(text.substr(body, len), true)) {
+        const size_t end = remaining.find(end_tag, body);
+        size_t call_end = 0;
+        std::string call_body;
+        if (end != std::string::npos) {
+            call_body = remaining.substr(body, end - body);
+            call_end = end + end_tag_len;
+        } else {
+            size_t brace_end = 0;
+            if (!key_repair_detail::find_matching_brace_at(remaining, body, &brace_end)) {
+                // The parser stops at a tag it cannot close; scan what follows
+                // fail-closed, as an unterminated final envelope.
+                return has_repaired_key_collision(remaining.substr(body), true);
+            }
+            call_body = remaining.substr(body, brace_end - body + 1);
+            call_end = brace_end + 1;
+        }
+        if (has_repaired_key_collision(call_body, true)) {
             return true;
         }
-        if (end == std::string::npos) {
-            return false;  // Unterminated final envelope; nothing follows it.
+        std::string next = remaining.substr(0, start);
+        next.append(remaining, call_end, std::string::npos);
+        // trim_whitespace in tool_calling.cpp trims these four bytes.
+        size_t first = 0;
+        size_t last = next.size();
+        while (first < last && (next[first] == ' ' || next[first] == '\t' ||
+                                next[first] == '\n' || next[first] == '\r')) {
+            ++first;
         }
-        cursor = end + end_tag_len;
+        while (last > first && (next[last - 1] == ' ' || next[last - 1] == '\t' ||
+                                next[last - 1] == '\n' || next[last - 1] == '\r')) {
+            --last;
+        }
+        remaining = next.substr(first, last - first);
     }
 }
 
