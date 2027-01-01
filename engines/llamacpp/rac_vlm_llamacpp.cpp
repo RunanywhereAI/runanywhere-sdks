@@ -276,8 +276,7 @@ std::string format_vlm_prompt_manual(const std::string& user_content, const char
             break;
     }
 
-    RAC_LOG_DEBUG(LOG_CAT, "Manual-formatted prompt (%d chars): %s", (int)formatted.length(),
-                  formatted.c_str());
+    RAC_LOG_DEBUG(LOG_CAT, "Manual-formatted prompt (%d chars)", (int)formatted.length());
     return formatted;
 }
 
@@ -421,8 +420,7 @@ std::string apply_custom_chat_template(const rac_vlm_chat_template_t* custom_tem
     replace_placeholder(out, "{image}", has_image ? std::string(image_marker) : std::string());
     replace_placeholder(out, "{prompt}", user_prompt);
 
-    RAC_LOG_DEBUG(LOG_CAT, "Custom-template-formatted prompt (%d chars): %s", (int)out.length(),
-                  out.c_str());
+    RAC_LOG_DEBUG(LOG_CAT, "Custom-template-formatted prompt (%d chars)", (int)out.length());
     return out;
 }
 
@@ -499,8 +497,8 @@ std::string format_vlm_prompt_with_template(llama_model* model, const std::strin
                     if (result > 0) {
                         std::string formatted(buf.data(), result);
                         RAC_LOG_DEBUG(LOG_CAT,
-                                      "Template-formatted prompt with system (%d chars): %s",
-                                      (int)formatted.length(), formatted.c_str());
+                                      "Template-formatted prompt with system (%d chars)",
+                                      (int)formatted.length());
                         return formatted;
                     }
                 }
@@ -542,8 +540,8 @@ std::string format_vlm_prompt_with_template(llama_model* model, const std::strin
                         llama_chat_apply_template(tmpl, messages, 1, true, buf.data(), size);
                     if (result > 0) {
                         std::string formatted(buf.data(), result);
-                        RAC_LOG_DEBUG(LOG_CAT, "Template-formatted prompt (%d chars): %s",
-                                      (int)formatted.length(), formatted.c_str());
+                        RAC_LOG_DEBUG(LOG_CAT, "Template-formatted prompt (%d chars)",
+                                      (int)formatted.length());
                         return formatted;
                     }
                 }
