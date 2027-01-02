@@ -229,6 +229,207 @@ describe('CrossWasmRAGProvider', () => {
     })).resolves.toMatchObject({ retrievedChunks: [] });
   });
 
+  it.each([
+    ['negative', -1],
+    ['fractional', 1.5],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['above int32 max', 2 ** 31],
+  ])('rejects %s topK on query, queryStream, and search without embedding (#1647)', async (_label, badTopK) => {
+    installBackendSpies();
+    const embed = vi.spyOn(Embeddings, 'embed');
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      topK: 2,
+    }));
+
+    await expect(
+      provider.ragQuery('question', { retrieval: { topK: badTopK, enableMultiQuery: false } }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining('topK'),
+    });
+
+    const stream = provider.ragQueryStream!('question', {
+      retrieval: { topK: badTopK, enableMultiQuery: false },
+    });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining('topK'),
+    });
+
+    await expect(provider.ragSearch!('question', badTopK)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining('topK'),
+    });
+
+    expect(embed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['below 0', -0.1],
+    ['above 1', 1.1],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['-Infinity', Number.NEGATIVE_INFINITY],
+  ])('rejects %s scoreThreshold on query and queryStream without embedding (#1647)', async (_label, badThreshold) => {
+    installBackendSpies();
+    const embed = vi.spyOn(Embeddings, 'embed');
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+    }));
+
+    await expect(
+      provider.ragQuery('question', {
+        retrieval: { scoreThreshold: badThreshold, enableMultiQuery: false },
+      }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining('scoreThreshold'),
+    });
+
+    const stream = provider.ragQueryStream!('question', {
+      retrieval: { scoreThreshold: badThreshold, enableMultiQuery: false },
+    });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining('scoreThreshold'),
+    });
+
+    expect(embed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['topK', { topK: 0 }],
+    ['topK', { topK: -1 }],
+    ['topK', { topK: 1.5 }],
+    ['topK', { topK: Number.NaN }],
+    ['topK', { topK: 2 ** 31 }],
+    ['scoreThreshold', { scoreThreshold: Number.NaN }],
+    ['scoreThreshold', { scoreThreshold: -0.1 }],
+    ['scoreThreshold', { scoreThreshold: 1.1 }],
+    ['scoreThreshold', { scoreThreshold: Number.POSITIVE_INFINITY }],
+  ])('rejects invalid session %s in ragCreatePipeline before loading models (#1647)', async (field, override) => {
+    const { loadModel } = installBackendSpies();
+    const provider = __testing__.createCrossWasmRAGProvider();
+
+    await expect(provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      ...override,
+    }))).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining(field),
+    });
+    expect(loadModel).not.toHaveBeenCalled();
+
+    await expect(
+      ragCreatePipeline('all-minilm-l6-v2', 'lfm2-350m-q4_k_m', override),
+    ).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining(field),
+    });
+    expect(loadModel).not.toHaveBeenCalled();
+  });
+
+  it('leaves the facade untouched when ragCreatePipeline rejects invalid retrieval bounds (#1647)', async () => {
+    installBackendSpies();
+    const configuration = createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      scoreThreshold: 1.5,
+    });
+
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+      message: expect.stringContaining('scoreThreshold'),
+    });
+    expect(RAG.availability().source).not.toBe('cross-wasm');
+
+    const destroyExisting = vi.fn(async () => {});
+    RAG.setProvider({
+      providerKind: 'wasm-session',
+      async ragCreatePipeline() {},
+      ragDestroyPipeline: destroyExisting,
+      async ragIngest() {},
+      async ragQuery() {
+        return { answer: '', retrievedChunks: [] } as never;
+      },
+      async ragClearDocuments() {},
+      async ragGetDocumentCount() {
+        return 1;
+      },
+    });
+    const before = RAG.pipelineState();
+    await expect(ragCreatePipeline(configuration)).rejects.toMatchObject({
+      code: ErrorCode.ERROR_CODE_INVALID_CONFIGURATION,
+    });
+    expect(destroyExisting).not.toHaveBeenCalled();
+    expect(RAG.pipelineState()).toEqual(before);
+  });
+
+  it('uses the session default topK when topK is 0 and accepts boundary thresholds 0 and 1 (#1647)', async () => {
+    installBackendSpies();
+    vi.spyOn(Embeddings, 'embedBatch').mockImplementation(
+      async (request: EmbeddingsRequest): Promise<EmbeddingsResult> => embeddingsResult(
+        request.texts.map((text: string, index: number) => vector(
+          text.includes('Alpha') ? [1, 0] : text.includes('Beta') ? [0.9, 0.1] : [0.8, 0.2],
+          text,
+          index,
+        )),
+      ),
+    );
+    vi.spyOn(Embeddings, 'embed').mockResolvedValue(
+      embeddingsResult([vector([1, 0], 'query', 0)]),
+    );
+    vi.spyOn(TextGeneration, 'generate').mockResolvedValue(generationResult('Grounded answer'));
+    const fakeModule = makeFakeLLMStreamModule((_request, emit) => {
+      emit(streamingTokenEvent('Grounded', false));
+      emit(streamingTokenEvent(' answer', true));
+      return 0;
+    });
+    ModalityProtoAdapter.registerModuleCapabilities(['llm'], fakeModule);
+
+    const provider = __testing__.createCrossWasmRAGProvider();
+    await provider.ragCreatePipeline(createDefaultRAGConfiguration({
+      embeddingModelId: 'all-minilm-l6-v2',
+      llmModelId: 'lfm2-350m-q4_k_m',
+      topK: 2,
+      scoreThreshold: 0,
+    }));
+    await provider.ragIngest('Alpha fact', JSON.stringify({ docId: 'd1', docName: 'Alpha' }));
+    await provider.ragIngest('Beta fact', JSON.stringify({ docId: 'd2', docName: 'Beta' }));
+    await provider.ragIngest('Gamma fact', JSON.stringify({ docId: 'd3', docName: 'Gamma' }));
+
+    const queryResult = await provider.ragQuery('query', {
+      retrieval: { topK: 0, scoreThreshold: 0, enableMultiQuery: false },
+    });
+    expect(queryResult.retrievedChunks).toHaveLength(2);
+
+    const searchResults = await provider.ragSearch!('query', 0);
+    expect(searchResults).toHaveLength(2);
+
+    const streamEvents: RAGStreamEvent[] = [];
+    for await (const event of provider.ragQueryStream!('query', {
+      retrieval: { topK: 0, scoreThreshold: 0, enableMultiQuery: false },
+    })) {
+      streamEvents.push(event);
+    }
+    const completed = streamEvents[streamEvents.length - 1];
+    expect(completed?.result?.retrievedChunks).toHaveLength(2);
+
+    // Boundary scoreThreshold = 1 is valid and filters strictly to exact-match vectors.
+    const exactOnly = await provider.ragQuery('query', {
+      retrieval: { topK: 0, scoreThreshold: 1, enableMultiQuery: false },
+    });
+    expect(exactOnly.retrievedChunks).toHaveLength(1);
+    expect(exactOnly.retrievedChunks[0]?.sourceDocument).toBe('Alpha');
+  });
+
   it('ingests a 140,000-code-point document through ragIngest without RangeError (#1014)', async () => {
     // splitRAGText alone never reaches the provider's append into its chunk index,
     // which is where a spread of ~140k chunks used to throw.
