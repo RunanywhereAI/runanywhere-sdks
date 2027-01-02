@@ -198,6 +198,15 @@ int main() {
               "original query not echoed as a variant");
     }
 
+    // Numeric prefixes are query content, even after a list marker.
+    {
+        auto v = parse_query_variants(
+            "3.14 radians\n-40 Celsius\n1) -2.5 degrees\n* 192.168.1.1\n-.5 volts\n2.compact list",
+            "orig", 6);
+        CHECK(v == std::vector<std::string>({"3.14 radians", "-40 Celsius", "-2.5 degrees",
+                                             "192.168.1.1", "-.5 volts", "compact list"}),
+              "preserve decimals, negative values and dotted addresses");
+    }
     // --- variant parsing: too-short lines dropped ---
     {
         auto v = parse_query_variants("- ok\n- a valid longer variant", "orig", 5);
