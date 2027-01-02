@@ -23,7 +23,7 @@ func runAnywhereBinaryTarget(name: String, checksum: String) -> Target {
 
 let raCommonsTarget = runAnywhereBinaryTarget(
     name: "RACommons",
-    checksum: "f600b9be5c662caa63dbd33cb6af00b19b778f81b858a48f7fb5b334bca5be3e"
+    checksum: "92cf69536db3972f4898ad33c384bb057586ca61a53479d380efebf5456b5bdb"
 )
 
 let package = Package(
