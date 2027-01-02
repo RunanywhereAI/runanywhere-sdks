@@ -426,9 +426,9 @@ irm https://raw.githubusercontent.com/RunanywhereAI/wally/main/install.ps1 | iex
 | **Python** | Windows, macOS, Linux | Alpha | [Build from source](bindings/python/) (`pip install ./bindings/python`) | [SDK README](bindings/python/) |
 | **wally** | macOS, Linux, Windows | Stable | install script | [wally](https://github.com/RunanywhereAI/wally) |
 
-All SDKs ship on one version line, currently **0.21.1**, from a single C++ core. Pin the same version across the core package and its backends. See [Releases](https://github.com/RunanywhereAI/runanywhere-sdks/releases) for what is published today.
+All SDKs ship on one version line, currently **0.21.2**, from a single C++ core. Pin the same version across the core package and its backends. See [Releases](https://github.com/RunanywhereAI/runanywhere-sdks/releases) for what is published today.
 
-<!-- TEMP: install pins stay on 0.20.27 until v0.21.1 is on the package registries. -->
+<!-- TEMP: install pins stay on 0.20.27 until v0.21.2 is on the package registries. -->
 
 ---
 
