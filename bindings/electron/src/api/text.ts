@@ -330,7 +330,14 @@ export interface LlmNamespace {
     input: string | ChatMessage[],
     options?: LlmOptions
   ): AsyncIterableIterator<GenerationEvent>;
-  /** Generate JSON that satisfies `schema`, constraining decoding so it always parses. */
+  /**
+   * Generate JSON for `schema`. Only the llama.cpp engine constrains decoding to
+   * the schema; other engines (QHexRT on `win32-arm64`) generate unconstrained.
+   * The promise rejects when the output does not parse or fails the SDK's schema
+   * check. That check covers only part of JSON Schema on every engine. For
+   * example, it ignores `const`, `anyOf` and `maxItems`. Validate `value`
+   * yourself if you rely on the full schema.
+   */
   generateStructured<T = unknown>(
     prompt: string,
     schema: JsonSchema,
