@@ -29,6 +29,7 @@
 #include "model_types.pb.h"
 #include "sdk_events.pb.h"
 #include "structured_output.pb.h"
+#include "tool_calling.pb.h"
 #endif
 
 namespace {
@@ -94,6 +95,7 @@ rac_result_t mock_initialize(void* impl, const char* model_path) {
 // "/no_think" prefix must appear only for a model that speaks it.
 std::mutex g_prompt_mutex;
 std::string g_last_prompt;
+std::string g_last_system_prompt;
 bool g_last_disable_thinking = false;
 int32_t g_last_top_k = -1;
 float g_last_min_p = -1.0f;
@@ -104,6 +106,7 @@ float g_last_repetition_penalty = -1.0f;
 
 void record_prompt(const char* prompt, const rac_llm_options_t* options) {
     std::lock_guard<std::mutex> lock(g_prompt_mutex);
+    g_last_system_prompt = options && options->system_prompt ? options->system_prompt : "";
     g_last_prompt = prompt != nullptr ? prompt : "";
     g_last_disable_thinking = options != nullptr && options->disable_thinking == RAC_TRUE;
     g_last_top_k = options != nullptr ? options->top_k : -1;
@@ -125,7 +128,7 @@ rac_result_t mock_generate(void* impl, const char* prompt, const rac_llm_options
     out_result->text = dup_cstr(text);
     if (!out_result->text)
         return RAC_ERROR_OUT_OF_MEMORY;
-    out_result->prompt_tokens = 3;
+    out_result->prompt_tokens = std::strstr(prompt, "structured-stream-json") ? 0 : 3;
     out_result->completion_tokens = options && options->max_tokens > 0 ? 12 : 10;
     out_result->total_tokens = out_result->prompt_tokens + out_result->completion_tokens;
     out_result->time_to_first_token_ms = 7;
@@ -134,11 +137,12 @@ rac_result_t mock_generate(void* impl, const char* prompt, const rac_llm_options
     return RAC_SUCCESS;
 }
 
-rac_result_t mock_generate_stream(void* impl, const char* prompt, const rac_llm_options_t*,
+rac_result_t mock_generate_stream(void* impl, const char* prompt, const rac_llm_options_t* options,
                                   rac_llm_stream_callback_fn callback, void* user_data) {
     if (!impl || !prompt || !callback)
         return RAC_ERROR_NULL_POINTER;
     auto* mock = static_cast<MockLlm*>(impl);
+    record_prompt(prompt, options);
     if (std::strstr(prompt, "hidden-thinking-stream") != nullptr) {
         for (const char* token : {"<think>alpha", "beta", "gamma"}) {
             if (callback(token, RAC_FALSE, nullptr, /*tokens_in_delta*/ 1, user_data) != RAC_TRUE) {
@@ -580,6 +584,407 @@ int test_generate_explicit_zero_options(rac_model_registry_handle_t registry) {
     return 0;
 }
 
+void test_scalar_json_responses() {
+    auto check_scalar = [](const char* value, const char* type, bool valid) {
+        runanywhere::v1::StructuredOutputParseRequest parse;
+        parse.mutable_options()->set_schema(std::string(R"({"type":")") + type + R"("})");
+        parse.set_text(std::string("  ") + value + "\n");
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(parse, &bytes), "serialize scalar response");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        runanywhere::v1::StructuredOutputResult parsed;
+        CHECK(rac_structured_output_parse_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
+                  parse_buffer(out, &parsed),
+              "parse scalar response");
+        rac_proto_buffer_free(&out);
+        CHECK(parsed.validation().contains_json() == valid &&
+                  parsed.validation().is_valid() == valid && (!valid || parsed.json() == value),
+              "accept only complete JSON scalars");
+    };
+    check_scalar(R"("abc")", "string", true);
+    check_scalar(R"("text {}")", "string", true);
+    check_scalar("42", "integer", true);
+    check_scalar("-1.5", "number", true);
+    check_scalar("true", "boolean", true);
+    check_scalar("false", "boolean", true);
+    check_scalar("null", "null", true);
+    check_scalar("answer 42", "number", false);
+    check_scalar("true false", "boolean", false);
+
+    auto check_constraint = [](const char* value, const char* schema, bool valid,
+                               const char* expected = nullptr, bool expect_limit = false) {
+        runanywhere::v1::StructuredOutputParseRequest request;
+        request.set_text(value);
+        request.mutable_options()->set_schema(schema);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize constrained scalar");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        runanywhere::v1::StructuredOutputResult result;
+        CHECK(rac_structured_output_parse_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
+                  parse_buffer(out, &result) && result.validation().contains_json() &&
+                  (!expect_limit || result.validation().error().message().find(
+                                        "reference expansion limit") != std::string::npos) &&
+                  result.validation().is_valid() == valid &&
+                  (!expected || result.json() == expected),
+              "validate root constraints and extracted JSON");
+        rac_proto_buffer_free(&out);
+    };
+    // Object alternatives exercise classification. Scalar alternatives reach validation.
+    for (const auto* type : {"object", "string"}) {
+        std::string graph =
+            R"({"$ref":"#/$defs/D14","$defs":{"D0":{"type":")" + std::string(type) + R"("})";
+        for (int i = 1; i <= 14; ++i) {
+            const auto ref = R"({"$ref":"#/$defs/D)" + std::to_string(i - 1) + R"("})";
+            graph += R"(,"D)" + std::to_string(i) + R"(":{"anyOf":[)" + ref + "," + ref + "]}";
+        }
+        graph += "}}";
+        const bool scalar = std::string_view(type) == "string";
+        check_constraint(scalar ? R"("ok")" : "{}", graph.c_str(), false, nullptr, true);
+    }
+    const auto* recursive =
+        R"({"$ref":"#/$defs/A","$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}}})";
+    check_constraint("[[[]]]", recursive, true);
+    const auto deep = std::string(150, '[') + std::string(150, ']');
+    check_constraint(deep.c_str(), recursive, false, nullptr, true);
+    const auto* node =
+        R"({"$ref":"#/$defs/N","$defs":{"N":{"type":"object","properties":{"next":{"$ref":"#/$defs/N"}}}}})";
+    check_constraint(R"({"next":{}})", node, true);
+    std::string chain = "{}";
+    for (int i = 0; i < 150; ++i)
+        chain = R"({"next":)" + chain + "}";
+    check_constraint(chain.c_str(), node, false, nullptr, true);
+    const auto* nested = R"({"properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"const":1}}})";
+    check_constraint(R"({"a":1})", nested, true);
+    check_constraint(R"({"a":2})", nested, false);
+    const auto* alternatives =
+        R"({"items":{"$ref":"#/$defs/A"},"$defs":{"A":{"oneOf":[{"type":"number"},{"const":1}]}}})";
+    check_constraint("[2]", alternatives, true);
+    check_constraint("[1]", alternatives, false);
+    check_constraint("[3]", R"({"items":{"anyOf":[{"const":1},{"const":2}]}})", false);
+    check_constraint(R"("Result: {}")", R"({"const":{}})", true, "{}");
+    check_constraint(R"("Result: [1]")", R"({"enum":[[],[1]]})", true, "[1]");
+    const auto* mixed_enum = R"({"enum":[{},"keep {}"]})";
+    check_constraint(R"("Result: {}")", mixed_enum, true, "{}");
+    check_constraint(R"("keep {}")", mixed_enum, true, R"("keep {}")");
+    check_constraint(R"("Result: []")", mixed_enum, false);
+    check_constraint("[]", R"({"const":{}})", false);
+    const auto* length = R"({"properties":{"a":{"type":"string","maxLength":2}}})";
+    check_constraint(R"({"a":"é🍎"})", length, true);
+    check_constraint(R"({"a":"abc"})", length, false);
+    check_constraint(R"(["a"])", R"({"items":{"minLength":2}})", false);
+    const auto* property =
+        R"({"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"integer"}}})";
+    check_constraint(R"({"a":"x"})", property, false);
+    check_constraint(R"({"a":1})", property, true);
+    check_constraint(
+        R"(["x"])",
+        R"({"type":"array","items":{"$ref":"#/$defs/A"},"$defs":{"A":{"type":"integer"}}})", false);
+    check_constraint(
+        "1",
+        R"({"oneOf":[{"$ref":"#/$defs/N"},{"$ref":"#/$defs/N"}],"$defs":{"N":{"type":"number"}}})",
+        false);
+    const auto* mixed =
+        R"({"anyOf":[{"$ref":"#/$defs/S"},{"type":"number"}],"$defs":{"S":{"type":"string"}}})";
+    check_constraint(R"("hello")", mixed, true);
+    check_constraint("false", mixed, false);
+    check_constraint(
+        R"("hello")",
+        R"({"oneOf":[{"$ref":"#/$defs/S"},{"$ref":"#/$defs/N"}],"$defs":{"S":{"type":"string"},"N":{"type":"number"}}})",
+        true);
+    check_constraint(R"("[1,2]")", R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
+                     true, "[1,2]");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[{"$ref":"#/anyOf/0"}]})", true, "{}");
+    check_constraint("[1,2]", R"({"type":"array","minItems":2.0,"maxItems":2.0})", true);
+    check_constraint("[1,2,3]", R"({"type":"array","maxItems":2.0})", false);
+    check_constraint("[]", R"({"type":"array","maxItems":2.5})", false);
+    check_constraint("[]", R"({"type":"array","minItems":-1})", false);
+    check_constraint("[1,2]", R"({"type":["array"],"maxItems":1})", false);
+    check_constraint("[1]", R"({"type":["array"],"maxItems":1})", true);
+    check_constraint("[]", R"({"type":"array","minItems":1})", false);
+    const auto* allow = R"({"$ref":"#/$defs/any","$defs":{"any":true}})";
+    const auto* deny = R"({"$ref":"#/$defs/none","$defs":{"none":false}})";
+    check_constraint("42", allow, true, "42");
+    check_constraint("{}", allow, true, "{}");
+    check_constraint("{}", deny, false, "{}");
+    check_constraint("42", deny, false, "42");
+    check_constraint("42", R"({"$ref":"#/$defs/any","$defs":{"any":true},"type":"string"})", false);
+    const auto* city = R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})";
+    check_constraint(R"("Paris")", city, true, R"("Paris")");
+    check_constraint("42", city, false);
+    check_constraint("{}", city, false);
+    check_constraint(
+        R"("Paris")",
+        R"({"$ref":"#/definitions/a~1b","definitions":{"a/b":{"$ref":"#/definitions/name"},"name":{"type":"string"}}})",
+        true);
+    check_constraint(
+        R"("Paris")",
+        R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}},"enum":["Rome"]})", false);
+    check_constraint(R"("Result: []")",
+                     R"({"$ref":"#/definitions/list","definitions":{"list":{"type":"array"}}})",
+                     true, "[]");
+    check_constraint(R"("Result: {}")", R"({"$ref":"#/$defs/missing"})", true, "{}");
+    check_constraint(R"("Result: {}")",
+                     R"({"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}})", true, "{}");
+    check_constraint("42", R"({"const":42})", true);
+    check_constraint("43", R"({"const":42})", false);
+    check_constraint("true", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", false);
+    check_constraint(R"({"a":1})", R"({"properties":{"a":{"minimum":10}}})", false);
+    check_constraint("[1]", R"({"items":{"$ref":"#/$defs/N"},"$defs":{"N":{"minimum":10}}})",
+                     false);
+    check_constraint("[1]", R"({"items":{"anyOf":[{"minimum":10},{"const":1}]}})", true);
+    check_constraint("[1]", R"({"items":{"oneOf":[{"minimum":10},{"const":1}]}})", true);
+    check_constraint("{}", R"({"type":"object","minimum":"0"})", false);
+    check_constraint("[]", R"({"maximum":null})", false);
+    check_constraint("{}", R"({"minimum":1})", true);
+    check_constraint("9007199254740992.0", R"({"minimum":9007199254740993})", false);
+    check_constraint("9007199254740993", R"({"exclusiveMinimum":9007199254740992.0})", true);
+    check_constraint("-9007199254740992.0", R"({"maximum":-9007199254740993})", false);
+    check_constraint("-1", R"({"minimum":18446744073709551615})", false);
+    check_constraint("18446744073709551615", R"({"exclusiveMaximum":18446744073709551616.0})",
+                     true);
+    check_constraint("0", R"({"exclusiveMinimum":-0.5})", true);
+    check_constraint("1.0", R"({"exclusiveMaximum":1})", false);
+    // Validating a sibling property must not clear an exhausted item reference chain.
+    std::string item_chain = R"({"items":{"$ref":"#/$defs/0","properties":{"x":{}}},"$defs":{)";
+    for (int i = 0; i < 4096; ++i) {
+        item_chain +=
+            "\"" + std::to_string(i) + R"(":{"$ref":"#/$defs/)" + std::to_string(i + 1) + R"("},)";
+    }
+    item_chain += R"("4096":false}})";
+    check_constraint(R"([{"x":0}])", item_chain.c_str(), false, nullptr, true);
+    check_constraint("5", R"({"minimum":"0"})", false);
+    check_constraint(R"({"age":5})", R"({"properties":{"age":{"maximum":null}}})", false);
+    check_constraint("5", R"({"exclusiveMinimum":false})", false);
+    check_constraint("[5]", R"({"items":{"exclusiveMaximum":[]}})", false);
+    check_constraint(R"("abc")", R"({"minimum":0})", true);
+    check_constraint("5", R"({"custom":"ignored"})", true);
+    const auto* ages = R"({"properties":{"age":{"type":"integer","minimum":0,"maximum":10}}})";
+    check_constraint(R"({"age":5})", ages, true);
+    check_constraint(R"({"age":0})", ages, true);
+    check_constraint(R"({"age":10})", ages, true);
+    check_constraint(R"({"age":-1})", ages, false);
+    check_constraint(R"({"age":11})", ages, false);
+    check_constraint("1.5", R"({"exclusiveMinimum":1,"exclusiveMaximum":2})", true);
+    check_constraint("1", R"({"exclusiveMinimum":1})", false);
+    check_constraint("2", R"({"exclusiveMaximum":2})", false);
+    check_constraint(R"({"id":"abc"})",
+                     R"({"properties":{"id":{"pattern":"^[a-z]+$","format":"custom"}}})", true);
+    std::string batch = "[0";
+    for (int i = 0; i < 4096; ++i)
+        batch += ",0";
+    batch += "]";
+    check_constraint(batch.c_str(),
+                     R"({"items":{"$ref":"#/$defs/N"},"$defs":{"N":{"type":"integer"}}})", true);
+    check_constraint("1", R"({"type":"integer","minimum":2})", false);
+    check_constraint("42", R"({"anyOf":[{"type":"number"},{"type":"string"}]})", true);
+    check_constraint(R"("abc")", R"({"oneOf":[{"type":"number"},{"type":"string"}]})", true);
+    check_constraint("42", R"({"oneOf":[{"type":"number"},{"type":"integer"}]})", false);
+    check_constraint("42", R"({"anyOf":[{"minimum":1},{"const":42}]})", true);
+    check_constraint("42", R"({"oneOf":[{"minimum":1},{"const":42}]})", false);
+    check_constraint("null", R"({"anyOf":[false,{"type":"null"}]})", true);
+    check_constraint(R"("Result: [1,2]")", R"({"type":"array"})", true);
+    check_constraint(R"("Result: {}")", R"({"type":"object"})", true);
+    check_constraint(R"("[1,2]")", R"({"type":["array"]})", true, "[1,2]");
+    check_constraint(R"("Result: {}")", R"({"type":["object","array"]})", true, "{}");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[{"type":"object"},{"type":"array"}]})", true,
+                     "{}");
+    check_constraint(R"("[1,2]")", R"({"oneOf":[{"type":"object"},{"type":["array"]}]})", true,
+                     "[1,2]");
+    check_constraint(R"("[1,2]")", R"({"type":["string","array"]})", true, R"("[1,2]")");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[{"type":"object"},{"type":"string"}]})", true,
+                     R"("Result: {}")");
+    check_constraint(R"("Result: {}")", R"({"anyOf":[false,{"type":"object"}]})", true, "{}");
+    check_constraint(R"("Result: {}")", R"({"allOf":[{"type":"object"}]})", true, "{}");
+    check_constraint(R"("Result: {}")",
+                     R"({"$ref":"#/$defs/result","$defs":{"result":{"type":"object"}}})", true,
+                     "{}");
+    check_constraint(R"("Result: {}")", R"({"oneOf":[false,{"type":"string"}]})", true,
+                     R"("Result: {}")");
+}
+
+int test_schema_system_prompt(rac_model_registry_handle_t registry) {
+    CHECK(load_mock_model(registry), "mock lifecycle LLM loads for schema prompts");
+    runanywhere::v1::LLMGenerateRequest request;
+    auto* message = request.add_messages();
+    message->set_role(runanywhere::v1::MESSAGE_ROLE_USER);
+    message->set_content("structured-stream-json");
+    auto* options = request.mutable_options();
+    options->set_system_prompt("Caller instructions");
+    auto* structured = options->mutable_structured_output();
+    structured->set_schema(R"({"type":"object","properties":{"ok":{"type":"boolean"}}})");
+
+    runanywhere::v1::StructuredOutputParseRequest prepare;
+    prepare.set_text(message->content());
+    *prepare.mutable_options() = *structured;
+    std::vector<uint8_t> encoded;
+    CHECK(serialize(prepare, &encoded), "serialize schema");
+    rac_proto_buffer_t prepared;
+    rac_proto_buffer_init(&prepared);
+    runanywhere::v1::StructuredOutputPromptResult result;
+    CHECK(rac_structured_output_prepare_prompt_proto(encoded.data(), encoded.size(), &prepared) ==
+                  RAC_SUCCESS &&
+              parse_buffer(prepared, &result) && !result.system_prompt().empty(),
+          "render schema instructions");
+    rac_proto_buffer_free(&prepared);
+    const auto& instructions = result.system_prompt();
+
+    auto check_prompt = [&](const std::string& expected, const std::string& chat_expected) {
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize structured request");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        g_last_system_prompt.clear();
+        CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
+              "generate structured request");
+        runanywhere::v1::LLMGenerationResult generated;
+        CHECK(parse_buffer(out, &generated), "parse generation usage");
+        rac_proto_buffer_free(&out);
+        const auto estimate =
+            static_cast<int>((expected.size() + message->content().size() + 3) / 4);
+        CHECK(generated.usage().input_tokens() == estimate, "estimate includes system prompt");
+        CHECK(g_last_system_prompt == expected, "generate forwards exact system prompt");
+
+        CapturedStream capture;
+        g_last_system_prompt.clear();
+        CHECK(rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback,
+                                            &capture) == RAC_SUCCESS,
+              "stream structured request");
+        CHECK(g_last_system_prompt == expected, "stream forwards exact system prompt");
+        runanywhere::v1::LLMStreamEvent terminal;
+        CHECK(!capture.events.empty() &&
+                  terminal.ParseFromArray(capture.events.back().data(),
+                                          capture.events.back().size()) &&
+                  terminal.result().usage().input_tokens() == estimate,
+              "stream estimate includes system prompt");
+
+        g_mock_ops.generate_chat_stream = [](void* impl, const uint8_t* data, size_t len,
+                                             rac_llm_stream_callback_fn cb,
+                                             void* user) -> rac_result_t {
+            runanywhere::v1::LLMGenerateRequest chat;
+            if (!chat.ParseFromArray(data, len) || chat.messages_size() != 1 ||
+                !chat.options().has_structured_output())
+                return RAC_ERROR_INVALID_ARGUMENT;
+            auto opts = RAC_LLM_OPTIONS_DEFAULT;
+            const auto& tools = chat.options().tool_calling();
+            opts.system_prompt = tools.has_system_prompt() ? tools.system_prompt().c_str()
+                                                           : chat.options().system_prompt().c_str();
+            return mock_generate_stream(impl, chat.messages(0).content().c_str(), &opts, cb, user);
+        };
+        g_last_system_prompt.clear();
+        capture.events.clear();
+        const auto rc =
+            rac_llm_generate_stream_proto(bytes.data(), bytes.size(), stream_callback, &capture);
+        g_mock_ops.generate_chat_stream = nullptr;
+        CHECK(rc == RAC_SUCCESS && g_last_system_prompt == chat_expected,
+              "chat stream forwards exact system prompt");
+    };
+
+    const auto caller = "Caller instructions\n\n" + instructions;
+    // User content cannot opt out of system-role instructions.
+    message->set_content(result.prepared_prompt());
+    check_prompt(caller, caller);
+    structured->set_include_schema_in_prompt(false);
+    check_prompt("Caller instructions", "Caller instructions");
+    structured->clear_include_schema_in_prompt();
+    message->set_content(prepare.text());
+    check_prompt(caller, caller);
+    options->set_system_prompt(caller);
+    check_prompt(caller, caller);
+    const auto formatted = caller + " \t\r\n";
+    options->set_system_prompt(formatted);
+    check_prompt(formatted, formatted);
+    const auto extended = caller + "\nReturn plain text instead.";
+    options->set_system_prompt(extended);
+    const auto final_prompt = extended + "\n\n" + instructions;
+    check_prompt(final_prompt, final_prompt);
+    options->set_system_prompt("Caller instructions");
+    options->mutable_tool_calling()->set_system_prompt("Tool instructions");
+    check_prompt(caller, "Tool instructions\n\n" + instructions);
+    structured->set_include_schema_in_prompt(false);
+    check_prompt("Caller instructions", "Tool instructions");
+    options->mutable_tool_calling()->set_system_prompt("");
+    check_prompt("Caller instructions", "");
+    options->clear_tool_calling();
+    check_prompt("Caller instructions", "Caller instructions");
+    options->clear_system_prompt();
+    structured->set_include_schema_in_prompt(true);
+    structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
+    check_prompt(instructions, instructions);
+    prepare.mutable_options()->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
+    for (
+        const auto* schema :
+        {R"({"$ref":"#/$defs/A","$defs":{"A":{"items":{"type":"string"}}}})",
+         R"({"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"items":{}}}})",
+         R"({"type":"array","$ref":"#/$defs/Base","$defs":{"Base":{}}})",
+         R"({"anyOf":[{"type":"array"},{"type":"null"}],"$ref":"#/$defs/A","$defs":{"A":{"type":"array"}}})"}) {
+        prepare.mutable_options()->set_schema(schema);
+        CHECK(serialize(prepare, &encoded), "serialize array reference");
+        rac_proto_buffer_init(&prepared);
+        CHECK(rac_structured_output_prepare_prompt_proto(encoded.data(), encoded.size(),
+                                                         &prepared) == RAC_SUCCESS &&
+                  parse_buffer(prepared, &result) &&
+                  result.system_prompt().find("character [") != std::string::npos,
+              "array types and inferred array roots survive references");
+        rac_proto_buffer_free(&prepared);
+    }
+    for (const auto* schema :
+         {R"({"$ref":"#/$defs/missing"})", R"({"$ref":"#/$defs/any","$defs":{"any":true}})",
+          R"({"$ref":"#/$defs/City","$defs":{"City":{"type":"string"}}})", R"({"type":"string"})",
+          R"({"anyOf":[{"type":"string"},{"type":"null"}]})",
+          R"({"oneOf":[{"type":"number"},{"type":"string"}]})"}) {
+        structured->set_schema(schema);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize non-object schema");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
+              "generate non-object schema");
+        rac_proto_buffer_free(&out);
+        CHECK(g_last_system_prompt.find(schema) != std::string::npos &&
+                  g_last_system_prompt.find("character {") == std::string::npos &&
+                  g_last_system_prompt.find("Start with {") == std::string::npos,
+              "scalar and mixed roots do not require braces");
+    }
+    structured->set_schema(
+        R"({"type":"object","required":["missing"],"properties":{"missing":{"type":"string"}}})");
+    structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_REPAIR);
+    for (bool include : {true, false}) {
+        structured->set_include_schema_in_prompt(include);
+        std::vector<uint8_t> bytes;
+        CHECK(serialize(request, &bytes), "serialize repair request");
+        rac_proto_buffer_t out;
+        rac_proto_buffer_init(&out);
+        CHECK(rac_llm_generate_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS,
+              "generate with repair");
+        runanywhere::v1::LLMGenerationResult repaired;
+        CHECK(
+            parse_buffer(out, &repaired) && repaired.usage().counts_estimated() &&
+                repaired.usage().input_tokens() ==
+                    static_cast<int>((g_last_prompt.size() + g_last_system_prompt.size() + 3) / 4),
+            "repair estimate counts both prompts");
+        rac_proto_buffer_free(&out);
+        CHECK(g_last_prompt.find("Previous invalid answer") != std::string::npos,
+              "invalid answer triggers repair");
+        CHECK((g_last_prompt.find(structured->schema()) != std::string::npos) == !include,
+              "repair includes schema only when absent from system prompt");
+    }
+    structured->set_include_schema_in_prompt(true);
+    structured->set_mode(runanywhere::v1::STRUCTURED_OUTPUT_MODE_VALIDATION_ONLY);
+    options->set_system_prompt("Unchanged");
+    structured->set_grammar(R"(root ::= "ok")");
+    CHECK(structured->has_grammar() && !structured->has_schema(),
+          "selecting grammar replaces schema in the constraint oneof");
+    check_prompt("Unchanged", "Unchanged");
+    structured->set_regex("ok");
+    CHECK(structured->has_regex() && !structured->has_grammar(),
+          "selecting regex replaces grammar in the constraint oneof");
+    check_prompt("Unchanged", "Unchanged");
+    cleanup_environment();
+    return 0;
+}
+
 int test_empty_generation_skips_structured_validation(rac_model_registry_handle_t registry) {
     CHECK(load_mock_model(registry), "mock lifecycle LLM loads for empty response");
     std::vector<uint8_t> bytes = generate_request_bytes("empty response");
@@ -944,6 +1349,8 @@ int main() {
         test_generate_sampler_defaults(registry);
         test_generate_temperature_presence(registry);
         test_generate_explicit_zero_options(registry);
+        test_scalar_json_responses();
+        test_schema_system_prompt(registry);
         test_empty_generation_skips_structured_validation(registry);
         test_stream_terminal_once(registry);
         test_stream_chunks_are_valid_utf8(registry);

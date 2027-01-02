@@ -72,18 +72,6 @@ public extension RunAnywhere {
     ) async throws -> RALLMGenerationResult {
         var internalOptions = options ?? RALLMGenerationOptions.defaults()
         internalOptions.structuredOutput = structuredOutput
-        if structuredOutput.includeSchemaInPrompt {
-            let prep = try CppBridge.StructuredOutput.preparePrompt(prompt: prompt, options: structuredOutput)
-            guard !prep.hasError else {
-                throw SDKException(proto: prep.error)
-            }
-            if !prep.systemPrompt.isEmpty {
-                let callerPrompt = internalOptions.systemPrompt
-                internalOptions.systemPrompt = callerPrompt.isEmpty
-                    ? prep.systemPrompt
-                    : "\(callerPrompt)\n\n\(prep.systemPrompt)"
-            }
-        }
         let request = internalOptions.toRALLMGenerateRequest(prompt: prompt)
         return try await generateProto(request)
     }

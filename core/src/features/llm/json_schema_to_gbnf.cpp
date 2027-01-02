@@ -293,8 +293,9 @@ std::string structured_output_repair_prompt(const std::string& original_prompt,
                                             const std::string& schema_json) {
     return original_prompt +
            "\n\nYour previous answer did not match the required JSON schema. "
-           "Reply again with ONLY JSON that satisfies this schema.\n\nSchema: " +
-           schema_json + "\nPrevious invalid answer: " + invalid_output;
+           "Reply again with ONLY JSON that satisfies this schema.\n\n" +
+           (schema_json.empty() ? "" : "Schema: " + schema_json + "\n") +
+           "Previous invalid answer: " + invalid_output;
 }
 
 }  // namespace rac::llm

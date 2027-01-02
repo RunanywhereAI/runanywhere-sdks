@@ -392,7 +392,7 @@ describe('generateStructuredStream', () => {
     clearRunanywhereModule();
   });
 
-  it('streams token events then parses the accumulated text into a terminal COMPLETED event', async () => {
+  it.each([undefined, false])('streams and parses with includeSchemaInPrompt=%s', async (includeSchemaInPrompt) => {
     let capturedGenerate: ProtoLLMGenerateRequest | undefined;
     let capturedParse: ProtoStructuredOutputParseRequest | undefined;
     // `StructuredOutputResult.parsedJson`→`.json`; `.errorCode` was deleted
@@ -435,8 +435,8 @@ describe('generateStructuredStream', () => {
     const events: StructuredOutputStreamEvent[] = [];
     for await (const event of generateStructuredStream(
       'weather in SF',
-      { jsonSchema: '{"type":"object","required":["city"]}' },
-      { maxOutputTokens: 64 },
+      { jsonSchema: '{"type":"object","required":["city"]}', includeSchemaInPrompt },
+      { maxOutputTokens: 64, systemPrompt: 'Use metric units.' },
     )) {
       events.push(event);
     }
@@ -449,7 +449,8 @@ describe('generateStructuredStream', () => {
     // the last entry of `messages: ChatMessage[]` now.
     expect(capturedGenerate?.messages.at(-1)?.content).toBe('weather in SF');
     expect(capturedGenerate?.messages.at(-1)?.role).toBe(MessageRole.MESSAGE_ROLE_USER);
-    expect(capturedGenerate?.options?.structuredOutput?.includeSchemaInPrompt).toBe(true);
+    expect(capturedGenerate?.options?.systemPrompt).toBe('Use metric units.');
+    expect(capturedGenerate?.options?.structuredOutput?.includeSchemaInPrompt).toBe(includeSchemaInPrompt ?? true);
     expect(capturedGenerate?.options?.structuredOutput?.schema).toBe('{"type":"object","required":["city"]}');
     expect(capturedGenerate?.options?.maxOutputTokens).toBe(64);
     expect(capturedGenerate?.options?.temperature).toBeCloseTo(0.7);

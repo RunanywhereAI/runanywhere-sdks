@@ -68,6 +68,7 @@ export type TextGenerationOptions = Partial<LLMGenerationOptions> & {
 /** Minimal JSON Schema descriptor accepted by structured-output methods. */
 export interface JSONSchemaDescriptor {
   jsonSchema: string;
+  includeSchemaInPrompt?: boolean;
   parse?: (text: string) => unknown;
 }
 
@@ -125,7 +126,7 @@ function structuredOutputOptionsFromSchema(
   schema: JSONSchemaDescriptor,
 ): StructuredOutputOptions {
   return {
-    includeSchemaInPrompt: true,
+    includeSchemaInPrompt: schema.includeSchemaInPrompt ?? true,
     schema: schema.jsonSchema,
   };
 }

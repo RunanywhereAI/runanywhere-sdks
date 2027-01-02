@@ -48,34 +48,10 @@ suspend fun RunAnywhere.generateWithStructuredOutput(
     structuredOutput: StructuredOutputOptions,
     options: RALLMGenerationOptions? = null,
 ): RALLMGenerationResult {
-    var internalOptions =
+    val internalOptions =
         (options ?: RALLMGenerationOptions.defaults()).copy(
             structured_output = structuredOutput,
         )
-    if (structuredOutput.include_schema_in_prompt == true) {
-        // StructuredOutputRequest was deleted outright (idl/structured_output.proto,
-        // so-p2): StructuredOutputParseRequest (request_id, text, options, metadata)
-        // is now the sole request envelope shared by parse/validate/prepare-prompt;
-        // `text` plays the role the old `prompt` field did.
-        val promptResult =
-            withContext(Dispatchers.IO) {
-                CppBridgeStructuredOutput.preparePrompt(
-                    StructuredOutputParseRequest(
-                        request_id = UUID.randomUUID().toString(),
-                        text = prompt,
-                        options = structuredOutput,
-                    ),
-                )
-            }
-        promptResult.error?.let { throw SDKException(it) }
-        promptResult.system_prompt?.takeIf { it.isNotEmpty() }?.let { instructions ->
-            val caller = internalOptions.system_prompt.orEmpty()
-            internalOptions =
-                internalOptions.copy(
-                    system_prompt = if (caller.isEmpty()) instructions else "$caller\n\n$instructions",
-                )
-        }
-    }
     val request = internalOptions.toRALLMGenerateRequest(prompt)
     return generate(request)
 }

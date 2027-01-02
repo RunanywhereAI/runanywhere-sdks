@@ -68,7 +68,6 @@ type StructuredOutputSchema<T = unknown> = Omit<JSONSchemaDescriptor, 'parse'> &
   parse?: (text: string) => T;
 } & Partial<Pick<
   StructuredOutputOptions,
-  | 'includeSchemaInPrompt'
   | 'schema'
   | 'grammar'
   | 'regex'
@@ -265,12 +264,8 @@ export async function generateStructured(
  * applied to the request. Returns the raw `LLMGenerationResult`; callers can
  * pass `result.text` to `extractStructuredOutput(text, schema)` for parsing.
  *
- * Mirrors Swift `generateWithStructuredOutput(prompt:structuredOutput:options:)`
- * (RunAnywhere+StructuredOutput.swift:139-156): when
- * `includeSchemaInPrompt` is set, the prompt is prepared through the commons
- * structured-output primitive. Its instructions follow the caller's system
- * prompt. The structured-output options ride the generate request
- * (`LLMGenerationOptions.structuredOutput`).
+ * Commons appends schema instructions to the caller's system prompt during
+ * generation unless the request explicitly opts out.
  */
 export async function generateWithStructuredOutput(
   prompt: string,
@@ -278,20 +273,8 @@ export async function generateWithStructuredOutput(
   options?: Partial<LLMGenerationOptions>,
 ): Promise<LLMGenerationResult> {
   const normalizedStructured = buildStructuredOutputOptions(structuredOutput);
-  let systemPrompt = options?.systemPrompt;
-  if (normalizedStructured.includeSchemaInPrompt) {
-    const prep = preparePrompt(prompt, normalizedStructured);
-    if (prep.error) {
-      // Swift parity: RunAnywhere+StructuredOutput.swift:149.
-      throw new SDKException(prep.error);
-    }
-    if (prep.systemPrompt) {
-      systemPrompt = systemPrompt ? `${systemPrompt}\n\n${prep.systemPrompt}` : prep.systemPrompt;
-    }
-  }
   return TextGeneration.generate({
     ...options,
-    ...(systemPrompt !== undefined ? { systemPrompt } : {}),
     structuredOutput: normalizedStructured,
     prompt,
   });

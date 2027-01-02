@@ -7,9 +7,9 @@
 // `rac_structured_output_generate_proto`/`StructuredOutputRequest` were
 // deleted outright (API-realignment so-p2; the ABI now unconditionally
 // reports `RAC_ERROR_FEATURE_NOT_AVAILABLE` and points callers at
-// `rac_llm_generate_proto`). This façade therefore prepares the prompt (when
-// asked), runs the NORMAL LLM generate path, and leaves extraction/
-// validation to `rac_structured_output_parse_proto`
+// `rac_llm_generate_proto`). The normal LLM generate path in commons prepares
+// the system prompt. This façade delegates extraction and validation to
+// `rac_structured_output_parse_proto`
 // (`DartBridgeStructuredOutput.parse`) — commons still owns extraction,
 // canonicalization, and schema validation end to end.
 //
@@ -76,35 +76,11 @@ class RunAnywhereStructuredOutput {
     }
     effectiveOptions.structuredOutput = structuredOutput;
 
-    if (structuredOutput.includeSchemaInPrompt) {
-      final result = DartBridgeStructuredOutput.shared.preparePrompt(
-        prompt: prompt,
-        options: structuredOutput,
-      );
-      if (result.hasError()) {
-        // Mirrors Swift `.processingFailed` on prep failure.
-        throw SDKException.processingFailed(
-          result.error.message.isNotEmpty
-              ? result.error.message
-              : 'Structured-output prompt preparation failed',
-        );
-      }
-      if (result.systemPrompt.isNotEmpty) {
-        final callerPrompt = effectiveOptions.systemPrompt;
-        effectiveOptions.systemPrompt = callerPrompt.isEmpty
-            ? result.systemPrompt
-            : '$callerPrompt\n\n${result.systemPrompt}';
-      }
-    }
-
     return RunAnywhereLLM.shared.generate(prompt, effectiveOptions);
   }
 
-  /// Two-step prompt preparation: ask commons to format [prompt] with the
-  /// supplied [jsonSchema] BEFORE invoking the LLM. Returns the schema-
-  /// augmented system prompt. Mirrors Swift's
-  /// `RunAnywhere+StructuredOutput.swift` `preparePrompt(prompt:options:)`
-  /// helper used inside `generateWithStructuredOutput`.
+  /// Prepare a system prompt for a manual call without structured output.
+  /// Structured generation already adds these instructions in commons.
   ///
   /// Falls back to [prompt] verbatim when commons returns an empty system
   /// prompt or the ABI is unavailable. Throws [SDKException.notInitialized]

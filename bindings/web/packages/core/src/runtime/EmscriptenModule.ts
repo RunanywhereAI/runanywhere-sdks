@@ -994,6 +994,11 @@ export function getModuleForFramework(framework: string): EmscriptenRunanywhereM
 }
 
 /**
+ * Register only WASM artifacts built from the same SDK revision as this
+ * package, including custom URLs. Update or roll back both together.
+ * Older inference modules lack schema prompt assembly even when their
+ * exported function names match.
+ *
  * Register a module against one or more capabilities. Replaces any prior
  * owner of those capabilities (last-writer-wins per capability). Also
  * forwards the module to the applicable adapter slots,

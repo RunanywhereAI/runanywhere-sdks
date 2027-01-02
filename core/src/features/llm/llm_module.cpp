@@ -33,6 +33,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "features/common/rac_component_lifecycle_internal.h"
@@ -141,10 +142,10 @@ using rac::llm::StreamTokenTiming;
 // parallel definition of "agrees with unary" is precisely what drifted.
 
 /** Last-resort chars/4 estimate. Callers MUST set counts_estimated when used. */
-static int32_t estimate_tokens(const char* text) {
+static int32_t estimate_tokens(const char* text, size_t system_bytes = 0) {
     if (!text)
         return 1;
-    size_t len = strlen(text);
+    size_t len = strlen(text) + system_bytes;
     int32_t tokens = static_cast<int32_t>((len + 3) / 4);
     return tokens > 0 ? tokens : 1;  // Minimum 1 token
 }
@@ -169,7 +170,7 @@ static void resolve_stream_token_counts(const rac_llm_service_ops_t* ops, void* 
                                         const char* prompt, const char* completion_text,
                                         int32_t delta_completion_tokens, int32_t* out_prompt,
                                         int32_t* out_completion, int32_t* out_cached_prompt,
-                                        bool* out_estimated) {
+                                        bool* out_estimated, size_t system_bytes = 0) {
     rac_llm_token_counts_t engine{};
     if (try_engine_stream_token_counts(ops, impl, &engine)) {
         *out_prompt = engine.prompt_tokens;
@@ -180,7 +181,7 @@ static void resolve_stream_token_counts(const rac_llm_service_ops_t* ops, void* 
     }
 
     *out_estimated = true;
-    *out_prompt = estimate_tokens(prompt);
+    *out_prompt = estimate_tokens(prompt, system_bytes);
     *out_cached_prompt = 0;
     if (delta_completion_tokens > 0) {
         *out_completion = delta_completion_tokens;
@@ -1509,13 +1510,36 @@ SDKEvent make_cancellation_event(CancellationEventKind kind, const char* reason,
     return event;
 }
 
-// Pick the system prompt from the sole generation-settings envelope.
-std::string system_prompt_from_request(const LLMGenerateRequest& request) {
-    if (request.has_options() && request.options().has_system_prompt() &&
-        !request.options().system_prompt().empty()) {
-        return request.options().system_prompt();
+// Generate and stream build fresh prompts. Context reuse keeps its existing prefix.
+rac_result_t append_schema_instructions(const LLMGenerateRequest& request, std::string& prompt) {
+    const auto& structured = request.options().structured_output();
+    if (!structured.has_schema() || structured.schema().empty() ||
+        (structured.has_include_schema_in_prompt() && !structured.include_schema_in_prompt())) {
+        return RAC_SUCCESS;
     }
-    return {};
+
+    const auto trim_end = [](std::string_view text) {
+        const auto last = text.find_last_not_of(" \t\r\n");
+        return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
+    };
+    char* instructions = nullptr;
+    const rac_result_t rc =
+        rac_structured_output_get_system_prompt(structured.schema().c_str(), &instructions);
+    if (rc != RAC_SUCCESS) {
+        return rc;
+    }
+    // Earlier mentions are caller content. Only a trailing block completes the prompt.
+    const auto caller = trim_end(prompt);
+    const auto guidance = trim_end(instructions);
+    if (caller.size() < guidance.size() ||
+        caller.substr(caller.size() - guidance.size()) != guidance) {
+        if (!prompt.empty()) {
+            prompt.append("\n\n");
+        }
+        prompt.append(instructions);
+    }
+    free(instructions);
+    return RAC_SUCCESS;
 }
 
 // LLMGenerateRequest.prompt and .history were both deleted (idl/llm_service.proto)
@@ -2336,10 +2360,12 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
-                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
-
-    const std::string system_prompt = system_prompt_from_request(request);
+    std::string system_prompt = request.options().system_prompt();
+    rc = append_schema_instructions(request, system_prompt);
+    if (rc != RAC_SUCCESS) {
+        rac::llm::release_lifecycle_llm(&ref);
+        return rac_proto_buffer_set_error(out_result, rc, "failed to render schema prompt");
+    }
     std::vector<std::string> stop_storage;
     std::vector<const char*> stop_ptrs;
     std::string grammar_storage;
@@ -2349,6 +2375,9 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     rac_llm_options_t options =
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
+    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
+                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
+
     if (!structured_error.empty()) {
         fail_rejected_schema(&ref, prompt, structured_error);
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
@@ -2401,20 +2430,18 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     const char* thinking_cstr = thinking_text.empty() ? nullptr : thinking_text.c_str();
 
     int32_t thinking_tokens = 0;
+    auto fill_missing_counts = [&](const std::string& input, const std::string& output) {
+        bool estimated = raw.prompt_tokens <= 0 || raw.completion_tokens <= 0;
+        if (raw.prompt_tokens <= 0)
+            raw.prompt_tokens = estimate_tokens(input.c_str(), system_prompt.size());
+        if (raw.completion_tokens <= 0)
+            raw.completion_tokens = output.empty() ? 0 : estimate_tokens(output.c_str());
+        if (estimated || raw.total_tokens <= 0)
+            raw.total_tokens = raw.prompt_tokens + raw.completion_tokens;
+        return estimated;
+    };
+    bool counts_estimated = fill_missing_counts(prompt, clean_text);
     int32_t response_tokens = raw.completion_tokens;
-    bool counts_estimated = false;
-    if (raw.prompt_tokens <= 0) {
-        raw.prompt_tokens = estimate_tokens(prompt.c_str());
-        counts_estimated = true;
-    }
-    if (raw.completion_tokens <= 0) {
-        raw.completion_tokens = clean_text.empty() ? 0 : estimate_tokens(clean_text.c_str());
-        raw.total_tokens = raw.prompt_tokens + raw.completion_tokens;
-        response_tokens = raw.completion_tokens;
-        counts_estimated = true;
-    } else if (raw.total_tokens <= 0) {
-        raw.total_tokens = raw.prompt_tokens + raw.completion_tokens;
-    }
     (void)rac_llm_split_thinking_tokens(raw.completion_tokens, response_cstr, thinking_cstr,
                                         &thinking_tokens, &response_tokens);
 
@@ -2422,13 +2449,6 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     set_result_from_raw(ref, raw, response_cstr, response_text.size(), thinking_cstr,
                         thinking_text.size(), thinking_tokens, response_tokens, options.max_tokens,
                         &result);
-    if (counts_estimated) {
-        result.mutable_usage()->set_counts_estimated(true);
-        if (result.has_performance() && result.performance().has_usage()) {
-            result.mutable_performance()->mutable_usage()->set_counts_estimated(true);
-        }
-    }
-
     rac_structured_output_config_t structured_config = RAC_STRUCTURED_OUTPUT_DEFAULT;
     std::string schema_storage;
     bool want_repair = false;
@@ -2453,8 +2473,9 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     // second repair pass around generate().
     if (want_repair && result.has_structured_output_validation() &&
         !result.structured_output_validation().is_valid()) {
-        const std::string repair_prompt =
-            rac::llm::structured_output_repair_prompt(prompt, response_text, schema_storage);
+        const std::string repair_prompt = rac::llm::structured_output_repair_prompt(
+            prompt, response_text,
+            structured_config.include_schema_in_prompt ? "" : schema_storage);
         const std::string effective_repair = rac::llm::apply_no_think_directive(
             repair_prompt, options.disable_thinking, ref.framework, ref.supports_thinking);
         rac_llm_result_free(&raw);
@@ -2480,6 +2501,7 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
                 thinking ? std::string(thinking, thinking_len) : std::string();
             response_cstr = response_text.c_str();
             thinking_tokens = 0;
+            counts_estimated = fill_missing_counts(repair_prompt, repair_clean);
             response_tokens = raw.completion_tokens;
             (void)rac_llm_split_thinking_tokens(raw.completion_tokens, response_cstr,
                                                 repair_thinking.empty() ? nullptr
@@ -2497,6 +2519,13 @@ rac_result_t rac_llm_generate_proto(const uint8_t* request_proto_bytes, size_t r
     } else if (result.has_structured_output_validation()) {
         result.mutable_structured_output_validation()->set_repair_attempted(false);
         result.mutable_structured_output_validation()->set_repair_attempts(0);
+    }
+
+    if (counts_estimated) {
+        result.mutable_usage()->set_counts_estimated(true);
+        if (result.has_performance() && result.performance().has_usage()) {
+            result.mutable_performance()->mutable_usage()->set_counts_estimated(true);
+        }
     }
 
     publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_COMPLETED, prompt.c_str(),
@@ -2555,10 +2584,17 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     }
 
     rac::llm::clear_lifecycle_llm_cancel(&ref);
-    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
-                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
-
-    const std::string system_prompt = system_prompt_from_request(request);
+    // MLX prefers the tool prompt when present, even if explicitly empty.
+    const auto& tools = request.options().tool_calling();
+    const bool use_tool_prompt = ref.ops->generate_chat_stream && tools.has_system_prompt();
+    const auto& original =
+        use_tool_prompt ? tools.system_prompt() : request.options().system_prompt();
+    std::string system_prompt = original;
+    rc = append_schema_instructions(request, system_prompt);
+    if (rc != RAC_SUCCESS) {
+        rac::llm::release_lifecycle_llm(&ref);
+        return rc;
+    }
     std::vector<std::string> stop_storage;
     std::vector<const char*> stop_ptrs;
     std::string grammar_storage;
@@ -2568,6 +2604,24 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
     rac_llm_options_t options =
         options_from_request(request, system_prompt, stop_storage, stop_ptrs, grammar_storage,
                              history_storage, history_ptrs, &structured_error);
+    // Chat backends consume the serialized request directly, bypassing options.
+    std::string chat_request;
+    if (ref.ops->generate_chat_stream && system_prompt != original) {
+        if (use_tool_prompt) {
+            request.mutable_options()->mutable_tool_calling()->set_system_prompt(system_prompt);
+        } else {
+            request.mutable_options()->set_system_prompt(system_prompt);
+        }
+        if (!request.SerializeToString(&chat_request)) {
+            rac::llm::release_lifecycle_llm(&ref);
+            return RAC_ERROR_ENCODING_ERROR;
+        }
+        request_proto_bytes = reinterpret_cast<const uint8_t*>(chat_request.data());
+        request_proto_size = chat_request.size();
+    }
+    publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, prompt.c_str(),
+                             nullptr, nullptr, nullptr, ref.model_id, 0, 0, 0, ref.framework_name);
+
     options.streaming_enabled = RAC_TRUE;
 
     ProtoStreamContext ctx;
@@ -2663,7 +2717,7 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
         bool estimated = true;
         resolve_stream_token_counts(ref.ops, ref.impl, prompt.c_str(), ctx.raw_text.c_str(),
                                     ctx.timing.total_tokens, &resolved_prompt, &resolved_completion,
-                                    &resolved_cached_prompt, &estimated);
+                                    &resolved_cached_prompt, &estimated, system_prompt.size());
         ctx.prompt_tokens = resolved_prompt;
         ctx.cached_prompt_tokens = resolved_cached_prompt;
         ctx.timing.total_tokens = resolved_completion;
@@ -2818,7 +2872,7 @@ rac_result_t rac_llm_generate_from_context_proto(const uint8_t* request_proto_by
     publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_STARTED, query.c_str(), nullptr,
                              nullptr, nullptr, ref.model_id, 0, 0);
 
-    const std::string system_prompt = system_prompt_from_request(request);
+    const auto& system_prompt = request.options().system_prompt();
     std::vector<std::string> stop_storage;
     std::vector<const char*> stop_ptrs;
     std::string grammar_storage;
