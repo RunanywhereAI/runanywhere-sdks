@@ -136,8 +136,9 @@ rac_result_t run_rag_retrieve(const RAGGraphInputs& inputs, RAGGraphResult& out_
  *
  * Chunks are kept in order, separated by a blank line, and the join stops
  * before the first chunk that would take it past `max_context_tokens`
- * (counted as 4 characters a token). `run_rag_query` fills
- * `RAGGraphResult::assembled_context` with this.
+ * (counted as 4 characters a token; a budget too large to count in characters
+ * is unlimited). `run_rag_query` fills `RAGGraphResult::assembled_context`
+ * with this.
  */
 std::string build_context(const std::vector<SearchResult>& results, size_t max_context_tokens);
 

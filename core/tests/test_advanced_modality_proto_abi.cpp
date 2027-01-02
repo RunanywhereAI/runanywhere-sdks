@@ -2641,6 +2641,80 @@ int test_rag_missing_embedding_model_id_fails() {
     return 0;
 }
 
+// RAGConfiguration.max_context_tokens must be >= 1 when set. A negative value
+// used to wrap to an unlimited budget in the size_t conversion, and 0 left
+// every query without context; both are now rejected at session create with
+// an error that names the field.
+int test_rag_max_context_tokens_validation() {
+    g_dummy_embedding_output_dimension = 3;
+    g_dummy_embedding_reported_dimension = 0;
+
+    rac_embeddings_service_ops_t embedding_ops = make_embedding_ops();
+    rac_engine_vtable_t onnx = make_vtable("onnx", nullptr, &embedding_ops, nullptr);
+    (void)rac_plugin_unregister("onnx");
+    CHECK(rac_plugin_register(&onnx) == RAC_SUCCESS,
+          "register onnx plugin for max_context_tokens validation test");
+
+    auto root = temp_root("rag-max-context-tokens");
+    auto embedding_path = root / "mock-embeddings.onnx";
+    write_file(embedding_path, "ONNXembed");
+    std::string embedding_path_str = embedding_path.string();
+
+    rac_model_info_t embedding_model{};
+    embedding_model.id = const_cast<char*>("rag.embedding.max-context-tokens");
+    embedding_model.name = const_cast<char*>("RAG Max Context Tokens Embedding");
+    embedding_model.category = RAC_MODEL_CATEGORY_EMBEDDING;
+    embedding_model.format = RAC_MODEL_FORMAT_ONNX;
+    embedding_model.framework = RAC_FRAMEWORK_ONNX;
+    embedding_model.local_path = const_cast<char*>(embedding_path_str.c_str());
+    CHECK(rac_register_model(&embedding_model) == RAC_SUCCESS,
+          "max_context_tokens embedding model registers");
+
+    const auto create_with = [](int32_t max_context_tokens,
+                                rac_handle_t* out_session) -> rac_result_t {
+        runanywhere::v1::RAGConfiguration config;
+        config.set_embedding_model_id("rag.embedding.max-context-tokens");
+        config.set_embedding_dimension(3);
+        config.set_max_context_tokens(max_context_tokens);
+        std::vector<uint8_t> bytes;
+        if (!serialize(config, &bytes))
+            return RAC_ERROR_PROCESSING_FAILED;
+        return rac_rag_session_create_proto(bytes.data(), bytes.size(), out_session);
+    };
+    const auto failure_names_field = []() {
+        for (int i = 0; i < 32; ++i) {
+            runanywhere::v1::SDKEvent event;
+            if (!poll_event(&event))
+                return false;
+            if (event.has_error() && event.operation_id() == "rag.sessionCreate")
+                return event.error().message().find("RAGConfiguration.max_context_tokens") !=
+                       std::string::npos;
+        }
+        return false;
+    };
+
+    for (const int32_t rejected : {-1, 0, std::numeric_limits<int32_t>::min()}) {
+        rac_sdk_event_clear_queue();
+        rac_handle_t session = nullptr;
+        const std::string label = "max_context_tokens " + std::to_string(rejected);
+        CHECK(create_with(rejected, &session) == RAC_ERROR_INVALID_ARGUMENT && session == nullptr,
+              (label + " is rejected at session create").c_str());
+        CHECK(failure_names_field(), (label + " failure names the field").c_str());
+        rac_rag_session_destroy_proto(session);
+    }
+
+    for (const int32_t accepted : {1, std::numeric_limits<int32_t>::max()}) {
+        rac_handle_t session = nullptr;
+        const std::string label = "max_context_tokens " + std::to_string(accepted);
+        CHECK(create_with(accepted, &session) == RAC_SUCCESS && session != nullptr,
+              (label + " creates a session").c_str());
+        rac_rag_session_destroy_proto(session);
+    }
+
+    (void)rac_plugin_unregister("onnx");
+    return 0;
+}
+
 int test_rag_dedup_reservation_lifecycle() {
     g_dummy_embedding_output_dimension = 3;
     g_dummy_embedding_reported_dimension = 0;
@@ -3749,6 +3823,7 @@ int main() {
         test_rag_reported_embedding_dimension_mismatch_fails();
         test_rag_unknown_embedding_model_id_fails();
         test_rag_missing_embedding_model_id_fails();
+        test_rag_max_context_tokens_validation();
         test_lora_register_compat_apply_remove_clear();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: uncaught exception: %s\n", e.what());
