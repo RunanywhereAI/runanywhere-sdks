@@ -16,6 +16,7 @@ import {
   ModelLoadResult as ModelLoadResultCodec,
   ModelRegistryStatus,
   ModelUnloadRequest as ModelUnloadRequestCodec,
+  ModelUnloadResult as ModelUnloadResultCodec,
 } from '@runanywhere/proto-ts/model_types';
 import type {
   ComponentLifecycleSnapshot,
@@ -704,37 +705,59 @@ async function unloadAcrossAdaptersAsync(
   return aggregateUnloadResults(results);
 }
 
-/**
- * Fan a category-only unload out to worker-resident models.
- *
- * A category-only async request (no `modelId`, `unloadAll:false`) never
- * satisfies the modelId/unloadAll worker-dispatch guard in `unloadModelAsync`,
- * so a model of that category living in a BackendWorker (e.g. ONNX embeddings
- * in the onnx worker) would stay loaded while the main-thread adapters report
- * success. Dispatch the same category request to every active worker that owns
- * a model of the requested category, then drop those ownership records.
- */
-async function unloadCategoryAcrossWorkers(request: ModelUnloadRequest): Promise<void> {
-  if (request.modelId || request.unloadAll) return;
+/** Whether an unload request covers a model that lives in a BackendWorker. */
+function unloadCoversWorkerModel(request: ModelUnloadRequest, modelId: string): boolean {
+  if (request.unloadAll) return true;
+  if (request.modelId) return request.modelId === modelId;
   const { category } = request;
-  if (category === undefined || category === ModelCategoryEnum.MODEL_CATEGORY_UNSPECIFIED) return;
+  return category !== undefined
+    && category !== ModelCategoryEnum.MODEL_CATEGORY_UNSPECIFIED
+    && safeGetModelSnapshot(modelId)?.category === category;
+}
 
+/**
+ * Send an unload to every BackendWorker that owns a model it covers, and
+ * return what those workers report.
+ *
+ * Each worker has its own `g_loaded` map, invisible to the main-thread
+ * modules, so only the worker can say whether its model was unloaded.
+ */
+async function unloadAcrossWorkers(
+  request: ModelUnloadRequest,
+): Promise<Array<ModelUnloadResult | null>> {
   const idsByBackend = new Map<'llamacpp' | 'onnx', string[]>();
-  for (const owned of listBackendWorkerOwnedModels()) {
-    if (safeGetModelSnapshot(owned.modelId)?.category !== category) continue;
-    const ids = idsByBackend.get(owned.backendId) ?? [];
-    ids.push(owned.modelId);
-    idsByBackend.set(owned.backendId, ids);
+  for (const { modelId, backendId } of listBackendWorkerOwnedModels()) {
+    if (!unloadCoversWorkerModel(request, modelId)) continue;
+    idsByBackend.set(backendId, [...(idsByBackend.get(backendId) ?? []), modelId]);
   }
-  if (idsByBackend.size === 0) return;
 
-  const requestBytes = ModelUnloadRequestCodec.encode(request).finish();
-  for (const [backendId, modelIds] of idsByBackend) {
+  const results: Array<ModelUnloadResult | null> = [];
+  let firstError: unknown;
+  for (const [backendId, ownedIds] of idsByBackend) {
     const host = getActiveBackendWorkerHost(backendId);
     if (!host) continue;
-    await host.unloadModel(backendId === 'onnx' ? 'stt' : 'llm', { requestBytes });
-    for (const modelId of modelIds) clearModelOwnedByBackendWorker(modelId, backendId);
+    try {
+      const requestBytes = ModelUnloadRequestCodec.encode(request).finish();
+      const response = await host.unloadModel(
+        backendId === 'onnx' ? 'stt' : 'llm',
+        { requestBytes },
+      ) as { resultBytes?: Uint8Array } | undefined;
+      const result = response?.resultBytes
+        ? ModelUnloadResultCodec.decode(response.resultBytes)
+        : null;
+      results.push(result);
+      for (const modelId of new Set([...ownedIds, ...(result?.unloadedModelIds ?? [])])) {
+        clearModelOwnedByBackendWorker(modelId, backendId);
+        // A worker load also records the main-thread module it was routed through.
+        const module = getModuleForModel(modelId);
+        if (module) recordModelLifecycle(modelId, module, false);
+      }
+    } catch (error) {
+      firstError ??= error;
+    }
   }
+  if (firstError !== undefined) throw firstError;
+  return results;
 }
 
 async function resolveLocalPathFromOpfs(model: ModelInfo): Promise<string | null> {
@@ -1118,32 +1141,14 @@ export const WebModelLifecycle = {
   },
 
   async unloadModelAsync(request: ModelUnloadRequest): Promise<ModelUnloadResult | null> {
-    const backendId = request.modelId && isModelOwnedByBackendWorker(request.modelId, 'onnx')
-      ? 'onnx'
-      : 'llamacpp';
-    const host = getActiveBackendWorkerHost(backendId);
-    if (
-      host
-      && (
-        (request.modelId && isModelOwnedByBackendWorker(request.modelId, backendId))
-        || request.unloadAll
-      )
-    ) {
-      const requestBytes = ModelUnloadRequestCodec.encode(request).finish();
-      await host.unloadModel(backendId === 'onnx' ? 'stt' : 'llm', { requestBytes });
-      if (request.unloadAll) {
-        clearModelOwnedByBackendWorker(undefined, backendId);
-      } else {
-        clearModelOwnedByBackendWorker(request.modelId, backendId);
-      }
-    } else {
-      // Category-only async unloads (no modelId, unloadAll:false) skip the
-      // guard above, so a worker-resident model of that category (e.g. ONNX
-      // embeddings) would stay loaded while main-thread adapters report
-      // success. Fan the category request out to the owning workers too.
-      await unloadCategoryAcrossWorkers(request);
+    const workerResults = await unloadAcrossWorkers(request);
+    // The worker owned this model, so the main-thread modules never had it.
+    if (workerResults.length > 0 && request.modelId && !request.unloadAll) {
+      return aggregateUnloadResults(workerResults);
     }
-    return unloadAcrossAdaptersAsync(request);
+    // Both sides may hold models here. A side with nothing to unload reports
+    // an error, which the aggregate drops once the other side unloaded one.
+    return aggregateUnloadResults([...workerResults, await unloadAcrossAdaptersAsync(request)]);
   },
 
   unloadAllModels(): ModelUnloadResult | null {
