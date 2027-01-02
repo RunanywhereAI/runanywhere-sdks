@@ -73,19 +73,24 @@ std::vector<std::string> parse_query_variants(const std::string& llm_text,
         std::string line = llm_text.substr(pos, eol - pos);
         pos = eol + 1;
 
-        // Strip a leading list marker only: a bullet (-, *) or an explicit
-        // numbered prefix (digits followed by '.' or ')'). Bare leading digits
-        // are kept so variants like "2024 tax deadlines" survive intact.
+        // A dash or period before a digit can be a sign or decimal point.
+        // Keep compact list markers such as "-query" and "1)query" working.
+        const auto digit_at = [&](size_t i) {
+            return i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]));
+        };
         size_t s = 0;
         while (s < line.size() && std::isspace(static_cast<unsigned char>(line[s])))
             ++s;
-        if (s < line.size() && (line[s] == '-' || line[s] == '*')) {
+        const bool negative_number = s < line.size() && line[s] == '-' &&
+                                     (digit_at(s + 1) || (line[s + 1] == '.' && digit_at(s + 2)));
+        if (s < line.size() && (line[s] == '*' || (line[s] == '-' && !negative_number))) {
             ++s;
         } else {
             size_t d = s;
-            while (d < line.size() && std::isdigit(static_cast<unsigned char>(line[d])))
+            while (digit_at(d))
                 ++d;
-            if (d > s && d < line.size() && (line[d] == '.' || line[d] == ')'))
+            if (d > s && d < line.size() &&
+                (line[d] == ')' || (line[d] == '.' && !digit_at(d + 1))))
                 s = d + 1;
         }
         while (s < line.size() && std::isspace(static_cast<unsigned char>(line[s])))
