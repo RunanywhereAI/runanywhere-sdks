@@ -260,9 +260,6 @@ typedef RacSttTranscribeStreamProtoDart =
       ffi.Pointer<ffi.Void>,
     );
 
-typedef RacTtsProtoChunkCallbackNative =
-    ffi.Void Function(ffi.Pointer<ffi.Uint8>, ffi.Size, ffi.Pointer<ffi.Void>);
-
 typedef RacTtsSynthesizeProtoNative =
     ffi.Int32 Function(
       ffi.Pointer<ffi.Void>,
@@ -278,25 +275,6 @@ typedef RacTtsSynthesizeProtoDart =
       ffi.Pointer<ffi.Uint8>,
       int,
       ffi.Pointer<RacProtoBuffer>,
-    );
-
-typedef RacTtsSynthesizeStreamProtoNative =
-    ffi.Int32 Function(
-      ffi.Pointer<ffi.Void>,
-      ffi.Pointer<Utf8>,
-      ffi.Pointer<ffi.Uint8>,
-      ffi.Size,
-      ffi.Pointer<ffi.NativeFunction<RacTtsProtoChunkCallbackNative>>,
-      ffi.Pointer<ffi.Void>,
-    );
-typedef RacTtsSynthesizeStreamProtoDart =
-    int Function(
-      ffi.Pointer<ffi.Void>,
-      ffi.Pointer<Utf8>,
-      ffi.Pointer<ffi.Uint8>,
-      int,
-      ffi.Pointer<ffi.NativeFunction<RacTtsProtoChunkCallbackNative>>,
-      ffi.Pointer<ffi.Void>,
     );
 
 /// Native callback signature for `rac_tts_lifecycle_stream_event_callback_fn`.
@@ -1321,14 +1299,6 @@ class RacBindings {
                   RacTtsSynthesizeProtoDart
                 >('rac_tts_component_synthesize_proto'),
           ),
-      rac_tts_component_synthesize_stream_proto =
-          _lookupOptional<RacTtsSynthesizeStreamProtoDart>(
-            () =>
-                lib.lookupFunction<
-                  RacTtsSynthesizeStreamProtoNative,
-                  RacTtsSynthesizeStreamProtoDart
-                >('rac_tts_component_synthesize_stream_proto'),
-          ),
       rac_vad_process_lifecycle_proto =
           _lookupOptional<RacLifecycleRequestProtoDart>(
             () =>
@@ -2062,10 +2032,6 @@ class RacBindings {
           .lookupFunction<RacProtoQuiesceNative, RacProtoQuiesceDart>(
             'rac_stt_proto_quiesce',
           ),
-      rac_tts_proto_quiesce = lib
-          .lookupFunction<RacProtoQuiesceNative, RacProtoQuiesceDart>(
-            'rac_tts_proto_quiesce',
-          ),
       rac_vad_proto_quiesce = lib
           .lookupFunction<RacProtoQuiesceNative, RacProtoQuiesceDart>(
             'rac_vad_proto_quiesce',
@@ -2204,9 +2170,6 @@ class RacBindings {
   final RacLifecycleRequestProtoDart? rac_tts_synthesize_lifecycle_proto;
 
   final RacTtsSynthesizeProtoDart? rac_tts_component_synthesize_proto;
-
-  final RacTtsSynthesizeStreamProtoDart?
-  rac_tts_component_synthesize_stream_proto;
 
   final RacLifecycleRequestProtoDart? rac_vad_process_lifecycle_proto;
 
@@ -2558,9 +2521,6 @@ class RacBindings {
 
   /// `rac_stt_proto_quiesce` — spin-wait STT stream dispatches to drain.
   final RacProtoQuiesceDart rac_stt_proto_quiesce;
-
-  /// `rac_tts_proto_quiesce` — spin-wait TTS stream dispatches to drain.
-  final RacProtoQuiesceDart rac_tts_proto_quiesce;
 
   /// `rac_vad_proto_quiesce` — spin-wait VAD activity dispatches to drain.
   final RacProtoQuiesceDart rac_vad_proto_quiesce;
