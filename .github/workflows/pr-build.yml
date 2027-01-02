@@ -291,6 +291,23 @@ jobs:
           python -m build --sdist -o wheelhouse
           $ver = (Get-Content ..\..\core\VERSION -Raw).Trim()
           python scripts/validate_public_packages.py --dist wheelhouse --expected-version $ver
+      - name: Smoke test base wheel (no extras)
+        shell: pwsh
+        working-directory: bindings/python
+        run: |
+          $wheel = Get-ChildItem wheelhouse/*.whl | Select-Object -First 1
+          $venv = Join-Path $env:RUNNER_TEMP "ra-base-wheel"
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $py = Join-Path $venv "Scripts\python.exe"
+          & $py -m pip install $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tmp = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\ra-base-tests" -Force
+          Copy-Item tests -Destination $tmp -Recurse -Force
+          Set-Location $tmp
+          & $py tests\smoke_base_wheel.py
       - name: Install + hermetic tests
         shell: pwsh
         working-directory: bindings/python
@@ -355,6 +372,17 @@ jobs:
           python -m build --sdist -o wheelhouse
           ver="$(tr -d '[:space:]' < ../../core/VERSION)"
           python scripts/validate_public_packages.py --dist wheelhouse --expected-version "$ver"
+      - name: Smoke test base wheel (no extras)
+        working-directory: bindings/python
+        run: |
+          wheel="$(ls wheelhouse/*.whl | head -1)"
+          venv="$RUNNER_TEMP/ra-base-wheel"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install "$wheel"
+          "$venv/bin/python" -m pip check
+          tmp="$RUNNER_TEMP/ra-base-tests"; mkdir -p "$tmp"
+          cp -r tests "$tmp/tests"
+          cd "$tmp" && "$venv/bin/python" tests/smoke_base_wheel.py
       - name: Install + hermetic tests
         working-directory: bindings/python
         run: |

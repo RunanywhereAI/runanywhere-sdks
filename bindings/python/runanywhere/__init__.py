@@ -178,8 +178,8 @@ def initialize(
             ``DEVELOPMENT`` sends usage telemetry without an account when there is no key,
             to ``base_url`` or the URL built into the wheel, if it has one.
 
-    Sign-in and telemetry need the ``rag`` extra (protobuf). A build without the control
-    plane does neither.
+    Sign-in and telemetry use protobuf, included in the base install. A build
+    without the control plane does neither.
 
     Raises:
         SDKException: the native library cannot be loaded or initialized, or ``reset()`` still
@@ -273,8 +273,8 @@ def capabilities() -> SDKCapabilities:
         UnavailableCapability(
             name="tts.speak",
             reason=(
-                "the Python SDK has no audio output device (numpy is its only runtime "
-                "dependency); use tts.synthesize and play the bytes yourself"
+                "the Python SDK has no audio output device; use tts.synthesize "
+                "and play the bytes yourself"
             ),
         ),
         UnavailableCapability(

@@ -27,19 +27,21 @@ On Linux, `pip install ./bindings/python` does not bundle the shared ONNX Runtim
 
 On Windows, use `python` in place of `python3`, and run the codegen from Git Bash as `PYTHON_BIN=python ./idl/codegen/generate_all.sh --only python` so it uses the interpreter that has `grpcio-tools`. The Sherpa-ONNX script is `core\scripts\windows\download-sherpa-onnx.bat`. Also, `pip install ./bindings/python` skips the step that copies `onnxruntime.dll` and `sherpa-onnx-c-api.dll` into the package. Build a wheel and repair it with `delvewheel` instead, as the `python-windows` job in [`pr-build.yml`](../../.github/workflows/pr-build.yml) does; [PACKAGING.md](PACKAGING.md) has the details.
 
-Python **3.9+** and `numpy >= 1.21` are required.
+Python **3.9+**, `numpy >= 1.21` and `protobuf >= 5.29, < 7` are required; pip installs both dependencies.
 
-Optional extras (on Windows and Linux, install extras from the repaired wheel — installing from `./bindings/python[...]` replaces it with an unrepaired build):
+The local OpenAI-compatible server remains an optional extra (on Windows and Linux, install
+extras from the repaired wheel — installing from `./bindings/python[...]` replaces it with
+an unrepaired build):
 
 ```bash
 # macOS (Apple Silicon)
-python3 -m pip install "./bindings/python[rag]"      # RAG / document Q&A
-python3 -m pip install "./bindings/python[server]"   # OpenAI-compatible local server
+python3 -m pip install "./bindings/python[server]"
 
 # Windows (use python) and Linux
-python3 -m pip install "<repaired wheel>[rag]"
 python3 -m pip install "<repaired wheel>[server]"
 ```
+
+Existing `[rag]` install commands remain valid; protobuf is included in the base install.
 
 ## Quick start
 
@@ -143,8 +145,7 @@ with ra.voice.create_session(
 `ra.lora.apply` takes the path of an adapter for the loaded LLM. `ra.rerank` raises
 `SDKException`, and so does `ra.images` in a build without the CoreML backend.
 `ra.capabilities()` lists what your build has. Text generation, `ra.vad` and `ra.lora` need the
-protobuf runtime, which `runanywhere[rag]` installs. `grpcio-tools` from the install above has it
-too.
+protobuf runtime, which is installed with the base package.
 
 ## Embeddings and RAG
 
@@ -160,7 +161,7 @@ with ra.rag.open(ModelRef("minilm"), ModelRef("qwen2.5-0.5b")) as session:
     print(session.query("What is the capital of France?").answer)
 ```
 
-Install `runanywhere[rag]` for RAG support.
+RAG requires a native build with the RAG backend; the Python protobuf runtime is included by default.
 
 ## Models
 
@@ -194,8 +195,8 @@ ra.models.register(
 
 `models.refresh()` is best-effort and returns `None`; it is a no-op before initialization.
 An older native extension without `rac_model_registry_refresh_proto` raises
-`SDKException` with `NOT_IMPLEMENTED`. Install `runanywhere[rag]` to enable its
-protobuf-backed native registry bridge. Setting `prune_orphans=True` clears download state
+`SDKException` with `NOT_IMPLEMENTED`. The protobuf runtime is included with the
+base package. Setting `prune_orphans=True` clears download state
 for models whose recorded path no longer exists, or still exists but holds no finished artifact
 or fails the completeness check; it never deletes files, and warns if the platform adapter lacks
 `file_exists`.
@@ -259,11 +260,11 @@ raises rather than being silently ignored.
 - Prompts, responses, audio, and images never leave the host during inference.
 - Pass `api_key` + an `https://` `base_url` (production) and `initialize` runs the two-phase control-plane
   handshake — authenticate, then flush telemetry. HTTP uses a stdlib-`urllib` transport (no
-  libcurl / third-party client), so the wheel stays dependency-free. Without credentials
+  libcurl / third-party client). Without credentials
   `initialize` does no network work, unless you pass `environment=ra.Environment.DEVELOPMENT`:
   that sends usage telemetry without an account, to `base_url` or the URL built into the wheel.
-  A wheel built without `STAGING_BASE_URL` has none and sends nothing. Both need the `rag` extra
-  (protobuf).
+  A wheel built without `STAGING_BASE_URL` has none and sends nothing. Both use the base
+  protobuf runtime.
 
 ## Support
 

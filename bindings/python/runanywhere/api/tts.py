@@ -112,8 +112,8 @@ class Tts:
         """
         raise SDKException.unsupported_capability(
             "tts.speak",
-            "the Python SDK has no audio output device (numpy is its only runtime "
-            "dependency) and native/module.cpp binds no rac_tts_platform_synthesize; use "
+            "the Python SDK has no audio output device and native/module.cpp binds "
+            "no rac_tts_platform_synthesize; use "
             "synthesize() and play the bytes with your own audio stack",
         )
 

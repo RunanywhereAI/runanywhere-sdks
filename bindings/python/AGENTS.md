@@ -100,7 +100,8 @@ bindings/python/
 └── tests/                     # pure-Python pytest suite (fakes the core)
 ```
 
-Python target **3.9+**. Runtime dependency: `numpy>=1.21` only. All HTTP is stdlib `urllib` —
+Python target **3.9+**. Runtime dependencies: `numpy>=1.21` and `protobuf>=5.29,<7`. All HTTP is
+stdlib `urllib` —
 do NOT add a third-party HTTP client. `server/` is the sole exception, needing the optional
 `[server]` extra (fastapi/uvicorn); `tests/test_server.py` gates itself with
 `pytest.importorskip("fastapi")`.
