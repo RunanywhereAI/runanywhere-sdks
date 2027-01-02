@@ -278,7 +278,8 @@ Option A steps above in one job with the repository secrets below:
 gh workflow run maven-central-publish.yml -R RunanywhereAI/runanywhere-sdks \
   -f version=0.21.1 -f dry_run=true
 
-# Publish (after release.yml has published the GitHub Release v0.21.1):
+# Publish (after the GitHub Release v0.21.1 is published; release.yml creates
+# it as a draft, and the workflow refuses a draft):
 gh workflow run maven-central-publish.yml -R RunanywhereAI/runanywhere-sdks \
   -f version=0.21.1 -f dry_run=false
 ```

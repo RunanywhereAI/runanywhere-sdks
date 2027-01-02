@@ -290,7 +290,7 @@ jobs:
             echo "::error::Unexpected HTTP $code from the OSSRH repository search"
             exit 1
           fi
-          open_count="$(jq '.repositories | length' "$RUNNER_TEMP/repos.json")"
+          open_count="$(jq 'if (.repositories | type) == "array" then .repositories | length else error("no repositories array") end' "$RUNNER_TEMP/repos.json")"
           echo "Repositories already open for this runner IP: $open_count"
           if [ "$open_count" != 0 ]; then
             jq '.repositories' "$RUNNER_TEMP/repos.json"
