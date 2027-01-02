@@ -457,30 +457,76 @@ bool validate_stt_stream_event(const runanywhere::v1::STTStreamEvent& event) {
     }
 }
 
-// Engines read raw audio as 16-bit samples whatever the request says, so float
-// audio is converted here, before it reaches one.
-rac_result_t convert_float_audio_to_pcm16(runanywhere::v1::STTAudioSource* audio) {
-    if (audio->encoding() != runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE) {
+// All raw recordings reach engines as mono PCM16. Convert float samples and
+// downmix interleaved channels at this boundary, before dispatch or duration
+// estimation. Encoded containers are decoded by the existing engine path.
+rac_result_t normalize_stt_audio(runanywhere::v1::STTAudioSource* audio) {
+    if (audio->encoding() == runanywhere::v1::AUDIO_ENCODING_CONTAINER) {
         return RAC_SUCCESS;
     }
-    const std::string& bytes = audio->audio_data();
-    if (bytes.size() % sizeof(float) != 0) {
+    if (audio->channels() < 0) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
+    const bool is_float = audio->encoding() == runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE;
+    const auto format = audio->audio_format();
+    if (!is_float && format != runanywhere::v1::AUDIO_FORMAT_UNSPECIFIED &&
+        format != runanywhere::v1::AUDIO_FORMAT_PCM &&
+        format != runanywhere::v1::AUDIO_FORMAT_PCM_S16LE) {
+        return RAC_SUCCESS;
+    }
+    const size_t channels = audio->channels() > 0 ? static_cast<size_t>(audio->channels()) : 1;
+    const size_t sample_width = is_float ? sizeof(float) : sizeof(int16_t);
+    const std::string& bytes = audio->audio_data();
+    const size_t samples = bytes.size() / sample_width;
+    if (bytes.size() % sample_width != 0 || samples % channels != 0) {
+        return RAC_ERROR_INVALID_ARGUMENT;
+    }
+    if (!is_float && channels == 1) {
+        return RAC_SUCCESS;
+    }
+
+    const size_t frames = samples / channels;
     try {
-        std::vector<float> samples(bytes.size() / sizeof(float));
-        std::memcpy(samples.data(), bytes.data(), bytes.size());
-        std::vector<int16_t> pcm16(samples.size());
-        const rac_result_t rc =
-            rac_audio_float32_to_pcm16(samples.data(), samples.size(), pcm16.data());
-        if (rc != RAC_SUCCESS) {
-            return rc;
+        std::vector<int16_t> pcm16(frames);
+        if (is_float) {
+            std::vector<float> mono(frames);
+            if (channels == 1) {
+                std::memcpy(mono.data(), bytes.data(), bytes.size());
+            } else {
+                for (size_t frame = 0; frame < frames; ++frame) {
+                    double sum = 0.0;
+                    for (size_t channel = 0; channel < channels; ++channel) {
+                        float sample;
+                        const size_t offset = (frame * channels + channel) * sizeof(sample);
+                        std::memcpy(&sample, bytes.data() + offset, sizeof(sample));
+                        sum += sample;
+                    }
+                    mono[frame] = static_cast<float>(sum / static_cast<double>(channels));
+                }
+            }
+            const rac_result_t rc =
+                rac_audio_float32_to_pcm16(mono.data(), mono.size(), pcm16.data());
+            if (rc != RAC_SUCCESS) {
+                return rc;
+            }
+        } else {
+            for (size_t frame = 0; frame < frames; ++frame) {
+                int64_t sum = 0;
+                for (size_t channel = 0; channel < channels; ++channel) {
+                    int16_t sample;
+                    const size_t offset = (frame * channels + channel) * sizeof(sample);
+                    std::memcpy(&sample, bytes.data() + offset, sizeof(sample));
+                    sum += sample;
+                }
+                pcm16[frame] = static_cast<int16_t>(sum / static_cast<int64_t>(channels));
+            }
         }
         audio->set_audio_data(pcm16.data(), pcm16.size() * sizeof(int16_t));
     } catch (const std::bad_alloc&) {
         return RAC_ERROR_OUT_OF_MEMORY;
     }
     audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE);
+    audio->set_channels(1);
     return RAC_SUCCESS;
 }
 
@@ -1372,10 +1418,10 @@ extern "C" rac_result_t rac_stt_component_transcribe_proto(rac_handle_t handle,
         return rac_proto_buffer_set_error(out_result, RAC_ERROR_INVALID_ARGUMENT,
                                           "STTTranscriptionRequest requires inline audio bytes");
     }
-    const rac_result_t convert_rc = convert_float_audio_to_pcm16(request.mutable_audio());
+    const rac_result_t convert_rc = normalize_stt_audio(request.mutable_audio());
     if (convert_rc != RAC_SUCCESS) {
         return rac_proto_buffer_set_error(out_result, convert_rc,
-                                          "STT PCM_F32_LE audio could not be converted");
+                                          "STT raw PCM audio could not be normalized");
     }
     const std::string& audio_bytes = request.audio().audio_data();
     const void* audio_data = audio_bytes.data();
@@ -1448,7 +1494,7 @@ extern "C" rac_result_t rac_stt_component_transcribe_stream_proto(
     if (request.audio().audio_data().empty()) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
-    const rac_result_t convert_rc = convert_float_audio_to_pcm16(request.mutable_audio());
+    const rac_result_t convert_rc = normalize_stt_audio(request.mutable_audio());
     if (convert_rc != RAC_SUCCESS) {
         return convert_rc;
     }
@@ -1770,10 +1816,10 @@ rac_result_t parse_stt_request(const uint8_t* request_proto_bytes, size_t reques
         return rac_proto_buffer_set_error(out_error, RAC_ERROR_INVALID_ARGUMENT,
                                           "STTTranscriptionRequest.audio.audio_data is required");
     }
-    const rac_result_t convert_rc = convert_float_audio_to_pcm16(out_request->mutable_audio());
+    const rac_result_t convert_rc = normalize_stt_audio(out_request->mutable_audio());
     if (convert_rc != RAC_SUCCESS) {
         return rac_proto_buffer_set_error(out_error, convert_rc,
-                                          "STT PCM_F32_LE audio could not be converted");
+                                          "STT raw PCM audio could not be normalized");
     }
     return RAC_SUCCESS;
 }
@@ -1972,7 +2018,7 @@ rac_result_t rac_stt_transcribe_stream_lifecycle_proto(
     if (!request.has_audio() || request.audio().audio_data().empty()) {
         return RAC_ERROR_INVALID_ARGUMENT;
     }
-    rac_result_t rc = convert_float_audio_to_pcm16(request.mutable_audio());
+    rac_result_t rc = normalize_stt_audio(request.mutable_audio());
     if (rc != RAC_SUCCESS) {
         return rc;
     }
