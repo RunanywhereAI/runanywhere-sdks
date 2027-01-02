@@ -185,13 +185,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # release.yml creates drafts; only a published release counts.
+          is_draft="$(gh release view "v$SDK_VERSION" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" != false ]; then
+            echo "::error::GitHub Release v$SDK_VERSION is a draft (isDraft=$is_draft); publish it first"
+            exit 1
+          fi
           natives="$RUNNER_TEMP/android-natives"
           mkdir -p "$natives"
           for abi in arm64-v8a armeabi-v7a x86_64; do
             name="RACommons-android-${abi}-v${SDK_VERSION}.zip"
             gh release download "v$SDK_VERSION" -R "$GITHUB_REPOSITORY" \
               -p "$name" -p "$name.sha256" -D "$natives"
-            (cd "$natives" && sha256sum -c "$name.sha256")
+            # The sidecar must hold exactly one entry, for THIS archive.
+            # sha256sum -c alone trusts the filename inside the sidecar, so a
+            # sidecar naming another archive would verify that one instead.
+            if [ "$(grep -c . "$natives/$name.sha256")" != 1 ]; then
+              echo "::error::$name.sha256 must contain exactly one checksum line"
+              exit 1
+            fi
+            read -r want listed < "$natives/$name.sha256"
+            listed="${listed#\*}"
+            if [ "$listed" != "$name" ] || [[ ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::$name.sha256 does not name $name with a sha256 (names '$listed')"
+              exit 1
+            fi
+            got="$(sha256sum "$natives/$name" | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::$name sha256 is $got, release sidecar says $want"
+              exit 1
+            fi
+            echo "$name: sha256 $got matches the release sidecar"
           done
           echo "NATIVES_DIR=$natives" >> "$GITHUB_ENV"
 
@@ -282,19 +306,29 @@ jobs:
           # signing and before upload.
           set -euo pipefail
 
-          # Every signature written in this run verifies. Each publication
-          # signs its AAR, POM, Gradle module and sources JAR.
-          signatures="$(find build modules/runanywhere-core-llamacpp/build modules/runanywhere-core-onnx/build \
-            -name '*.asc' -newer "$GNUPGHOME/gpg.conf" | sort)"
-          echo "$signatures"
-          for sig in $signatures; do
-            gpg --batch --verify "$sig" "${sig%.asc}"
+          # Every signature written in this run verifies, and each of the
+          # three publications signed its AAR, POM, Gradle module and
+          # sources JAR (at least 4 per publication, not 12 in aggregate).
+          for dir in build modules/runanywhere-core-llamacpp/build modules/runanywhere-core-onnx/build; do
+            signatures="$(find "$dir" -name '*.asc' -newer "$GNUPGHOME/gpg.conf" | sort)"
+            echo "$signatures"
+            for sig in $signatures; do
+              gpg --batch --verify "$sig" "${sig%.asc}"
+            done
+            # maven-publish writes the POM as pom-default.xml and the Gradle
+            # module as module.json under build/publications/release.
+            for kind in 'AAR:\.aar\.asc$' 'POM:pom-default\.xml\.asc$' 'module:module\.json\.asc$' 'sources JAR:\.jar\.asc$'; do
+              if ! grep -Eq "${kind#*:}" <<<"$signatures"; then
+                echo "::error::No verified ${kind%%:*} signature under $dir"
+                exit 1
+              fi
+            done
+            count="$(grep -c . <<<"$signatures" || true)"
+            if [ "$count" -lt 4 ]; then
+              echo "::error::Expected at least 4 signatures under $dir, found $count"
+              exit 1
+            fi
           done
-          count="$(grep -c . <<<"$signatures" || true)"
-          if [ "$count" -lt 12 ]; then
-            echo "::error::Expected at least 12 signatures, found $count"
-            exit 1
-          fi
 
           # The native libraries in each AAR are exactly the released ones:
           # same file list (any ABI), same bytes, 54 in total.
