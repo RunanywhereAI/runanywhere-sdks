@@ -70,9 +70,12 @@ Gotchas not obvious from that diagram:
    Every callback that commons keeps (log, SDK events, download progress, telemetry) and
    every high-risk proto stream (LLM/VLM/STT/TTS/voice-agent) is a C function of the plugin
    that posts to a Dart port, fanned out with broadcast `StreamController`s (`dart:async`,
-   never rxdart — it is not a dependency). The exception is `synthesizeStreamProto`: commons
-   calls it back only inside the native call, on the same thread, so it has a
-   `NativeCallable.isolateLocal`. Never give commons a `NativeCallable` or a
+   never rxdart — it is not a dependency). Two places still use `NativeCallable.isolateLocal`,
+   which aborts the app when it is called from any other thread than the one of its isolate:
+   the tool-calling session worker, which is safe because commons queues the events and sends
+   them from `create` / `step` on the calling thread, and `synthesizeStreamProto`, which has
+   no caller and is not safe with an engine that answers from its own thread (MLX does). Use
+   `synthesizeStreamLifecycleProto` for speech streams. Never give commons a `NativeCallable` or a
    `Pointer.fromFunction` that a native thread may call later — see "Streaming Callbacks:
    Native-Port Helpers" below for why and how.
 2. **Two-phase init, Phase 2 is genuinely fire-and-forget.** It's assigned to
