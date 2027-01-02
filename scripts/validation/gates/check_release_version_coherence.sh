@@ -312,7 +312,11 @@ for package_json in \
   bindings/electron/packages/sherpa/package.json; do
   expect_literal "${package_json}" "\"version\": \"${VERSION}\""
   expect_literal "${package_json}" "\"@runanywhere/electron\": \">=${VERSION} <1\""
+  expect_literal "${package_json%package.json}package-lock.json" \
+    "\"@runanywhere/electron\": \">=${VERSION} <1\""
 done
+expect_count "bindings/electron/package-lock.json" \
+  "\"@runanywhere/proto-ts\": \"^${VERSION}\"" 1
 
 for package_json in \
   bindings/react-native/package.json \
