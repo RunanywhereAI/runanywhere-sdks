@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import json
+import shutil
 import tarfile
 import threading
 import urllib.error
@@ -79,19 +80,82 @@ def _path_size(path: str) -> int:
         return 0
 
 
-def model_status(model_id: str, entry: CatalogEntry) -> ModelStatus:
-    """Downloaded state + on-disk size of one catalog model."""
-    if entry.path is not None:
-        return ModelStatus(downloaded=path_exists(entry.path), size_bytes=_path_size(entry.path))
-    directory = os.path.join(models_root(), model_id)
+def _source_file(path: str) -> str:
+    """
+    Where the source of ``path`` is kept. The core skips ``._`` names when it looks for a model.
+    The engines do not, and sherpa takes any name with ``tokens`` and ``.txt`` in it for the
+    tokens, so only a digest of the name is used.
+    """
+    folder, name = os.path.split(path)
+    return os.path.join(folder, f"._{_short_hash(name)}.source")
+
+
+def _save_source(path: str, source: str) -> None:
+    """Keep what ``path`` was downloaded from. Only a digest: an address can have a token in it."""
+    with open(_source_file(path), "w", encoding="utf-8") as f:
+        f.write(_short_hash(source))
+
+
+def _is_from(path: str, source: str) -> bool:
+    """Was ``path`` downloaded from ``source``? Yes when nothing says where it came from."""
+    try:
+        with open(_source_file(path), encoding="utf-8") as f:
+            return f.read() == _short_hash(source)
+    except OSError:
+        return True
+
+
+def _adopt(path: str, source: str) -> None:
+    """Take a file from before sources were kept as one from ``source``, to notice the next one."""
+    if not os.path.exists(_source_file(path)):
+        try:
+            _save_source(path, source)
+        except OSError:  # a folder that is read-only still has a model to load
+            pass
+
+
+def _extracted(directory: str, entry: CatalogEntry) -> str:
+    """What an archive leaves in ``directory``: its primary, or the folder that has it."""
+    return os.path.join(directory, os.path.normpath(entry.primary).split(os.sep)[0])
+
+
+def _archive_source(entry: CatalogEntry) -> str:
+    return " ".join(f.url for f in entry.files)
+
+
+def has_files(directory: str, entry: CatalogEntry) -> bool:
+    """Are the files of ``entry`` in ``directory``, from its own addresses or from older ones?"""
     # Archives: the extracted primary is the completeness signal (the .tar.bz2 is
     # removed after extract). Everything else: EVERY file must be present — a VLM
     # missing its mmproj, or an embedder missing vocab.txt, is not loadable, so a
     # primary-only check would wrongly report it downloaded.
     if entry.archive:
-        downloaded = path_exists(os.path.join(directory, entry.primary))
-    else:
-        downloaded = all(path_exists(os.path.join(directory, f.name)) for f in entry.files)
+        return path_exists(os.path.join(directory, entry.primary))
+    return all(path_exists(os.path.join(directory, f.name)) for f in entry.files)
+
+
+def _addresses(entry: CatalogEntry) -> dict[str, str]:
+    """The address of each file by its name. Of two files with one name, the first is the one."""
+    addresses: dict[str, str] = {}
+    for f in entry.files:
+        addresses.setdefault(f.name, f.url)
+    return addresses
+
+
+def _has_own_sources(directory: str, entry: CatalogEntry) -> bool:
+    if entry.archive:
+        return _is_from(_extracted(directory, entry), _archive_source(entry))
+    return all(
+        _is_from(os.path.join(directory, name), url) for name, url in _addresses(entry).items()
+    )
+
+
+def model_status(model_id: str, entry: CatalogEntry) -> ModelStatus:
+    """Downloaded state + on-disk size of one catalog model."""
+    if entry.path is not None:
+        return ModelStatus(downloaded=path_exists(entry.path), size_bytes=_path_size(entry.path))
+    directory = os.path.join(models_root(), model_id)
+    downloaded = has_files(directory, entry) and _has_own_sources(directory, entry)
     return ModelStatus(downloaded=downloaded, size_bytes=_dir_size(directory))
 
 
@@ -122,10 +186,11 @@ def download_file(
     restart if the server ignores Range, and finalizes on 416 when the part is already
     complete). A failed attempt LEAVES the ``.part`` so the next call can resume — a
     ``.part`` is only ever renamed after a completeness check, never loaded directly.
+    A ``.part`` from another URL is not resumed: its bytes belong to another file.
     """
     tmp = dest + ".part"
     try:
-        start_at = os.path.getsize(tmp)
+        start_at = os.path.getsize(tmp) if _is_from(tmp, url) else 0
     except OSError:
         start_at = 0
 
@@ -135,6 +200,8 @@ def download_file(
         # 416) rather than refetching.
         try:
             os.replace(tmp, dest)
+            _save_source(dest, url)
+            _remove(_source_file(tmp))
         except OSError as e:
             raise SDKException.storage_error(f"failed to finalize {dest}", cause=e) from e
 
@@ -187,6 +254,7 @@ def download_file(
         with open(tmp, "ab" if resuming else "wb") as out:
             if not resuming:
                 out.truncate(0)
+                _save_source(tmp, url)
             while True:
                 try:
                     chunk = resp.read(_CHUNK)
@@ -221,6 +289,14 @@ def download_file(
                 f"incomplete download for {url}: got {received} of {total} bytes"
             )
     finalize()
+
+
+def _remove(path: str) -> None:
+    """Remove a file, or a folder with all its files. Nothing to do when there is none."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
 
 
 def _http_error(e: urllib.error.HTTPError, url: str) -> SDKException:
@@ -277,6 +353,10 @@ class _DownloadState:
 
 _IN_FLIGHT: dict[str, _DownloadState] = {}
 
+# One call at a time in each model folder: another one would take a file whose source is not saved
+# yet for its own, or remove a folder that is being extracted.
+_MODEL_LOCKS: dict[str, threading.Lock] = {}
+
 
 def _download_once(
     url: str, dest: str, on_progress: Callable[[DownloadProgress], None] | None
@@ -307,6 +387,59 @@ def _download_once(
         with _IN_FLIGHT_LOCK:
             state.event.set()
             _IN_FLIGHT.pop(dest, None)
+
+
+def _download_from(
+    url: str, dest: str, on_progress: Callable[[DownloadProgress], None] | None
+) -> None:
+    """Download ``dest``, unless it is there and came from ``url``."""
+    if not (os.path.exists(dest) and _is_from(dest, url)):
+        _download_once(url, dest, on_progress)
+    _adopt(dest, url)
+
+
+def _resolve_archive(
+    entry: CatalogEntry,
+    model_dir: str,
+    on_progress: Callable[[DownloadProgress], None] | None,
+) -> None:
+    """Download and extract the archives of ``entry``, unless its primary came from them."""
+    primary = os.path.join(model_dir, entry.primary)
+    extracted, source = _extracted(model_dir, entry), _archive_source(entry)
+    is_old = os.path.exists(primary) and not _is_from(extracted, source)
+    for f in entry.files:
+        # For archives, "done" means the EXTRACTED primary exists — gating on the
+        # downloaded .tar.bz2 alone would skip forever after a failed extract.
+        if os.path.exists(primary) and not is_old:
+            continue
+        dest = os.path.join(model_dir, f.name)
+        _download_from(f.url, dest, on_progress)
+        if is_old:
+            # From here to the end the folder is not complete, so it has the source of no version.
+            _save_source(extracted, "")
+            _remove_extracted(extracted, model_dir)
+            is_old = False
+        _extract_tar_bz2(dest, model_dir)
+        # Drop the archive so it isn't kept (and double-counted by _dir_size) forever.
+        try:
+            os.remove(dest)
+            os.remove(_source_file(dest))
+        except OSError:
+            pass
+    if _is_from(extracted, source):
+        _adopt(extracted, source)
+    else:
+        _save_source(extracted, source)
+
+
+def _remove_extracted(extracted: str, model_dir: str) -> None:
+    # A primary like "." or "../x" must not take more than the files of this model with it.
+    if os.path.dirname(os.path.realpath(extracted)) != os.path.realpath(model_dir):
+        return
+    try:
+        _remove(extracted)
+    except OSError as e:
+        raise SDKException.storage_error(f"failed to remove {extracted}", cause=e) from e
 
 
 _RE_URL = re.compile(r"^https?://", re.IGNORECASE)
@@ -583,23 +716,14 @@ def resolve_model(
         return resolve_local(id_or_path, entry.type, entry.path)
     model_dir = os.path.join(root, id_or_path)
     os.makedirs(model_dir, exist_ok=True)
-    for f in entry.files:
-        dest = os.path.join(model_dir, f.name)
+    with _IN_FLIGHT_LOCK:
+        lock = _MODEL_LOCKS.setdefault(model_dir, threading.Lock())
+    with lock:
         if entry.archive:
-            # For archives, "done" means the EXTRACTED primary exists — gating on the
-            # downloaded .tar.bz2 alone would skip forever after a failed extract.
-            if os.path.exists(os.path.join(model_dir, entry.primary)):
-                continue
-            if not os.path.exists(dest):
-                _download_once(f.url, dest, on_progress)
-            _extract_tar_bz2(dest, model_dir)
-            # Drop the archive so it isn't kept (and double-counted by _dir_size) forever.
-            try:
-                os.remove(dest)
-            except OSError:
-                pass
-        elif not os.path.exists(dest):
-            _download_once(f.url, dest, on_progress)
+            _resolve_archive(entry, model_dir, on_progress)
+        else:
+            for name, url in _addresses(entry).items():
+                _download_from(url, os.path.join(model_dir, name), on_progress)
 
     return ResolvedModel(
         id=id_or_path,

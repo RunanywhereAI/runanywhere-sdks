@@ -157,6 +157,8 @@ instead of files. `download.py` is **stdlib-only** (`urllib`): it resolves a cat
 direct http(s) URL, a HuggingFace repo (`owner/repo` or `owner/repo:file.gguf`, auto-picking a
 GGUF + any mmproj + all shards of a split GGUF), or a local path; downloads with resume
 (`.part` + `Range`), reports byte progress, safely extracts `.tar.bz2` archives (path-traversal
-guarded), and dedups concurrent downloads to the same destination. STT/TTS/embedder loads
+guarded), and dedups concurrent downloads to the same destination. A digest of the address is kept
+in a hidden `._<digest of the file name>.source` next to each file, so a model that gets another
+address is downloaded again; a file without one is taken as it is. STT/TTS/embedder loads
 reject URL/HF sources (`assert_remote_supported`) because the remote resolver is
 GGUF/single-file-only.
