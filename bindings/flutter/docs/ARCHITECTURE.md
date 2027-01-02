@@ -51,7 +51,7 @@ bindings/flutter/
     └── runanywhere_qhexrt/          # Qualcomm Hexagon NPU (Android-only)
 ```
 
-Backend packages depend on `runanywhere ^0.21.1`. Source checkouts prefer
+Backend packages depend on `runanywhere ^0.21.2`. Source checkouts prefer
 package-owned XCFramework/JNI staging, while public pub archives omit those
 large binaries and resolve versioned, checksum-verified release archives through
 CocoaPods/SwiftPM on iOS and Gradle on Android. MLX is CocoaPods-only because
@@ -211,7 +211,12 @@ Plus supporting modules:
 3. **Native ports for callbacks.** Log lines, SDK events, download progress,
    telemetry and the proto streams reach Dart through C functions of the
    plugin that post to a Dart port, so C++ background threads can call them at
-   any time, also after the isolate has ended (§10.3).
+   any time, also after the isolate has ended (§10.3). Two
+   places still use `NativeCallable.isolateLocal`, which works only when it is
+   called on its isolate's own thread: the tool-calling session worker (commons
+   queues the events and sends them on the calling thread) and
+   `synthesizeStreamProto`, which has no caller and is not safe with an engine
+   that answers from its own thread, such as MLX.
 
 4. **Two-phase SDK init.** Phase 1 (sync, ~15 steps): load lib → register
    `rac_platform_adapter_t` → `rac_sdk_init_phase1_proto` → configure logging
@@ -470,11 +475,11 @@ lives in the bundled native backend (C++ engines or the Swift MLX runtime).
 
 | Component | Version |
 |-----------|---------|
-| `runanywhere` (Dart) | 0.21.1 |
-| `runanywhere_llamacpp` | 0.21.1 |
-| `runanywhere_mlx` | 0.21.1 |
-| `runanywhere_onnx` | 0.21.1 |
-| `runanywhere_qhexrt` | 0.21.1 |
+| `runanywhere` (Dart) | 0.21.2 |
+| `runanywhere_llamacpp` | 0.21.2 |
+| `runanywhere_mlx` | 0.21.2 |
+| `runanywhere_onnx` | 0.21.2 |
+| `runanywhere_qhexrt` | 0.21.2 |
 | `RACommons` native | 0.1.6 |
 | llama.cpp engine | runanywhere-v1.2.0.1 |
 | ONNX Runtime | 1.28.0 |

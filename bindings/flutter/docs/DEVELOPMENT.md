@@ -49,14 +49,24 @@ end
 
 > **Important:** Without `use_frameworks! :linkage => :static`, you will see "symbol not found" errors at runtime.
 
-**2. Update `ios/Runner/Info.plist`:**
+**2. Update `ios/Flutter/Debug.xcconfig` and `ios/Flutter/Release.xcconfig`:**
+
+Add this line below `#include "Generated.xcconfig"`:
+
+```
+EXCLUDED_ARCHS[sdk=iphonesimulator*]=i386 x86_64
+```
+
+The SDK's iOS libraries have no x86_64 part for the simulator, and Flutter sets the same value without x86_64 in `Generated.xcconfig`. Without this line `flutter build ios --simulator` stops with "Module 'runanywhere_mlx' not found".
+
+**3. Update `ios/Runner/Info.plist`:**
 
 ```xml
 <key>NSMicrophoneUsageDescription</key>
 <string>This app needs microphone access for speech recognition</string>
 ```
 
-**3. Run pod install:**
+**4. Run pod install:**
 
 ```bash
 cd ios && pod install && cd ..
