@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "rac/core/rac_error.h"
+#include "rac/core/rac_logger.h"
 #include "rac/infrastructure/model_management/rac_model_compatibility.h"
+#include "rac/infrastructure/model_management/rac_model_paths.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 
 #ifdef RAC_HAVE_PROTOBUF
@@ -53,6 +55,9 @@ rac_model_registry_handle_t create_registry() {
 }
 
 #ifdef RAC_HAVE_PROTOBUF
+
+using rac::infra::model_registry::detail::RefreshWarningCollector;
+using rac::infra::model_registry::detail::report_refresh_listing_failure;
 
 runanywhere::v1::ModelInfo build_full_model_proto(const std::string& id, const std::string& name,
                                                   const std::string& local_path) {
@@ -935,6 +940,226 @@ runanywhere::v1::ModelInfo prune_model(const std::string& id, const std::string&
     return model;
 }
 
+enum class RescanListingFailure {
+    kNone,
+    kError,
+    kProbeFailure,
+    kFillFailure,
+    kSaturatedFill,
+    kOversizedCount,
+    kCapacityExceeded,
+};
+
+// Real filesystem adapter rooted at a per-test base_dir, with one path that
+// can be switched into each failed-listing shape list_directory_via_adapter
+// distinguishes (probe failure, fill failure, saturated/oversized fill, cap).
+struct RefreshRescanFixture {
+    const rac_platform_adapter_t* previous = rac_get_platform_adapter();
+    std::string previous_base_dir;
+    rac_platform_adapter_t adapter{};
+    rac_model_registry_handle_t registry = create_registry();
+    std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("rac-rescan-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::string failing_path;
+    RescanListingFailure failing_mode = RescanListingFailure::kNone;
+    rac_result_t failing_rc = RAC_ERROR_FILE_READ_FAILED;
+
+    RefreshRescanFixture() {
+        std::filesystem::create_directories(root);
+        const char* previous_dir = rac_model_paths_get_base_dir();
+        if (previous_dir) {
+            previous_base_dir = previous_dir;
+        }
+        rac_model_paths_set_base_dir(root.generic_string().c_str());
+        adapter.user_data = this;
+        adapter.now_ms = [](void*) -> int64_t { return 2000; };
+        adapter.file_exists = [](const char* path, void*) -> rac_bool_t {
+            std::error_code ec;
+            return std::filesystem::is_regular_file(path, ec) ? RAC_TRUE : RAC_FALSE;
+        };
+        adapter.is_non_empty_directory = [](const char* path, void*) -> rac_bool_t {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(path, ec)) {
+                return RAC_FALSE;
+            }
+            return !std::filesystem::is_empty(path, ec) && !ec ? RAC_TRUE : RAC_FALSE;
+        };
+        adapter.file_list_directory = [](const char* path, rac_directory_entry_t* out,
+                                         size_t* count, void* data) -> rac_result_t {
+            auto& self = *static_cast<RefreshRescanFixture*>(data);
+            const std::string current = path ? path : "";
+            if (!self.failing_path.empty() && current == self.failing_path) {
+                switch (self.failing_mode) {
+                    case RescanListingFailure::kError:
+                        return self.failing_rc;
+                    case RescanListingFailure::kProbeFailure:
+                        if (!out) {
+                            return self.failing_rc;
+                        }
+                        break;
+                    case RescanListingFailure::kFillFailure:
+                        if (out) {
+                            return self.failing_rc;
+                        }
+                        break;
+                    case RescanListingFailure::kSaturatedFill:
+                        if (out) {
+                            // *count is already the capacity -> saturated fill.
+                            return RAC_SUCCESS;
+                        }
+                        break;
+                    case RescanListingFailure::kOversizedCount:
+                        if (out) {
+                            *count = *count + 7;  // buggy adapter over-report
+                            return RAC_SUCCESS;
+                        }
+                        break;
+                    case RescanListingFailure::kCapacityExceeded:
+                        if (!out) {
+                            *count = 5000;  // above kRescanMaxEntryCapacity
+                            return RAC_SUCCESS;
+                        }
+                        break;
+                    case RescanListingFailure::kNone:
+                        break;
+                }
+            }
+            std::error_code ec;
+            if (!std::filesystem::is_directory(current, ec)) {
+                return RAC_ERROR_FILE_NOT_FOUND;
+            }
+            std::filesystem::directory_iterator entries(current, ec);
+            if (ec) {
+                return RAC_ERROR_FILE_NOT_FOUND;
+            }
+            std::vector<rac_directory_entry_t> listed;
+            for (const auto& entry : entries) {
+                rac_directory_entry_t item{};
+                std::snprintf(item.name, sizeof(item.name), "%s",
+                              entry.path().filename().string().c_str());
+                item.is_dir = entry.is_directory() ? RAC_TRUE : RAC_FALSE;
+                listed.push_back(item);
+            }
+            const size_t capacity = *count;
+            *count = out ? std::min(capacity, listed.size()) : listed.size();
+            if (out) {
+                std::copy_n(listed.begin(), *count, out);
+            }
+            return RAC_SUCCESS;
+        };
+        rac_set_platform_adapter(&adapter);
+    }
+
+    ~RefreshRescanFixture() {
+        rac_model_registry_destroy(registry);
+        rac_model_paths_set_base_dir(previous_base_dir.c_str());
+        static const rac_platform_adapter_t empty{};
+        rac_set_platform_adapter(previous ? previous : &empty);
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+
+    std::string models_dir() const {
+        char buffer[1024];
+        if (rac_model_paths_get_models_directory(buffer, sizeof(buffer)) != RAC_SUCCESS) {
+            return {};
+        }
+        return buffer;
+    }
+
+    std::string framework_dir(const std::string& framework) const {
+        return models_dir() + "/" + framework;
+    }
+
+    std::string model_dir(const std::string& framework, const std::string& model_id) const {
+        return framework_dir(framework) + "/" + model_id;
+    }
+
+    static void write_file(const std::string& path, size_t size = 42) {
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+        std::ofstream file(path, std::ios::binary);
+        file << std::string(size, 'x');
+        if (!file) {
+            throw std::runtime_error("failed to create rescan test artifact");
+        }
+    }
+
+    bool refresh(bool rescan_local, bool prune_orphans,
+                 runanywhere::v1::ModelRegistryRefreshResult* out,
+                 const std::string& catalog_uri = {}) {
+        runanywhere::v1::ModelRegistryRefreshRequest request;
+        request.set_rescan_local(rescan_local);
+        request.set_prune_orphans(prune_orphans);
+        if (!catalog_uri.empty()) {
+            request.set_catalog_uri(catalog_uri);
+        }
+        std::vector<uint8_t> bytes;
+        if (!serialize_message(request, &bytes)) {
+            return false;
+        }
+        rac_proto_buffer_t buffer{};
+        rac_proto_buffer_init(&buffer);
+        if (rac_model_registry_refresh_proto(registry, bytes.data(), bytes.size(), &buffer) !=
+            RAC_SUCCESS) {
+            rac_proto_buffer_free(&buffer);
+            return false;
+        }
+        return parse_and_free_buffer(&buffer, out);
+    }
+};
+
+bool listing_warning_matches(const std::string& warning, const std::string& path,
+                             rac_result_t rc) {
+    const std::string rc_text = "rc=" + std::to_string(rc) + ")";
+    return warning.find(path) != std::string::npos && warning.find(rc_text) != std::string::npos;
+}
+
+bool has_listing_warning(const runanywhere::v1::ModelRegistryRefreshResult& result,
+                         const std::string& path, rac_result_t rc) {
+    for (const std::string& warning : result.warnings()) {
+        if (listing_warning_matches(warning, path, rc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ListingWarningLogCapture {
+    const rac_platform_adapter_t* previous = rac_get_platform_adapter();
+    rac_platform_adapter_t adapter{};
+    std::vector<std::string> messages;
+
+    ListingWarningLogCapture() {
+        adapter.user_data = this;
+        adapter.log = [](rac_log_level_t level, const char* category, const char* message,
+                         void* data) {
+            auto& self = *static_cast<ListingWarningLogCapture*>(data);
+            if (level == RAC_LOG_WARNING && category &&
+                std::strcmp(category, "ModelRegistry") == 0 && message) {
+                self.messages.emplace_back(message);
+            }
+        };
+        rac_set_platform_adapter(&adapter);
+    }
+
+    ~ListingWarningLogCapture() {
+        static const rac_platform_adapter_t empty{};
+        rac_set_platform_adapter(previous ? previous : &empty);
+    }
+
+    std::vector<std::string> listing_warnings() const {
+        std::vector<std::string> filtered;
+        for (const std::string& message : messages) {
+            if (message.find("refresh skipped folder") != std::string::npos) {
+                filtered.push_back(message);
+            }
+        }
+        return filtered;
+    }
+};
+
 int test_prune_missing_and_existing_single_files() {
     PruneFixture fixture;
     auto missing = prune_model("missing", fixture.path("missing.gguf"));
@@ -1248,6 +1473,276 @@ int test_prune_reports_deferred_after_inconclusive_probe() {
     return 0;
 }
 
+int test_refresh_rescan_missing_folders_stay_silent() {
+    RefreshRescanFixture fixture;
+    {
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result));
+        ASSERT_TRUE(!result.has_error());
+        ASSERT_EQ(result.warnings_size(), 0);
+    }
+    ASSERT_TRUE(std::filesystem::create_directories(fixture.models_dir()));
+    {
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result));
+        ASSERT_EQ(result.warnings_size(), 0);
+    }
+    ASSERT_TRUE(std::filesystem::create_directories(fixture.framework_dir("LlamaCpp")));
+    {
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result));
+        ASSERT_EQ(result.warnings_size(), 0);
+    }
+    return 0;
+}
+
+int test_refresh_rescan_models_root_listing_failure_warns() {
+    RefreshRescanFixture fixture;
+    auto model = prune_model("root-model", fixture.model_dir("LlamaCpp", "root-model"));
+    model.mutable_archive();
+    ASSERT_TRUE(register_model_proto(fixture.registry, model));
+    fixture.failing_path = fixture.models_dir();
+    fixture.failing_mode = RescanListingFailure::kError;
+    fixture.failing_rc = RAC_ERROR_PERMISSION_DENIED;
+    runanywhere::v1::ModelRegistryRefreshResult result;
+    ASSERT_TRUE(fixture.refresh(true, false, &result));
+    ASSERT_TRUE(!result.has_error());
+    ASSERT_EQ(result.warnings_size(), 1);
+    ASSERT_TRUE(has_listing_warning(result, fixture.models_dir(), RAC_ERROR_PERMISSION_DENIED));
+    runanywhere::v1::ModelInfo after;
+    ASSERT_TRUE(get_model_proto(fixture.registry, model.id().c_str(), &after));
+    ASSERT_EQ(after.local_path(), model.local_path());
+    ASSERT_EQ(after.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+    return 0;
+}
+
+int test_refresh_rescan_framework_listing_failure_dedups_across_phases() {
+    RefreshRescanFixture fixture;
+    const std::string framework = fixture.framework_dir("LlamaCpp");
+    ASSERT_TRUE(std::filesystem::create_directories(framework));
+    fixture.failing_path = framework;
+    fixture.failing_mode = RescanListingFailure::kError;
+    fixture.failing_rc = RAC_ERROR_PERMISSION_DENIED;
+    runanywhere::v1::ModelRegistryRefreshResult result;
+    ASSERT_TRUE(fixture.refresh(true, false, &result));
+    ASSERT_TRUE(!result.has_error());
+    // Manifest restoration and adapter rescan both observe the same failure.
+    ASSERT_EQ(result.warnings_size(), 1);
+    ASSERT_TRUE(has_listing_warning(result, framework, RAC_ERROR_PERMISSION_DENIED));
+    return 0;
+}
+
+int test_refresh_rescan_reports_each_listing_failure_shape() {
+    struct Case {
+        RescanListingFailure mode;
+        rac_result_t adapter_rc;
+        rac_result_t expected_rc;
+    };
+    const Case cases[] = {
+        {RescanListingFailure::kError, RAC_ERROR_PERMISSION_DENIED, RAC_ERROR_PERMISSION_DENIED},
+        {RescanListingFailure::kProbeFailure, RAC_ERROR_FILE_READ_FAILED,
+         RAC_ERROR_FILE_READ_FAILED},
+        {RescanListingFailure::kFillFailure, RAC_ERROR_STORAGE_FULL, RAC_ERROR_STORAGE_FULL},
+        {RescanListingFailure::kSaturatedFill, RAC_SUCCESS, RAC_ERROR_FILE_READ_FAILED},
+        {RescanListingFailure::kOversizedCount, RAC_SUCCESS, RAC_ERROR_FILE_READ_FAILED},
+        {RescanListingFailure::kCapacityExceeded, RAC_SUCCESS, RAC_ERROR_OUT_OF_MEMORY},
+    };
+    for (const Case& test_case : cases) {
+        RefreshRescanFixture fixture;
+        const std::string folder = fixture.model_dir("LlamaCpp", "failed-model");
+        RefreshRescanFixture::write_file(folder + "/placeholder.bin");
+        auto model = prune_model("failed-model", folder);
+        model.mutable_archive();
+        ASSERT_TRUE(register_model_proto(fixture.registry, model));
+        fixture.failing_path = folder;
+        fixture.failing_mode = test_case.mode;
+        fixture.failing_rc = test_case.adapter_rc;
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result));
+        ASSERT_TRUE(!result.has_error());
+        ASSERT_EQ(result.warnings_size(), 1);
+        ASSERT_TRUE(has_listing_warning(result, folder, test_case.expected_rc));
+        runanywhere::v1::ModelInfo after;
+        ASSERT_TRUE(get_model_proto(fixture.registry, model.id().c_str(), &after));
+        ASSERT_EQ(after.local_path(), model.local_path());
+        ASSERT_EQ(after.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+    }
+    return 0;
+}
+
+int test_refresh_rescan_nested_unreadable_directory_reports_actual_path() {
+    RefreshRescanFixture fixture;
+    const std::string folder = fixture.model_dir("LlamaCpp", "nested-model");
+    const std::string nested = folder + "/nested";
+    ASSERT_TRUE(std::filesystem::create_directories(nested));
+    auto model = prune_model("nested-model", folder);
+    model.mutable_archive();
+    ASSERT_TRUE(register_model_proto(fixture.registry, model));
+    fixture.failing_path = nested;
+    fixture.failing_mode = RescanListingFailure::kError;
+    fixture.failing_rc = RAC_ERROR_PERMISSION_DENIED;
+    runanywhere::v1::ModelRegistryRefreshResult result;
+    ASSERT_TRUE(fixture.refresh(true, false, &result));
+    ASSERT_TRUE(!result.has_error());
+    ASSERT_EQ(result.warnings_size(), 1);
+    ASSERT_TRUE(has_listing_warning(result, nested, RAC_ERROR_PERMISSION_DENIED));
+    // The warning names the nested directory, not the collapsed model root.
+    ASSERT_TRUE(result.warnings(0).find("'" + folder + "'") == std::string::npos);
+    runanywhere::v1::ModelInfo after;
+    ASSERT_TRUE(get_model_proto(fixture.registry, model.id().c_str(), &after));
+    ASSERT_EQ(after.local_path(), model.local_path());
+    ASSERT_EQ(after.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+    return 0;
+}
+
+int test_refresh_rescan_healthy_sibling_survives_failed_sibling() {
+    RefreshRescanFixture fixture;
+    const std::string good_folder = fixture.model_dir("LlamaCpp", "good-model");
+    const std::string bad_folder = fixture.model_dir("LlamaCpp", "bad-model");
+    RefreshRescanFixture::write_file(good_folder + "/weights.bin");
+    ASSERT_TRUE(std::filesystem::create_directories(bad_folder));
+    auto good = prune_model("good-model", "");
+    auto bad = prune_model("bad-model", bad_folder);
+    bad.mutable_archive();
+    ASSERT_TRUE(register_model_proto(fixture.registry, good));
+    ASSERT_TRUE(register_model_proto(fixture.registry, bad));
+    fixture.failing_path = bad_folder;
+    fixture.failing_mode = RescanListingFailure::kError;
+    fixture.failing_rc = RAC_ERROR_PERMISSION_DENIED;
+    runanywhere::v1::ModelRegistryRefreshResult result;
+    ASSERT_TRUE(fixture.refresh(true, false, &result));
+    ASSERT_EQ(result.warnings_size(), 1);
+    ASSERT_TRUE(has_listing_warning(result, bad_folder, RAC_ERROR_PERMISSION_DENIED));
+    runanywhere::v1::ModelInfo linked;
+    ASSERT_TRUE(get_model_proto(fixture.registry, "good-model", &linked));
+    ASSERT_EQ(linked.local_path(), good_folder);
+    ASSERT_EQ(linked.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+    runanywhere::v1::ModelInfo preserved;
+    ASSERT_TRUE(get_model_proto(fixture.registry, "bad-model", &preserved));
+    ASSERT_EQ(preserved.local_path(), bad_folder);
+    ASSERT_EQ(preserved.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+    return 0;
+}
+
+int test_refresh_rescan_prune_guard_preserves_model_on_listing_failure() {
+    for (bool prune_enabled : {false, true}) {
+        RefreshRescanFixture fixture;
+        const std::string folder = fixture.model_dir("LlamaCpp", "guarded-model");
+        RefreshRescanFixture::write_file(folder + "/weights.bin");
+        auto model = prune_model("guarded-model", folder);
+        model.mutable_archive();
+        ASSERT_TRUE(register_model_proto(fixture.registry, model));
+        fixture.failing_path = folder;
+        fixture.failing_mode = RescanListingFailure::kError;
+        fixture.failing_rc = RAC_ERROR_PERMISSION_DENIED;
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, prune_enabled, &result));
+        ASSERT_EQ(result.warnings_size(), 1);
+        ASSERT_TRUE(has_listing_warning(result, folder, RAC_ERROR_PERMISSION_DENIED));
+        runanywhere::v1::ModelInfo after;
+        ASSERT_TRUE(get_model_proto(fixture.registry, "guarded-model", &after));
+        ASSERT_EQ(after.local_path(), folder);
+        ASSERT_EQ(after.registry_status(), runanywhere::v1::MODEL_REGISTRY_STATUS_DOWNLOADED);
+        ASSERT_TRUE(std::filesystem::is_regular_file(folder + "/weights.bin"));
+    }
+    return 0;
+}
+
+int test_refresh_rescan_warnings_coexist_and_do_not_leak_between_requests() {
+    RefreshRescanFixture fixture;
+    const std::string folder = fixture.model_dir("LlamaCpp", "coexist-model");
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+    fixture.failing_path = folder;
+    fixture.failing_mode = RescanListingFailure::kError;
+    fixture.failing_rc = RAC_ERROR_FILE_READ_FAILED;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result, "test://catalog"));
+        ASSERT_EQ(result.warnings_size(), 2);
+        bool has_catalog = false;
+        for (const std::string& warning : result.warnings()) {
+            if (warning.find("catalog_uri") != std::string::npos) {
+                has_catalog = true;
+            }
+        }
+        ASSERT_TRUE(has_catalog);
+        ASSERT_TRUE(has_listing_warning(result, folder, RAC_ERROR_FILE_READ_FAILED));
+    }
+    fixture.failing_path.clear();
+    fixture.failing_mode = RescanListingFailure::kNone;
+    {
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result, "test://catalog"));
+        ASSERT_EQ(result.warnings_size(), 1);
+        ASSERT_TRUE(result.warnings(0).find("catalog_uri") != std::string::npos);
+    }
+    {
+        runanywhere::v1::ModelRegistryRefreshResult result;
+        ASSERT_TRUE(fixture.refresh(true, false, &result));
+        ASSERT_EQ(result.warnings_size(), 0);
+    }
+    return 0;
+}
+
+int test_refresh_listing_warnings_order_deterministically() {
+    ListingWarningLogCapture logs;
+    RefreshWarningCollector collector;
+    // Numeric rc order: PERMISSION_DENIED (-186) < FILE_READ_FAILED (-184)
+    // < STORAGE_FULL (-181); collect in reverse path/rc order.
+    ASSERT_TRUE(collector.add_listing_failure("/models/zeta", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/alpha", RAC_ERROR_STORAGE_FULL));
+    ASSERT_TRUE(collector.add_listing_failure("/models/alpha", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/alpha", RAC_ERROR_FILE_READ_FAILED));
+    report_refresh_listing_failure(&collector, "/models/beta", RAC_ERROR_STORAGE_FULL);
+
+    collector.finalize();
+    const auto& warnings = collector.warnings();
+    ASSERT_EQ(warnings.size(), 5U);
+    ASSERT_TRUE(listing_warning_matches(warnings[0], "/models/alpha", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(listing_warning_matches(warnings[1], "/models/alpha", RAC_ERROR_FILE_READ_FAILED));
+    ASSERT_TRUE(listing_warning_matches(warnings[2], "/models/alpha", RAC_ERROR_STORAGE_FULL));
+    ASSERT_TRUE(listing_warning_matches(warnings[3], "/models/beta", RAC_ERROR_STORAGE_FULL));
+    ASSERT_TRUE(listing_warning_matches(warnings[4], "/models/zeta", RAC_ERROR_PERMISSION_DENIED));
+
+    const std::vector<std::string> logged = logs.listing_warnings();
+    ASSERT_EQ(logged.size(), warnings.size());
+    for (size_t i = 0; i < warnings.size(); ++i) {
+        ASSERT_TRUE(logged[i].rfind(warnings[i], 0) == 0);
+    }
+
+    const std::vector<std::string> expected = collector.warnings();
+    collector.finalize();
+    ASSERT_TRUE(collector.warnings() == expected);
+    ASSERT_EQ(logs.listing_warnings().size(), expected.size());
+    return 0;
+}
+
+int test_refresh_listing_warnings_dedup_and_ignore_missing() {
+    RefreshWarningCollector collector;
+    ASSERT_TRUE(collector.add_listing_failure("/models/a", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(!collector.add_listing_failure("/models/a", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/a", RAC_ERROR_FILE_READ_FAILED));
+    ASSERT_TRUE(collector.add_listing_failure("/models/b", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(!collector.add_listing_failure("/models/a", RAC_ERROR_FILE_NOT_FOUND));
+    ASSERT_TRUE(!collector.add_listing_failure("/models/a", RAC_ERROR_DIRECTORY_NOT_FOUND));
+
+    report_refresh_listing_failure(&collector, "/models/a", RAC_ERROR_PERMISSION_DENIED);
+    report_refresh_listing_failure(nullptr, "/models/c", RAC_ERROR_FILE_READ_FAILED);
+    report_refresh_listing_failure(&collector, "/models/missing", RAC_ERROR_FILE_NOT_FOUND);
+
+    collector.finalize();
+    const auto& warnings = collector.warnings();
+    ASSERT_EQ(warnings.size(), 3U);
+    ASSERT_TRUE(listing_warning_matches(warnings[0], "/models/a", RAC_ERROR_PERMISSION_DENIED));
+    ASSERT_TRUE(listing_warning_matches(warnings[1], "/models/a", RAC_ERROR_FILE_READ_FAILED));
+    ASSERT_TRUE(listing_warning_matches(warnings[2], "/models/b", RAC_ERROR_PERMISSION_DENIED));
+
+    RefreshWarningCollector empty;
+    empty.finalize();
+    ASSERT_TRUE(empty.warnings().empty());
+    return 0;
+}
+
 int test_update_missing_and_invalid_bytes() {
     rac_model_registry_handle_t registry = create_registry();
     ASSERT_TRUE(registry != nullptr);
@@ -1350,6 +1845,16 @@ int main() {
         RUN(test_prune_rechecks_same_path_concurrent_completion);
         RUN(test_prune_ignores_non_candidates_during_active_write);
         RUN(test_prune_reports_deferred_after_inconclusive_probe);
+        RUN(test_refresh_rescan_missing_folders_stay_silent);
+        RUN(test_refresh_rescan_models_root_listing_failure_warns);
+        RUN(test_refresh_rescan_framework_listing_failure_dedups_across_phases);
+        RUN(test_refresh_rescan_reports_each_listing_failure_shape);
+        RUN(test_refresh_rescan_nested_unreadable_directory_reports_actual_path);
+        RUN(test_refresh_rescan_healthy_sibling_survives_failed_sibling);
+        RUN(test_refresh_rescan_prune_guard_preserves_model_on_listing_failure);
+        RUN(test_refresh_rescan_warnings_coexist_and_do_not_leak_between_requests);
+        RUN(test_refresh_listing_warnings_order_deterministically);
+        RUN(test_refresh_listing_warnings_dedup_and_ignore_missing);
 #else
         RUN(test_proto_abi_reports_unavailable_without_protobuf);
 #endif

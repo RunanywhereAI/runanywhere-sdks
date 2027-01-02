@@ -42,6 +42,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rac/core/rac_error.h"
@@ -80,6 +81,43 @@ namespace rac::infra::model_registry::detail {
 inline void invalidate_observations_locked(rac_model_registry_handle_t handle) {
     advance_revision(handle->revision);
 }
+
+// Confirmed absence of a folder through the platform adapter (missing path or
+// non-directory) is a normal refresh condition, not a listing failure.
+inline bool is_missing_directory_result(rac_result_t rc) {
+    return rc == RAC_ERROR_FILE_NOT_FOUND || rc == RAC_ERROR_DIRECTORY_NOT_FOUND;
+}
+
+// Request-scoped collector for non-missing directory-listing failures observed
+// while one refresh request runs. Shared by the manifest-restore and
+// adapter-rescan phases so a path+rc observed by both is recorded once, with
+// no global state or public ABI change. Entries are keyed by (path, numeric rc)
+// so the finalized warnings and logs are emitted in deterministic (path, rc)
+// order regardless of filesystem traversal order.
+class RefreshWarningCollector {
+   public:
+    using ListingFailureKey = std::pair<std::string, rac_result_t>;
+
+    // Records a warning for a non-missing listing failure. Returns true when it
+    // was newly added, false for a confirmed-missing result or a duplicate.
+    bool add_listing_failure(const std::string& path, rac_result_t rc);
+    // Logs collected warnings once in deterministic (path, numeric rc) order
+    // and publishes them through warnings(). Idempotent; a no-op when empty.
+    void finalize();
+    const std::vector<std::string>& warnings() const { return warnings_; }
+
+   private:
+    std::map<ListingFailureKey, std::string> pending_;
+    std::vector<std::string> warnings_;
+    bool finalized_ = false;
+};
+
+// Records a non-missing directory-listing failure for `path` in `collector`.
+// Does nothing when `collector` is null or the path is missing, keeping prune
+// and discovery paths silent. Warnings are logged when `collector->finalize()`
+// runs.
+void report_refresh_listing_failure(RefreshWarningCollector* collector, const std::string& path,
+                                    rac_result_t rc);
 
 // -----------------------------------------------------------------------------
 // Conversion / memory helpers (defined in model_registry_convert.cpp)
@@ -312,7 +350,8 @@ void maybe_write_model_folder_manifest_locked(rac_model_registry_handle_t handle
 
 // Cold-launch restore of un-seeded models from their folder manifests.
 // Locks internally — must NOT be called with the registry mutex held.
-int32_t restore_models_from_folder_manifests(rac_model_registry_handle_t handle);
+int32_t restore_models_from_folder_manifests(rac_model_registry_handle_t handle,
+                                             RefreshWarningCollector* warnings = nullptr);
 
 // Targeted lookup-miss restore: probe the canonical layout for {fw}/{id}/ with
 // a manifest and restore just that entry. Used by the registry get paths so
@@ -329,7 +368,8 @@ bool try_restore_model_manifest_by_id(rac_model_registry_handle_t handle,
 // contract. Shared by the discovery reconcile path and the refresh rescan path.
 rac_result_t list_directory_via_adapter(const rac_platform_adapter_t* adapter, const char* dir_path,
                                         std::vector<rac_directory_entry_t>* out_entries);
-int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle);
+int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle,
+                                          RefreshWarningCollector* warnings = nullptr);
 
 #endif  // RAC_HAVE_PROTOBUF
 

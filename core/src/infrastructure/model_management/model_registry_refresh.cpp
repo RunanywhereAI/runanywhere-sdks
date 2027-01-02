@@ -15,6 +15,7 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "infrastructure/download/partial_download_internal.h"
@@ -57,9 +58,46 @@ bool is_finished_artifact_entry(const rac_directory_entry_t& entry) {
            !rac::download::is_partial_download_filename(entry.name);
 }
 
+std::string format_listing_failure_warning(const std::string& path, rac_result_t rc) {
+    return "refresh skipped folder '" + path +
+           "': directory listing failed (rc=" + std::to_string(rc) + ")";
+}
+
 }  // namespace
 
 namespace rac::infra::model_registry::detail {
+
+bool RefreshWarningCollector::add_listing_failure(const std::string& path, rac_result_t rc) {
+    if (is_missing_directory_result(rc)) {
+        return false;
+    }
+    const ListingFailureKey key{path, rc};
+    if (pending_.find(key) != pending_.end()) {
+        return false;
+    }
+    return pending_.emplace(key, format_listing_failure_warning(path, rc)).second;
+}
+
+void RefreshWarningCollector::finalize() {
+    if (finalized_) {
+        return;
+    }
+    finalized_ = true;
+    warnings_.reserve(pending_.size());
+    for (const auto& entry : pending_) {
+        const std::string& warning = entry.second;
+        warnings_.push_back(warning);
+        RAC_LOG_WARNING("ModelRegistry", "%s", warning.c_str());
+    }
+}
+
+void report_refresh_listing_failure(RefreshWarningCollector* collector, const std::string& path,
+                                    rac_result_t rc) {
+    if (!collector || is_missing_directory_result(rc)) {
+        return;
+    }
+    collector->add_listing_failure(path, rc);
+}
 
 // List a directory through the platform adapter using the POSIX two-call
 // contract documented on `rac_file_list_directory_fn`: first call with
@@ -133,7 +171,8 @@ enum class FolderWalkMode {
 
 static rac_result_t walk_model_folder(const rac_platform_adapter_t* adapter,
                                       const std::string& model_path, FolderWalkMode mode,
-                                      bool* has_finished_artifact) {
+                                      bool* has_finished_artifact,
+                                      RefreshWarningCollector* warnings = nullptr) {
     *has_finished_artifact = false;
     std::vector<std::string> pending{model_path};
     std::vector<rac_directory_entry_t> entries;
@@ -144,6 +183,9 @@ static rac_result_t walk_model_folder(const rac_platform_adapter_t* adapter,
         pending.pop_back();
         const rac_result_t rc = list_directory_via_adapter(adapter, current_path.c_str(), &entries);
         if (rc != RAC_SUCCESS) {
+            // Report the actual directory that failed, not the collapsed
+            // parent-level error returned to traversal callers below.
+            report_refresh_listing_failure(warnings, current_path, rc);
             if (current_path == model_path) {
                 return rc;
             }
@@ -186,25 +228,28 @@ static rac_result_t walk_model_folder(const rac_platform_adapter_t* adapter,
 // Check the same finished-artifact shapes for both rescan and orphan pruning.
 static rac_result_t folder_has_finished_artifact(const rac_platform_adapter_t* adapter,
                                                  const std::string& model_path,
-                                                 bool* has_finished_artifact) {
+                                                 bool* has_finished_artifact,
+                                                 RefreshWarningCollector* warnings = nullptr) {
     return walk_model_folder(adapter, model_path, FolderWalkMode::kFinishedArtifact,
-                             has_finished_artifact);
+                             has_finished_artifact, warnings);
 }
 
 // A failed completeness check is only prunable evidence when the whole tree is
 // enumerable. A readable root companion file can otherwise hide an unreadable
 // nested directory that holds the required weights.
 static bool folder_tree_is_fully_enumerable(const rac_platform_adapter_t* adapter,
-                                            const std::string& model_path) {
+                                            const std::string& model_path,
+                                            RefreshWarningCollector* warnings = nullptr) {
     bool unused = false;
-    return walk_model_folder(adapter, model_path, FolderWalkMode::kWholeTree, &unused) ==
+    return walk_model_folder(adapter, model_path, FolderWalkMode::kWholeTree, &unused, warnings) ==
            RAC_SUCCESS;
 }
 
 // Walk {models_dir}/{framework}/{model_id}/ and link any registry entry whose
 // on-disk folder contains at least one file. Returns the number of models we
 // linked.
-int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle) {
+int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle,
+                                          RefreshWarningCollector* warnings) {
     if (!handle) {
         return 0;
     }
@@ -240,7 +285,8 @@ int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle) {
             list_directory_via_adapter(adapter, framework_dir, &framework_entries);
         if (list_rc != RAC_SUCCESS) {
             // Missing framework dirs are normal — only one or two backends may
-            // have downloads on this device.
+            // have downloads on this device. Non-missing failures are reported.
+            report_refresh_listing_failure(warnings, framework_dir, list_rc);
             continue;
         }
 
@@ -264,8 +310,9 @@ int32_t rescan_local_via_platform_adapter(rac_model_registry_handle_t handle) {
             // downloaded model that then failed at load with "no .gguf file
             // found". See is_finished_artifact_entry.
             bool has_regular_file = false;
-            if (folder_has_finished_artifact(adapter, model_path, &has_regular_file) !=
+            if (folder_has_finished_artifact(adapter, model_path, &has_regular_file, warnings) !=
                 RAC_SUCCESS) {
+                // The walk reported the failing directory (and original rc).
                 continue;
             }
             if (!has_regular_file) {
@@ -655,6 +702,7 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     // platform adapter). The assignment manager delegates HTTP to whatever
     // transport the SDK wired up.
     rac_result_t refresh_rc = RAC_SUCCESS;
+    RefreshWarningCollector listing_warnings;
     const rac::auth::Session session = rac::auth::start_session();
     const auto is_account_gone = [&] {
         return request.include_remote_catalog() && session != rac::auth::current_session();
@@ -700,9 +748,13 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
             // First restore un-seeded models from durable folder manifests
             // (ad-hoc URL / HF pulls from previous runs), then relink the
             // re-seeded catalog entries.
-            manifest_restored = restore_models_from_folder_manifests(handle);
-            adapter_rescan_linked = rescan_local_via_platform_adapter(handle);
+            manifest_restored = restore_models_from_folder_manifests(handle, &listing_warnings);
+            adapter_rescan_linked = rescan_local_via_platform_adapter(handle, &listing_warnings);
             adapter_rescan_ran = true;
+            // Emit warning logs before the rescan summary and any later
+            // cancellation early-return so each collected warning is logged
+            // exactly once in deterministic order.
+            listing_warnings.finalize();
             // discovered_count/updated_count (derivations of these two
             // figures) were reserved off ModelRegistryRefreshResult; log
             // them instead of silently dropping the diagnostic.
@@ -769,6 +821,10 @@ rac_result_t rac_model_registry_refresh_proto(rac_model_registry_handle_t handle
     if (!request.catalog_uri().empty()) {
         result.add_warnings(
             "catalog_uri transport is platform-owned and was not executed by commons");
+    }
+    listing_warnings.finalize();
+    for (const std::string& warning : listing_warnings.warnings()) {
+        result.add_warnings(warning);
     }
     move_models_to_list(&models, result.mutable_models());
     return serialize_proto_to_buffer(result, out_result);

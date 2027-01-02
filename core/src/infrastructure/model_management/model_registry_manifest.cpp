@@ -390,7 +390,8 @@ bool try_restore_model_manifest_by_id(rac_model_registry_handle_t handle,
 // come back as downloaded with a re-derived local_path; incomplete folders
 // come back as registered-but-not-downloaded so a re-pull heals them.
 // Takes the registry mutex internally per entry — do NOT call while holding it.
-int32_t restore_models_from_folder_manifests(rac_model_registry_handle_t handle) {
+int32_t restore_models_from_folder_manifests(rac_model_registry_handle_t handle,
+                                             RefreshWarningCollector* warnings) {
     if (!handle) {
         return 0;
     }
@@ -406,8 +407,10 @@ int32_t restore_models_from_folder_manifests(rac_model_registry_handle_t handle)
     const std::string models_dir = models_dir_buffer;
 
     std::vector<rac_directory_entry_t> framework_entries;
-    if (list_directory_via_adapter(adapter, models_dir.c_str(), &framework_entries) !=
-        RAC_SUCCESS) {
+    const rac_result_t models_rc =
+        list_directory_via_adapter(adapter, models_dir.c_str(), &framework_entries);
+    if (models_rc != RAC_SUCCESS) {
+        report_refresh_listing_failure(warnings, models_dir, models_rc);
         return 0;
     }
 
@@ -419,8 +422,10 @@ int32_t restore_models_from_folder_manifests(rac_model_registry_handle_t handle)
             continue;
         }
         const std::string framework_dir = models_dir + "/" + framework_entry.name;
-        if (list_directory_via_adapter(adapter, framework_dir.c_str(), &model_entries) !=
-            RAC_SUCCESS) {
+        const rac_result_t framework_rc =
+            list_directory_via_adapter(adapter, framework_dir.c_str(), &model_entries);
+        if (framework_rc != RAC_SUCCESS) {
+            report_refresh_listing_failure(warnings, framework_dir, framework_rc);
             continue;
         }
         for (const rac_directory_entry_t& model_entry : model_entries) {
