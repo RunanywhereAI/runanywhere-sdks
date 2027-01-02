@@ -5,6 +5,13 @@ All notable changes to the RunAnywhere Flutter SDK will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Android: the app no longer closes with an error when it is left with the Back button and opened again. Android keeps the process after the activity has ended, and the native core still called into the Dart code that was gone.
+- Log lines of the native core arrive with their own text. Under load one text could be shown under several others' categories.
+
 ## [0.21.1] - 2027-01-01
 
 - Version bump to keep the SDK in lockstep with the React Native fix release. No change in this package.

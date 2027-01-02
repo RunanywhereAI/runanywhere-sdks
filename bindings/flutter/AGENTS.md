@@ -66,11 +66,13 @@ Gotchas not obvious from that diagram:
 
 1. **FFI scheduling is gated on callback safety**, not just "is this slow." A blocking
    call may only move to a worker isolate when its C++ path cannot publish back through
-   an isolate-local Dart callback, or when the callback is proven safe with
-   `NativeCallable.listener`. SDK event fan-out and low-risk callbacks use
-   `NativeCallable.listener` with broadcast `StreamController`s (`dart:async`, never
-   rxdart — it is not a dependency); high-risk proto streams (LLM/VLM/STT/TTS/voice-agent)
-   do NOT — see "Streaming Callbacks: Native-Port Helpers" below for why and how.
+   an isolate-local Dart callback, or when the callback is proven safe from any thread.
+   Every callback that commons keeps (log, SDK events, download progress, telemetry) and
+   every high-risk proto stream (LLM/VLM/STT/TTS/voice-agent) is a C function of the plugin
+   that posts to a Dart port, fanned out with broadcast `StreamController`s (`dart:async`,
+   never rxdart — it is not a dependency). Never give commons a `NativeCallable` or a
+   `Pointer.fromFunction` that a native thread may call later — see "Streaming Callbacks:
+   Native-Port Helpers" below for why and how.
 2. **Two-phase init, Phase 2 is genuinely fire-and-forget.** It's assigned to
    `_servicesInitFuture` without awaiting (Swift `Task.detached` parity). A prior
    implementation eagerly awaited despite a doc comment claiming otherwise — don't trust
@@ -148,7 +150,7 @@ longer exists).
 | `Sources/runanywhere/RunAnywherePlugin.swift` | Flutter plugin entry; calls `URLSessionHttpTransport.register()` before Dart FFI fires HTTP |
 | `Sources/runanywhere/URLSessionHttpTransport.swift` | Swift façade; `@_silgen_name("ra_flutter_register_urlsession_transport")`, idempotent |
 | `Sources/runanywhere_native/URLSessionHttpTransport.mm` | ObjC++ vtable wiring; owns static `rac_http_transport_ops_t` |
-| `Sources/runanywhere_native/*StreamNativePort.mm` | 6 native-port stream-callback helpers — see `docs/ARCHITECTURE.md` §10.3 |
+| `Sources/runanywhere_native/*StreamNativePort.mm`, `CallbackNativePort.mm` | 6 native-port stream-callback helpers, and the one for log, events, downloads and telemetry — see `docs/ARCHITECTURE.md` §10.3 |
 | `Sources/runanywhere_native/SecureStorageBridge.mm` | Keychain bridge for the secure-storage vtable |
 | `Frameworks/RACommons.xcframework` | Vendored static archive, 3 slices: `ios-arm64`, `ios-arm64-simulator`, `macos-arm64` |
 | `runanywhere.podspec` | iOS 17.5+; `-lc++ -larchive -lbz2 -lz -ObjC -all_load -Wl,-export_dynamic`; `DEAD_CODE_STRIPPING=NO` |
@@ -237,5 +239,11 @@ when present, falling back to same-thread `isolateLocal` only where documented.
 **When adding a new stream callback**, follow the same pattern rather than reading
 borrowed bytes from Dart directly: add a native-port helper at the platform SDK layer,
 copy bytes before returning to commons, expose it as an optional FFI symbol in
-`rac_native.dart`, keep example apps thin. Full rationale, file map, and the Android
-warm-load sequence: `docs/ARCHITECTURE.md` §10.3.
+`rac_native.dart`, keep example apps thin.
+
+**A Dart callback dies with its isolate; commons does not.** Android ends the isolate when
+the user leaves the app with the Back button and keeps the process, and the next native
+call into the old callback aborts the app. Callbacks that native threads call later
+therefore go through `lib/native/native_callback_port.dart`.
+
+Full rationale, file map, and the Android warm-load sequence: `docs/ARCHITECTURE.md` §10.3.
