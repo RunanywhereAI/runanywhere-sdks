@@ -232,7 +232,7 @@ void main() {
         contains('rethrow;'),
       );
 
-      expect(platform, contains('_loggerCallable?.close();'));
+      expect(platform, contains('_logPort?.close();'));
       expect(platform, contains('calloc.free(adapter);'));
       expect(platform, contains('_adapterPtr = null;'));
       expect(platform, contains('_servicesRegistered = false;'));
@@ -252,8 +252,8 @@ void main() {
         'bindings.rac_sdk_event_quiesce();',
         unsubscribe,
       );
-      final close = events.indexOf('callback.close();', quiesce);
-      final release = events.indexOf('_eventCallback = null;', close);
+      final close = events.indexOf('port.close();', quiesce);
+      final release = events.indexOf('_eventPort = null;', close);
       expect(unsubscribe, greaterThanOrEqualTo(0));
       expect(quiesce, greaterThan(unsubscribe));
       expect(close, greaterThan(quiesce));

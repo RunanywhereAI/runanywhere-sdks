@@ -8,10 +8,10 @@
 #
 
 mlx_checksums = {
-  'RABackendMLX' => '22fdca00edc3f0fbd5970189ffd329d30719a63b071e4db0e00dd29bf9cf1124',
-  'RunAnywhereMLXRuntime' => 'b95695111bfaa5f6b7fc73a003c2bd5bec1565a60e2b8e85820f1250952fb8f2',
-  'RunAnywhereMLXMetal' => '17a2f8c4ce09ef691cde5e7d04171ce749fca89315205f90eb2eed5a76b682b1',
-  'RunAnywhereMLXResources' => 'ace624c5cffa32f789cd3beee8d140740daadd793b1315c3583ab670410b3ca3'
+  'RABackendMLX' => 'a561ca1982c98d2e2ef1177fc668784829a389bbd52af954710dd72587741888',
+  'RunAnywhereMLXRuntime' => '624175de2b122dac3db85eda5fd9d7d4cbb63358dbe0fb46c55afa586430e6a8',
+  'RunAnywhereMLXMetal' => '1b2f9f95f6b725b8eba4e17233f094b03a506186b46a0b4a8a2bc32af961a873',
+  'RunAnywhereMLXResources' => '9fa4736516c4a1d05d526dc9b8fd42565790b2decabfed4d8a3b2e499a8b47e4'
 }.freeze
 
 checksum_for = lambda do |name|
@@ -25,7 +25,7 @@ end
 
 Pod::Spec.new do |s|
   s.name             = 'runanywhere_mlx'
-  s.version          = '0.20.37'
+  s.version          = '0.21.1'
   # iOS archives are downloaded from the v#{asset_version} GitHub release.
   # Normally identical to s.version, and a literal on purpose:
   # scripts/release/sync-versions.sh rewrites it and
@@ -33,7 +33,7 @@ Pod::Spec.new do |s|
   # diverges when a version republishes non-iOS packages without cutting iOS
   # archives (0.20.20 did that) -- then pin the last
   # release that has them.
-  asset_version      = '0.20.37'
+  asset_version      = '0.21.1'
   s.summary          = 'RunAnywhere MLX backend for physical iOS devices'
   s.description      = <<-DESC
 Apple MLX backend for the RunAnywhere Flutter SDK. Provides on-device LLM,

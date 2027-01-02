@@ -119,19 +119,6 @@ def includeDir = file("src/main/include")
 // Local runanywhere-commons path (for local builds)
 def runAnywhereCommonsDir = file("../../../../../core")
 
-def androidNdkHomeForRuntime() {
-    def explicitNdk = System.getenv("ANDROID_NDK_HOME") ?: System.getenv("NDK_HOME")
-    if (explicitNdk) {
-        return file(explicitNdk)
-    }
-
-    def androidSdk = System.getenv("ANDROID_HOME") ?:
-        System.getenv("ANDROID_SDK_ROOT") ?:
-        "${System.getProperty('user.home')}/Library/Android/sdk"
-    def ndkVersion = rootProject.ext.has("ndkVersion") ? rootProject.ext.ndkVersion : "27.3.13750724"
-    return file("${androidSdk}/ndk/${ndkVersion}")
-}
-
 def androidNdkHostTag() {
     def osName = System.getProperty("os.name").toLowerCase(Locale.ROOT)
     if (osName.contains("mac")) return "darwin-x86_64"
@@ -167,7 +154,8 @@ def latestAndroidClangDir(File prebuiltDir) {
 }
 
 def syncAndroidNdkRuntimeLibs(File outputDir, boolean includeLibcxx, boolean includeLibomp) {
-    def ndkHome = androidNdkHomeForRuntime()
+    // The NDK that compiles this library: a libc++ from another NDK can lack symbols it needs.
+    def ndkHome = androidComponents.sdkComponents.ndkDirectory.get().asFile
     def prebuiltDir = new File(ndkHome, "toolchains/llvm/prebuilt/${androidNdkHostTag()}")
     if (!prebuiltDir.isDirectory()) {
         throw new GradleException("Android NDK prebuilt directory not found: ${prebuiltDir}")

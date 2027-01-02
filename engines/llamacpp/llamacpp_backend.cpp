@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llamacpp_logging.h"
+#include "llamacpp_token_text.h"
 // llama.cpp b9180 puts the model-memory fitting helper + status enum in a
 // dedicated header (common/fit.h). Include it explicitly so callers don't
 // rely on incidental re-export from common.h.
@@ -1072,12 +1073,12 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
             break;
         }
 
-        // The reply parser needs the model's own markup, so special tokens are
-        // rendered for it; everywhere else they stay hidden.
+        // The reply parser needs the model's own markup, so every special token is
+        // rendered for it.
         const std::string new_token_chars =
             chat_exchange_ ? chat_exchange_->feed(
                                  common_token_to_piece(context_, new_token_id, true), new_token_id)
-                           : common_token_to_piece(context_, new_token_id, false);
+                           : runanywhere::llamacpp_internal::reply_token_text(vocab, new_token_id);
 
         partial_utf8_buffer.append(new_token_chars);
         const size_t valid_upto =

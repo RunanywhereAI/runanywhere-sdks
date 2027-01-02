@@ -10,6 +10,7 @@ import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/download_service.pb.dart' as download_pb;
 import 'package:runanywhere/generated/ra_result_codes.dart';
+import 'package:runanywhere/native/native_callback_port.dart';
 
 /// Download bridge for the stable generated-proto download ABI.
 ///
@@ -30,16 +31,11 @@ class DartBridgeDownload {
   static final StreamController<download_pb.DownloadProgress>
       _progressController =
       StreamController<download_pb.DownloadProgress>.broadcast();
-  // Kept alive for the process lifetime — the native callback holds a raw
-  // pointer to this `NativeCallable` for the duration of the SDK process.
-  // ignore: unused_field
-  static NativeCallable<RacDownloadProtoProgressCallbackNative>? _callback;
   static bool _registered = false;
 
   // commons-081: active downloads tracked by (task_id, model_id) so the
-  // wake-up listener (_onNativeProgress) can drain authoritative state via
-  // rac_download_progress_poll_proto without trusting the racing ring-slot
-  // pointer it was handed. Updated by startProto/resumeProto (insert) and
+  // wake-up (_onNativeProgress) can drain authoritative state via
+  // rac_download_progress_poll_proto. Updated by startProto (insert) and
   // cancelProto + terminal-state observation (remove).
   static final Map<String, _ActiveDownload> _activeDownloads =
       <String, _ActiveDownload>{};
@@ -64,18 +60,15 @@ class DartBridgeDownload {
     }
 
     try {
-      final callable =
-          NativeCallable<RacDownloadProtoProgressCallbackNative>.listener(
-        _onNativeProgress,
-      );
-      final code = setCallback(callable.nativeFunction, nullptr);
+      final callback = RacNative.bindings.ra_flutter_proto_wakeup_native_port;
+      // Stays open until this isolate ends: commons has one progress callback.
+      final port = NativeCallbackPort((_) => _onNativeProgress());
+      final code = setCallback(callback, port.userData);
       if (code != RacResultCodes.success) {
         _logger.debug(
           'rac_download_set_progress_proto_callback returned $code',
         );
-        callable.close();
-      } else {
-        _callback = callable;
+        port.close();
       }
     } catch (e) {
       _logger.debug('Failed to register download progress callback: $e');
@@ -84,36 +77,19 @@ class DartBridgeDownload {
     }
   }
 
-  // commons-081: the commons callback hands us a pointer into a 32-slot
-  // serialization ring that may have rotated by the time this listener
-  // dispatches on the Dart isolate (NativeCallable.listener is async). Under
-  // bursty multi-file downloads the bytes may already represent a different
-  // emission or be partially overwritten — producing 'invalid tag (zero)'
-  // decode errors and silently-dropped progress events. Same shape as the
-  // SDKEvent wake-up race documented in dart_bridge_events.dart:193-209.
-  //
-  // Flutter-only mitigation: treat the pointer args as a wake-up signal and
-  // drain the canonical per-task progress via rac_download_progress_poll_proto
-  // for every download we are currently tracking. The poll API copies progress
-  // out under task->mutex, so the bytes we ultimately emit are race-free
-  // regardless of ring slot rotation. Tracked tasks are populated by
-  // startProto/resumeProto and pruned on cancel + observed terminal states.
-  // A cross-SDK queue ABI (rac_download_progress_poll mirroring
+  // commons-081: the bytes that commons hands to its callback sit in a 32-slot
+  // serialization ring and are only valid during the call, so the callback is a
+  // wake-up only. On wake-up we drain the canonical per-task progress via
+  // rac_download_progress_poll_proto for every download we are currently
+  // tracking. The poll API copies progress out under task->mutex, so the bytes
+  // we ultimately emit are race-free regardless of ring slot rotation. Tracked
+  // tasks are populated by startProto and pruned on cancel + observed terminal
+  // states. A cross-SDK queue ABI (rac_download_progress_poll mirroring
   // rac_sdk_event_poll) would let us drain without per-task bookkeeping but
   // requires a commons change outside this cluster's scope.
-  static void _onNativeProgress(
-    Pointer<Uint8> bytesPtr,
-    int bytesLen,
-    Pointer<Void> _,
-  ) {
+  static void _onNativeProgress() {
     if (_progressController.isClosed) {
       return;
-    }
-    // Pointer args intentionally unused — they reference a ring slot that
-    // may already be stale. Keep params bound for the typedef-compatible
-    // signature.
-    if (bytesPtr == nullptr && bytesLen < 0) {
-      return; // Unreachable; satisfies analyzer.
     }
     _drainActiveProgress();
   }

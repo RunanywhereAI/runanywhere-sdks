@@ -5,6 +5,59 @@ All notable changes to the RunAnywhere Flutter SDK will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Android: the app no longer closes with an error when it is left with the Back button and opened again. Android keeps the process after the activity has ended, and the native core still called into the Dart code that was gone.
+- Log lines of the native core arrive with their own text. Under load one text could be shown under several others' categories.
+
+## [0.21.1] - 2027-01-01
+
+- Version bump to keep the SDK in lockstep with the React Native fix release. No change in this package.
+
+## [0.21.0] - 2026-12-31
+
+### Added
+
+- RAG: BM25, reciprocal rank fusion and vector store settings on query options.
+- `StructuredOutput` takes a `mode`: `constrained`, `validationOnly` or `repair`. Only llama.cpp enforces `constrained`.
+- Segmentation returns confidence masks.
+
+### Fixed
+
+- Without an API key, usage telemetry is sent to the RunAnywhere backend without an account. It went to a host that does not exist.
+- A telemetry batch that failed is sent again, also when answers arrive out of order.
+- A start without an API key stays anonymous after an earlier start with one.
+- A start with another API key or backend signs in again. It used the stored account of the earlier one. After this update every app with a key signs in once.
+- An access token that has run out is renewed before the model catalog is refreshed.
+- An API key of more than 255 characters is no longer cut off.
+- A sign-out while the access token is being renewed is no longer undone by the late answer.
+- Telemetry that an earlier account could not send is dropped at a start with another API key or backend. It was sent without an account.
+- A model catalog refresh stops when the app signs out or starts with another API key or backend. It could send the old access token to the new backend.
+- The model assignments of one account are not given to the next one that starts in the same process.
+- An isolate no longer renews or uses the access token of an account that another isolate signed in to.
+- A device registration that is answered after a start with another account no longer counts for that one.
+- A device that was registered for one account is registered for the next one as well.
+- A start that the SDK refused is no longer reported to the backend for the account that starts next.
+- A backend that is busy or down no longer ends the stored sign-in.
+- When two isolates start the SDK with different accounts, a start that finishes late no longer resets the sign-in of the other one.
+- The last telemetry batch at shutdown is sent with the account it belongs to.
+- A device registration that a renewed sign-in asks for is sent. One that fails while the SDK shuts down is repeated at the next start.
+- iOS: when the backend redirects a request, the API key is not sent on to the new host.
+- The package on pub.dev contains the generated Dart and Kotlin code.
+- Minified Android apps keep the HTTP transport classes.
+- Tools work with LFM2 models on llama.cpp. The call came back as text and the tool never ran.
+- Speech to text converts float audio to the 16-bit samples the engines read. It returned noise or nothing.
+- `tts.voices()` returns the voices of the loaded model. It failed on every call.
+- `lora.register` and `lora.download` accept a model without metadata, and `lora.apply` finds an adapter that `lora.download` fetched. All three threw an error.
+- Live speech to text goes on after a pause and returns the last sentence. It ended at the first pause, and a sentence that ended with the recording was lost. A failure is a `TranscriptionFailed` event; its message came as a transcript.
+- An OCR model registered by a direct file URL keeps its category. It was loaded as a language model.
+- Log level settings reach the native logger.
+- The caller's system prompt is kept during structured generation.
+- An explicit zero for `topP` is passed to the engine in text generation without tools. llama.cpp applies it; MLX treats zero as no top-p filter.
+- An incomplete directory listing is an error instead of an empty list.
+
 ## [0.20.40] - 2026-10-17
 
 - Version bump to keep the backend package in lockstep with the SDK release.

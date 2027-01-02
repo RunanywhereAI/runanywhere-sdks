@@ -34,8 +34,8 @@ emitted outside it so a listener cannot deadlock the lifecycle.
 Default dirs: base = `~/.runanywhere` (override with `RUNANYWHERE_HOME`), secure =
 `<base>/secure`.
 
-`runtime.resolve()` tolerates a local path that does not exist yet (`models.register` records
-models whose files arrive later); `runtime.resolve_for_load()` refuses one, so a bad path is a
+`runtime.resolve()` tolerates a local path that does not exist yet, as `models.register` does
+for models whose files arrive later; `runtime.resolve_for_load()` refuses one, so a bad path is a
 `MODEL_NOT_FOUND` instead of an opaque native failure.
 
 ## Model handles (internal)
@@ -64,9 +64,9 @@ share one implementation.
   async-iterator of the event dataclass; one-shot verbs collect that same stream.
 - Options are always the second positional argument and always optional; a prompt is never a
   field inside options.
-- Where the pybind11 bridge binds nothing (rerank, diarization, segmentation, images, lora,
-  the voice agent, streaming STT, TTS playback) the verb exists and raises
-  `SDKException.not_implemented` **naming the exact missing `rac_*` symbols**. Never stub a
+- Where the pybind11 bridge binds nothing (rerank, streaming STT, TTS playback, and images
+  without the CoreML backend) the verb exists and raises
+  `SDKException.unsupported_capability` **naming what is missing**. Never stub a
   plausible-looking result.
 
 ## Single in-flight generation
@@ -84,14 +84,16 @@ exhausted, broken out of, closed, or raises (`_guarded_iter` / `_aguarded_iter`)
 early) into Python iterators:
 
 - `iter_tokens` (sync) — runs `native_call` on a daemon worker thread; tokens cross to the
-  consumer through a bounded `queue.Queue` (backpressure). On close/break/exception a
-  `threading.Event` is set so the next `on_token` returns `False`, optional `on_stop`
-  fires (wired to `rac_*_component_cancel`), the queue is drained, and the worker joined.
-  Worker exceptions are re-raised in the consumer.
+  consumer through a `queue.Queue`. On close/break/exception a `threading.Event` is set so
+  the next `on_token` returns `False`, optional `on_stop` fires (wired to
+  `rac_*_component_cancel`), and the worker is joined. Worker exceptions are re-raised in the
+  consumer.
 - `aiter_tokens` (async) — same worker model, but hands each token to the running event loop
-  via `loop.call_soon_threadsafe` into a bounded `asyncio.Queue`; the worker blocks on a
-  `concurrent.futures.Future` until the token is accepted (backpressure). Teardown joins the
-  worker off-loop via `run_in_executor` so it never blocks the event loop.
+  via `loop.call_soon_threadsafe` into an `asyncio.Queue`. Teardown joins the worker off-loop
+  via `run_in_executor` so it never blocks the event loop.
+
+The queues have no limit, so the worker never waits for the consumer. An unload waits for the
+end of the native call, and the consumer can be the one that unloads.
 
 The GIL discipline lives on the C++ side: `generate`/`generate_vlm` release the GIL around
 the blocking `rac_*_generate_stream` and re-acquire it inside the token callback; all other

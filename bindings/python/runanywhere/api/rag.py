@@ -45,10 +45,11 @@ class RagSession:
     once. Close it (or use it as a context manager) to release the native session.
     """
 
-    def __init__(self, core: Any, handle: int, model: str) -> None:
+    def __init__(self, core: Any, handle: int, model: str, model_ids: Sequence[str] = ()) -> None:
         self._core = core
         self._handle = handle
         self._model = model
+        self.model_ids = tuple(model_ids)  # what it keeps loaded
         self._closed = False
 
     def _live(self) -> Any:
@@ -176,12 +177,19 @@ class RagSession:
             return
         self._closed = True
         self._core.rag_session_destroy(self._handle)
+        self.model_ids = ()
 
     def __enter__(self) -> "RagSession":
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+
+def _close_unclaimed(opening: "asyncio.Future[RagSession]") -> None:
+    """Close a session whose caller went away while it opened."""
+    if not opening.cancelled() and opening.exception() is None:
+        opening.result().close()
 
 
 class Rag:
@@ -210,15 +218,21 @@ class Rag:
         bridge.require_native(core)
 
         embedding = runtime.resolve(embedding_model.id)
-        runtime.register_native(embedding, ModelCategory.EMBEDDING)
+        framework = runtime.model_info(embedding.id).framework
+        runtime.register_native(embedding, ModelCategory.EMBEDDING, framework)
         answer_id = ""
+        in_use = [embedding_model.id, embedding.id]  # a Hugging Face repo gets an id of its own
         if llm_model is not None:
             answer = runtime.resolve(llm_model.id)
-            runtime.register_native(answer, ModelCategory.LANGUAGE)
+            framework = runtime.model_info(answer.id).framework
+            runtime.register_native(answer, ModelCategory.LANGUAGE, framework)
             answer_id = answer.id
+            in_use += [llm_model.id, answer_id]
         payload = bridge.build_config(embedding.id, answer_id or None, config)
         handle = core.rag_session_create(payload)
-        return RagSession(core, handle, answer_id)
+        session = RagSession(core, handle, answer_id, in_use)
+        runtime.track_session(session)
+        return session
 
     async def aopen(
         self,
@@ -228,9 +242,12 @@ class Rag:
     ) -> RagSession:
         """Async form of :meth:`open` (runs on the loop's default executor)."""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, lambda: self.open(embedding_model, llm_model, config)
-        )
+        opening = loop.run_in_executor(None, lambda: self.open(embedding_model, llm_model, config))
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            opening.add_done_callback(_close_unclaimed)
+            raise
 
 
 #: The ``rag`` namespace.

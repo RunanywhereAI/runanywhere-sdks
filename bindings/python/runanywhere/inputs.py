@@ -284,7 +284,11 @@ class InferenceFramework(IntEnum):
 class ModelRegistration:
     """A model to add to the registry: one url, an archive, or a set of files.
 
-    Exactly one of ``url``, ``files`` or ``path`` describes where the weights come from.
+    Exactly one of ``url``, ``files`` or ``path`` describes where the weights come from. An
+    embedding model that is a GGUF is named by its file, not by its folder. A vision model
+    needs its projector too: name the ``mmproj`` GGUF in ``files``, or keep it in the folder of
+    ``path``. With several models there, the projector needs the name of its model
+    (``mmproj-<model>.gguf``, each with its own precision).
     """
 
     id: str

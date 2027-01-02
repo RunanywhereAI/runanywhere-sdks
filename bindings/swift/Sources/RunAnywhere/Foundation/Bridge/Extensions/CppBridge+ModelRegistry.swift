@@ -6,7 +6,6 @@
 //
 
 import CRACommons
-import Darwin
 import Foundation
 import SwiftProtobuf
 
@@ -46,38 +45,31 @@ private enum RegistryProtoABI {
     ) -> rac_result_t
     typealias FreeProto = @convention(c) (UnsafeMutablePointer<UInt8>?) -> Void
 
-    private static func load<T>(_ symbolName: String, as _: T.Type) -> T? {
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), symbolName) else {
-            return nil
-        }
-        return unsafeBitCast(symbol, to: T.self)
-    }
-
-    static let registerProto = load(
+    static let registerProto = NativeProtoABI.load(
         "rac_model_registry_register_proto",
         as: RegisterProto.self
     )
-    static let updateProto = load(
+    static let updateProto = NativeProtoABI.load(
         "rac_model_registry_update_proto",
         as: UpdateProto.self
     )
-    static let getProto = load(
+    static let getProto = NativeProtoABI.load(
         "rac_model_registry_get_proto",
         as: GetProto.self
     )
-    static let listProto = load(
+    static let listProto = NativeProtoABI.load(
         "rac_model_registry_list_proto",
         as: ListProto.self
     )
-    static let queryProto = load(
+    static let queryProto = NativeProtoABI.load(
         "rac_model_registry_query_proto",
         as: QueryProto.self
     )
-    static let listDownloadedProto = load(
+    static let listDownloadedProto = NativeProtoABI.load(
         "rac_model_registry_list_downloaded_proto",
         as: ListProto.self
     )
-    static let removeProto = load(
+    static let removeProto = NativeProtoABI.load(
         "rac_model_registry_remove_proto",
         as: RemoveProto.self
     )
@@ -104,7 +96,7 @@ private enum RegistryProtoABI {
         "rac_register_multi_file_model_proto",
         as: NativeProtoABI.ProtoRequest.self
     )
-    static let freeProto = load(
+    static let freeProto = NativeProtoABI.load(
         "rac_model_registry_proto_free",
         as: FreeProto.self
     )

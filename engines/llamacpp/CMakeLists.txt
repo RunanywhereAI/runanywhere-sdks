@@ -295,6 +295,7 @@ set(LLAMACPP_BACKEND_HEADERS
     llamacpp_logging.h
     llamacpp_sampling_options.h
     llamacpp_stop_helpers.h
+    llamacpp_token_text.h
 )
 
 # VLM multimodal support is always compiled in — llama.cpp is one engine
