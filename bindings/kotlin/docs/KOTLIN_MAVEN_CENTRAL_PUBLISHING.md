@@ -268,11 +268,27 @@ Check: [Central Portal Deployments](https://central.sonatype.com/publishing/depl
 
 ## CI/CD Quick Release
 
-Maven Central publishing is **manual** (not automated in GitHub Actions).
 `.github/workflows/release.yml` only attaches a local Maven repository zip to
-the GitHub Release. Use the local release steps above to upload to the OSSRH
-compatibility service, then transfer it to Central Portal with automatic
-publishing.
+the GitHub Release. Publishing to Maven Central is a separate, hand-started
+workflow, `.github/workflows/maven-central-publish.yml`, which runs the
+Option A steps above in one job with the repository secrets below:
+
+```bash
+# Prove it end to end without publishing (checks the token, builds, signs):
+gh workflow run maven-central-publish.yml -R RunanywhereAI/runanywhere-sdks \
+  -f version=0.21.1 -f dry_run=true
+
+# Publish (after the GitHub Release v0.21.1 is published; release.yml creates
+# it as a draft, and the workflow refuses a draft):
+gh workflow run maven-central-publish.yml -R RunanywhereAI/runanywhere-sdks \
+  -f version=0.21.1 -f dry_run=false
+```
+
+It refuses a version repo1 already serves, fails fast with a clear error if
+Sonatype rejects the token (HTTP 401/403: generate a new Central Portal user
+token and update `MAVEN_CENTRAL_USERNAME`/`MAVEN_CENTRAL_PASSWORD`), and waits
+until repo1.maven.org serves all three POMs. The local steps above stay the
+fallback.
 
 ---
 

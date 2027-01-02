@@ -1,0 +1,519 @@
+name: Maven Central Publish
+
+# =============================================================================
+# Publishes the three public Kotlin artifacts of an existing GitHub Release to
+# Maven Central:
+#
+#   io.github.sanchitmonga22:runanywhere-sdk
+#   io.github.sanchitmonga22:runanywhere-llamacpp
+#   io.github.sanchitmonga22:runanywhere-onnx
+#
+# Run it by hand after release.yml has published v<version>. It follows
+# bindings/kotlin/docs/KOTLIN_MAVEN_CENTRAL_PUBLISHING.md ("Option A: Publish
+# with released native archives"), so the Maven artifacts carry the exact
+# native archives attached to the GitHub Release:
+#
+#   1. check out the release tag and download + verify the three
+#      RACommons-android-<abi>-v<version>.zip archives
+#   2. stage them with package-sdk.sh (also validates the public bundle)
+#   3. sign with the release GPG key and upload through Gradle to the OSSRH
+#      compatibility service
+#   4. transfer the upload to the Central Portal with publishing_type=automatic
+#      and poll until it is PUBLISHED
+#   5. wait until repo1.maven.org serves all three POMs
+#
+# Upload and transfer run in ONE job on purpose: the compatibility service
+# groups uploads by source IP, and the transfer must come from the same IP.
+#
+# dry_run=true does everything except the upload and transfer: it still checks
+# that the Sonatype token is accepted, signs, and proves the 54 native libraries
+# in the AARs are byte-identical to the release archives. Use it to prove the workflow end to end
+# without publishing anything. A published version can never be replaced, so a
+# version that repo1 already serves is refused.
+#
+# QHexRT (runanywhere-qhexrt-android) is never published from here.
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Released version to publish (e.g. 0.21.1, no leading v). The tag v<version> and its GitHub Release must exist.'
+        required: true
+      dry_run:
+        description: 'Build and sign only; skip the upload and the Central Portal transfer.'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Never two uploads at once: the transfer step requires exactly one open
+# repository for this runner's IP and namespace.
+concurrency:
+  group: maven-central-publish
+  cancel-in-progress: false
+
+env:
+  NAMESPACE: io.github.sanchitmonga22
+  OSSRH_API: https://ossrh-staging-api.central.sonatype.com
+  PORTAL_API: https://central.sonatype.com/api/v1/publisher
+  REPO1: https://repo1.maven.org/maven2/io/github/sanchitmonga22
+
+jobs:
+  publish:
+    # Secrets only ever leave through the workflow file on main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Validate inputs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like 1.2.3 (got '$VERSION')"
+            exit 1
+          fi
+          echo "SDK_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Require publishing secrets
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_SIGNING_PASSWORD: ${{ secrets.GPG_SIGNING_PASSWORD }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in MAVEN_CENTRAL_USERNAME MAVEN_CENTRAL_PASSWORD GPG_SIGNING_KEY GPG_SIGNING_PASSWORD GPG_KEY_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Repository secret $name is not set"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Refuse a version Maven Central already has
+        run: |
+          set -euo pipefail
+          # Only a 404 counts as "not published"; anything else (429, 5xx)
+          # is retried, then fails closed.
+          published=()
+          for artifact in runanywhere-sdk runanywhere-llamacpp runanywhere-onnx; do
+            code=
+            for _ in 1 2 3 4 5; do
+              code="$(curl -s -o /dev/null -w '%{http_code}' \
+                "$REPO1/$artifact/$SDK_VERSION/$artifact-$SDK_VERSION.pom" || true)"
+              [ "$code" = 200 ] || [ "$code" = 404 ] && break
+              sleep 10
+            done
+            echo "$artifact $SDK_VERSION on repo1: HTTP $code"
+            case "$code" in
+              200) published+=("$artifact") ;;
+              404) ;;
+              *)
+                echo "::error::repo1 answered HTTP $code for $artifact; cannot tell whether $SDK_VERSION is published"
+                exit 1
+                ;;
+            esac
+          done
+          if [ "${#published[@]}" -gt 0 ]; then
+            echo "::error::Already on Maven Central: ${published[*]} $SDK_VERSION. A published version can never be replaced; release a new version instead."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+
+      - name: Check the tag matches core/VERSION
+        run: |
+          set -euo pipefail
+          tag_version="$(tr -d '[:space:]' < core/VERSION)"
+          if [ "$tag_version" != "$SDK_VERSION" ]; then
+            echo "::error::core/VERSION at v$SDK_VERSION is '$tag_version', expected '$SDK_VERSION'"
+            exit 1
+          fi
+
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          platform: java
+
+      - uses: android-actions/setup-android@v4
+
+      - name: Keep the released native libraries byte for byte
+        run: |
+          set -euo pipefail
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/init.d"
+          # Two things for every Gradle run in this job:
+          # 1. With useLocalNatives=true, each module's syncAndroidRuntimeLibs
+          #    copies libc++_shared.so (and libomp.so in core) from the
+          #    runner's NDK over the staged libraries. The release archives
+          #    already carry both, built with the pinned NDK, so that task is
+          #    turned off and the exact released bytes are published.
+          # 2. verifyReleaseForCentral runs after all three publications are
+          #    signed and before any of them is uploaded, in the same Gradle
+          #    run, so what it checks is exactly what gets uploaded.
+          cat > "$gradle_home/init.d/maven-central-publish.gradle.kts" <<'EOF'
+          allprojects {
+              tasks.matching { it.name == "syncAndroidRuntimeLibs" }.configureEach {
+                  enabled = false
+              }
+              tasks.matching { it.name == "publishReleasePublicationToMavenCentralRepository" }.configureEach {
+                  dependsOn(":verifyReleaseForCentral")
+              }
+          }
+          rootProject {
+              tasks.register<Exec>("verifyReleaseForCentral") {
+                  dependsOn(
+                      ":signReleasePublication",
+                      ":modules:runanywhere-core-llamacpp:signReleasePublication",
+                      ":modules:runanywhere-core-onnx:signReleasePublication",
+                  )
+                  workingDir = rootDir
+                  commandLine("bash", System.getenv("RUNNER_TEMP") + "/verify-release.sh")
+              }
+          }
+          EOF
+
+      - name: Download and verify the released Android natives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # release.yml creates drafts; only a published release counts.
+          is_draft="$(gh release view "v$SDK_VERSION" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" != false ]; then
+            echo "::error::GitHub Release v$SDK_VERSION is a draft (isDraft=$is_draft); publish it first"
+            exit 1
+          fi
+          natives="$RUNNER_TEMP/android-natives"
+          mkdir -p "$natives"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            name="RACommons-android-${abi}-v${SDK_VERSION}.zip"
+            gh release download "v$SDK_VERSION" -R "$GITHUB_REPOSITORY" \
+              -p "$name" -p "$name.sha256" -D "$natives"
+            # The sidecar must hold exactly one entry, for THIS archive.
+            # sha256sum -c alone trusts the filename inside the sidecar, so a
+            # sidecar naming another archive would verify that one instead.
+            if [ "$(grep -c . "$natives/$name.sha256")" != 1 ]; then
+              echo "::error::$name.sha256 must contain exactly one checksum line"
+              exit 1
+            fi
+            read -r want listed < "$natives/$name.sha256"
+            listed="${listed#\*}"
+            if [ "$listed" != "$name" ] || [[ ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::$name.sha256 does not name $name with a sha256 (names '$listed')"
+              exit 1
+            fi
+            got="$(sha256sum "$natives/$name" | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::$name sha256 is $got, release sidecar says $want"
+              exit 1
+            fi
+            echo "$name: sha256 $got matches the release sidecar"
+          done
+          echo "NATIVES_DIR=$natives" >> "$GITHUB_ENV"
+
+      - name: Stage natives and validate the public bundle
+        run: bash bindings/kotlin/scripts/package-sdk.sh --mode ci --natives-from "$NATIVES_DIR"
+
+      - name: Import the release GPG key
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_SIGNING_PASSWORD: ${{ secrets.GPG_SIGNING_PASSWORD }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          echo "allow-loopback-pinentry" > "$GNUPGHOME/gpg-agent.conf"
+          echo "pinentry-mode loopback" > "$GNUPGHOME/gpg.conf"
+          # The secret is documented as the base64 of the armored key; accept
+          # the raw armored key too.
+          if grep -q 'BEGIN PGP PRIVATE KEY BLOCK' <<<"$GPG_SIGNING_KEY"; then
+            printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
+          else
+            printf '%s' "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
+          fi
+          key_id="$(tr '[:lower:]' '[:upper:]' <<<"${GPG_KEY_ID#0x}")"
+          if ! gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10 }' | grep -q "${key_id}\$"; then
+            echo "::error::The imported key has no secret key matching GPG_KEY_ID"
+            exit 1
+          fi
+          # Prove the passphrase unlocks the key before anything is uploaded.
+          echo probe | gpg --batch --pinentry-mode loopback --passphrase-fd 3 \
+            --local-user "$key_id" --detach-sign --armor --output /dev/null 3<<<"$GPG_SIGNING_PASSWORD"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "SIGNING_KEY_ID=$key_id" >> "$GITHUB_ENV"
+
+      - name: Write Gradle signing properties
+        run: |
+          set -euo pipefail
+          # The Gradle build signs through the gpg command when
+          # signing.gnupg.keyName is set and GPG_SIGNING_KEY is not in its
+          # environment (bindings/kotlin/build.gradle.kts).
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home"
+          umask 077
+          {
+            echo "signing.gnupg.executable=gpg"
+            echo "signing.gnupg.useLegacyGpg=false"
+            echo "signing.gnupg.homeDir=$GNUPGHOME"
+            echo "signing.gnupg.keyName=$SIGNING_KEY_ID"
+          } >> "$gradle_home/gradle.properties"
+          # The passphrase reaches Gradle as ORG_GRADLE_PROJECT_signing.gnupg.passphrase
+          # on the Gradle steps, so a backslash in it is never reinterpreted
+          # by properties-file parsing.
+
+      - name: Check Sonatype accepts the token and nothing is open
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bearer="$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)"
+          echo "::add-mask::$bearer"
+          code="$(curl -s -o "$RUNNER_TEMP/repos.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $bearer" \
+            "$OSSRH_API/manual/search/repositories?ip=client&profile_id=$NAMESPACE")"
+          if [ "$code" = 401 ] || [ "$code" = 403 ]; then
+            echo "::error::Sonatype rejected MAVEN_CENTRAL_USERNAME/MAVEN_CENTRAL_PASSWORD (HTTP $code). Generate a new Central Portal user token and update both secrets."
+            exit 1
+          fi
+          if [ "$code" != 200 ]; then
+            echo "::error::Unexpected HTTP $code from the OSSRH repository search"
+            exit 1
+          fi
+          open_count="$(jq 'if (.repositories | type) == "array" then .repositories | length else error("no repositories array") end' "$RUNNER_TEMP/repos.json")"
+          echo "Repositories already open for this runner IP: $open_count"
+          if [ "$open_count" != 0 ]; then
+            jq '.repositories' "$RUNNER_TEMP/repos.json"
+            echo "::error::A repository is already open for this IP and namespace; resolve it per the troubleshooting table in KOTLIN_MAVEN_CENTRAL_PUBLISHING.md"
+            exit 1
+          fi
+
+      - name: Write the release check
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/verify-release.sh" <<'EOF'
+          # Run by Gradle (verifyReleaseForCentral) from bindings/kotlin after
+          # signing and before upload.
+          set -euo pipefail
+
+          # Every signature written in this run verifies, and each of the
+          # three publications signed its AAR, POM, Gradle module and
+          # sources JAR (at least 4 per publication, not 12 in aggregate).
+          for dir in build modules/runanywhere-core-llamacpp/build modules/runanywhere-core-onnx/build; do
+            signatures="$(find "$dir" -name '*.asc' -newer "$GNUPGHOME/gpg.conf" | sort)"
+            echo "$signatures"
+            for sig in $signatures; do
+              gpg --batch --verify "$sig" "${sig%.asc}"
+            done
+            # maven-publish writes the POM as pom-default.xml and the Gradle
+            # module as module.json under build/publications/release.
+            for kind in 'AAR:\.aar\.asc$' 'POM:pom-default\.xml\.asc$' 'module:module\.json\.asc$' 'sources JAR:\.jar\.asc$'; do
+              if ! grep -Eq "${kind#*:}" <<<"$signatures"; then
+                echo "::error::No verified ${kind%%:*} signature under $dir"
+                exit 1
+              fi
+            done
+            count="$(grep -c . <<<"$signatures" || true)"
+            if [ "$count" -lt 4 ]; then
+              echo "::error::Expected at least 4 signatures under $dir, found $count"
+              exit 1
+            fi
+          done
+
+          # The native libraries in each AAR are exactly the released ones:
+          # same file list (any ABI), same bytes, 54 in total.
+          released="$RUNNER_TEMP/released-natives"
+          rm -rf "$released"
+          mkdir -p "$released"
+          for zip in "$NATIVES_DIR"/RACommons-android-*.zip; do
+            unzip -qo "$zip" -d "$released"
+          done
+          checked=0
+          for pair in ".:jni" "modules/runanywhere-core-llamacpp:llamacpp" "modules/runanywhere-core-onnx:onnx"; do
+            module="${pair%%:*}"
+            subtree="${pair#*:}"
+            shopt -s nullglob
+            aars=("$module"/build/outputs/aar/*-release.aar)
+            shopt -u nullglob
+            if [ "${#aars[@]}" != 1 ]; then
+              echo "::error::Expected one release AAR in $module/build/outputs/aar, found ${#aars[@]}"
+              exit 1
+            fi
+            unpacked="$RUNNER_TEMP/aar-$subtree"
+            rm -rf "$unpacked"
+            mkdir -p "$unpacked"
+            unzip -qo "${aars[0]}" -d "$unpacked"
+            expected="$(for abi in arm64-v8a armeabi-v7a x86_64; do
+              (cd "$released/$abi/$subtree" && find . -type f | sed "s|^\./|$abi/|")
+            done | LC_ALL=C sort)"
+            actual="$( (cd "$unpacked/jni" 2>/dev/null && find . -type f | sed 's|^\./||') | LC_ALL=C sort)"
+            if [ "$expected" != "$actual" ]; then
+              echo "::error::${aars[0]} native files differ from the release archives"
+              diff <(echo "$expected") <(echo "$actual") || true
+              exit 1
+            fi
+            while IFS= read -r entry; do
+              abi="${entry%%/*}"
+              lib="${entry#*/}"
+              if ! cmp -s "$released/$abi/$subtree/$lib" "$unpacked/jni/$entry"; then
+                echo "::error::${aars[0]} jni/$entry is not the released binary"
+                exit 1
+              fi
+              checked=$((checked + 1))
+            done <<<"$expected"
+          done
+          echo "Native libraries identical to the release archives: $checked"
+          if [ "$checked" != 54 ]; then
+            echo "::error::Expected 54 native libraries across the three AARs, checked $checked"
+            exit 1
+          fi
+          EOF
+
+      - name: Clean Gradle outputs
+        working-directory: bindings/kotlin
+        run: bash ./gradlew clean --no-daemon
+
+      # bash runs the wrapper on purpose: Ubuntu's /bin/sh (dash) drops
+      # environment variables whose names contain dots, such as
+      # ORG_GRADLE_PROJECT_signing.gnupg.passphrase.
+      - name: Build, sign and check (dry run, no upload)
+        if: ${{ inputs.dry_run }}
+        working-directory: bindings/kotlin
+        env:
+          ORG_GRADLE_PROJECT_signing.gnupg.passphrase: ${{ secrets.GPG_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bash ./gradlew :verifyReleaseForCentral \
+            -Prunanywhere.useLocalNatives=true \
+            -x buildLocalJniLibs \
+            --no-configure-on-demand \
+            --no-daemon
+
+      - name: Build, sign, check and upload to the OSSRH compatibility service
+        if: ${{ !inputs.dry_run }}
+        working-directory: bindings/kotlin
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signing.gnupg.passphrase: ${{ secrets.GPG_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # verifyReleaseForCentral runs before each upload task (init script).
+          bash ./gradlew \
+            :publishReleasePublicationToMavenCentralRepository \
+            :modules:runanywhere-core-llamacpp:publishReleasePublicationToMavenCentralRepository \
+            :modules:runanywhere-core-onnx:publishReleasePublicationToMavenCentralRepository \
+            -Prunanywhere.useLocalNatives=true \
+            -x buildLocalJniLibs \
+            --no-configure-on-demand \
+            --no-daemon
+
+      - name: Transfer to the Central Portal and wait for PUBLISHED
+        if: ${{ !inputs.dry_run }}
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bearer="$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)"
+          echo "::add-mask::$bearer"
+          curl --fail-with-body --silent --show-error --request POST \
+            -H "Authorization: Bearer $bearer" \
+            "$OSSRH_API/manual/upload/defaultRepository/$NAMESPACE?publishing_type=automatic"
+          echo
+
+          # The pre-flight proved nothing was open for this IP, so exactly one
+          # transferred repository must exist now.
+          deployment_id=
+          for attempt in $(seq 1 12); do
+            repos="$(curl --fail --silent --show-error \
+              -H "Authorization: Bearer $bearer" \
+              "$OSSRH_API/manual/search/repositories?ip=client&profile_id=$NAMESPACE")"
+            count="$(jq '[.repositories[] | select(.portal_deployment_id != null)] | length' <<<"$repos")"
+            if [ "$count" = 1 ]; then
+              deployment_id="$(jq -r '.repositories[] | select(.portal_deployment_id != null) | .portal_deployment_id' <<<"$repos")"
+              break
+            fi
+            if [ "$count" -gt 1 ]; then
+              jq '.repositories' <<<"$repos"
+              echo "::error::Expected exactly one transferred repository; found $count"
+              exit 1
+            fi
+            sleep 5
+          done
+          if [ -z "$deployment_id" ] || [ "$deployment_id" = null ]; then
+            echo "::error::No transferred repository appeared for this IP and namespace"
+            exit 1
+          fi
+          echo "Central Portal deployment: $deployment_id"
+          echo "### Central Portal deployment \`$deployment_id\`" >> "$GITHUB_STEP_SUMMARY"
+
+          state=
+          for attempt in $(seq 1 90); do
+            status="$(curl --fail --silent --show-error --request POST \
+              -H "Authorization: Bearer $bearer" \
+              "$PORTAL_API/status?id=$deployment_id")"
+            state="$(jq -r '.deploymentState' <<<"$status")"
+            echo "attempt $attempt: $state"
+            case "$state" in
+              PUBLISHED) break ;;
+              FAILED)
+                jq '.errors' <<<"$status"
+                echo "::error::Central Portal deployment $deployment_id FAILED"
+                exit 1
+                ;;
+              PENDING|VALIDATING|PUBLISHING) sleep 10 ;;
+              VALIDATED)
+                echo "::error::Deployment $deployment_id is waiting for a manual publish in the Central Portal instead of publishing automatically"
+                exit 1
+                ;;
+              *)
+                echo "::error::Unexpected Central Portal state: $state"
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$state" != PUBLISHED ]; then
+            echo "::error::Timed out waiting for deployment $deployment_id (last state: $state)"
+            exit 1
+          fi
+
+      - name: Wait until repo1.maven.org serves the release
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # Propagation after PUBLISHED usually takes 10 to 30 minutes.
+          for attempt in $(seq 1 60); do
+            missing=()
+            for artifact in runanywhere-sdk runanywhere-llamacpp runanywhere-onnx; do
+              code="$(curl -s -o /dev/null -w '%{http_code}' \
+                "$REPO1/$artifact/$SDK_VERSION/$artifact-$SDK_VERSION.pom" || true)"
+              [ "$code" = 200 ] || missing+=("$artifact")
+            done
+            if [ "${#missing[@]}" = 0 ]; then
+              echo "All three artifacts are on repo1.maven.org at $SDK_VERSION"
+              echo "All three artifacts are on repo1.maven.org at \`$SDK_VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "attempt $attempt: not yet on repo1: ${missing[*]}"
+            sleep 60
+          done
+          echo "::error::Published, but repo1.maven.org still does not serve every POM after 60 minutes. Check again before re-running: the version is already taken."
+          exit 1
+
+      - name: Remove signing material from the runner
+        if: always()
+        run: |
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          rm -f "$gradle_home/gradle.properties" "$gradle_home/init.d/maven-central-publish.gradle.kts"
+          rm -rf "$RUNNER_TEMP/gnupg"
