@@ -121,7 +121,7 @@ Platform SDKs must provide a `rac_platform_adapter_t` with file I/O, secure stor
 | nlohmann/json | JSON parsing |
 | libarchive | Model archive extraction |
 
-Exact version pins live in `core/VERSIONS`, and the release version in `core/VERSION` (currently **0.21.1**).
+Exact version pins live in `core/VERSIONS`, and the release version in `core/VERSION` (currently **0.21.2**).
 
 ONNX Runtime desktop configure first tries the existing GitHub release asset, then
 uses the SHA-256-pinned NuGet package if that download fails. The iOS downloader
