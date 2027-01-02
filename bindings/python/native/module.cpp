@@ -1220,7 +1220,7 @@ py::bytes refresh_model_registry(const std::string& request_bytes) {
 // generated _pb2 classes. Session handles reuse the integer-id handle machinery
 // under a dedicated g_rag_handles map. Guarded by RAC_HAVE_BACKEND_RAG so a
 // build without the RAG backend simply omits these bindings (the facade then
-// raises a friendly "rebuild with [rag]" hint).
+// raises a friendly hint to reinstall or rebuild with the native RAG backend).
 // =============================================================================
 
 int32_t rag_session_create(const std::string& config_bytes) {

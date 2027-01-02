@@ -2,7 +2,7 @@
 
 No native build and no models: the fake core parses and builds the exact proto messages
 commons would, so config marshaling, ingest, search, query, streaming, stats and lifecycle are
-all covered. Skips cleanly when the protobuf runtime (the ``[rag]`` extra) is absent.
+all covered. The protobuf runtime is a required package dependency.
 """
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 import pytest  # noqa: E402
-
-pytest.importorskip("google.protobuf", reason="RAG tests need the [rag] extra (protobuf)")
 
 from fake_core import FakeCore  # noqa: E402
 

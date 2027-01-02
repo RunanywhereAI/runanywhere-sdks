@@ -33,8 +33,9 @@ or collect Python wheels, so the checklist below has to produce every wheel itse
    platform, no host-path leaks in text/metadata members, the sdist has sources only, version matches).
 5. **`twine check dist/*`** — long-description + metadata render.
 6. **Fresh-venv install of each wheel** and smoke it:
-   - base: `pip install <wheel>` → `import runanywhere` (no fastapi/protobuf), `runanywhere version`,
-     `runanywhere models`.
+   - base: `pip install <wheel>` → `import runanywhere` (no fastapi), `runanywhere version`,
+     `runanywhere models`; run `tests/smoke_base_wheel.py` from a copied tests directory
+     outside the checkout to exercise the LLM proto path without test or server extras.
    - server: `pip install "<wheel>[server]"` → `runanywhere serve` boots; `import runanywhere` still
      pulls in no fastapi.
    - rag: `pip install "<wheel>[rag]"` → `from runanywhere.rag import RagSession` imports.
@@ -43,8 +44,8 @@ or collect Python wheels, so the checklist below has to produce every wheel itse
 8. **Upload** — `twine upload dist/*`.
 
 ## Notes
-- The base install is intentionally lean (`numpy` + stdlib only). `fastapi`/`uvicorn` live under the
-  `[server]` extra; `protobuf` under `[rag]`.
+- The base install includes `numpy` and `protobuf`. `fastapi`/`uvicorn` live under the
+  `[server]` extra; `[rag]` is retained for backward compatibility.
 - `sdist.include` scopes the sdist to `runanywhere/` + `native/` so it stays a few MB (not the whole
   monorepo).
 - CUDA / QHexRT are build-flag opt-ins (`-C cmake.define.RAC_GPU_CUDA=ON`, etc.) producing separate

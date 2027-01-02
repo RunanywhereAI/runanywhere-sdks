@@ -32,14 +32,15 @@ classifiers = [
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["numpy>=1.21"]
+# Core generation, VAD, LoRA, and RAG use the generated proto byte ABI.
+# The *_pb2.py files are generated with protoc 5.29; the Python runtime supports
+# gencode V on runtimes V and V+1, so allow protobuf 5.x/6.x, not 7.x.
+dependencies = ["numpy>=1.21", "protobuf>=5.29,<7"]
 
 [project.optional-dependencies]
-# httpx is needed by fastapi's TestClient (tests/test_server.py); protobuf lets the hermetic
-# RAG tests (tests/test_rag.py) build proto bytes and exercise the facade. Both are test-only.
-test = ["pytest>=7", "httpx>=0.24", "protobuf>=5.29,<7"]
-# The built-in OpenAI-compatible server (`runanywhere serve`). Kept out of the base install so a
-# plain `pip install runanywhere` stays numpy + stdlib only.
+# httpx is needed by fastapi's TestClient (tests/test_server.py).
+test = ["pytest>=7", "httpx>=0.24"]
+# Keep the built-in OpenAI-compatible server (`runanywhere serve`) optional.
 server = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
@@ -48,13 +49,9 @@ server = [
     "python-multipart>=0.0.18,<0.0.21; python_version < '3.10'",
     "python-multipart>=0.0.32; python_version >= '3.10'",
 ]
-# RAG (`runanywhere.rag` / RunAnywhere.create_rag). The native core already carries the RAG
-# pipeline; this extra just adds the protobuf runtime the facade uses to (de)serialize the
-# rac_rag_*_proto byte ABI. The generated *_pb2.py were built with protoc 5.29; protobuf's
-# cross-version runtime guarantee covers gencode V with runtime V and V+1, so we cap below 7
-# (the V+2 "poison pill") while still allowing the 5.x/6.x that grpcio and friends pull in.
-# A plain `pip install runanywhere` stays protobuf-free.
-rag = ["protobuf>=5.29,<7"]
+# Retain the extra for compatibility with existing install commands. The protobuf
+# runtime is now a base dependency; RAG support still depends on the native build.
+rag = []
 
 [project.scripts]
 runanywhere = "runanywhere.__main__:main"

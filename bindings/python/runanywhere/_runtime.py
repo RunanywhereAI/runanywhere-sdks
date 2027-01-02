@@ -303,8 +303,8 @@ class Runtime:
             from ._proto import model_types_pb2 as model_types
         except ImportError:
             _LOG.warning(
-                "runanywhere: telemetry/auth needs protobuf — install the 'rag' extra "
-                "(pip install 'runanywhere[rag]'); continuing without a control plane"
+                "runanywhere: telemetry/auth needs protobuf — reinstall runanywhere with "
+                "its dependencies; continuing without a control plane"
             )
             return
 

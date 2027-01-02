@@ -1,10 +1,9 @@
 """Proto plumbing for the native RAG session ABI (``rac_rag_*_proto``).
 
 Internal. Every call across the bridge is proto-in / proto-out; this module owns the
-(de)serialization so :mod:`runanywhere.api.rag` works in plain dataclasses. Two things are
-optional and fail with a clear hint rather than an obscure error: the protobuf runtime (the
-``[rag]`` extra) and the native RAG bindings (present when the wheel was built with the RAG
-backend).
+(de)serialization so :mod:`runanywhere.api.rag` works in plain dataclasses. The protobuf
+runtime is a base dependency; the native RAG bindings are present when the wheel was built
+with the RAG backend. Missing dependencies or bindings fail with a clear hint.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ __all__ = [
 ]
 
 # runanywhere.v1.RAGStreamEventKind wire values, hardcoded so the event mapping does not
-# depend on the optional protobuf runtime being importable. The stream no longer signals a
+# depend on the protobuf runtime being importable. The stream no longer signals a
 # distinct "chunk retrieved" stage (RAGStreamEventKind collapsed to just TOKEN/COMPLETED/ERROR
 # on top of UNSPECIFIED=0) — retrieval happens before the first token, with no separate event.
 _STREAM_TOKEN = 1
@@ -52,7 +51,7 @@ def require_proto() -> None:
     if _pb is None:
         raise SDKException.of(
             ErrorCode.SERVICE_NOT_AVAILABLE,
-            "RAG needs the protobuf runtime — install it with `pip install runanywhere[rag]`",
+            "RAG needs the protobuf runtime — reinstall the runanywhere package with its dependencies",
             nested_message=str(_PROTO_IMPORT_ERROR) if _PROTO_IMPORT_ERROR else None,
         )
 
