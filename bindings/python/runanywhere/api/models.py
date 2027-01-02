@@ -13,7 +13,14 @@ from .._runtime import _CATEGORY_FOR_TYPE, BUILTIN_VAD_ID, runtime
 from .._model_registry_bridge import refresh as refresh_model_registry
 from .._streaming import aiter_tokens, iter_tokens
 from ..catalog import CATALOG, CatalogEntry, CatalogFile
-from ..download import _gguf_shard_set, _pick_gguf, models_root, projector_for, resolve_local
+from ..download import (
+    _gguf_shard_set,
+    _pick_gguf,
+    has_files,
+    models_root,
+    projector_for,
+    resolve_local,
+)
 from ..errors import SDKException
 from ..events import DownloadEvent, DownloadEventKind
 from ..inputs import ModelCategory, ModelFilter, ModelRegistration
@@ -115,6 +122,9 @@ class Models:
         A local ``path`` is used where it is, and :meth:`unregister` leaves it there. It is
         also written into the native registry, which is what lets a RAG session resolve the
         id. The catalog itself lives in this process only.
+
+        With another address for a downloaded model, the next :meth:`download` or :meth:`load`
+        gets the files again.
 
         Raises:
             SDKException: the registration is incomplete, or another model is loaded with this
@@ -302,7 +312,8 @@ class Models:
         if info is None:
             raise SDKException.model_not_found(id)
         self._require_unloaded(id, "unregister")
-        if info.downloaded and CATALOG[id].path is None:
+        entry = CATALOG[id]
+        if entry.path is None and has_files(os.path.join(models_root(), id), entry):
             raise SDKException.invalid_state(
                 f"Model '{id}' still has local artifacts. Call models.delete('{id}') before unregister."
             )
