@@ -13,14 +13,18 @@
 // label code per option. Kev compares the hidden state of the question with the
 // one at the end of each option. pplx-decider-joint reads the answer-code logits
 // at a marker after each question, one question per sequence unless joint
-// grouping is asked for. None of them use Clef spans.
-enum class rac_llamacpp_d1_kind { none, lfm2, omni, gliner, d3, kev, pplx_joint };
+// grouping is asked for. None of them use Clef spans. none is a Clef model, and
+// unknown is a type this engine cannot run.
+enum class rac_llamacpp_d1_kind { none, lfm2, omni, gliner, d3, kev, pplx_joint, unknown };
 
 // pplx-decider-joint reads one row of logits per question marker. The context
 // reserves full-vocab logits for this many outputs, not for every token.
 constexpr uint32_t kRacLlamacppPplxMaxMarkers = 256;
 
-rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model);
+// The <arch>.decision.type the GGUF states; empty when it states none.
+std::string rac_llamacpp_d1_type(const llama_model* model);
+
+rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const std::string& type);
 
 // True when the scores are read from logits rather than from embeddings.
 bool rac_llamacpp_d1_reads_logits(rac_llamacpp_d1_kind kind);

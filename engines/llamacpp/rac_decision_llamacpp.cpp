@@ -360,13 +360,24 @@ rac_result_t llamacpp_decision_initialize(void* implementation, const char* mode
         return RAC_ERROR_NOT_SUPPORTED;
     }
 
+    // A type this engine does not know would be prompted and scored as Clef.
+    const std::string type = rac_llamacpp_d1_type(handle->model);
+    handle->d1_kind = rac_llamacpp_d1_kind_of(type);
+    if (handle->d1_kind == rac_llamacpp_d1_kind::unknown) {
+        const std::string details =
+            "decision models of type '" + type + "' are not supported by the llama.cpp engine";
+        RAC_LOG_ERROR(kLogCategory, "%s", details.c_str());
+        release_model(handle);
+        rac_error_set_details(details.c_str());
+        return RAC_ERROR_NOT_SUPPORTED;
+    }
+
     const rac_result_t temperature_rc = load_temperatures(handle);
     if (temperature_rc != RAC_SUCCESS) {
         release_model(handle);
         return temperature_rc;
     }
 
-    handle->d1_kind = rac_llamacpp_d1_kind_of(handle->model);
     const rac_result_t version_rc = load_prompt_format_version(handle);
     if (version_rc != RAC_SUCCESS) {
         release_model(handle);

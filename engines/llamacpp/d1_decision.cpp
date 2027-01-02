@@ -966,9 +966,15 @@ void rac_llamacpp_pplx_option_rows(const rac_decision_question_t& question,
     }
 }
 
-rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
-    const std::string key = meta_str(model, "general.architecture") + ".decision.type";
-    const std::string type = meta_str(model, key);
+std::string rac_llamacpp_d1_type(const llama_model* model) {
+    return meta_str(model, meta_str(model, "general.architecture") + ".decision.type");
+}
+
+rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const std::string& type) {
+    // clef-omni has the prompt and the joint head of Clef.
+    if (type.empty() || type == "clef" || type == "cloudflare-clef-omni") {
+        return rac_llamacpp_d1_kind::none;
+    }
     if (type == "lfm2-d1") {
         return rac_llamacpp_d1_kind::lfm2;
     }
@@ -987,7 +993,7 @@ rac_llamacpp_d1_kind rac_llamacpp_d1_kind_of(const llama_model* model) {
     if (type == "pplx-decider-joint") {
         return rac_llamacpp_d1_kind::pplx_joint;
     }
-    return rac_llamacpp_d1_kind::none;
+    return rac_llamacpp_d1_kind::unknown;
 }
 
 bool rac_llamacpp_d1_reads_logits(rac_llamacpp_d1_kind kind) {
