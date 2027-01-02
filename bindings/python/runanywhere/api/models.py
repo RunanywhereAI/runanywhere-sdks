@@ -6,29 +6,24 @@ import asyncio
 import os
 import shutil
 import urllib.parse
+from dataclasses import replace
 from typing import AsyncIterator, Iterator, List, Optional
 
-from .._runtime import runtime
+from .._runtime import _CATEGORY_FOR_TYPE, BUILTIN_VAD_ID, runtime
 from .._model_registry_bridge import refresh as refresh_model_registry
 from .._streaming import aiter_tokens, iter_tokens
 from ..catalog import CATALOG, CatalogEntry, CatalogFile
-from ..download import models_root
+from ..download import _gguf_shard_set, _pick_gguf, models_root, projector_for, resolve_local
 from ..errors import SDKException
 from ..events import DownloadEvent, DownloadEventKind
 from ..inputs import ModelCategory, ModelFilter, ModelRegistration
-from ..options import LoadOptions, ModelRefreshOptions
+from ..options import BackendPreference, LoadOptions, ModelRefreshOptions
 from ..results import DownloadProgress, LoadedModel, ModelInfo, ModelsState
 
 __all__ = ["models"]
 
 # Catalog entries carry a coarse type string; these are the categories it maps to.
-_TYPE_FOR_CATEGORY = {
-    ModelCategory.LANGUAGE: "llm",
-    ModelCategory.VISION: "vlm",
-    ModelCategory.EMBEDDING: "embedder",
-    ModelCategory.SPEECH_RECOGNITION: "stt",
-    ModelCategory.SPEECH_SYNTHESIS: "tts",
-}
+_TYPE_FOR_CATEGORY = {category: kind for kind, category in _CATEGORY_FOR_TYPE.items()}
 
 
 def _basename(url: str) -> str:
@@ -38,11 +33,15 @@ def _basename(url: str) -> str:
 
 def _entry(registration: ModelRegistration) -> CatalogEntry:
     """Build the catalog entry a registration describes."""
-    kind = _TYPE_FOR_CATEGORY.get(registration.category)
-    if kind is None:
-        raise SDKException.not_implemented(
-            f"registering a {registration.category.name} model: this SDK loads language, "
-            "vision, embedding, speech-recognition and speech-synthesis models"
+    kind = _TYPE_FOR_CATEGORY[registration.category]
+    if registration.path:
+        return CatalogEntry(
+            type=kind,
+            files=[],
+            primary=registration.path,
+            label=registration.label,
+            path=registration.path,
+            framework=registration.framework,
         )
     urls = ([registration.url] if registration.url else []) + list(registration.files)
     if not urls:
@@ -51,13 +50,21 @@ def _entry(registration: ModelRegistration) -> CatalogEntry:
             message="give a url, a list of files, or a local path",
         )
     files = [CatalogFile(url=u, name=_basename(u)) for u in urls]
-    primary = registration.primary or files[0].name
+    names = [f.name for f in files]
+    primary, mmproj = registration.primary or names[0], None
+    if registration.category == ModelCategory.VISION:
+        models = [name for name in names if _pick_gguf([name])]  # not a config file or a projector
+        if models and not registration.primary:
+            primary = _gguf_shard_set(models[0], names)[0]
+        mmproj = projector_for(primary, names)
     return CatalogEntry(
         type=kind,
         files=files,
         primary=primary,
+        mmproj=mmproj,
         archive=registration.archive,
         label=registration.label,
+        framework=registration.framework,
     )
 
 
@@ -105,29 +112,40 @@ class Models:
     def register(self, model: ModelRegistration) -> ModelInfo:
         """Add a model to the catalog so it can be downloaded and loaded by id.
 
-        A local ``path`` is also written into the native registry, which is what lets a RAG
-        session resolve the id. The catalog itself lives in this process only.
+        A local ``path`` is used where it is, and :meth:`unregister` leaves it there. It is
+        also written into the native registry, which is what lets a RAG session resolve the
+        id. The catalog itself lives in this process only.
 
         Raises:
-            SDKException: the registration is incomplete or the category is unsupported.
+            SDKException: the registration is incomplete, or another model is loaded with this
+                id; call :meth:`unload` or close the session first.
         """
         if not model.id:
             raise SDKException.validation_failed(field_path="id", message="a model needs an id")
-        if model.path:
-            resolved = runtime.resolve(model.path)
-            resolved.id = model.id
-            runtime.register_native(resolved, model.category)
-            return ModelInfo(
-                id=model.id,
-                category=model.category,
-                name=model.label,
-                downloaded=os.path.exists(model.path),
-                size_bytes=(os.path.getsize(model.path) if os.path.isfile(model.path) else 0),
-                local_path=model.path,
-                framework=model.framework,
+        if model.id == BUILTIN_VAD_ID:
+            raise SDKException.validation_failed(
+                field_path="id", message=f"{BUILTIN_VAD_ID!r} is the built-in voice detector"
             )
-        CATALOG[model.id] = _entry(model)
+        entry = _entry(model)
+        before = CATALOG.get(model.id)
+        is_same = before is not None and replace(before, label=entry.label) == entry
+        if not is_same:
+            self._require_unloaded(model.id, "you register another model with this id")
+        if entry.path is not None:
+            resolved = resolve_local(model.id, entry.type, entry.path)
+            runtime.register_native(resolved, model.category, entry.framework)
+        elif not is_same and model.id in runtime.registered_ids:
+            runtime.unregister_native(model.id)  # it has the engine of the one before
+        CATALOG[model.id] = entry
         return runtime.model_info(model.id)
+
+    @staticmethod
+    def _require_unloaded(id: str, action: str) -> None:
+        if runtime.is_loaded(id):
+            raise SDKException.invalid_state(
+                f"Model '{id}' is currently loaded. Call models.unload('{id}'), or close the "
+                f"voice or RAG session that uses it, before {action}."
+            )
 
     def download(self, id: str) -> Iterator[DownloadEvent]:
         """Download a model, streaming progress then a terminal ``completed`` event.
@@ -190,8 +208,14 @@ class Models:
         """Remove a downloaded model's files.
 
         Raises:
-            SDKException: the id escapes the models directory, or nothing is downloaded.
+            SDKException: the id escapes the models directory, nothing is downloaded, or
+                the model was registered with a ``path``, whose files are never deleted.
         """
+        entry = CATALOG.get(id)
+        if entry is not None and entry.path is not None:
+            raise SDKException.invalid_state(
+                f"Model '{id}' uses your own files at {entry.path}. Call models.unregister('{id}')."
+            )
         root = os.path.realpath(models_root())
         directory = os.path.realpath(os.path.join(root, id))
         try:
@@ -203,8 +227,7 @@ class Models:
         if not os.path.isdir(directory):
             raise SDKException.model_not_found(id)
         shutil.rmtree(directory, ignore_errors=True)
-        if runtime.is_ready:
-            runtime.core().remove_model(id)
+        runtime.unregister_native(id)
 
     def load(self, id: str, options: Optional[LoadOptions] = None) -> LoadedModel:
         """Load a model into its category now, instead of on first use.
@@ -218,16 +241,15 @@ class Models:
             SDKException: the model cannot be resolved or loaded, or ``options`` sets a
                 placement knob the bridge cannot honor.
         """
-        category = runtime.load(id, options)
-        preferences = options.resolved_backend_preferences if options else []
-        requested = preferences[0] if preferences else None
-        info = self.get(id)
+        category, handle = runtime.load(id, options)
+        info, entry = self.get(id), CATALOG.get(id)
+        requested = entry.framework if entry is not None else None
         return LoadedModel(
             id,
             category,
-            requested_backend=requested,
-            actual_backend=requested.backend if requested else (info.framework if info else None),
-            close_handler=self.unload,
+            requested_backend=None if requested is None else BackendPreference(requested),
+            actual_backend=info.framework if info is not None and requested is None else None,
+            close_handler=lambda _id: runtime.unload_handle(category, handle),
         )
 
     async def aload(self, id: str, options: Optional[LoadOptions] = None) -> LoadedModel:
@@ -236,18 +258,14 @@ class Models:
         return await loop.run_in_executor(None, lambda: self.load(id, options))
 
     def unload(self, id: str) -> None:
-        """Release one resident model by ``id``. Idempotent — a no-op when ``id`` is not loaded.
+        """Release one resident model by ``id``, in every category that has it. Idempotent.
+
+        An open voice or RAG session has its models for itself, and keeps them until it closes.
 
         Raises:
             SDKException: the unload fails.
         """
-        try:
-            category = runtime.category_for(id)
-        except SDKException:
-            return
-        if runtime.resident_id(category) != id:
-            return
-        runtime.unload(category)
+        runtime.unload_model(id)
 
     async def aunload(self, id: str) -> None:
         """Async form of :meth:`unload` (runs on the loop's default executor)."""
@@ -274,26 +292,22 @@ class Models:
 
     def unregister(self, id: str) -> None:
         """Remove ``id`` from the catalog. Registration metadata only — ``id`` must already
-        be unloaded and have no local artifacts.
+        be unloaded and have no downloaded files.
 
         Raises:
-            SDKException: ``id`` is unknown, still loaded, or still has local artifacts;
+            SDKException: ``id`` is unknown, still loaded, or still has downloaded files;
                 call :meth:`unload`/:meth:`delete` first.
         """
         info = self.get(id)
         if info is None:
             raise SDKException.model_not_found(id)
-        if runtime.resident_id(info.category) == id:
-            raise SDKException.invalid_state(
-                f"Model '{id}' is currently loaded. Call models.unload('{id}') before unregister."
-            )
-        if info.downloaded:
+        self._require_unloaded(id, "unregister")
+        if info.downloaded and CATALOG[id].path is None:
             raise SDKException.invalid_state(
                 f"Model '{id}' still has local artifacts. Call models.delete('{id}') before unregister."
             )
         CATALOG.pop(id, None)
-        if runtime.is_ready:
-            runtime.core().remove_model(id)
+        runtime.unregister_native(id)
 
     async def aunregister(self, id: str) -> None:
         """Async form of :meth:`unregister` (runs on the loop's default executor)."""

@@ -21,6 +21,7 @@ import 'dart:ffi' as ffi;
 
 import 'package:ffi/ffi.dart' show Utf8;
 import 'package:runanywhere/native/platform_loader.dart';
+import 'package:runanywhere/native/types/memory_platform_types.dart';
 
 // ============================================================================
 // Shared proto buffer ownership (rac_proto_buffer.h)
@@ -106,6 +107,15 @@ typedef RacLlmGenerateStreamProtoDart =
 /// Matches `bool Dart_PostCObject(Dart_Port, Dart_CObject*)`.
 typedef RacDartPostCObjectNative =
     ffi.Int8 Function(ffi.Int64, ffi.Pointer<ffi.Dart_CObject>);
+
+/// Where the process-wide callbacks of the plugin post to. Matches
+/// `CallbackTarget` in the native-port helpers.
+final class RaFlutterCallbackTarget extends ffi.Struct {
+  @ffi.Int64()
+  external int port;
+
+  external ffi.Pointer<ffi.NativeFunction<RacDartPostCObjectNative>> post;
+}
 
 /// Flutter platform helper that copies LLM stream events natively and posts
 /// them to a Dart ReceivePort. Exported by the Flutter pod/helper library,
@@ -250,24 +260,8 @@ typedef RacSttTranscribeStreamProtoDart =
       ffi.Pointer<ffi.Void>,
     );
 
-typedef RacTtsProtoVoiceCallbackNative =
-    ffi.Void Function(ffi.Pointer<ffi.Uint8>, ffi.Size, ffi.Pointer<ffi.Void>);
-
 typedef RacTtsProtoChunkCallbackNative =
     ffi.Void Function(ffi.Pointer<ffi.Uint8>, ffi.Size, ffi.Pointer<ffi.Void>);
-
-typedef RacTtsListVoicesProtoNative =
-    ffi.Int32 Function(
-      ffi.Pointer<ffi.Void>,
-      ffi.Pointer<ffi.NativeFunction<RacTtsProtoVoiceCallbackNative>>,
-      ffi.Pointer<ffi.Void>,
-    );
-typedef RacTtsListVoicesProtoDart =
-    int Function(
-      ffi.Pointer<ffi.Void>,
-      ffi.Pointer<ffi.NativeFunction<RacTtsProtoVoiceCallbackNative>>,
-      ffi.Pointer<ffi.Void>,
-    );
 
 typedef RacTtsSynthesizeProtoNative =
     ffi.Int32 Function(
@@ -1181,7 +1175,8 @@ List<ffi.DynamicLibrary> _helperLookupLibraries(
 /// Typed bindings for the commons C ABI surfaces this file owns.
 class RacBindings {
   RacBindings(ffi.DynamicLibrary lib, [ffi.DynamicLibrary? helperLib])
-    : rac_proto_buffer_init = lib
+    : _helpers = helperLib ?? lib,
+      rac_proto_buffer_init = lib
           .lookupFunction<RacProtoBufferInitNative, RacProtoBufferInitDart>(
             'rac_proto_buffer_init',
           ),
@@ -1318,14 +1313,6 @@ class RacBindings {
                   RacLifecycleRequestProtoDart
                 >('rac_tts_synthesize_lifecycle_proto'),
           ),
-      rac_tts_component_list_voices_proto =
-          _lookupOptional<RacTtsListVoicesProtoDart>(
-            () =>
-                lib.lookupFunction<
-                  RacTtsListVoicesProtoNative,
-                  RacTtsListVoicesProtoDart
-                >('rac_tts_component_list_voices_proto'),
-          ),
       rac_tts_component_synthesize_proto =
           _lookupOptional<RacTtsSynthesizeProtoDart>(
             () =>
@@ -1363,6 +1350,12 @@ class RacBindings {
           'rac_tts_stop_lifecycle_proto',
         ),
       ),
+      rac_tts_list_voices_lifecycle_proto =
+          _lookupOptional<RacOutOnlyProtoDart>(
+            () => lib.lookupFunction<RacOutOnlyProtoNative, RacOutOnlyProtoDart>(
+              'rac_tts_list_voices_lifecycle_proto',
+            ),
+          ),
       rac_stt_state_lifecycle_proto = _lookupOptional<RacOutOnlyProtoDart>(
         () => lib.lookupFunction<RacOutOnlyProtoNative, RacOutOnlyProtoDart>(
           'rac_stt_state_lifecycle_proto',
@@ -2147,6 +2140,28 @@ class RacBindings {
 
   final RacVoiceAgentSetProtoCallbackDart rac_voice_agent_set_proto_callback;
 
+  // Process-wide callbacks of the plugin, see `NativeCallbackPort` ----------
+
+  final ffi.DynamicLibrary _helpers;
+
+  /// `rac_platform_adapter_t::log`: posts `[level, category, message]`.
+  late final ffi.Pointer<ffi.NativeFunction<RacLogCallbackNative>>
+  ra_flutter_log_native_port = _helpers.lookup('ra_flutter_log_native_port');
+
+  /// SDK events and download progress: posts `null` as a wake-up.
+  late final ffi.Pointer<ffi.NativeFunction<RacSdkEventCallbackNative>>
+  ra_flutter_proto_wakeup_native_port = _helpers.lookup(
+    'ra_flutter_proto_wakeup_native_port',
+  );
+
+  /// Telemetry HTTP queue: posts `null` as a wake-up.
+  late final ffi.Pointer<
+    ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>
+  >
+  ra_flutter_wakeup_native_port = _helpers.lookup(
+    'ra_flutter_wakeup_native_port',
+  );
+
   // Generated-proto modality APIs -------------------------------------------
 
   final RacLlmGenerateProtoDart? rac_llm_generate_proto;
@@ -2188,8 +2203,6 @@ class RacBindings {
 
   final RacLifecycleRequestProtoDart? rac_tts_synthesize_lifecycle_proto;
 
-  final RacTtsListVoicesProtoDart? rac_tts_component_list_voices_proto;
-
   final RacTtsSynthesizeProtoDart? rac_tts_component_synthesize_proto;
 
   final RacTtsSynthesizeStreamProtoDart?
@@ -2201,6 +2214,10 @@ class RacBindings {
   rac_tts_synthesize_stream_lifecycle_proto;
 
   final RacOutOnlyProtoDart? rac_tts_stop_lifecycle_proto;
+
+  /// `rac_tts_list_voices_lifecycle_proto(out)` — serialized
+  /// runanywhere.v1.TTSVoiceList for the lifecycle-owned TTS service.
+  final RacOutOnlyProtoDart? rac_tts_list_voices_lifecycle_proto;
 
   /// `rac_stt_state_lifecycle_proto(out)` — serialized
   /// runanywhere.v1.STTServiceState for the lifecycle-owned STT service.

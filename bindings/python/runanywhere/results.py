@@ -369,8 +369,14 @@ class LoraState:
 class LoadedModel:
     """Resident-model ownership handle returned by ``models.load``.
 
-    ``close()`` and ``models.unload(id)`` release the same residency; calling either after
-    the other is a no-op.
+    ``close()`` releases the model that this load returned, also for others that loaded the same
+    id meanwhile, and nothing that took its place since. ``models.unload(id)`` releases the id in
+    every category, whoever loaded it. A voice or RAG session keeps its own until it closes.
+
+    ``requested_backend`` is the engine that the registration names. When that is not in this
+    build or not for this category, the core takes another one and does not say so, so
+    ``actual_backend`` is None then. The load fails when there is no other one, and always for
+    Core ML.
     """
 
     def __init__(

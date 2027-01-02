@@ -321,8 +321,8 @@ class HybridAudioCapture: HybridAudioCaptureSpec {
 
         // RMS→dB→[0,1] lives in commons (`rac_audio_compute_level_normalized`)
         // via the AudioCaptureLevel ObjC++ bridge — no local DSP here.
-        let normalizedLevel = AudioCaptureLevel.normalizedFromFloat32Samples(
-            channelData.pointee,
+        let normalizedLevel = AudioCaptureLevel.normalized(
+            fromFloat32Samples: channelData.pointee,
             count: frames
         )
 

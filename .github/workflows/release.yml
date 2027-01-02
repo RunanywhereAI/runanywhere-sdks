@@ -55,7 +55,7 @@ on:
         description: 'Version to release (e.g. 1.2.3 — no leading v)'
         required: true
       validate_external_starters:
-        description: 'Also build the external Swift/RN starter repos (advisory; they version-lag the SDK)'
+        description: 'Also build the external Swift starter repo (advisory; it version-lags the SDK)'
         type: boolean
         default: false
       publish_from_run_id:
@@ -1824,17 +1824,26 @@ jobs:
           flutter build ios --simulator --no-codesign
 
   validate_consumer_react_native:
-    # Off by default, same reasoning as validate_consumer_swift: this builds
-    # RunanywhereAI/react-native-starter-app, an external repo.
-    if: ${{ !inputs.publish_from_run_id && (github.event_name == 'workflow_dispatch' && inputs.validate_external_starters) }}
+    # The pods and Gradle modules of the RN packages compile only inside an app, and no
+    # other job does that: 0.20.9 to 0.21.0 went out with a core pod that fails on iOS.
+    # The app is pinned to a commit, so its own changes cannot hold a release.
+    if: ${{ !inputs.publish_from_run_id }}
     needs: [validate, sdk_react_native]
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            runner: ubuntu-latest
+          - platform: ios
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-toolchain
         with:
-          platform: android
+          platform: ${{ matrix.platform }}
       - uses: ./.github/actions/setup-toolchain
         with:
           platform: node
@@ -1842,7 +1851,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: RunanywhereAI/react-native-starter-app
-          ref: 8068d0b58a0e8154c36f46fae5b78c99401bc1f2
+          ref: 04b31182ed5ecbd1a25805c123c7450addd1dbae
           path: consumer-rn
       - uses: actions/download-artifact@v8
         with:
@@ -1865,14 +1874,13 @@ jobs:
             exit 1
           fi
 
-          mapfile -t candidates < <(find "$STAGING" -type f -name '*.tgz' | sort)
-          mapfile -t checksums < <(find "$STAGING" -type f -name '*.tgz.sha256' | sort)
-          if [ "${#candidates[@]}" -ne 4 ] || [ "${#checksums[@]}" -ne 4 ]; then
-            echo "::error::Expected four RN tarballs and four checksum sidecars; found ${#candidates[@]} and ${#checksums[@]}"
+          count() { find "$STAGING" -type f -name "$1" | wc -l | tr -d ' '; }
+          if [ "$(count '*.tgz')" -ne 4 ] || [ "$(count '*.tgz.sha256')" -ne 4 ]; then
+            echo "::error::Expected four RN tarballs and four checksum sidecars; found $(count '*.tgz') and $(count '*.tgz.sha256')"
             exit 1
           fi
-          for checksum in "${checksums[@]}"; do
-            (cd "$(dirname "$checksum")" && sha256sum --check "$(basename "$checksum")")
+          find "$STAGING" -type f -name '*.tgz.sha256' -print0 | while IFS= read -r -d '' checksum; do
+            (cd "$(dirname "$checksum")" && shasum -a 256 --check "$(basename "$checksum")")
           done
 
           rm -rf "$LOCAL_SDK"
@@ -2024,17 +2032,28 @@ jobs:
           NODE
           npm ls react-native-nitro-modules
           npx tsc --noEmit
-          if [ ! -x android/gradlew ]; then
-            echo "::error::react-native-starter-app is missing executable android/gradlew"
-            exit 1
-          fi
-          printf '\nrunanywhere.useLocalNatives=true\n' >> android/gradle.properties
-          (
-            cd android
-            ./gradlew assembleDebug \
-              --no-daemon \
-              -PreactNativeArchitectures=arm64-v8a,x86_64
-          )
+      - name: Build the app for Android
+        if: matrix.platform == 'android'
+        working-directory: consumer-rn/android
+        run: |
+          set -euo pipefail
+          printf '\nrunanywhere.useLocalNatives=true\n' >> gradle.properties
+          ./gradlew assembleDebug \
+            --no-daemon \
+            -PreactNativeArchitectures=arm64-v8a,x86_64
+      - name: Build the app for the iOS simulator
+        if: matrix.platform == 'ios'
+        working-directory: consumer-rn/ios
+        run: |
+          set -euo pipefail
+          pod install
+          xcodebuild build \
+            -workspace RunAnywhereStarter.xcworkspace \
+            -scheme RunAnywhereStarter \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO
 
   # ---------------------------------------------------------------------------
   # Final job: gather every artifact and create the GitHub Release.
@@ -2080,17 +2099,17 @@ jobs:
     #     for this release, not the whole SDK train. sdk_electron IS a strict
     #     gate below; it can only have succeeded if the real packaging step
     #     did.
-    #   - validate_consumer_{swift,kotlin,react_native}: these build EXTERNAL
-    #     starter repos (RunanywhereAI/{swift,kotlin,react-native}-starter*) that
+    #   - validate_consumer_{swift,kotlin}: these build EXTERNAL
+    #     starter repos (RunanywhereAI/{swift,kotlin}-starter*) that
     #     version-lag the SDK API independently. Per policy, external-starter drift
     #     must NOT block the SDK release; the starters are updated to the published
-    #     packages out-of-band. The IN-REPO example consumers (web, flutter) stay
-    #     hard gates because they ship with the SDK.
-    #     swift and react_native are now skipped unless the
-    #     validate_external_starters input is set: they stay in `needs` so the
-    #     opt-in run still waits for them, and a skipped job does not block
-    #     publish because `!cancelled()` tolerates it and neither appears in the
-    #     success checks below.
+    #     packages out-of-band. The consumers that cannot drift stay hard gates: the
+    #     in-repo examples (web, flutter) and the React Native app, which is pinned to
+    #     a commit and keeps only its native projects.
+    #     swift is now skipped unless the validate_external_starters input is set: it
+    #     stays in `needs` so the opt-in run still waits for it, and a skipped job does
+    #     not block publish because `!cancelled()` tolerates it and it does not appear
+    #     in the success checks below.
     if: >-
       !cancelled() &&
       needs.validate.result == 'success' &&
@@ -2112,7 +2131,8 @@ jobs:
         needs.sdk_react_native.result == 'success' &&
         needs.sdk_electron.result == 'success' &&
         needs.validate_consumer_web.result == 'success' &&
-        needs.validate_consumer_flutter.result == 'success'
+        needs.validate_consumer_flutter.result == 'success' &&
+        needs.validate_consumer_react_native.result == 'success'
       )) &&
       (inputs.rebuild_cpp_desktop != true || (
         needs.native_cpp_desktop_macos.result == 'success' &&

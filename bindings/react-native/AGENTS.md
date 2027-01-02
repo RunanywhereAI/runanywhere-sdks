@@ -194,7 +194,7 @@ The example sets `installConfig.hoistingLimits: "workspaces"`, so its deps stay 
 
 `pr-build.yml`'s `rn-typecheck` job does more than its name suggests: generate IDL (`ts,cpp`) → install root + `bindings/react-native` workspaces → **compile the RN C++ headers against the generated Nitro specs** (`check_rn_cpp_headers_compile.sh` — catches a stale hand-written `override` against a regenerated pure-virtual, which no other CI job would) → `yarn typecheck` and `yarn lint` (whole RN workspace, example included) → Jest for `@runanywhere/core` and for the RN example.
 
-`release.yml`'s `validate_consumer_react_native` job (clones `RunanywhereAI/react-native-starter-app`, runs `tsc --noEmit`) is **off by default** — it only runs on manual `workflow_dispatch` with `validate_external_starters: true`, not on every release.
+`release.yml`'s `validate_consumer_react_native` job installs the packed tarballs into `RunanywhereAI/react-native-starter-app` (pinned to a commit, with a minimal `App.tsx`) and builds the app for Android and for the iOS simulator. It is the only job that compiles the pods and the Gradle modules, and it gates `publish`.
 
 `legacy-files-blocklist.yml` forbids reintroducing `scripts/build-react-native.sh` (see the `./run sdk rn build` gotcha above) and two now-removed `VoiceSessionHandle`/`RunAnywhere+VoiceSession` files.
 
@@ -217,5 +217,5 @@ The example sets `installConfig.hoistingLimits: "workspaces"`, so its deps stay 
 - **ESLint**: `@typescript-eslint/recommended` + `prettier`, `no-console: error`, `no-explicit-any: error`
 - **Prettier**: single quotes, 2-space indent, es5 trailing commas
 - **SwiftLint** (`.swiftlint.yml`, `packages/{core,llamacpp,onnx}/ios` only — mlx/qhexrt have no iOS side): `print()`, `NSLog()`, `os_log()`, `debugPrint()`, `Logger` are all banned as lint errors; use `SDKLogger`
-- **Versioning**: core + backend packages share one semver (currently `0.20.37`), managed by Lerna with conventional commits
+- **Versioning**: core + backend packages share one semver (currently `0.21.1`), managed by Lerna with conventional commits
 - **Package naming**: Kotlin Nitro-generated code uses namespace `com.margelo.nitro.runanywhere.*`

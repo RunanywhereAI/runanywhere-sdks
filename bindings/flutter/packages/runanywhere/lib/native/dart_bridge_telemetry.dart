@@ -14,6 +14,7 @@ import 'package:runanywhere/foundation/constants/sdk_constants.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/native/dart_bridge_device.dart';
 import 'package:runanywhere/native/dart_bridge_environment.dart';
+import 'package:runanywhere/native/native_callback_port.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/public/configuration/sdk_environment.dart';
 
@@ -44,7 +45,7 @@ class DartBridgeTelemetry {
   // ignore: unused_field
   static SDKEnvironment? _environment;
   static Pointer<Void>? _managerPtr;
-  static NativeCallable<Void Function(Pointer<Void>)>? _httpWakeup;
+  static NativeCallbackPort? _httpWakeupPort;
   static final Set<Future<void>> _inFlightHttpRequests = {};
   static bool _acceptingHttpRequests = false;
   static String? _heldToken;
@@ -262,15 +263,14 @@ class DartBridgeTelemetry {
 
       // Detach the telemetry sink first so the C++ router stops feeding events
       // into a manager we are about to destroy. This is a strict ownership
-      // boundary: on failure the pointer and wake-up callable stay alive so a
+      // boundary: on failure the pointer and wake-up port stay alive so a
       // fail-closed reset retry can quiesce them safely.
       _setTelemetrySink(nullptr, requireSuccess: true);
 
       try {
         // Flush synchronously, then drain the manager-owned queue directly.
-        // NativeCallable.listener wake-ups are asynchronous, so closing the
-        // callable immediately after flush would otherwise drop the terminal
-        // shutdown batch.
+        // Wake-ups are asynchronous, so closing the port immediately after
+        // flush would otherwise drop the terminal shutdown batch.
         final flush = lib
             .lookupFunction<
               Int32 Function(Pointer<Void>),
@@ -308,8 +308,8 @@ class DartBridgeTelemetry {
         _isInitialized = false;
         _environment = null;
         _acceptingHttpRequests = false;
-        _httpWakeup?.close();
-        _httpWakeup = null;
+        _httpWakeupPort?.close();
+        _httpWakeupPort = null;
       }
     }
   }
@@ -362,17 +362,16 @@ class DartBridgeTelemetry {
             )
           >('rac_telemetry_manager_set_http_wakeup');
 
-      // NativeCallable.listener is cross-isolate-safe: commons may signal this
-      // from the LLM worker isolate during a generation-completion flush, and
-      // Dart dispatches it back to this (main) isolate. The wake-up carries no
-      // request data, so it avoids the "native callback from a different
-      // isolate" abort a data-carrying Pointer.fromFunction hit. On wake-up we
-      // drain commons' owned request queue via rac_telemetry_manager_poll_*.
-      final wakeup = NativeCallable<Void Function(Pointer<Void>)>.listener(
-        _telemetryHttpWakeup,
+      // Commons may signal this from any thread, e.g. from the LLM worker
+      // isolate during a generation-completion flush, and the port brings it
+      // back to this (main) isolate. The wake-up carries no request data: on
+      // wake-up we drain commons' owned request queue via
+      // rac_telemetry_manager_poll_*.
+      final callback = RacNative.bindings.ra_flutter_wakeup_native_port;
+      final port = _httpWakeupPort = NativeCallbackPort(
+        (_) => drainHttpQueue(),
       );
-      _httpWakeup = wakeup;
-      setWakeup(_managerPtr!, wakeup.nativeFunction, nullptr);
+      setWakeup(_managerPtr!, callback, port.userData);
       _logger.debug('Telemetry HTTP wake-up registered');
     } catch (_) {
       _logger.debug('Failed to register telemetry HTTP wake-up');
@@ -456,18 +455,6 @@ class DartBridgeTelemetry {
         return 0;
     }
   }
-}
-
-// =============================================================================
-// HTTP Wake-up Function
-// =============================================================================
-
-/// Wake-up from commons (may be signalled from any isolate, e.g. the LLM
-/// streaming worker isolate). Registered as a `NativeCallable.listener` so the
-/// drain runs on this (main) isolate regardless of the caller. No request data
-/// is passed here — it is pulled from commons' owned queue in [drainHttpQueue].
-void _telemetryHttpWakeup(Pointer<Void> userData) {
-  DartBridgeTelemetry.drainHttpQueue();
 }
 
 /// Send telemetry via HTTP.

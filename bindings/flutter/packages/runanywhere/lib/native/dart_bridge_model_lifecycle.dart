@@ -26,7 +26,7 @@ import 'package:runanywhere/native/dart_bridge_model_registry.dart';
 /// because `model_lifecycle.cpp` publishes events via Dart-side
 /// Dart FFI callbacks registered on the main isolate; calling those callbacks
 /// from a worker isolate trips Dart 3.10's `DLRT_GetFfiCallbackMetadata`
-/// assert. SDK events are already delivered through `NativeCallable.listener`;
+/// assert. SDK events are already delivered through `NativeCallbackPort`;
 /// the remaining blockers are synchronous `Pointer.fromFunction` platform
 /// adapter slots such as file, secure-storage, and memory callbacks. The
 /// long-term fix belongs in the platform SDK bridge layer: move those

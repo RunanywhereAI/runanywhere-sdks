@@ -8,10 +8,12 @@ and hold these handles through :mod:`runanywhere._runtime`. Each class is a thin
 from __future__ import annotations
 
 import asyncio
+import itertools
+import os
 import queue
 import threading
-from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, TypeVar
+from contextlib import suppress
+from typing import Any, AsyncIterator, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
 import numpy as np
 
@@ -43,6 +45,30 @@ def _rebuild_gap(name: str, symbols: str) -> SDKException:
         f"this native/_core build predates the {name.split('.')[0]} bindings "
         f"({symbols} are not exported by native/module.cpp) — rebuild the native extension",
     )
+
+
+def _lora_id(path: str, applied: Iterable[Any]) -> str:
+    """The id of an adapter: its file name, never its folder, because ids go into telemetry."""
+    name = os.path.basename(path)
+    name = name[: -len(".gguf")] if name.lower().endswith(".gguf") else name
+    taken = {other.adapter_id for other in applied if other.adapter_path != path}
+    candidates = itertools.chain([name], (f"{name}-{number}" for number in itertools.count(2)))
+    return next(candidate for candidate in candidates if candidate not in taken)
+
+
+def _parse_lora_state(raw: Any) -> Any:
+    """The ``LoraState`` that commons answered with.
+
+    Raises:
+        SDKException: the answer carries an error.
+    """
+    from ._proto import lora_options_pb2 as lora_pb
+
+    state = lora_pb.LoraState()
+    state.ParseFromString(bytes(raw))
+    if state.HasField("error"):
+        raise SDKException.from_proto(state.error)
+    return state
 
 
 # on_token callback type: called per token; returning False stops the native loop.
@@ -103,14 +129,22 @@ class LLMModel:
         self._handle = handle
         self._guard = _GenerationGuard()
         self._unloaded = False
-        self._lora_applied: Dict[str, Optional[float]] = {}
+        # For all that changes the adapters: their ids are chosen, and looked up, in the list.
+        self._lora_lock = threading.Lock()
+        self._is_generating = False
 
     def _ensure_loaded(self) -> None:
         if self._unloaded:
             raise SDKException.invalid_state("model has been unloaded")
 
     def cancel(self) -> None:
-        """Request cancellation of an in-flight generate (safe from another thread)."""
+        """Request cancellation of an in-flight generate (safe from another thread).
+
+        Without one it does nothing: the core cancels whatever it generates, and that can be
+        the answer of a model that was loaded after this one.
+        """
+        if not self._is_generating:
+            return
         if hasattr(self._core, "llm_cancel_proto"):
             try:
                 self._core.llm_cancel_proto()
@@ -174,6 +208,12 @@ class LLMModel:
 
         return _agen()
 
+    def _call_core(self, generate: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+        try:
+            generate(*args, **kwargs)
+        finally:
+            self._is_generating = False
+
     def _iter_proto(self, prompt: str, kwargs: dict) -> Iterator[StreamDelta]:
         from ._llm_stream import build_llm_generate_request, decode_llm_stream_event
 
@@ -218,13 +258,14 @@ class LLMModel:
 
         def worker() -> None:
             try:
-                self._core.llm_generate_stream_proto(request, on_event)
+                self._call_core(self._core.llm_generate_stream_proto, request, on_event)
                 q.put(_DONE)
             except BaseException as exc:  # noqa: BLE001
                 error.append(exc)
                 q.put(_ERR)
 
         thread = threading.Thread(target=worker, name="ra-llm-proto", daemon=True)
+        self._is_generating = True
         thread.start()
         try:
             while True:
@@ -268,9 +309,13 @@ class LLMModel:
         def worker() -> None:
             try:
                 if hasattr(self._core, "generate_typed"):
-                    self._core.generate_typed(self._handle, prompt, on_delta, **bridge_kwargs)
+                    self._call_core(
+                        self._core.generate_typed, self._handle, prompt, on_delta, **bridge_kwargs
+                    )
                 else:
-                    self._core.generate(self._handle, prompt, on_token, **bridge_kwargs)
+                    self._call_core(
+                        self._core.generate, self._handle, prompt, on_token, **bridge_kwargs
+                    )
                 q.put(
                     StreamDelta(
                         is_terminal=True,
@@ -288,6 +333,7 @@ class LLMModel:
                 q.put(_ERR)
 
         thread = threading.Thread(target=worker, name="ra-llm-legacy", daemon=True)
+        self._is_generating = True
         thread.start()
         try:
             while True:
@@ -305,84 +351,78 @@ class LLMModel:
         """Release the model. Idempotent."""
         if self._unloaded:
             return
-        self._unloaded = True
+        with self._lora_lock:
+            # Commons would list them for a model that it loads later at the same address.
+            with suppress(Exception):
+                if self._lora_state().loaded_adapters:
+                    self._remove_adapters(clear_all=True)
+            self._unloaded = True
         self._core.unload_model(self._handle)
 
     # -- LoRA (lifecycle proto ABI — commons owns optional scale resolution) -
     def lora_apply(self, adapter_path: str, scale: Optional[float]) -> None:
         """Load and apply a LoRA adapter; unset ``scale`` is left unset for commons."""
         self._ensure_loaded()
-        if not hasattr(self._core, "lora_apply_proto"):
-            raise _rebuild_gap("lora.apply", "lora_apply_proto")
+        if not hasattr(self._core, "lora_register_proto"):
+            raise _rebuild_gap("lora.apply", "lora_register_proto")
         from ._proto import lora_options_pb2 as lora_pb
 
-        req = lora_pb.LoraApplyRequest()
-        req.keep_existing = True
-        adapter = req.adapters.add()
-        # Path-only SDK: use the filesystem path as both id and path.
-        adapter.adapter_id = adapter_path
-        adapter.adapter_path = adapter_path
-        if scale is not None:
-            adapter.scale = float(scale)
-        raw = self._core.lora_apply_proto(req.SerializeToString())
-        result = lora_pb.LoraApplyResult()
-        result.ParseFromString(bytes(raw))
-        if result.HasField("error"):
-            raise SDKException.generation_failed(
-                result.error.message or "lora apply failed"
+        with self._lora_lock:
+            state = self._lora_state()
+            # Commons removes one adapter only by the id that it has in the catalog of commons.
+            entry = lora_pb.LoraAdapterCatalogEntry(
+                id=_lora_id(adapter_path, state.loaded_adapters),
+                compatible_models=[state.base_model_id],
             )
-        # Mirror commons-resolved scales from the apply result (never invent 1.0).
-        for info in result.adapters:
-            key = info.adapter_id or info.adapter_path or adapter_path
-            self._lora_applied[key] = float(info.scale)
+            self._core.lora_register_proto(entry.SerializeToString())
+            req = lora_pb.LoraApplyRequest(keep_existing=True)
+            adapter = req.adapters.add(adapter_id=entry.id, adapter_path=adapter_path)
+            if scale is not None:
+                adapter.scale = float(scale)
+            result = lora_pb.LoraApplyResult()
+            result.ParseFromString(bytes(self._core.lora_apply_proto(req.SerializeToString())))
+        if result.HasField("error"):
+            raise SDKException.from_proto(result.error)
 
     def lora_remove(self, adapter_path: str) -> None:
         """Remove one adapter by the path used in :meth:`lora_apply`."""
+        with self._lora_lock:
+            ids = [
+                adapter.adapter_id
+                for adapter in self._lora_state().loaded_adapters
+                if adapter.adapter_path == adapter_path
+            ]
+            if not ids:
+                raise SDKException.invalid_input(f"LoRA adapter {adapter_path!r} is not applied")
+            self._remove_adapters(adapter_ids=ids)
+
+    def lora_remove_all(self) -> None:
+        """Remove every adapter currently applied."""
+        with self._lora_lock:
+            self._remove_adapters(clear_all=True)
+
+    def lora_list(self) -> List[AppliedAdapter]:
+        """Adapters currently applied, as commons reports them."""
+        return [
+            AppliedAdapter(id=info.adapter_path, scale=float(info.scale))
+            for info in self._lora_state().loaded_adapters
+            if info.applied
+        ]
+
+    def _lora_state(self) -> Any:
+        self._ensure_loaded()
+        if not hasattr(self._core, "lora_list_proto"):
+            raise _rebuild_gap("lora.list", "lora_list_proto")
+        return _parse_lora_state(self._core.lora_list_proto(b""))
+
+    def _remove_adapters(self, **which: Any) -> None:
         self._ensure_loaded()
         if not hasattr(self._core, "lora_remove_proto"):
             raise _rebuild_gap("lora.remove", "lora_remove_proto")
         from ._proto import lora_options_pb2 as lora_pb
 
-        req = lora_pb.LoraRemoveRequest()
-        req.adapter_ids.append(adapter_path)
-        self._core.lora_remove_proto(req.SerializeToString())
-        self._lora_applied.pop(adapter_path, None)
-
-    def lora_remove_all(self) -> None:
-        """Remove every adapter currently applied."""
-        self._ensure_loaded()
-        if not hasattr(self._core, "lora_remove_proto"):
-            raise _rebuild_gap("lora.remove_all", "lora_remove_proto")
-        from ._proto import lora_options_pb2 as lora_pb
-
-        req = lora_pb.LoraRemoveRequest()
-        req.clear_all = True
-        self._core.lora_remove_proto(req.SerializeToString())
-        self._lora_applied.clear()
-
-    def lora_list(self) -> List[AppliedAdapter]:
-        """Adapters currently applied — prefers commons ``lora_list_proto`` when bound."""
-        if hasattr(self._core, "lora_list_proto"):
-            from ._proto import lora_options_pb2 as lora_pb
-
-            raw = self._core.lora_list_proto(b"")
-            state = lora_pb.LoraState()
-            state.ParseFromString(bytes(raw))
-            out: List[AppliedAdapter] = []
-            for info in state.loaded_adapters:
-                if not info.applied:
-                    continue
-                out.append(
-                    AppliedAdapter(
-                        id=info.adapter_id or info.adapter_path,
-                        scale=float(info.scale),
-                    )
-                )
-            return out
-        return [
-            AppliedAdapter(id=path, scale=float(scale if scale is not None else 0.0))
-            for path, scale in self._lora_applied.items()
-        ]
+        request = lora_pb.LoraRemoveRequest(**which)
+        _parse_lora_state(self._core.lora_remove_proto(request.SerializeToString()))
 
 
 class VLMModel:
@@ -527,11 +567,24 @@ class Vad:
     def __init__(self, core: Any, handle: int) -> None:
         self._core = core
         self._handle = handle
+        self._model_threshold = 0.0  # known once a model is loaded
         self._unloaded = False
 
     def load_model(self, model_path: str, *, id: str | None = None, name: str | None = None) -> None:
         """Upgrade this detector to a model VAD (a directory of Silero/sherpa files)."""
+        if not hasattr(self._core, "vad_get_threshold"):
+            raise _rebuild_gap("vad.detect", "vad_get_threshold")
         self._core.load_vad_model(self._handle, model_path, id, name)
+        self._model_threshold = self._core.vad_get_threshold(self._handle)
+
+    def start_recording(self, threshold: Optional[float]) -> None:
+        """Forget the recording before. An unset ``threshold`` is the one of the model.
+
+        The threshold is set here and not for each frame, as the core does: a change makes the
+        engine start again.
+        """
+        self.set_threshold(self._model_threshold if threshold is None else threshold)
+        self.reset()
 
     def process(self, samples: np.ndarray) -> bool:
         """True if this frame of float samples contains speech."""
@@ -628,7 +681,8 @@ class SegmentationModel:
             )
         kwargs = {
             "pixel_format": pixel_format,
-            "stride_bytes": stride_bytes or None,
+            # The engine takes tightly packed rows only, and no 0 for "work it out".
+            "stride_bytes": stride_bytes or width * (3 if pixel_format == 1 else 4),
             "include_diagnostic_rgba": include_diagnostic_rgba,
         }
         if include_confidence:
@@ -709,9 +763,17 @@ class DiffusionModel:
 class VoiceAgent:
     """A standalone voice-agent handle (file-PCM turns; STT → LLM → TTS)."""
 
-    def __init__(self, core: Any, handle: int) -> None:
+    def __init__(
+        self,
+        core: Any,
+        handle: int,
+        model_ids: Sequence[str] = (),
+        on_unload: Callable[["VoiceAgent"], None] = lambda _agent: None,
+    ) -> None:
         self._core = core
         self._handle = handle
+        self.model_ids = tuple(model_ids)  # what it keeps loaded
+        self._on_unload = on_unload
         self._unloaded = False
 
     def process_turn(self, pcm16: bytes) -> dict:
@@ -733,5 +795,7 @@ class VoiceAgent:
             return
         self._core.destroy_voice_agent(self._handle)  # refused in a vad stream callback
         self._unloaded = True
+        self.model_ids = ()
+        self._on_unload(self)
 
     close = unload

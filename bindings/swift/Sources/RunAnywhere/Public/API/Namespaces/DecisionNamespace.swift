@@ -14,7 +14,7 @@ import Foundation
 public enum DecisionQuestionKind: Sendable {
     /// Pick one of the listed options; the answer carries per-option probabilities.
     case choice
-    /// Yes / no / unknown; the answer carries the probability of the "true" option.
+    /// Yes or no, as exactly two options; the answer carries the probability of the "true" option.
     case noul
     /// A level on an ordered scale; the answer carries the expected level index.
     case score

@@ -601,7 +601,7 @@ void _safeRacFree(Pointer<Void> ptr) {
 // (STT → LLM → TTS) is inference over already-loaded models — the same class
 // of work STT/VLM/RAG/embeddings already run on worker isolates here — and
 // its only Dart-bound callbacks (SDK events, logging, telemetry HTTP wakeup)
-// are `.listener` (cross-isolate safe). The `Pointer.fromFunction`
+// go through `NativeCallbackPort` (cross-isolate safe). The `Pointer.fromFunction`
 // platform-adapter trampolines that SIGABRT under `Isolate.run` (model LOAD)
 // are not invoked during a turn; if a future commons change adds one to this
 // path, fix it in the platform adapter/native bridge layer before moving the

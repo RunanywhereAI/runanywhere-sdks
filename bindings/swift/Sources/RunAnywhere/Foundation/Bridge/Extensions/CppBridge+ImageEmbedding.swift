@@ -10,9 +10,7 @@
 //  pixel buffer: routing megabytes of RGB through a proto round trip would copy them twice for no
 //  benefit, and the result type is the text path's `rac_embeddings_result_t` already.
 //
-//  Every symbol is resolved lazily via `dlsym`, exactly as CppBridge+Rerank does, so the Swift SDK
-//  still compiles and links against a prebuilt RACommons that predates the ABI-v10 export set.
-//  Calling into it against such a binary throws rather than crashing.
+//  Every symbol is resolved lazily via `NativeProtoABI.load`, exactly as CppBridge+Rerank does.
 //
 
 import CRACommons

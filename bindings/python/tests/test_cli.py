@@ -6,6 +6,7 @@ covered without a native build.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 
@@ -15,6 +16,8 @@ import pytest
 import runanywhere
 from runanywhere.audio import encode_wav
 from runanywhere.cli import main
+from runanywhere.download import models_root
+from runanywhere.errors import SDKException
 from runanywhere.events import GenerationEvent, GenerationEventKind
 from runanywhere.results import (
     Audio,
@@ -158,6 +161,31 @@ def test_list_all_json_shape(capsys) -> None:
     data = json.loads(capsys.readouterr().out)
     assert data["models"]
     assert all({"id", "category", "downloaded"} <= set(model) for model in data["models"])
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["list"], ["show", "minilm"], ["pull", "minilm"], ["rm", "-f", "minilm"], ["run", "minilm", "hi"]],
+    ids=lambda command: command[0],
+)
+@pytest.mark.parametrize("place", ["before", "after"])
+def test_every_command_uses_the_models_of_the_home_option(
+    place: str, command: list, cli, monkeypatch, tmp_path
+) -> None:
+    def look(*_args: object, **_kwargs: object) -> None:
+        roots.append(models_root())
+        raise SDKException.model_not_found("minilm")
+
+    roots: list = []
+    monkeypatch.setenv("RUNANYWHERE_HOME", str(tmp_path / "other"))
+    (tmp_path / "mine" / "models" / "minilm").mkdir(parents=True)
+    for name in ("list", "get", "download", "delete"):
+        monkeypatch.setattr(runanywhere.models, name, look)
+    monkeypatch.setattr(cli["llm"], "generate_stream", look)
+    home = ["--home", str(tmp_path / "mine")]
+    with contextlib.suppress(SDKException):  # list and show do not expect one
+        main([*home, *command] if place == "before" else [*command, *home])
+    assert roots == [str(tmp_path / "mine" / "models")]
 
 
 def test_show_unknown_model_is_error(capsys) -> None:

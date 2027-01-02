@@ -327,7 +327,7 @@ class DartBridgeLLM {
 // HTTP adapter's `_sendBlocking`).
 //
 // Worker-isolate safety: the generation path's only Dart-bound callbacks are
-// SDK events and logging, both registered as `NativeCallable.listener`
+// SDK events and logging, both registered through `NativeCallbackPort`
 // (cross-isolate safe). The synchronous `Pointer.fromFunction`
 // platform-adapter trampolines (file/secure/memory) that SIGABRTed the
 // earlier model-LOAD `Isolate.run` wrap (see dart_bridge_model_lifecycle.dart)

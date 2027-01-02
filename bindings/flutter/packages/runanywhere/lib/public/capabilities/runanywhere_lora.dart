@@ -175,21 +175,83 @@ class RunAnywhereLoRACapability {
 
   static const _loraArtifactTag = 'lora-adapter';
 
+  /// Start of the catalog tag that has the id of an adapter's model record.
+  /// Every isolate reads the same catalog.
+  static const _artifactIdTag = 'artifact-id:';
+
+  /// Where the file of the catalog entry [entry] is, or null when it is not
+  /// downloaded or has another checksum than its model record. Commons keeps no
+  /// path in the entry; the model record has it.
+  Future<String?> localPathOf(LoraAdapterCatalogEntry entry) async {
+    for (final tag in entry.tags) {
+      if (!tag.startsWith(_artifactIdTag)) continue;
+      final artifact = await DartBridgeModelRegistry.instance.getProtoModel(
+        tag.substring(_artifactIdTag.length),
+      );
+      return artifact == null ? null : _fileOf(artifact);
+    }
+    return null;
+  }
+
+  /// The file of [artifact] when it is on disk and has its checksum. The path in
+  /// the record is the folder of the file after a restart.
+  Future<String?> _fileOf(model_pb.ModelInfo artifact) async {
+    if (artifact.localPath.isEmpty) return null;
+    final files = artifact.singleFile.expectedFiles.files;
+    final ofFile = files.isEmpty
+        ? ''
+        : files.first.checksumSha256.toLowerCase();
+    final ofModel = artifact.checksumSha256.toLowerCase();
+    // Two different checksums for one file: no file has both.
+    if (ofFile.isNotEmpty && ofModel.isNotEmpty && ofFile != ofModel) {
+      return null;
+    }
+    return DartBridge.modelPaths.resolveModelFilePath(
+      artifact.deepCopy()..checksumSha256 = ofModel.isEmpty ? ofFile : ofModel,
+    );
+  }
+
   /// Register both the LoRA catalog entry and its caller-supplied
-  /// downloadable artifact record. Does not fetch bytes. Mirrors Swift
-  /// `lora.registerArtifact(_:artifact:)`.
+  /// downloadable artifact record. The entry gets the tag
+  /// `artifact-id:<id of [artifact]>`. Does not fetch or delete bytes. A file
+  /// that is already downloaded stays in use, unless [artifact] has another
+  /// checksum.
+  /// Mirrors Swift `lora.registerArtifact(_:artifact:)`.
   Future<model_pb.ModelInfo> registerArtifact(
     LoraAdapterCatalogEntry entry,
     model_pb.ModelInfo artifact,
   ) async {
-    await register(entry);
-    final tagged = artifact.deepCopy();
-    if (!tagged.metadata.tags.contains(_loraArtifactTag)) {
-      tagged.metadata.tags.add(_loraArtifactTag);
+    if (!DartBridge.isInitialized) {
+      throw SDKException.notInitialized();
     }
-    final saved = await DartBridgeModelRegistry.instance.saveProtoModel(
-      tagged,
-    );
+    if (artifact.id.isEmpty) {
+      throw SDKException.validationFailed(
+        'The artifact of a LoRA adapter needs an id',
+        fieldPath: 'ModelInfo.id',
+      );
+    }
+    final linked = entry.deepCopy();
+    linked.tags
+      ..removeWhere((tag) => tag.startsWith(_artifactIdTag))
+      ..add('$_artifactIdTag${artifact.id}');
+    // First, because commons checks the adapter here: a refused one must not
+    // change a model record.
+    await register(linked);
+
+    final tagged = artifact.deepCopy();
+    final tags = tagged.ensureMetadata().tags;
+    if (!tags.contains(_loraArtifactTag)) {
+      tags.add(_loraArtifactTag);
+    }
+    final registry = DartBridgeModelRegistry.instance;
+    final known = await registry.getProtoModel(tagged.id);
+    final hasFile =
+        known != null &&
+        await _fileOf(tagged.deepCopy()..localPath = known.localPath) != null;
+    // An update keeps the path of a downloaded file; saving clears it.
+    final saved = hasFile
+        ? await registry.updateProtoModel(tagged)
+        : await registry.saveProtoModel(tagged);
     if (!saved) {
       throw SDKException.processingFailed(
         'Failed to save model via proto registry: ${tagged.id}',

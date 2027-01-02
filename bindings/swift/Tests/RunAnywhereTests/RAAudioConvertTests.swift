@@ -47,6 +47,10 @@ final class RAAudioConvertTests: XCTestCase {
         XCTAssertEqual(pcm[3], Int16.max)
     }
 
+    func testFloat32ToPcm16RefusesAnIncompleteSample() {
+        XCTAssertTrue(RunAnywhere.float32ToPcm16(Data(repeating: 0, count: 5)).isEmpty)
+    }
+
     func testPcm16ToWavUsesCommonsHeader() {
         let pcm = Data(repeating: 0, count: 320) // 160 mono Int16 frames
         let wav = RunAnywhere.pcm16ToWav(pcm, sampleRate: 16_000)
