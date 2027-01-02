@@ -92,6 +92,121 @@ def test_initialize_works_after_a_reset_that_failed(sdk, monkeypatch) -> None:
     assert ra.is_ready() is True
 
 
+# Writes the calls that the core got, after all else that runs at the end of the program.
+PROGRAM_WITH_A_FAKE_CORE = """
+import asyncio, atexit, sys, threading
+from pathlib import Path
+
+log, tests, model = sys.argv[1:]
+sys.path.insert(0, tests)
+from fake_core import FakeCore
+import runanywhere as ra
+from runanywhere import _native
+from runanywhere._runtime import runtime
+
+runtime_module = sys.modules["runanywhere._runtime"]
+core = FakeCore()
+_native.get_core = lambda: core
+atexit.register(lambda: Path(log).write_text(" ".join(name for name, _ in core.calls)))
+ra.initialize()
+"""
+
+
+def _calls_of_a_program(code: str, model: str, tmp_path) -> list:
+    log = tmp_path / "calls"
+    tests = os.path.dirname(os.path.abspath(__file__))
+    run_python(PROGRAM_WITH_A_FAKE_CORE + code, str(log), tests, model, home=tmp_path)
+    return log.read_text().split()
+
+
+def test_the_end_of_a_program_resets_without_loaded_models(gguf, tmp_path) -> None:
+    assert _calls_of_a_program("", gguf, tmp_path) == ["initialize", "shutdown"]
+
+
+def test_the_end_of_a_program_resets_once(gguf, tmp_path) -> None:
+    code = "ra.reset(); ra.initialize(); ra.models.load(model)"
+    calls = _calls_of_a_program(code, gguf, tmp_path)
+    assert calls[-4:] == ["load_model", "lora_list_proto", "unload_model", "shutdown"]
+    assert calls.count("shutdown") == 2  # the one of the program, and the one at its end
+    assert "cancel_generate" not in calls
+
+
+def test_the_end_of_a_program_after_a_reset_does_nothing(gguf, tmp_path) -> None:
+    calls = _calls_of_a_program("ra.models.load(model); ra.reset()", gguf, tmp_path)
+    assert calls.count("unload_model") == calls.count("shutdown") == 1
+
+
+@pytest.mark.parametrize(
+    "setup, cancel, unload",
+    [
+        (
+            "stream = runtime.llm(model).generate('Hi', {})\nnext(stream)",
+            "cancel_generate",
+            "unload_model",
+        ),
+        (
+            "loop = asyncio.new_event_loop()\n"
+            "stream = runtime.llm(model).agenerate('Hi', {})\n"
+            "loop.run_until_complete(stream.__anext__())",
+            "cancel_generate",
+            "unload_model",
+        ),
+        (
+            "from runanywhere._handles import VLMModel\n"
+            "vlm = VLMModel(core, core.load_vlm_model(model, model, 'vision', None))\n"
+            "runtime._put(ra.ModelCategory.VISION, 'vision', vlm)\n"
+            "stream = vlm.generate('a.png', 'Hi', {})\n"
+            "next(stream)",
+            "cancel_generate_vlm",
+            "unload_vlm_model",
+        ),
+        (
+            "from runanywhere._handles import VLMModel\n"
+            "vlm = VLMModel(core, core.load_vlm_model(model, model, 'vision', None))\n"
+            "runtime._put(ra.ModelCategory.VISION, 'vision', vlm)\n"
+            "loop = asyncio.new_event_loop()\n"
+            "stream = vlm.agenerate('a.png', 'Hi', {})\n"
+            "loop.run_until_complete(stream.__anext__())",
+            "cancel_generate_vlm",
+            "unload_vlm_model",
+        ),
+    ],
+    ids=["llm-sync", "llm-async", "vlm-sync", "vlm-async"],
+)
+def test_the_end_of_a_program_cancels_an_open_stream(
+    setup, cancel, unload, gguf, tmp_path
+) -> None:
+    """The unload waits for the end of the stream, which nobody reads any more."""
+    code = f"core.generates_until_stopped = True\n{setup}\n"
+    calls = _calls_of_a_program(code, gguf, tmp_path)
+    assert calls.index(cancel) < calls.index(unload) < calls.index("shutdown")
+
+
+def test_the_end_of_a_program_cancels_an_open_session(gguf, tmp_path) -> None:
+    code = """
+from runanywhere._handles import VoiceAgent
+from runanywhere.api.rag import RagSession
+core.rag_cancel = lambda handle: core._record("rag_cancel", handle)
+runtime.track_session(VoiceAgent(core, 1, ("stt", "llm", "tts")))
+runtime.track_session(RagSession(core, 2, "llm", ("emb", "llm")))
+"""
+    assert _calls_of_a_program(code, gguf, tmp_path)[-2:] == ["rag_cancel", "shutdown"]
+
+
+def test_a_thread_that_keeps_the_lock_does_not_keep_the_program_alive(gguf, tmp_path) -> None:
+    code = """
+runtime_module._EXIT_WAIT_S = 0.1
+is_held = threading.Event()
+def download():
+    with runtime._lock:
+        is_held.set()
+        threading.Event().wait()
+threading.Thread(target=download, daemon=True).start()
+is_held.wait()
+"""
+    assert "shutdown" not in _calls_of_a_program(code, gguf, tmp_path)
+
+
 def test_reset_before_initialize_is_noop(fake_core) -> None:
     ra.reset()
     assert fake_core.count("shutdown") == 0
