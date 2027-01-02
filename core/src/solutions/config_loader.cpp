@@ -541,8 +541,33 @@ static std::optional<bool> parse_bool(const std::string& s) {
     return std::nullopt;
 }
 
-static bool to_bool(const std::string& s) {
-    return parse_bool(s).value_or(false);
+static std::optional<int32_t> parse_nonnegative_int(std::string_view text) {
+    if (text.starts_with('+') && text.size() > 1 && text[1] != '-')
+        text.remove_prefix(1);
+    int32_t value = 0;
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value < 0)
+        return std::nullopt;
+    return value;
+}
+
+static std::optional<float> parse_temperature(const std::string& text) {
+    // YAML uses a decimal point even when the host locale uses a comma.
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    // Check the range before narrowing to the protobuf float.
+    double value = 0;
+    if (!(stream >> std::noskipws >> value) || !stream.eof() || !std::isfinite(value) ||
+        value < 0 || value > 2)
+        return std::nullopt;
+    // Narrowing to float can round a nonzero temperature to zero and select greedy decoding.
+    const auto temperature = static_cast<float>(value);
+    if (temperature == 0 &&
+        std::string_view(text).substr(0, text.find_first_of("eE")).find_first_of("123456789") !=
+            std::string_view::npos)
+        return std::nullopt;
+    return temperature;
 }
 
 runanywhere::v1::DeviceAffinity parse_device(const std::string& s) {
@@ -647,17 +672,12 @@ bool parse_options(const YamlNode& node, runanywhere::v1::PipelineOptions* opts)
     for (const auto& [key, value] : node.mapping) {
         const auto& text = value->scalar;
         if (key == "latency_budget_ms") {
-            int32_t budget = 0;
-            const char* end = text.data() + text.size();
-            const char* begin = text.data();
-            if (text.starts_with('+') && text.size() > 1 && text[1] != '-')
-                ++begin;
-            const auto result = std::from_chars(begin, end, budget);
-            if (result.ec != std::errc{} || result.ptr != end || budget < 0) {
+            const auto budget = parse_nonnegative_int(text);
+            if (!budget) {
                 rac_error_set_details("options.latency_budget_ms must be a non-negative integer");
                 return false;
             }
-            opts->set_latency_budget_ms(budget);
+            opts->set_latency_budget_ms(*budget);
         } else if (key == "emit_metrics" || key == "strict_validation") {
             const auto flag = parse_bool(text);
             if (!flag) {
@@ -781,38 +801,69 @@ runanywhere::v1::AudioSource parse_audio_source(const std::string& s) {
     return AudioSource::AUDIO_SOURCE_UNSPECIFIED;
 }
 
-void populate_voice_agent(const YamlNode& node, runanywhere::v1::VoiceAgentConfig* cfg) {
+rac_result_t populate_voice_agent(const YamlNode& node, runanywhere::v1::SolutionConfig* out) {
+    runanywhere::v1::VoiceAgentConfig cfg;
+    std::unordered_set<std::string_view> seen;
+    for (const auto& [key, value] : node.mapping) {
+        const auto& text = value->scalar;
+        auto invalid = [&](const char* reason) {
+            rac_error_set_details(("voice_agent." + key + " " + reason).c_str());
+            return RAC_ERROR_INVALID_FORMAT;
+        };
+        if (key == "sample_rate_hz" || key == "chunk_ms" || key == "barge_in_threshold_ms" ||
+            key == "max_context_tokens") {
+            const auto number = parse_nonnegative_int(text);
+            if (!number)
+                return invalid("must be a non-negative integer");
+            if (key == "sample_rate_hz")
+                cfg.set_sample_rate_hz(*number);
+            else if (key == "chunk_ms")
+                cfg.set_chunk_ms(*number);
+            else if (key == "barge_in_threshold_ms")
+                cfg.set_barge_in_threshold_ms(*number);
+            else
+                cfg.set_max_context_tokens(*number);
+        } else if (key == "enable_barge_in" || key == "emit_partials" || key == "emit_thoughts") {
+            const auto flag = parse_bool(text);
+            if (!flag)
+                return invalid("must be a boolean");
+            if (key == "enable_barge_in")
+                cfg.set_enable_barge_in(*flag);
+            else if (key == "emit_partials")
+                cfg.set_emit_partials(*flag);
+            else
+                cfg.mutable_generation()->mutable_reasoning()->set_include_in_output(*flag);
+        } else if (key == "temperature") {
+            const auto temperature = parse_temperature(text);
+            if (!temperature)
+                return invalid("must be a number between 0 and 2");
+            cfg.mutable_generation()->set_temperature(*temperature);
+        } else if (key == "audio_source") {
+            const auto source = parse_audio_source(text);
+            if (source == runanywhere::v1::AUDIO_SOURCE_UNSPECIFIED)
+                return invalid("must be microphone, mic, file or callback");
+            cfg.set_audio_source(source);
+        } else {
+            continue;
+        }
+        if (!seen.insert(key).second)
+            return invalid("is duplicated");
+    }
+
     if (auto n = node.find("llm_model_id"))
-        cfg->set_llm_model_id(n->scalar);
+        cfg.set_llm_model_id(n->scalar);
     if (auto n = node.find("stt_model_id"))
-        cfg->set_stt_model_id(n->scalar);
+        cfg.set_stt_model_id(n->scalar);
     if (auto n = node.find("tts_model_id"))
-        cfg->set_tts_model_id(n->scalar);
+        cfg.set_tts_model_id(n->scalar);
     if (auto n = node.find("vad_model_id"))
-        cfg->set_vad_model_id(n->scalar);
-    if (auto n = node.find("sample_rate_hz"))
-        cfg->set_sample_rate_hz(to_int(n->scalar, 16000));
-    if (auto n = node.find("chunk_ms"))
-        cfg->set_chunk_ms(to_int(n->scalar, 20));
-    if (auto n = node.find("audio_source"))
-        cfg->set_audio_source(parse_audio_source(n->scalar));
+        cfg.set_vad_model_id(n->scalar);
     if (auto n = node.find("audio_file_path"))
-        cfg->set_audio_file_path(n->scalar);
-    if (auto n = node.find("enable_barge_in"))
-        cfg->set_enable_barge_in(to_bool(n->scalar));
-    if (auto n = node.find("barge_in_threshold_ms"))
-        cfg->set_barge_in_threshold_ms(to_int(n->scalar));
+        cfg.set_audio_file_path(n->scalar);
     if (auto n = node.find("system_prompt"))
-        cfg->mutable_generation()->set_system_prompt(n->scalar);
-    if (auto n = node.find("max_context_tokens"))
-        cfg->set_max_context_tokens(to_int(n->scalar));
-    if (auto n = node.find("temperature"))
-        cfg->mutable_generation()->set_temperature(to_float(n->scalar));
-    if (auto n = node.find("emit_partials"))
-        cfg->set_emit_partials(to_bool(n->scalar));
-    if (auto n = node.find("emit_thoughts"))
-        cfg->mutable_generation()->mutable_reasoning()->set_include_in_output(
-            to_bool(n->scalar));
+        cfg.mutable_generation()->set_system_prompt(n->scalar);
+    *out->mutable_voice_agent() = std::move(cfg);
+    return RAC_SUCCESS;
 }
 
 // Maps the YAML token to its enum. An unrecognised token is an error, not UNSPECIFIED: a typo
@@ -914,8 +965,7 @@ rac_result_t populate_solution(const YamlNode& root, runanywhere::v1::SolutionCo
         return RAC_ERROR_INVALID_FORMAT;
     }
     if (auto n = root.find("voice_agent"); n && n->kind == YamlNode::Kind::Mapping) {
-        populate_voice_agent(*n, cfg->mutable_voice_agent());
-        return RAC_SUCCESS;
+        return populate_voice_agent(*n, cfg);
     }
     if (auto n = root.find("rag"); n && n->kind == YamlNode::Kind::Mapping) {
         return populate_rag(*n, cfg->mutable_rag());
