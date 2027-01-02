@@ -366,8 +366,10 @@ export const STTScreen: React.FC = () => {
         if (event.type === 'transcriptFinal') {
           const text = event.segment.text.trim();
           if (text) {
-            accumulatedTranscriptRef.current = text;
-            setTranscript(text);
+            accumulatedTranscriptRef.current = [accumulatedTranscriptRef.current, text]
+              .filter(Boolean)
+              .join('\n');
+            setTranscript(accumulatedTranscriptRef.current);
             setPartialTranscript('');
             setConfidence(event.segment.confidence);
           }

@@ -16,7 +16,7 @@ dependencies:
 
 See the [Flutter SDK README](../../README.md) for Android setup.
 
-The examples below target this source tree (SDK `0.20.37`). For changes not yet
+The examples below target this source tree (SDK `0.21.1`). For changes not yet
 released, use local SDK packages and Commons native libraries built from the same
 checkout. The private QHexRT native payload is not in this repository: supply it
 separately from a compatible authorized build and stage it into the local backend

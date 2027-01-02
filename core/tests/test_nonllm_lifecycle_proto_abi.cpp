@@ -97,6 +97,9 @@ struct MockState {
     float vad_threshold{0.015f};
 };
 
+// The raw bytes the STT engine was last handed.
+std::string last_stt_audio;
+
 const std::filesystem::path& test_model_root() {
     static const auto root =
         std::filesystem::temp_directory_path() /
@@ -172,6 +175,7 @@ rac_result_t mock_stt_transcribe(void*, const void* audio_data, size_t audio_siz
                                  const rac_stt_options_t*, rac_stt_result_t* out_result) {
     if (!audio_data || audio_size == 0 || !out_result)
         return RAC_ERROR_NULL_POINTER;
+    last_stt_audio.assign(static_cast<const char*>(audio_data), audio_size);
     *out_result = {};
     out_result->text = dup_cstr("hello lifecycle");
     out_result->detected_language = dup_cstr("en");
@@ -186,6 +190,7 @@ rac_result_t mock_stt_transcribe_stream(void*, const void* audio_data, size_t au
                                         rac_stt_stream_callback_t callback, void* user_data) {
     if (!audio_data || audio_size == 0 || !callback)
         return RAC_ERROR_INVALID_ARGUMENT;
+    last_stt_audio.assign(static_cast<const char*>(audio_data), audio_size);
     callback("stream-draft", RAC_FALSE, user_data);
     callback("stream-final", RAC_TRUE, user_data);
     return RAC_SUCCESS;
@@ -502,6 +507,54 @@ int test_lifecycle_proto_operations(rac_model_registry_handle_t registry) {
                       stream_events[2].request_id() == request_id,
                   "STT lifecycle stream request_id is stable across events");
         }
+    }
+
+    // Engines read 16-bit samples, so float audio is converted on the way in.
+    // 1600 samples at 16 kHz are 100 ms in either encoding.
+    {
+        const std::vector<float> float_samples(1600, 0.5f);
+        const std::vector<int16_t> expected(1600, 16384);
+        const std::string expected_bytes(reinterpret_cast<const char*>(expected.data()),
+                                         expected.size() * sizeof(int16_t));
+        runanywhere::v1::STTTranscriptionRequest float_request = stt_request;
+        auto* float_audio = float_request.mutable_audio();
+        float_audio->set_audio_data(float_samples.data(), float_samples.size() * sizeof(float));
+        float_audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+        CHECK(serialize(float_request, &bytes), "STT float request serializes");
+
+        last_stt_audio.clear();
+        rac_proto_buffer_init(&out);
+        rc = rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out);
+        CHECK(rc == RAC_SUCCESS && parse_buffer(out, &stt_output), "STT accepts float audio");
+        CHECK(last_stt_audio == expected_bytes, "STT engine gets float audio as 16-bit samples");
+        CHECK(stt_output.duration_ms() == 100, "STT float audio keeps its duration");
+        rac_proto_buffer_free(&out);
+
+        last_stt_audio.clear();
+        int64_t stream_duration_ms = 0;
+        auto duration_cb = [](const uint8_t* data, size_t size, void* user_data) {
+            runanywhere::v1::STTStreamEvent event;
+            if (event.ParseFromArray(data, static_cast<int>(size)) && event.has_final_output()) {
+                *static_cast<int64_t*>(user_data) = event.final_output().duration_ms();
+            }
+        };
+        rc = rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), duration_cb,
+                                                       &stream_duration_ms);
+        CHECK(rc == RAC_SUCCESS && last_stt_audio == expected_bytes,
+              "STT streaming engine gets float audio as 16-bit samples");
+        CHECK(stream_duration_ms == 100, "STT streamed float audio keeps its duration");
+
+        float_audio->mutable_audio_data()->pop_back();
+        CHECK(serialize(float_request, &bytes), "truncated STT float request serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out) ==
+                  RAC_ERROR_INVALID_ARGUMENT,
+              "STT refuses float audio that ends inside a sample");
+        rac_proto_buffer_free(&out);
+        CHECK(rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), duration_cb,
+                                                        &stream_duration_ms) ==
+                  RAC_ERROR_INVALID_ARGUMENT,
+              "STT streaming refuses float audio that ends inside a sample");
     }
 
     runanywhere::v1::TTSSynthesisRequest tts_request;

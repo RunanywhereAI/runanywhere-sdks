@@ -242,17 +242,10 @@ void rac_logger_log(rac_log_level_t level, const char* category, const char* mes
     if (adapter && adapter->log) {
         // Format message with metadata for the platform.
         //
-        // The buffer is thread_local (not stack-local) so its storage survives
-        // past adapter->log()'s return. This matters for platform adapters that
-        // deliver log callbacks asynchronously (Flutter iOS uses
-        // NativeCallable.listener which posts the raw char* pointer to the
-        // Dart isolate's event loop; by the time Dart reads the pointer via
-        // .toDartString(), a stack-local buffer would already be freed and the
-        // message would be truncated — e.g., [LLM.LlamaCpp.GGML] was reduced
-        // to a single char "s" on iOS). thread_local keeps the pointer valid
-        // until the same thread logs its next message, which is always after
-        // the async listener has snapshotted the string. Each C++ thread has
-        // its own buffer, so cross-thread writes never race.
+        // The adapter has to copy the text before it returns. The buffer belongs
+        // to this thread: its next record overwrites it, and it is gone when the
+        // thread ends. An adapter that hands the line to another thread or event
+        // loop posts a copy, as Flutter's ra_flutter_log_native_port does.
         thread_local char formatted[2048];
         format_message_with_metadata(formatted, sizeof(formatted), message, metadata);
         adapter->log(level, category, formatted, adapter->user_data);

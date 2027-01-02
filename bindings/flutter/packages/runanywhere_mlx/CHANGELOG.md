@@ -1,3 +1,13 @@
+## [0.21.1] - 2027-01-01
+
+- Version bump to keep the backend package in lockstep with the React Native fix release. No change in this package.
+
+## [0.21.0] - 2026-12-31
+
+- MLX 0.33, with LFM3 Omni.
+- The engine runs the decision models d1-2B and pplx-decider v1.1 and v1.2. Flutter has no API for decisions yet.
+- Fixed: `dispose` keeps its state when the runtime is still in use.
+
 ## [0.20.40] - 2026-10-17
 
 - Version bump to keep the backend package in lockstep with the SDK release.

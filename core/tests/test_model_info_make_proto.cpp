@@ -322,6 +322,29 @@ int test_make_request_overrides() {
     return 0;
 }
 
+int test_make_keeps_every_category() {
+    // The category routes the later load, so one that gets lost here leaves the model without a
+    // component. RERANK has no C category on purpose: those models are created from a path.
+    const auto* categories = runanywhere::v1::ModelCategory_descriptor();
+    for (int i = 0; i < categories->value_count(); ++i) {
+        const auto category =
+            static_cast<runanywhere::v1::ModelCategory>(categories->value(i)->number());
+        if (category == runanywhere::v1::MODEL_CATEGORY_UNSPECIFIED ||
+            category == runanywhere::v1::MODEL_CATEGORY_RERANK) {
+            continue;
+        }
+        MakeArgs args;
+        args.url = "https://example.test/model.gguf";
+        args.has_category = true;
+        args.category = category;
+
+        runanywhere::v1::ModelInfo model;
+        ASSERT_TRUE(make_proto(args, &model));
+        ASSERT_EQ(model.category(), category);
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Disk-probe tests — exercise rac_path_is_non_empty_directory directly.
 // The make() factory itself never sets local_path so the probe wouldn't
@@ -449,6 +472,7 @@ int main(int /*argc*/, char** /*argv*/) {
         {.name = "make_zip_archive", .fn = test_make_zip_archive},
         {.name = "make_multi_file_inferred", .fn = test_make_multi_file_inferred},
         {.name = "make_request_overrides", .fn = test_make_request_overrides},
+        {.name = "make_keeps_every_category", .fn = test_make_keeps_every_category},
         {.name = "path_probe_with_callback", .fn = test_path_probe_with_callback},
         {.name = "path_probe_fallback_to_list_directory",
          .fn = test_path_probe_fallback_to_list_directory},

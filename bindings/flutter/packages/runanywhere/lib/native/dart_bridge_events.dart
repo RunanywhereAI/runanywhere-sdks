@@ -8,6 +8,7 @@ import 'package:runanywhere/core/native/rac_native.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
 import 'package:runanywhere/generated/sdk_events.pb.dart' as event_pb;
+import 'package:runanywhere/native/native_callback_port.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/public/events/event_bus.dart';
 
@@ -20,7 +21,7 @@ class DartBridgeEvents {
 
   static bool _isRegistered = false;
   static int _subscriptionId = 0;
-  static NativeCallable<RacSdkEventCallbackNative>? _eventCallback;
+  static NativeCallbackPort? _eventPort;
 
   /// Thin alias for [EventBus.shared.allEvents] — single canonical bus.
   static Stream<event_pb.SDKEvent> get eventStream => EventBus.shared.allEvents;
@@ -35,34 +36,32 @@ class DartBridgeEvents {
 
     EventBus.shared.setNativePublish(instance.publish);
 
-    NativeCallable<RacSdkEventCallbackNative>? callback;
+    NativeCallbackPort? port;
     try {
       // RacBindings resolves subscribe, unsubscribe, and quiesce as one
-      // required ABI set before a callback is allocated. A stale native
+      // required ABI set before a port is opened. A stale native
       // artifact therefore cannot create a subscription it cannot retire.
       final bindings = RacNative.bindings;
 
-      callback = NativeCallable<RacSdkEventCallbackNative>.listener(
-        _sdkEventCallback,
-      );
+      port = NativeCallbackPort((_) => _drainSdkEvents());
       final subscriptionId = bindings.rac_sdk_event_subscribe(
-        callback.nativeFunction,
-        nullptr,
+        bindings.ra_flutter_proto_wakeup_native_port,
+        port.userData,
       );
       if (subscriptionId == 0) {
-        callback.close();
+        port.close();
         _logger.warning('SDKEvent proto subscription returned no handle');
         _isRegistered = true;
         return;
       }
 
-      _eventCallback = callback;
-      callback = null;
+      _eventPort = port;
+      port = null;
       _subscriptionId = subscriptionId;
       _isRegistered = true;
       _logger.debug('SDKEvent proto callback registered');
     } catch (_) {
-      callback?.close();
+      port?.close();
       _logger.warning('SDKEvent proto registration failed');
       _isRegistered = true;
     }
@@ -71,10 +70,10 @@ class DartBridgeEvents {
   static void unregister() {
     if (!_isRegistered) return;
 
-    final callback = _eventCallback;
+    final port = _eventPort;
     final subscriptionId = _subscriptionId;
-    if (callback == null || subscriptionId == 0) {
-      _eventCallback = null;
+    if (port == null || subscriptionId == 0) {
+      _eventPort = null;
       _subscriptionId = 0;
       _isRegistered = false;
       return;
@@ -84,21 +83,19 @@ class DartBridgeEvents {
       final bindings = RacNative.bindings;
       bindings.rac_sdk_event_unsubscribe(subscriptionId);
       // Commons dispatches subscriber callbacks after releasing its mutex, so
-      // unsubscribe alone does not guarantee no publisher thread is mid-call
-      // into our NativeCallable. Drain in-flight callbacks per the documented
+      // a publisher thread can still be mid-call. Follow the documented
       // rac_sdk_event_stream.h teardown contract (unsubscribe -> quiesce ->
-      // close) before closing the callable, mirroring the Swift/Kotlin/RN
-      // event bridges and avoiding a use-after-free onto the closing isolate.
+      // close), mirroring the Swift/Kotlin/RN event bridges.
       bindings.rac_sdk_event_quiesce();
-      callback.close();
+      port.close();
     } catch (_) {
-      // Fail closed: retain the callable and subscription id so a later reset
-      // can retry retirement without leaving Commons with a dangling pointer.
+      // Fail closed: retain the port and subscription id so a later reset can
+      // retry retirement.
       _logger.debug('SDKEvent proto unregistration failed');
       return;
     }
 
-    _eventCallback = null;
+    _eventPort = null;
     _subscriptionId = 0;
     _isRegistered = false;
   }
@@ -212,39 +209,13 @@ class DartBridgeEvents {
   }
 }
 
-/// The native callback is used as a
-/// wake-up signal only. The bytes pointed to by [protoBytes] are NOT safe to
-/// dereference from this listener because Dart `NativeCallable.listener`
-/// dispatches to the Dart isolate asynchronously — by the time this callback
-/// runs in the isolate, the commons producer (event_publisher.cpp) may have
-/// rotated its ring buffer slot to a newer serialization, leaving the pointer
-/// pointing at stale or partially overwritten bytes. This is precisely what
-/// the 64-slot ring tried to mitigate, but the contract in
-/// `rac_sdk_event_stream.h:6-7` ("Callback memory is owned by commons and is
-/// valid only for the duration of the callback") cannot be honored when the
-/// listener runs after the native call returns.
+/// Runs on the wake-up that commons sends for each event.
 ///
-/// Instead we drain the canonical SDKEvent queue (`rac_sdk_event_poll`) which
-/// returns an owned `rac_proto_buffer_t` populated from
-/// `g_sdk_event_queue.front()` (event_publisher.cpp:539-547). That queue
-/// holds copies (not pointers into the ring), so the decoded bytes are
-/// race-free.
-// ignore_for_file: prefer_function_declarations_over_variables
-
-void _sdkEventCallback(
-  Pointer<Uint8> protoBytes,
-  int protoSize,
-  Pointer<Void> userData,
-) {
-  // The pointer args are intentionally unused (see doc comment above): they
-  // reference a ring slot that may have been overwritten by a newer
-  // emission before this listener fires on the Dart isolate. The queue,
-  // by contrast, holds owned copies popped one at a time via
-  // rac_sdk_event_poll.
-  // Keep params bound to keep the typedef-compatible signature.
-  if (protoBytes == nullptr && protoSize < 0 && userData == nullptr) {
-    return; // Unreachable; satisfies analyzer.
-  }
+/// The event is read from the canonical SDKEvent queue (`rac_sdk_event_poll`),
+/// which holds owned copies. The bytes that commons hands to its callback are
+/// only valid during that call ("Callback memory is owned by commons and is
+/// valid only for the duration of the callback", `rac_sdk_event_stream.h`).
+void _drainSdkEvents() {
   final pollFn = RacNative.bindings.rac_sdk_event_poll;
   if (pollFn == null) return;
 

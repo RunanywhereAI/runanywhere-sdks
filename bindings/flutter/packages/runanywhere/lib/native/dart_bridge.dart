@@ -361,7 +361,7 @@ class DartBridge {
   /// Async because per-modality component destroy() paths must complete
   /// before Telemetry/Events teardown so commons-side handles created via
   /// the lifecycle ABIs and current component-handle paths like
-  /// TTS `listVoicesProto`, `synthesizeProto`, `synthesizeStreamProto`)
+  /// TTS `synthesizeProto`, `synthesizeStreamProto`)
   /// do not leak across `RunAnywhere.reset()` -> `initialize()` cycles.
   ///
   /// Mirrors Swift `CppBridge.shutdown()`

@@ -41,7 +41,7 @@ The Swift SDK (`bindings/swift/`) is a thin platform bridge that adapts Apple pl
 - macOS deployment target: 14.5
 - Swift tools version: 5.9 (`Package.swift:1`)
 - Xcode required: 15+
-- Current SDK version: `0.20.37` (`bindings/swift/VERSION:1`)
+- Current SDK version: `0.21.1` (`bindings/swift/VERSION:1`)
 
 ### §1.3 Package layout (preview)
 
@@ -87,7 +87,7 @@ The full slot map and per-slot implementation notes are documented in §6.5.18 (
 bindings/swift/
 ├── Package.swift               ← local dev manifest (references Binaries/)
 ├── Package.resolved
-├── VERSION                     ← 0.20.37
+├── VERSION                     ← 0.21.1
 ├── AGENTS.md
 ├── README.md
 ├── ARCHITECTURE.md             ← this document
@@ -95,7 +95,7 @@ bindings/swift/
 ├── Sources/
 │   ├── RunAnywhere/
 │   │   ├── Adapters/           ← LLMStreamAdapter, VoiceAgentStreamAdapter, HandleStreamAdapter
-│   │   ├── CRACommons/         ← C bridge module: module.modulemap + include/ (97 rac_*.h) + shim.c
+│   │   ├── CRACommons/         ← C bridge module: module.modulemap + include/ (112 rac_*.h) + native_symbols.c
 │   │   ├── Features/           ← AudioCapture, AudioPlayback, SystemTTS, FoundationModels, Diffusion
 │   │   ├── Foundation/         ← Bridge/, Errors/, Security/, Constants/, Core/
 │   │   ├── Generated/          ← Proto-generated *.pb.swift + RAConvenience + ModalityProtoABI+Generated
@@ -1072,7 +1072,7 @@ Calls `rac_api_error_from_response(statusCode, bodyC, urlC, &apiError)`. Maps st
 | `pollProgress(_:)` | 149 | `rac_download_progress_poll_proto` |
 | `progressEvents()` (nonisolated) | 167 | `rac_download_set_progress_proto_callback` |
 
-All five synchronous operations follow an identical pattern: serialize via `NativeProtoABI.invoke`, lazily-resolved `dlsym` function pointer from `DownloadProtoABI`. `progressEvents()` returns an `AsyncStream<RADownloadProgress>`: retains a `DownloadProtoProgressBox`, passes its opaque pointer as `userData` to `rac_download_set_progress_proto_callback`, and installs a C-compatible free function `downloadProtoProgressCallback`.
+All five synchronous operations follow an identical pattern: serialize via `NativeProtoABI.invoke`, lazily-resolved function pointer from `DownloadProtoABI`. `progressEvents()` returns an `AsyncStream<RADownloadProgress>`: retains a `DownloadProtoProgressBox`, passes its opaque pointer as `userData` to `rac_download_set_progress_proto_callback`, and installs a C-compatible free function `downloadProtoProgressCallback`.
 
 #### §6.5.4 CppBridge+Environment.swift
 
@@ -1163,7 +1163,7 @@ Deleted: model assignment no longer needs Swift-side callbacks. Commons (`model_
 
 #### §6.5.11 CppBridge+ModelLifecycle.swift
 
-**LOC:** 133 — `CppBridge.ModelLifecycle` — `public enum`; `ModelLifecycleProtoABI` resolves five `dlsym` symbols
+**LOC:** 133 — `CppBridge.ModelLifecycle` — `public enum`; `ModelLifecycleProtoABI` resolves five C symbols
 
 | Method | Line | C ABI |
 |---|---|---|
@@ -1233,7 +1233,7 @@ Deleted: model assignment no longer needs Swift-side callbacks. Commons (`model_
 | `invoke<Req,Res>(_:symbol:symbolName:responseType:)` throws | 96 |
 | `invoke<Ctx,Req,Res>(_:on:symbol:...)` throws | 127 (context-threaded) |
 
-`load` resolves symbols at call time using `dlsym(bitPattern: -2)` (Darwin `RTLD_DEFAULT`). The unary `invoke` orchestrates the standard round-trip: serialize → call → decode → `defer free`.
+`load` resolves symbols at call time through the table in `CRACommons/native_symbols.c`. The unary `invoke` orchestrates the standard round-trip: serialize → call → decode → `defer free`.
 
 #### §6.5.15 CppBridge+RAG.swift
 
@@ -1568,7 +1568,7 @@ Seven files under `Foundation/Bridge/Extensions/` form the type-conversion layer
 
 | Constant | Value / Derivation |
 |---|---|
-| `version` | `"0.20.37"` (line 14) — kept in sync with `core/VERSION` |
+| `version` | `"0.21.1"` (line 14) — kept in sync with `core/VERSION` |
 | `name` | `"RunAnywhere SDK"` (line 17) |
 | `userAgent` | `"\(name)/\(version) (Swift)"` (line 20) |
 | `platform` | Compile-time conditional (lines 23–33): `"ios"`, `"macos"`, `"tvos"`, `"watchos"`, or `"unknown"` |
@@ -2153,9 +2153,9 @@ module CRACommons {
 }
 ```
 
-The umbrella header `CRACommons.h` includes every `rac_*.h` from `include/` — 96 headers covering all features. A single `import CRACommons` brings the entire C API into scope.
+The umbrella header `CRACommons.h` lists 103 of the 112 `rac_*.h` headers in `include/`. The other nine come in through `rac_diarization.h`, `rac_segmentation.h` and `rac_embeddings.h`.
 
-The `shim.c` file contains no real code (SPM requires at least one source file for a C target). All implementations live in `RACommons.xcframework`.
+`native_symbols.c` is its only source file (§13.6). All implementations live in `RACommons.xcframework`.
 
 All C functions follow `rac_<subsystem>_<verb>[_<modifier>]`. Proto-byte APIs follow: `rac_result_t rac_<X>_proto(const uint8_t* request_bytes, size_t request_size, rac_proto_buffer_t* out_result)`.
 
@@ -2233,12 +2233,12 @@ Summary:
 
 ```swift
 static func load<T>(_ symbolName: String, as _: T.Type) -> T? {
-    guard let symbol = dlsym(defaultHandle, symbolName) else { return nil }
+    guard let symbol = ra_native_symbol(symbolName) else { return nil }
     return unsafeBitCast(symbol, to: T.self)
 }
 ```
 
-`defaultHandle` is `UnsafeMutableRawPointer(bitPattern: -2)` (Darwin `RTLD_DEFAULT`). Every C symbol table uses this at file scope to resolve lazily at first access. `nil` result → `NativeProtoABI.require(_:named:)` throws `SDKException(code: .notSupported, ...)`.
+`ra_native_symbol` reads the table in `CRACommons/native_symbols.c`. The table refers to every function directly, because the linker takes only referenced members from the static `RACommons` archive. Without it an app would need `-all_load`. Add a function there before looking it up; `NativeSymbolTableTests` fails otherwise. Every C symbol table resolves lazily at first access. `nil` result → `NativeProtoABI.require(_:named:)` throws `SDKException(code: .notSupported, ...)`.
 
 ### §13.7 Two-phase initialization
 
@@ -2429,7 +2429,7 @@ module CRACommons {
 }
 ```
 
-The `include/` directory contains 97 `rac_*.h` headers. The `shim.c` file contains only a comment.
+The `include/` directory contains 112 `rac_*.h` headers. `native_symbols.c` holds the table of functions that Swift looks up by name (§13.6).
 
 ### §15.4 Static plugins (RAC_STATIC_PLUGINS=ON)
 
@@ -2608,7 +2608,7 @@ All files in `Generated/` are produced by `idl/codegen/generate_all.sh` and must
 - **`rac_handle_t`** — Opaque pointer to a C++ component instance. Allocated and freed by `rac_*_component_create`/`_destroy`. Per-modality variants: `rac_voice_agent_handle_t`, `rac_solution_handle_t`, `rac_model_registry_handle_t`, `rac_lora_registry_handle_t`, `rac_storage_analyzer_handle_t`.
 - **`rac_*` symbol convention** — Every C function exported by `RACommons.xcframework` is prefixed `rac_<subsystem>_<verb>[_<modifier>]`. The naming is mechanical and exhaustively documented in `CRACommons/include/`.
 - **`RAErrorCode`** — Proto-generated error code enum (in `errors.pb.swift`). Round-trips with C ABI `rac_result_t` via `cAbiCode` (positive proto ↔ negative C). Codes `.cancelled` / `.streamCancelled` are classified `isExpected`.
-- **`RAC_API`** — Visibility macro in C headers that controls symbol export. All `RAC_API`-marked functions are present in `dlsym` lookups via `NativeProtoABI.load`.
+- **`RAC_API`** — Visibility macro in C headers that controls symbol export. `NativeProtoABI.load` finds the ones listed in `CRACommons/native_symbols.c`.
 - **`SDKException`** — Swift `struct` conforming to `Error, LocalizedError, Sendable, CustomStringConvertible`. Wraps `RASDKError` proto + Swift `underlying` error + `Thread.callStackSymbols`.
 - **`EventBus`** — Singleton at `Public/Events/EventBus.swift`. Backed by Combine `PassthroughSubject<RASDKEvent, Never>`. Accessed via `RunAnywhere.events`.
 - **`CppBridge.*`** — The `public enum CppBridge` namespace and its 38 extension slices in `Foundation/Bridge/Extensions/`. The single Swift↔C++ surface.

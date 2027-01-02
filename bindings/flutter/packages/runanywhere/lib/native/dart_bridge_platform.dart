@@ -5,12 +5,15 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:runanywhere/core/native/rac_native.dart';
 import 'package:runanywhere/foundation/errors/sdk_exception.dart';
 import 'package:runanywhere/foundation/logging/sdk_logger.dart';
 import 'package:runanywhere/generated/ra_result_codes.dart';
 import 'package:runanywhere/native/dart_bridge_secure_storage.dart';
+import 'package:runanywhere/native/native_callback_port.dart';
 import 'package:runanywhere/native/native_functions.dart';
 import 'package:runanywhere/native/platform_loader.dart';
 import 'package:runanywhere/native/types/basic_types.dart';
@@ -79,10 +82,8 @@ class DartBridgePlatform {
   /// Pointer to the adapter struct (must persist for C++ to call)
   static Pointer<RacPlatformAdapterStruct>? _adapterPtr;
 
-  /// Thread-safe logger callback using NativeCallable.listener
-  /// This callback can be invoked from ANY thread/isolate and posts to our event loop
-  /// CRITICAL: Must be kept alive to prevent garbage collection
-  static NativeCallable<RacLogCallbackNative>? _loggerCallable;
+  /// Receives the C++ log lines, which come from any thread.
+  static NativeCallbackPort? _logPort;
 
   // ---------------------------------------------------------------------------
   // Platform Services (Foundation Models + System TTS/STT) state
@@ -123,14 +124,10 @@ class DartBridgePlatform {
       adapter.ref.abiVersion = 1;
       adapter.ref.structSize = sizeOf<RacPlatformAdapterStruct>();
 
-      // Logging callback - MUST use NativeCallable.listener for thread safety
-      // This allows C++ to call the logger from any thread (including background
-      // threads used by LLM generation) without crashing with:
-      // "Cannot invoke native callback from a different isolate"
-      _loggerCallable = NativeCallable<RacLogCallbackNative>.listener(
-        _platformLogCallback,
-      );
-      adapter.ref.log = _loggerCallable!.nativeFunction;
+      // Logging callback: a C function of the plugin, because C++ logs from any
+      // thread and also after this isolate has ended.
+      adapter.ref.log = RacNative.bindings.ra_flutter_log_native_port;
+      final logPort = _logPort = NativeCallbackPort(_onNativeLog);
 
       // File operations
       adapter.ref.fileExists =
@@ -227,7 +224,8 @@ class DartBridgePlatform {
       // contract cannot await.
       adapter.ref.getVendorId = nullptr;
 
-      adapter.ref.userData = nullptr;
+      // Shared by all slots; only the log function reads it.
+      adapter.ref.userData = logPort.userData;
 
       // Register with C++
       final setAdapter = lib
@@ -244,6 +242,8 @@ class DartBridgePlatform {
         );
         calloc.free(adapter);
         _adapterPtr = null;
+        logPort.close();
+        _logPort = null;
         SDKException.throwIfError(result);
         throw StateError('Platform adapter registration failed (rc=$result)');
       }
@@ -263,8 +263,8 @@ class DartBridgePlatform {
   static void unregister() {
     // DartBridge invokes this only after canonical rac_shutdown returned and
     // Commons released its borrowed adapter pointer.
-    _loggerCallable?.close();
-    _loggerCallable = null;
+    _logPort?.close();
+    _logPort = null;
 
     final adapter = _adapterPtr;
     if (adapter != null) {
@@ -351,107 +351,41 @@ int _platformServiceAvailabilityCallback(int service, Pointer<Void> userData) {
 // C Callback Functions (must be static top-level functions)
 // =============================================================================
 
-/// Maximum byte length to read from a C-owned log buffer.
-/// Matches `thread_local char formatted[2048]` in commons/src/core/rac_logger.cpp.
-/// Bounding the read prevents `toDartString()` from walking off the end of a
-/// freed/unmapped buffer (SIGSEGV) if commons ever stops using the thread_local
-/// buffer or if a non-rac_logger_log call site passes a temporary string.
-const int _maxLogStringBytes = 2048;
-
-/// Running count of log lines that could not be decoded — typically the
-/// signature of a buffer-lifetime race between commons and the async Dart
-/// listener trampoline (commons-067). Surfaced through a periodic warning so
-/// operators can detect log loss instead of silently dropping it.
-int _droppedLogCount = 0;
-
-/// Emit a visibility warning every Nth drop to keep noise bounded.
-const int _droppedLogWarnEvery = 32;
-
-/// Read up to [_maxLogStringBytes] bytes from a NUL-terminated C string into a
-/// Dart String, returning null on any decoding failure. Bounded so that a
-/// freed buffer cannot trigger an arbitrarily long memory walk.
-String? _safeReadCString(Pointer<Utf8> ptr) {
-  if (ptr == nullptr) return null;
-  try {
-    final bytes = ptr.cast<Uint8>().asTypedList(_maxLogStringBytes);
-    var len = 0;
-    while (len < _maxLogStringBytes && bytes[len] != 0) {
-      len++;
-    }
-    if (len == 0) return '';
-    // `length:` avoids re-walking the buffer (strlen) inside toDartString.
-    return ptr.toDartString(length: len);
-  } catch (_) {
-    return null;
+/// Routes one C++ log line, posted by `ra_flutter_log_native_port` as
+/// `[level, category, message]`, to the Dart logger.
+void _onNativeLog(Object? line) {
+  if (line case [
+    final int level,
+    final Uint8List category,
+    final Uint8List message,
+  ]) {
+    _logNative(level, _decodeLogText(category), _decodeLogText(message));
   }
 }
 
-/// Logging callback - routes C++ logs to Dart logger.
-///
-/// Registered as a `NativeCallable.listener` so commons may invoke it from any
-/// C++ worker thread (download orchestrator, plugin loader, engine workers)
-/// without violating Dart's isolate affinity contract (`Pointer.fromFunction`
-/// and `NativeCallable.isolateLocal` both SIGABRT when invoked from a
-/// non-Dart-owned thread, see comments on `nowMs` / `httpDownload` above).
-///
-/// Lifetime contract (commons-067 mitigation):
-///   - `message` is normally backed by `thread_local char formatted[2048]` in
-///     `rac_logger.cpp::rac_logger_log`, so the pointer stays valid across the
-///     listener's async hop on the same C thread.
-///   - `category` is passed as a string literal at every commons call site
-///     (`RAC_LOG_INFO("LLM", ...)`), so it lives for the binary's lifetime.
-///   - The narrow remaining race is the same C thread logging twice before
-///     the Dart isolate drains the queued listener invocation; the second log
-///     overwrites the thread_local buffer. We bound the read to
-///     `_maxLogStringBytes` so we never walk off a freed/unmapped page, and
-///     when decode fails we surface a periodic synthetic warning so log loss
-///     is observable instead of silent.
-///
-/// A full ABI-level fix (e.g. requiring commons to copy strings before
-/// invoking `adapter->log`, or shipping owned `rac_proto_buffer_t`-style
-/// log payloads) is tracked separately — that change touches every SDK.
-void _platformLogCallback(
-  int level,
-  Pointer<Utf8> category,
-  Pointer<Utf8> message,
-  Pointer<Void> userData,
-) {
-  if (message == nullptr) return;
+/// A line that commons cut to fit its buffer can end inside a character.
+String _decodeLogText(Uint8List bytes) =>
+    utf8.decode(bytes, allowMalformed: true);
 
-  final msgString = _safeReadCString(message);
-  if (msgString == null) {
-    _droppedLogCount++;
-    if (_droppedLogCount % _droppedLogWarnEvery == 1) {
-      // Surface via a sentinel logger so operators can grep for it. Using
-      // SDKLogger here is safe because we are already on the isolate's
-      // event loop (listener callbacks run there) and SDKLogger never re-
-      // enters the C platform-adapter log slot.
-      SDKLogger('DartBridge.Platform').warning(
-        'Dropped C++ log line: buffer-lifetime race with NativeCallable '
-        '(total dropped: $_droppedLogCount). See commons-067.',
-      );
-    }
-    return;
-  }
-  if (msgString.isEmpty) return;
+void _logNative(int level, String category, String message) {
+  if (message.isEmpty) return;
 
-  final categoryString = _safeReadCString(category) ?? 'RAC';
-  final logger = SDKLogger(categoryString.isEmpty ? 'RAC' : categoryString);
+  final logger = SDKLogger(category.isEmpty ? 'RAC' : category);
 
   switch (level) {
     case RacLogLevel.error:
     case RacLogLevel.fatal:
-      logger.error(msgString);
+      logger.error(message);
     case RacLogLevel.warning:
-      logger.warning(msgString);
+      logger.warning(message);
     case RacLogLevel.info:
-      logger.info(msgString);
+      logger.info(message);
     case RacLogLevel.debug:
-      logger.debug(msgString);
+      logger.debug(message);
     case RacLogLevel.trace:
-      logger.debug('[TRACE] $msgString');
+      logger.debug('[TRACE] $message');
     default:
-      logger.info(msgString);
+      logger.info(message);
   }
 }
 

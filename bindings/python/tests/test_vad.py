@@ -1,10 +1,54 @@
-"""When the native module frees a voice activity detector and its stream callback."""
+"""The voice activity detector of the native module: what it hears, and when it is freed."""
 
 from __future__ import annotations
 
 import pytest
 
 from conftest import requires_native, run_python
+
+DETECT_IN_A_SHORT_RECORDING = """
+import numpy as np
+
+import runanywhere as ra
+from runanywhere import AudioInput, VadOptions
+
+ra.initialize()
+rng = np.random.default_rng(1)
+room = rng.normal(0, 0.002, 16000).astype(np.float32)
+speech = room.copy()
+speech[6400:11200] += 0.1 * np.sin(np.arange(4800) * 0.1).astype(np.float32)
+quiet = room.copy()  # two quiet words, the first one from the first sample
+for start in (0, 8000):
+    quiet[start : start + 4800] += 0.017 * np.sin(np.arange(4800) * 0.1).astype(np.float32)
+
+
+def segments(samples, **options):
+    options = VadOptions(prefix_padding_ms=100, **options)
+    result = ra.vad.detect(AudioInput.float32(samples, 16000), options)
+    return [(segment.start_ms, segment.end_ms) for segment in result.segments]
+
+
+# The result does not depend on the recordings before it.
+for _ in range(2):
+    assert segments(room) == [], "a quiet room"
+    assert segments(speech) == [(300, 1000)], segments(speech)
+    assert segments(speech[6400:11200]) == [(0, 300)], "speech from the first sample to the last"
+    assert segments(quiet) == [(0, 1000)], "quiet speech from the first sample"
+    for pause_ms in (100, 50):
+        word = quiet[: 4800 + pause_ms * 16]
+        assert segments(word) == [(0, 300 + pause_ms)], f"a quiet word, a pause of {pause_ms} ms"
+    assert segments(speech, activation_threshold=0.5) == [], "louder than this recording"
+    assert segments(np.zeros(0, np.float32)) == []
+kinds = [event.kind.name for event in ra.vad.detect_stream([AudioInput.float32(speech, 16000)])]
+assert kinds == ["SPEECH_STARTED", "SPEECH_ENDED"], kinds
+ra.reset()
+"""
+
+
+@requires_native
+def test_a_short_recording_is_heard_from_its_start(tmp_path) -> None:
+    run_python(DETECT_IN_A_SHORT_RECORDING, home=tmp_path)
+
 
 START_A_FEED = """
 import array
@@ -166,9 +210,9 @@ voice.close()
 for call in (lambda: vad.process([0.0]), lambda: core.process_voice_turn(agent, b"")):
     try:
         call()
-    except RuntimeError as error:
+    except (ra.SDKException, RuntimeError) as error:
         done.append(str(error))
-assert done[1:] == ["invalid vad handle", "invalid voice agent handle"], done
+assert "detector is unloaded" in done[1] and done[2:] == ["invalid voice agent handle"], done
 ra.reset()
 """
 )
@@ -248,6 +292,91 @@ ra.reset()
 )
 def test_a_callback_does_not_wait_for_a_thread_that(other: str, tmp_path) -> None:
     run_python(USE_THE_RUNTIME_IN_THE_CALLBACK, other, home=tmp_path)
+
+
+DETECT_IN_THE_CALLBACK = (
+    START_A_FEED
+    + """
+import numpy as np
+
+from runanywhere._handles import Vad
+from runanywhere.inputs import ModelCategory
+
+recording = ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)
+runtime._put(ModelCategory.VOICE_ACTIVITY_DETECTION, "loaded", Vad(core, detector))
+
+
+def detect(event):
+    for model in (None, "loaded"):
+        try:
+            ra.vad.detect(recording, ra.VadOptions(model=model))
+        except ra.SDKException as error:
+            done.append(error.code.name)
+
+
+core.vad_set_stream_callback(detector, detect)
+core.vad_stream_feed(session, bytes(3200))
+core.vad_stream_feed(session, bytes(3200))
+assert done == ["INVALID_STATE"] * 4, "the callback was replaced, or a recording was read"
+assert core.create_vad(0.01) == detector + 1, "a detector was left behind"
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_callback_cannot_look_for_speech_in_a_recording(tmp_path) -> None:
+    run_python(DETECT_IN_THE_CALLBACK, home=tmp_path)
+
+
+RESET_DURING_A_RECORDING = """
+import sys
+
+import numpy as np
+
+import runanywhere as ra
+from runanywhere._runtime import runtime
+
+recording = ra.AudioInput.float32(np.zeros(16000, np.float32), 16000)
+ra.initialize()
+core = runtime.core()
+name = sys.argv[1]
+step = getattr(core, name)
+
+
+def step_after_a_reset(*args):
+    setattr(core, name, step)
+    ra.reset()
+    return step(*args)
+
+
+setattr(core, name, step_after_a_reset)
+try:
+    ra.vad.detect(recording)
+except ra.SDKException:
+    pass
+else:
+    raise AssertionError("the recording did not end with an error")
+assert getattr(core, name) is step, "the recording did not come to this step"
+ra.initialize()
+assert ra.vad.detect(recording).segments == []
+ra.reset()
+"""
+
+
+@requires_native
+@pytest.mark.parametrize(
+    "step",
+    [
+        "vad_process",
+        "vad_set_stream_callback",
+        "vad_stream_start",
+        "vad_stream_feed",
+        "vad_stream_stop",
+    ],
+)
+def test_a_reset_ends_a_recording_with_an_error(step: str, tmp_path) -> None:
+    run_python(RESET_DURING_A_RECORDING, step, home=tmp_path)
 
 
 START_DURING_A_RESET = (
@@ -390,6 +519,70 @@ ra.reset()
 @requires_native
 def test_an_unload_waits_for_the_feed(tmp_path) -> None:
     run_python(UNLOAD_DURING_A_FEED, home=tmp_path)
+
+
+REFUSE_A_DETECTOR_DURING_A_FEED = (
+    START_A_FEED
+    + """
+def refuse():
+    try:
+        core.create_vad(2.0)
+    except ra.SDKException:
+        done.append("refused")
+
+
+feeding.start()
+assert in_event.wait(5), "the callback did not run"
+refusing = threading.Thread(target=refuse)
+refusing.start()
+refusing.join(0.2)
+assert refusing.is_alive(), "the refused detector did not wait"
+go_on.set()
+feeding.join()
+refusing.join()
+assert sorted(done) == ["event", "event", "refused"], done
+ra.reset()
+"""
+)
+
+
+@requires_native
+def test_a_refused_detector_waits_for_the_feed(tmp_path) -> None:
+    run_python(REFUSE_A_DETECTOR_DURING_A_FEED, home=tmp_path)
+
+
+REFUSED_VAD_CALLS = """
+import numpy as np
+
+import runanywhere as ra
+from runanywhere._runtime import runtime
+
+ra.initialize()
+core = runtime.core()
+detector = core.create_vad(0.01)
+core.vad_reset(detector)
+refused = []
+for call, *args in (
+    (core.vad_set_threshold, detector, 2.0),
+    (core.vad_set_threshold, detector + 1, 0.02),
+    (core.vad_reset, detector + 1),
+    (core.vad_process, detector + 1, np.zeros(1600, np.float32)),
+    (core.vad_set_stream_callback, detector + 1, print),
+    (core.vad_stream_start, detector + 1, b""),
+    (core.create_vad, 2.0),
+):
+    try:
+        call(*args)
+    except ra.SDKException:
+        refused.append(call.__name__)
+assert len(refused) == 7, refused
+ra.reset()
+"""
+
+
+@requires_native
+def test_a_refused_vad_call_is_an_sdk_exception(tmp_path) -> None:
+    run_python(REFUSED_VAD_CALLS, home=tmp_path)
 
 
 UNLOAD_IN_A_FINALIZER = """
