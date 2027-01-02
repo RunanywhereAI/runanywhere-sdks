@@ -34,14 +34,9 @@ export interface MaterializedImage {
 /**
  * Map the public image shape onto the proto message.
  *
- * Encoded bytes are the interesting case. Commons refuses `VLMImage.data`
- * outright (`rac_proto_adapters.cpp:571` — "SDKs must decode containers to
- * RAW_RGB or supply a file path before calling C") and the llama.cpp backend
- * rejects `base64` for the same reason: neither the C ABI nor mtmd carries a
- * compressed container. The file-path arm does decode one, through
- * `mtmd_helper_bitmap_init_from_file`. So encoded bytes are spilled to a temp
- * file and passed as a path, which is platform I/O and therefore this layer's
- * job rather than a gap in commons. `release()` removes it.
+ * Encoded bytes are spilled to a temp file and passed as a path, the one form
+ * every engine decodes. Commons takes them in `VLMImage.data` too, but QHexRT
+ * only opens files. `release()` removes the file.
  */
 export function materializeImage(input: ImageInput): MaterializedImage {
   requireOneOf(input, ['path', 'bytes', 'rgb'], 'image');

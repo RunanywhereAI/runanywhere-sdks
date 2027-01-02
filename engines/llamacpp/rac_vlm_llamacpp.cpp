@@ -32,6 +32,7 @@
 #include <vector>
 
 // llama.cpp multimodal support (mtmd)
+#include "base64.hpp"
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
@@ -859,11 +860,30 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
     MtmdBitmapPtr bitmap;
 
     if (image && backend->mtmd_ctx) {
-        if (image->format == RAC_VLM_IMAGE_FORMAT_FILE_PATH && image->file_path) {
-            RAC_LOG_INFO(LOG_CAT, "[v3-prep] loading image from file path");
-            auto loaded =
-                mtmd_helper_bitmap_init_from_file(backend->mtmd_ctx, image->file_path, false,
-                                                   mtmd_helper_init_opt_default());
+        const bool from_file = image->format == RAC_VLM_IMAGE_FORMAT_FILE_PATH && image->file_path;
+        if (from_file || (image->format == RAC_VLM_IMAGE_FORMAT_BASE64 && image->base64_data)) {
+            mtmd_helper_bitmap_wrapper loaded{};
+            if (from_file) {
+                RAC_LOG_INFO(LOG_CAT, "[v3-prep] loading image from file path");
+                loaded = mtmd_helper_bitmap_init_from_file(backend->mtmd_ctx, image->file_path,
+                                                           false, mtmd_helper_init_opt_default());
+            } else {
+                RAC_LOG_INFO(LOG_CAT, "[v3-prep] loading image from base64");
+                std::string bytes = image->base64_data;
+                // Android's Base64.DEFAULT breaks its output into lines.
+                bytes.erase(std::remove_if(bytes.begin(), bytes.end(),
+                                           [](unsigned char c) { return std::isspace(c) != 0; }),
+                            bytes.end());
+                try {
+                    base64::decode_inplace(bytes);
+                } catch (const base64_error& e) {
+                    RAC_LOG_ERROR(LOG_CAT, "Image is not valid base64: %s", e.what());
+                    return RAC_ERROR_INVALID_INPUT;
+                }
+                loaded = mtmd_helper_bitmap_init_from_buf(
+                    backend->mtmd_ctx, reinterpret_cast<const unsigned char*>(bytes.data()),
+                    bytes.size(), false, mtmd_helper_init_opt_default());
+            }
             if (loaded.video_ctx) {
                 if (loaded.bitmap) {
                     mtmd_bitmap_free(loaded.bitmap);
@@ -877,15 +897,6 @@ rac_result_t prepare_vlm_context(LlamaCppVLMBackend* backend, const rac_vlm_imag
         } else if (image->format == RAC_VLM_IMAGE_FORMAT_RGB_PIXELS && image->pixel_data) {
             RAC_LOG_INFO(LOG_CAT, "[v3-prep] loading raw RGB bitmap");
             bitmap.reset(mtmd_bitmap_init(image->width, image->height, image->pixel_data));
-        } else if (image->format == RAC_VLM_IMAGE_FORMAT_BASE64) {
-            // Base64 decode is not wired through mtmd yet. Returning an explicit
-            // error is strictly better than silently dropping the image and
-            // generating a text-only answer the caller will read as visual
-            // analysis.
-            RAC_LOG_ERROR(LOG_CAT,
-                          "Base64 image format not supported by llama.cpp VLM "
-                          "backend; decode to RGB pixels or supply a file path");
-            return RAC_ERROR_INVALID_INPUT;
         }
 
         has_image = (bitmap != nullptr);

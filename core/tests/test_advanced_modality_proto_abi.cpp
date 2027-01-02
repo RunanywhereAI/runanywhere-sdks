@@ -269,6 +269,37 @@ int test_vlm_raw_image_proto_adapter_validation() {
     return 0;
 }
 
+int test_vlm_encoded_image_proto_adapter() {
+    rac_proto_buffer_t err;
+    rac_proto_buffer_init(&err);
+    const std::pair<std::string, const char*> cases[] = {
+        {std::string("\x89PNG\r\n\x1a\n\0", 9), "iVBORw0KGgoA"},
+        {"\xFF\xD8\xFF\xE0", "/9j/4A=="},
+        {"RIFF\xFF", "UklGRv8="},
+    };
+    for (const auto& [bytes, expected] : cases) {
+        runanywhere::v1::VLMImage image;
+        image.set_data(bytes);
+        rac_vlm_image_t out{};
+        CHECK(rac::foundation::rac_vlm_image_from_proto(image, &out, &err) == RAC_SUCCESS,
+              "encoded image bytes convert");
+        CHECK(out.format == RAC_VLM_IMAGE_FORMAT_BASE64 && out.base64_data != nullptr &&
+                  std::strcmp(out.base64_data, expected) == 0 &&
+                  out.data_size == std::strlen(expected),
+              "encoded image bytes reach the engine as base64");
+        rac_free(const_cast<char*>(out.base64_data));
+    }
+
+    runanywhere::v1::VLMImage empty;
+    empty.set_data("");
+    rac_vlm_image_t out{};
+    CHECK(rac::foundation::rac_vlm_image_from_proto(empty, &out, &err) != RAC_SUCCESS &&
+              out.base64_data == nullptr,
+          "empty encoded image is rejected");
+    rac_proto_buffer_free(&err);
+    return 0;
+}
+
 template <typename T>
 bool parse_buffer(const rac_proto_buffer_t& buffer, T* out) {
     return buffer.status == RAC_SUCCESS &&
@@ -3724,6 +3755,7 @@ int main() {
     try {
         test_missing_component_and_parse_error();
         test_vlm_raw_image_proto_adapter_validation();
+        test_vlm_encoded_image_proto_adapter();
         test_vlm_generate_repairs_invalid_utf8();
         test_vlm_process_stream_events();
         test_vlm_stream_decode_rate_excludes_prefill();
