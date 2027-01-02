@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
+import contextvars
 import json
+import threading
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional
 
 from .. import _generation
+from .._generation import StreamDelta
+from .._handles import LLMModel
 from .._options_bridge import llm_kwargs, wants_thoughts
 from .._runtime import runtime
 from ..errors import SDKException
@@ -160,9 +166,40 @@ class Llm:
         text, opts = prepare(prompt, options)
         tools = _active_tools(opts, self.tools)
         if tools:
-            for event in self._with_tools(text, opts, tools):
-                yield event
-            return
+            # The tool loop is synchronous: step it on a worker thread so it does not block
+            # this event loop, and hand coroutine executors back to this loop to await. The
+            # thread is private to this call, so a tool that needs the loop's default pool
+            # never waits on the worker its own step occupies.
+            loop = asyncio.get_running_loop()
+            control = _ToolLoopControl(loop)
+            steps = self._with_tools(text, opts, tools, control)
+            worker = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="ra-llm-tools"
+            )
+            done = object()
+            # One copy for the whole loop, so what a tool sets is visible to the next step.
+            ctx = contextvars.copy_context()
+            try:
+                while True:
+                    event = await loop.run_in_executor(worker, ctx.run, next, steps, done)
+                    if event is done:
+                        return
+                    yield event
+            finally:
+                # After an early close or a cancellation the worker may still be inside a
+                # step, so the close queues behind it.
+                control.stop()
+                closing = worker.submit(steps.close)
+                worker.shutdown(wait=False)
+                # Wait, so a cancelled model call has freed the model when we return, but
+                # not for a synchronous tool: nothing can interrupt it.
+                if not control.in_sync_tool:
+                    closed = asyncio.wrap_future(closing)
+                    while not closed.done():
+                        await asyncio.wait([closed], timeout=0.05)
+                        # A native call clears an earlier cancel as it starts, so repeat it.
+                        control.stop()
+                    closed.result()
         inner = self._aplain(text, opts)
         try:
             async for event in inner:
@@ -208,7 +245,9 @@ class Llm:
         return _structured(result)
 
     # -- internals -----------------------------------------------------------
-    def _plain(self, text: str, opts: LlmOptions) -> Iterator[GenerationEvent]:
+    def _plain(
+        self, text: str, opts: LlmOptions, control: Optional[_ToolLoopControl] = None
+    ) -> Iterator[GenerationEvent]:
         kwargs = llm_kwargs(opts)
         kwargs["include_thoughts"] = wants_thoughts(opts)
         if opts.stop_sequences:
@@ -216,7 +255,7 @@ class Llm:
         model = runtime.llm(opts.model)
         model_id = _model_id()
         return _generation.run(
-            model.generate(text, kwargs),
+            model.generate(text, kwargs, hold=control.hold_model if control else None),
             model=model_id,
             request_id=runtime.new_request_id(),
             include_thoughts=wants_thoughts(opts),
@@ -243,32 +282,40 @@ class Llm:
         finally:
             await inner.aclose()
 
-    def _one_call(self, text: str, opts: LlmOptions, tools: List[ToolDefinition]) -> Optional[ToolCall]:
+    def _one_call(
+        self, text: str, opts: LlmOptions, tools: List[ToolDefinition], control: _ToolLoopControl
+    ) -> Optional[ToolCall]:
         """Ask the model for a tool call; None when it chose to answer instead."""
         forced = opts.tool_choice.mode in (ToolChoiceMode.REQUIRED, ToolChoiceMode.FORCED)
         probe = LlmOptions(**{**opts.__dict__, "tools": [], "tool_choice": ToolChoice(ToolChoiceMode.NONE)})
         if forced:
             probe.structured_output = StructuredOutput(schema=tool_call_schema(_specs(tools)))
-            reply = _generation.collect(self._plain(tool_call_prompt(text, _specs(tools)), probe)).text
+            reply = _generation.collect(self._plain(tool_call_prompt(text, _specs(tools)), probe, control)).text
             parsed = parse_structured(reply)
             if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str):
                 raise SDKException.generation_failed(f"tool call was malformed: {reply!r}")
             args = parsed.get("arguments")
             return ToolCall(name=parsed["name"], arguments=args if isinstance(args, dict) else {})
-        reply = _generation.collect(self._plain(_tool_prompt(text, tools), probe)).text
+        reply = _generation.collect(self._plain(_tool_prompt(text, tools), probe, control)).text
         return _parse_call(reply, {t.name for t in tools})
 
     def _with_tools(
-        self, text: str, opts: LlmOptions, tools: List[ToolDefinition]
+        self,
+        text: str,
+        opts: LlmOptions,
+        tools: List[ToolDefinition],
+        control: Optional[_ToolLoopControl] = None,
     ) -> Iterator[GenerationEvent]:
         """Run the tool loop, then stream the model's final answer."""
+        control = control or _ToolLoopControl()
         request_id = runtime.new_request_id()
         yield GenerationEvent(kind=GenerationEventKind.STARTED, request_id=request_id)
         calls: List[ToolCall] = []
         seen: set = set()
         prompt = text
         for _ in range(max(1, opts.max_tool_calls)):
-            call = self._one_call(prompt, opts, tools)
+            control.check_stopped()
+            call = self._one_call(prompt, opts, tools, control)
             if call is None:
                 break
             fingerprint = (call.name, json.dumps(call.arguments, sort_keys=True, default=str))
@@ -279,9 +326,10 @@ class Llm:
             seen.add(fingerprint)
             executor = self.tools.executor(call.name)
             if executor is not None:
-                outcome = executor(call.arguments)
+                with control.sync_tool():
+                    outcome = executor(call.arguments)
                 if asyncio.iscoroutine(outcome):
-                    outcome = asyncio.run(outcome)
+                    outcome = control.await_tool(outcome)
                 call.result = outcome if isinstance(outcome, dict) else {"value": outcome}
             calls.append(call)
             yield GenerationEvent(
@@ -301,7 +349,8 @@ class Llm:
                 return
             prompt = f"{prompt}\n{_observation(call)}"
         final = LlmOptions(**{**opts.__dict__, "tools": [], "tool_choice": ToolChoice(ToolChoiceMode.NONE)})
-        for event in self._plain(prompt, final):
+        control.check_stopped()
+        for event in self._plain(prompt, final, control):
             if event.kind == GenerationEventKind.STARTED:
                 continue
             if event.kind == GenerationEventKind.COMPLETED and event.result is not None:
@@ -315,6 +364,78 @@ class Llm:
                 tool_call=event.tool_call,
                 result=event.result,
             )
+
+
+class _ToolLoopControl:
+    """What a tool loop shares with the ``agenerate_stream`` stepping it on a worker thread.
+
+    ``loop`` is the caller's event loop, or None on the synchronous path, which nothing
+    stops. Once stopped, the worker's next model call, tool or coroutine raises
+    ``CancelledError`` instead of starting.
+    """
+
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        self._loop = loop
+        # Orders stop() against the worker entering and leaving a call.
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._model: Optional[LLMModel] = None
+        self._pending: Optional[concurrent.futures.Future] = None
+        self.in_sync_tool = False
+
+    def stop(self) -> None:
+        """Cancel what the worker is waiting on and keep it from starting anything else."""
+        with self._lock:
+            self._stopped = True
+            if self._pending is not None:
+                self._pending.cancel()
+            if self._model is not None:
+                self._model.cancel()
+
+    def check_stopped(self) -> None:
+        if self._stopped:
+            raise concurrent.futures.CancelledError
+
+    def hold_model(self, model: LLMModel, stream: Iterator[StreamDelta]) -> Iterator[StreamDelta]:
+        """``stream``, with ``model`` cancellable by :meth:`stop` while it runs.
+
+        Runs inside the model's generation guard, so a stop never reaches a generation
+        that another request started on the same model.
+        """
+        with self._lock:
+            self.check_stopped()
+            self._model = model
+        try:
+            yield from stream
+        finally:
+            with self._lock:
+                self._model = None
+
+    @contextlib.contextmanager
+    def sync_tool(self) -> Iterator[None]:
+        with self._lock:
+            self.check_stopped()
+            self.in_sync_tool = True
+        try:
+            yield
+        finally:
+            self.in_sync_tool = False
+
+    def await_tool(self, coro: Awaitable[Any]) -> Any:
+        """Run a coroutine tool to completion, on the caller's loop when there is one."""
+        if self._loop is None:
+            return asyncio.run(coro)  # type: ignore[arg-type]
+        with self._lock:
+            if self._stopped:
+                coro.close()  # type: ignore[attr-defined]
+            self.check_stopped()
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)  # type: ignore[arg-type]
+            self._pending = future
+        try:
+            return future.result()
+        finally:
+            with self._lock:
+                self._pending = None
 
 
 def _require_constrained_mode(mode: StructuredOutputMode) -> None:

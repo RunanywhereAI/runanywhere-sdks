@@ -152,8 +152,17 @@ class LLMModel:
                 pass
         self._core.cancel_generate(self._handle)
 
-    def generate(self, prompt: str, kwargs: dict) -> Iterator[StreamDelta]:
-        """Stream commons-typed deltas (answer vs thinking), then a terminal marker."""
+    def generate(
+        self,
+        prompt: str,
+        kwargs: dict,
+        hold: Optional[Callable[[LLMModel, Iterator[StreamDelta]], Iterator[StreamDelta]]] = None,
+    ) -> Iterator[StreamDelta]:
+        """Stream commons-typed deltas (answer vs thinking), then a terminal marker.
+
+        ``hold`` wraps the stream inside the generation guard, so what it does around the
+        stream happens only while this generation owns the model.
+        """
         self._ensure_loaded()
         has_proto = hasattr(self._core, "llm_generate_stream_proto")
         prefer_legacy = bool(getattr(self._core, "prefer_legacy_generate", False))
@@ -169,6 +178,8 @@ class LLMModel:
             source = self._iter_proto(prompt, kwargs)
         else:
             source = self._iter_legacy(prompt, kwargs)
+        if hold is not None:
+            source = hold(self, source)
         return _guarded_iter(self._guard, source)
 
     def agenerate(self, prompt: str, kwargs: dict) -> AsyncIterator[StreamDelta]:
