@@ -1,3 +1,7 @@
+## [0.21.2] - 2027-01-02
+
+- Version bump to keep the backend package in lockstep with the `runanywhere` fix release. No change in this package.
+
 ## [0.21.1] - 2027-01-01
 
 - Version bump to keep the backend package in lockstep with the React Native fix release. No change in this package.

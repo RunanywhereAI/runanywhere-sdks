@@ -26,7 +26,7 @@ bindings/flutter/
     └── runanywhere_qhexrt/     # QHexRT Qualcomm Hexagon NPU backend (Android-only)
 ```
 
-All four backend packages depend on `runanywhere ^0.21.1`; the core package vendors
+All four backend packages depend on `runanywhere ^0.21.2`; the core package vendors
 `RACommons`, each backend vendors its own XCFrameworks/`.so` files. Example app:
 `bindings/flutter/example/` (setup/troubleshooting in `docs/DEVELOPMENT.md`;
 `example/scripts/verify.sh` is the clean-clone build gate).
@@ -70,7 +70,12 @@ Gotchas not obvious from that diagram:
    Every callback that commons keeps (log, SDK events, download progress, telemetry) and
    every high-risk proto stream (LLM/VLM/STT/TTS/voice-agent) is a C function of the plugin
    that posts to a Dart port, fanned out with broadcast `StreamController`s (`dart:async`,
-   never rxdart — it is not a dependency). Never give commons a `NativeCallable` or a
+   never rxdart — it is not a dependency). Two places still use `NativeCallable.isolateLocal`,
+   which aborts the app when it is called from any other thread than the one of its isolate:
+   the tool-calling session worker, which is safe because commons queues the events and sends
+   them from `create` / `step` on the calling thread, and `synthesizeStreamProto`, which has
+   no caller and is not safe with an engine that answers from its own thread (MLX does). Use
+   `synthesizeStreamLifecycleProto` for speech streams. Never give commons a `NativeCallable` or a
    `Pointer.fromFunction` that a native thread may call later — see "Streaming Callbacks:
    Native-Port Helpers" below for why and how.
 2. **Two-phase init, Phase 2 is genuinely fire-and-forget.** It's assigned to
@@ -220,7 +225,7 @@ strict-raw-types, error-level `dead_code`/`unused_import`/`unused_local_variable
 
 | Package / Artifact | Version |
 |---|---|
-| `runanywhere`, `runanywhere_llamacpp`, `runanywhere_mlx`, `runanywhere_onnx`, `runanywhere_qhexrt` | 0.21.1 (all 5, confirmed identical) |
+| `runanywhere`, `runanywhere_llamacpp`, `runanywhere_mlx`, `runanywhere_onnx`, `runanywhere_qhexrt` | 0.21.2 (all 5, confirmed identical) |
 | `RACommons` native | 0.1.6 |
 | llama.cpp engine | runanywhere-v1.2.0.1 |
 | ONNX Runtime | 1.28.0 |
@@ -243,7 +248,8 @@ copy bytes before returning to commons, expose it as an optional FFI symbol in
 
 **A Dart callback dies with its isolate; commons does not.** Android ends the isolate when
 the user leaves the app with the Back button and keeps the process, and the next native
-call into the old callback aborts the app. Callbacks that native threads call later
-therefore go through `lib/native/native_callback_port.dart`.
+call into the old callback aborts the app. The callbacks that commons keeps (log, SDK
+events, download progress, telemetry) therefore go through
+`lib/native/native_callback_port.dart`. Each stream has its own native-port helper.
 
 Full rationale, file map, and the Android warm-load sequence: `docs/ARCHITECTURE.md` §10.3.

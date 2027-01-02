@@ -222,6 +222,9 @@ if (typeof lock.version !== 'string' || typeof lock.packages?.['']?.version !== 
 }
 lock.version = version;
 lock.packages[''].version = version;
+// proto-ts is taken from its folder in this repo. npm never renews the version of such an entry.
+const protoTs = lock.packages['node_modules/@runanywhere/proto-ts'];
+if (protoTs?.resolved?.startsWith('file:')) protoTs.version = version;
 fs.writeFileSync(file, `${JSON.stringify(lock, null, 2)}\n`);
 NODE
     echo "  bumped: $file"
@@ -700,6 +703,9 @@ echo "    git diff -- core/ bindings/ apps/ Package.swift"
 echo "    corepack yarn install --mode=skip-build"
 echo "    (cd bindings/react-native && corepack yarn install --mode=skip-build)"
 echo "    (cd bindings/web && npm install --package-lock-only --ignore-scripts)"
+echo "    for d in bindings/electron bindings/electron/native bindings/electron/packages/*/; do"
+echo "      (cd \"\$d\" && npm install --package-lock-only --ignore-scripts)"
+echo "    done"
 echo "    bash scripts/validation/gates/check_release_version_coherence.sh"
 echo ""
 echo ">> Then prepare and validate every release artifact before tagging:"
