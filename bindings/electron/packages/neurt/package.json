@@ -1,6 +1,6 @@
 {
   "name": "@runanywhere/electron-neurt",
-  "version": "0.21.1",
+  "version": "0.21.2",
   "description": "RunAnywhere Electron SDK — NeuRT backend plugin (Apple Neural Engine via Core ML; macOS only)",
   "license": "SEE LICENSE IN LICENSE",
   "type": "commonjs",
@@ -37,7 +37,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "peerDependencies": {
-    "@runanywhere/electron": ">=0.21.1 <1"
+    "@runanywhere/electron": ">=0.21.2 <1"
   },
   "devDependencies": {
     "@runanywhere/electron": "file:../..",

@@ -39,9 +39,9 @@ public class RunAnywherePlugin: NSObject, FlutterPlugin {
         case "getPlatformVersion":
             result("iOS " + UIDevice.current.systemVersion)
         case "getSDKVersion":
-            result("0.21.1")
+            result("0.21.2")
         case "getCommonsVersion":
-            result("0.21.1")
+            result("0.21.2")
         default:
             result(FlutterMethodNotImplemented)
         }
