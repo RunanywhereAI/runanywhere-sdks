@@ -5,8 +5,10 @@
  *        OS reference count stays at 1 after one explicit unload).
  */
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include "../src/infrastructure/model_management/bundle_policy_registry_internal.h"
 #include "../src/plugin/plugin_registry_internal.h"
@@ -73,6 +75,80 @@ static bool refused_plugin_leaves_policies_alone() {
     (void)rac_bundle_policy_unregister(RAC_FRAMEWORK_COREML);
     return dropped && restored && isolated && own_policy;
 }
+
+#if !defined(_WIN32)
+/* The fixture runs these inside its entry() and on_unload, which fixes each
+ * interleaving without relying on timing. */
+namespace hooked {
+rac_result_t unload_during_load = RAC_SUCCESS;
+rac_result_t load_during_unload = RAC_SUCCESS;
+rac_result_t other_load_result = RAC_ERROR_INTERNAL;
+size_t plugins_during_unload = 1;
+std::atomic<bool> unloading{false};
+std::atomic<bool> entered_while_unloading{false};
+std::thread other_load;
+
+void unload_from_entry() {
+    unload_during_load = rac_registry_unload_plugin("test_plugin");
+}
+
+void record_entry() {
+    if (unloading) {
+        entered_while_unloading = true;
+    }
+}
+
+void load_from_on_unload() {
+    unloading = true;
+    plugins_during_unload = rac_registry_plugin_count();
+    load_during_unload = rac_registry_load_plugin(RAC_TEST_PLUGIN_PATH);
+    other_load =
+        std::thread([] { other_load_result = rac_registry_load_plugin(RAC_TEST_PLUGIN_PATH); });
+    unloading = false;
+}
+}  // namespace hooked
+
+static bool unload_and_load_do_not_interleave() {
+    if (rac_registry_load_plugin(RAC_TEST_PLUGIN_PATH) != RAC_SUCCESS) {
+        return false;
+    }
+    void* library = dlopen(RAC_TEST_PLUGIN_PATH, RTLD_NOLOAD | RTLD_LAZY);  // keeps hooks mapped
+    if (library == nullptr) {
+        return false;
+    }
+    using hook_fn = void (*)();
+    const auto set_hooks =
+        reinterpret_cast<void (*)(hook_fn, hook_fn)>(dlsym(library, "rac_test_plugin_set_hooks"));
+    if (set_hooks == nullptr) {
+        dlclose(library);
+        return false;
+    }
+
+    /* An unload landing between a reload's entry() and its registration is refused. */
+    set_hooks(hooked::unload_from_entry, nullptr);
+    const bool refused = rac_registry_load_plugin(RAC_TEST_PLUGIN_PATH) == RAC_SUCCESS &&
+                         hooked::unload_during_load == RAC_ERROR_PLUGIN_BUSY &&
+                         rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != nullptr;
+
+    /* on_unload may call back into the registry. Its own load of the library is
+     * refused; another thread's waits for it and registers the plugin again. */
+    set_hooks(hooked::record_entry, hooked::load_from_on_unload);
+    const bool unloaded = rac_registry_unload_plugin("test_plugin") == RAC_SUCCESS;
+    if (hooked::other_load.joinable()) {
+        hooked::other_load.join();
+    }
+    set_hooks(nullptr, nullptr);
+    const bool waited = unloaded && hooked::plugins_during_unload == 0 &&
+                        hooked::load_during_unload == RAC_ERROR_PLUGIN_LOAD_FAILED &&
+                        hooked::other_load_result == RAC_SUCCESS &&
+                        !hooked::entered_while_unloading &&
+                        rac_plugin_find(RAC_PRIMITIVE_GENERATE_TEXT) != nullptr;
+
+    const bool cleaned = rac_registry_unload_plugin("test_plugin") == RAC_SUCCESS;
+    dlclose(library);
+    return refused && waited && cleaned;
+}
+#endif
 #endif
 
 int main() {
@@ -235,6 +311,13 @@ int main() {
                      static_cast<int>(rc));
         return 1;
     }
+
+#if !defined(_WIN32)
+    if (!unload_and_load_do_not_interleave()) {
+        std::fprintf(stderr, "an unload and a load of the same library interleaved\n");
+        return 1;
+    }
+#endif
 
     const size_t count_before_alias = rac_plugin_count();
 
