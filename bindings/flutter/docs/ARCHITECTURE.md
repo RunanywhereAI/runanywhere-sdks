@@ -211,7 +211,9 @@ Plus supporting modules:
 3. **Native ports for callbacks.** Log lines, SDK events, download progress,
    telemetry and the proto streams reach Dart through C functions of the
    plugin that post to a Dart port, so C++ background threads can call them at
-   any time, also after the isolate has ended (§10.3).
+   any time, also after the isolate has ended (§10.3). Only
+   `synthesizeStreamProto` has a `NativeCallable.isolateLocal`: commons calls
+   it back inside the native call, on the same thread.
 
 4. **Two-phase SDK init.** Phase 1 (sync, ~15 steps): load lib → register
    `rac_platform_adapter_t` → `rac_sdk_init_phase1_proto` → configure logging

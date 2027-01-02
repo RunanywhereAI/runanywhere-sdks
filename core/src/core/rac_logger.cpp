@@ -242,10 +242,10 @@ void rac_logger_log(rac_log_level_t level, const char* category, const char* mes
     if (adapter && adapter->log) {
         // Format message with metadata for the platform.
         //
-        // The adapter has to copy the text before it returns. The buffer belongs
-        // to this thread: its next record overwrites it, and it is gone when the
-        // thread ends. An adapter that hands the line to another thread or event
-        // loop posts a copy, as Flutter's ra_flutter_log_native_port does.
+        // The text is valid only during the call. The buffer belongs to this
+        // thread: its next record overwrites it, and it is gone when the thread
+        // ends. An adapter that hands the line to another thread or event loop
+        // posts a copy, as Flutter's ra_flutter_log_native_port does.
         thread_local char formatted[2048];
         format_message_with_metadata(formatted, sizeof(formatted), message, metadata);
         adapter->log(level, category, formatted, adapter->user_data);

@@ -70,7 +70,9 @@ Gotchas not obvious from that diagram:
    Every callback that commons keeps (log, SDK events, download progress, telemetry) and
    every high-risk proto stream (LLM/VLM/STT/TTS/voice-agent) is a C function of the plugin
    that posts to a Dart port, fanned out with broadcast `StreamController`s (`dart:async`,
-   never rxdart — it is not a dependency). Never give commons a `NativeCallable` or a
+   never rxdart — it is not a dependency). The exception is `synthesizeStreamProto`: commons
+   calls it back only inside the native call, on the same thread, so it has a
+   `NativeCallable.isolateLocal`. Never give commons a `NativeCallable` or a
    `Pointer.fromFunction` that a native thread may call later — see "Streaming Callbacks:
    Native-Port Helpers" below for why and how.
 2. **Two-phase init, Phase 2 is genuinely fire-and-forget.** It's assigned to
@@ -243,7 +245,8 @@ copy bytes before returning to commons, expose it as an optional FFI symbol in
 
 **A Dart callback dies with its isolate; commons does not.** Android ends the isolate when
 the user leaves the app with the Back button and keeps the process, and the next native
-call into the old callback aborts the app. Callbacks that native threads call later
-therefore go through `lib/native/native_callback_port.dart`.
+call into the old callback aborts the app. The callbacks that commons keeps (log, SDK
+events, download progress, telemetry) therefore go through
+`lib/native/native_callback_port.dart`. Each stream has its own native-port helper.
 
 Full rationale, file map, and the Android warm-load sequence: `docs/ARCHITECTURE.md` §10.3.
