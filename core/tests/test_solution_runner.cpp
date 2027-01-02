@@ -1549,8 +1549,9 @@ TEST(yaml_pipeline_requires_scalar_string_fields) {
     PipelineSpec spec;
     const char* yaml =
         "name: '[]'\noperators:\n- name: gen\n  type: generate_text\n"
-        "  model_id: '{id: demo}'\n  pinned_engine: ''\n  extra: [ignored]\n"
-        "edges:\n- from: 'gen.out'\n  to: \"[sink.in]\"\n  extra:\n    id: ignored\n";
+        "  model_id: '{id: demo}'\n  pinned_engine: ''\n  extra: [ignored]\n  extra: again\n"
+        "edges:\n- from: 'gen.out'\n  to: \"[sink.in]\"\n"
+        "  extra:\n    id: ignored\n  extra: again\n";
     CHECK(rac::solutions::load_pipeline_from_yaml(yaml, &spec) == RAC_SUCCESS);
     CHECK(spec.name() == "[]");
     CHECK(spec.operators_size() == 1);
@@ -1591,6 +1592,13 @@ TEST(yaml_pipeline_rejects_malformed_settings) {
         const char* settings;
         const char* path;
     } cases[] = {
+        {"  name: other", "duplicate setting: operators[1].name"},
+        {"  type: source\n  type: sink", "duplicate setting: operators[1].type"},
+        {"  pinned_engine: ''\n  pinned_engine: cpu",
+         "duplicate setting: operators[1].pinned_engine"},
+        {"  model_id: model-a\n  model_id: model-b", "duplicate setting: operators[1].model_id"},
+        {"edges:\n- from: a.out\n  from: b.out", "duplicate setting: edges[0].from"},
+        {"edges:\n- to: snk.in\n  to: snk.in", "duplicate setting: edges[0].to"},
         {"edges:\n- capacity: ten", "edges[0].capacity"},
         {"edges:\n- capacity: -1", "edges[0].capacity"},
         {"edges:\n- capacity: +", "edges[0].capacity"},
