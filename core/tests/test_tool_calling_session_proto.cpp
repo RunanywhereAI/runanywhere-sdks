@@ -881,13 +881,145 @@ int test_forced_choice_grammar_drops_at_budget() {
         if (grammars.size() == 3) {
             CHECK(grammars[0] == "toolcall:get_weather",
                   "forced budget session constrains the initial turn");
-            CHECK(grammars[1] == "toolcall:get_weather",
-                  "forced budget session keeps the grammar while budget remains");
+            CHECK(grammars[1] == "toolcall_opt:get_weather",
+                  "forced budget session relaxes the grammar after the first call");
             CHECK(grammars[2].empty(),
                   "forced budget session drops the grammar at the budget");
         }
         rac_tool_calling_session_destroy_proto(handle);
     }
+    cleanup_environment();
+    return 0;
+}
+
+int test_forced_choice_allows_plain_text_after_call() {
+    for (const auto mode : {runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+                            runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC}) {
+        if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_QHEXRT))
+            return 1;
+        set_responses({
+            R"([get_weather(location="Tokyo")])",
+            "The weather in Tokyo is sunny.",
+        });
+
+        EventSink sink;
+        auto request = make_request("Weather in Tokyo?", /*max_tool_calls=*/5);
+        request.mutable_options()->set_keep_tools_available(true);
+        request.mutable_options()->set_tool_choice(mode);
+        *request.mutable_options()->add_tools() = make_calculate_tool();
+        if (mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC) {
+            request.mutable_options()->set_forced_tool_name("get_weather");
+        }
+        std::vector<uint8_t> bytes;
+        serialize(request, &bytes);
+        uint64_t handle = 0;
+        rac_result_t rc = rac_tool_calling_session_create_proto(
+            bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+        CHECK(rc == RAC_SUCCESS, "forced plain-text session_create RAC_SUCCESS");
+
+        using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+        const auto* tool_ev = sink.find_first(EvCase::kToolCall);
+        CHECK(tool_ev != nullptr, "forced plain-text session pauses on first call");
+        const std::string call_id = tool_ev ? tool_ev->tool_call().id() : std::string();
+
+        runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+        step.set_session_handle(handle);
+        step.set_tool_call_id(call_id);
+        step.set_result_json(R"({"temp":25})");
+        std::vector<uint8_t> step_bytes;
+        serialize(step, &step_bytes);
+        rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+        CHECK(rc == RAC_SUCCESS, "forced plain-text session step resumes");
+
+        CHECK(sink.count_kind(EvCase::kToolCall) == 1,
+              "forced plain-text session makes one call");
+        CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+              "forced plain-text session finishes with a final result");
+        const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+        if (final_ev) {
+            CHECK(final_ev->final_result().is_complete(),
+                  "forced plain-text final result is complete");
+            CHECK(final_ev->final_result().tool_calls_size() == 1,
+                  "forced plain-text session records one call");
+            CHECK(final_ev->final_result().text() == "The weather in Tokyo is sunny.",
+                  "forced plain-text session preserves the answer");
+        }
+
+        const auto grammars = generated_grammars();
+        CHECK(grammars.size() == 2, "forced plain-text session runs two generations");
+        if (grammars.size() == 2) {
+            const std::string names =
+                mode == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC
+                    ? "get_weather"
+                    : "get_weather,calculate";
+            CHECK(grammars[0] == "toolcall:" + names,
+                  "forced plain-text session constrains the first turn");
+            CHECK(grammars[1] == "toolcall_opt:" + names,
+                  "forced plain-text session relaxes the follow-up grammar");
+        }
+        rac_tool_calling_session_destroy_proto(handle);
+    }
+    cleanup_environment();
+    return 0;
+}
+
+int test_specific_lfm2_gbnf_skips_json_grammar() {
+    if (!load_mock_llm(runanywhere::v1::INFERENCE_FRAMEWORK_LLAMA_CPP))
+        return 1;
+    set_responses({
+        R"(<|tool_call_start|>[get_weather(location="Tokyo")]<|tool_call_end|>)",
+        "The weather in Tokyo is sunny.",
+    });
+
+    EventSink sink;
+    auto request = make_request("Weather in Tokyo?", /*max_tool_calls=*/5);
+    request.mutable_options()->set_keep_tools_available(true);
+    request.mutable_options()->set_format(runanywhere::v1::TOOL_CALL_FORMAT_NAME_LFM2);
+    request.mutable_options()->set_tool_choice(runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+    request.mutable_options()->set_forced_tool_name("get_weather");
+    *request.mutable_options()->add_tools() = make_calculate_tool();
+    std::vector<uint8_t> bytes;
+    serialize(request, &bytes);
+
+    uint64_t handle = 0;
+    rac_result_t rc = rac_tool_calling_session_create_proto(
+        bytes.data(), bytes.size(), sink_callback, &sink, capture_session_handle, &handle);
+    CHECK(rc == RAC_SUCCESS, "LFM2 SPECIFIC session_create succeeds");
+
+    using EvCase = runanywhere::v1::ToolCallingSessionEvent::KindCase;
+    const auto* tool_ev = sink.find_first(EvCase::kToolCall);
+    CHECK(tool_ev != nullptr, "LFM2 SPECIFIC session parses the forced call");
+    const std::string call_id = tool_ev ? tool_ev->tool_call().id() : std::string();
+
+    runanywhere::v1::ToolCallingSessionStepWithResultRequest step;
+    step.set_session_handle(handle);
+    step.set_tool_call_id(call_id);
+    step.set_result_json(R"({"temp":25})");
+    std::vector<uint8_t> step_bytes;
+    serialize(step, &step_bytes);
+    rc = rac_tool_calling_session_step_with_result_proto(step_bytes.data(), step_bytes.size());
+    CHECK(rc == RAC_SUCCESS, "LFM2 SPECIFIC session step resumes");
+    CHECK(sink.count_kind(EvCase::kFinalResult) == 1,
+          "LFM2 SPECIFIC session finishes with a final result");
+    const auto* final_ev = sink.find_first(EvCase::kFinalResult);
+    if (final_ev) {
+        CHECK(final_ev->final_result().is_complete(),
+              "LFM2 SPECIFIC final result is complete");
+        CHECK(final_ev->final_result().tool_calls_size() == 1,
+              "LFM2 SPECIFIC session records one call");
+        CHECK(final_ev->final_result().text() == "The weather in Tokyo is sunny.",
+              "LFM2 SPECIFIC session preserves the answer");
+    }
+
+    const auto grammars = generated_grammars();
+    CHECK(grammars.size() == 2, "LFM2 SPECIFIC session runs two generations");
+    if (grammars.size() == 2) {
+        CHECK(grammars[0].empty(),
+              "LFM2 SPECIFIC session leaves the GBNF grammar unconstrained");
+        CHECK(grammars[1].empty(),
+              "LFM2 SPECIFIC follow-up leaves the GBNF grammar unconstrained");
+    }
+    rac_tool_calling_session_destroy_proto(handle);
     cleanup_environment();
     return 0;
 }
@@ -2055,6 +2187,8 @@ int main() {
         test_auto_execute_false_in_session_completes_without_pausing();
         test_max_tool_calls_allows_final_synthesis();
         fail_count += test_forced_choice_grammar_drops_at_budget();
+        fail_count += test_forced_choice_allows_plain_text_after_call();
+        fail_count += test_specific_lfm2_gbnf_skips_json_grammar();
         test_forced_tool_name_only_promotes_session_to_specific();
         test_none_vetoes_forced_name_in_session();
         test_none_blocks_session_call_when_validation_disabled();

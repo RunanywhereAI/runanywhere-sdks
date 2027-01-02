@@ -123,6 +123,23 @@ void test_specific_constrains_to_single_forced_name() {
           "SPECIFIC GBNF excludes the non-forced tool name");
 }
 
+void test_require_call_false_builds_optional_form() {
+    auto options = two_tool_options();
+    auto required = rac::llm::tool_calling::build_tool_call_grammar(
+        options, /*has_tool_choice=*/true, runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED,
+        /*forced_tool_name=*/"", /*parallel=*/false, /*require_call=*/false);
+    CHECK(required.qhexrt == "toolcall_opt:get_weather,get_current_time",
+          "REQUIRED with require_call=false -> optional qhexrt over all tools");
+    CHECK(required.gbnf.empty(), "REQUIRED with require_call=false -> no GBNF");
+
+    auto specific = rac::llm::tool_calling::build_tool_call_grammar(
+        options, /*has_tool_choice=*/true, runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC,
+        /*forced_tool_name=*/"get_weather", /*parallel=*/false, /*require_call=*/false);
+    CHECK(specific.qhexrt == "toolcall_opt:get_weather",
+          "SPECIFIC with require_call=false -> optional qhexrt narrowed to forced tool");
+    CHECK(specific.gbnf.empty(), "SPECIFIC with require_call=false -> no GBNF");
+}
+
 // TC-2: rac_tool_call_parse_proto returns every envelope in one output when
 // parallel_tool_calls is set, and only the first when it is not.
 void test_parallel_parse_returns_all_envelopes() {
@@ -238,6 +255,7 @@ int main() {
     test_required_constrains_both_dialects_over_all_names();
     test_parallel_required_gbnf_allows_repeated_calls();
     test_specific_constrains_to_single_forced_name();
+    test_require_call_false_builds_optional_form();
     test_grammar_scoped_by_tools_live_predicate();
     test_parallel_parse_stops_at_repeated_call();
     test_parallel_parse_returns_all_envelopes();

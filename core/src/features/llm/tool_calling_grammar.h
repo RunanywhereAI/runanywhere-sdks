@@ -50,10 +50,15 @@ struct ToolCallGrammar {
 // exactly one, so a REQUIRED/SPECIFIC turn can still emit a genuine
 // multi-call batch under grammar constraint (qhexrt's toolcall/toolcall_opt
 // kinds already read one full generation as a unit and need no change).
+//
+// `require_call=false` builds the optional-call form even for REQUIRED or
+// SPECIFIC (qhexrt toolcall_opt:, empty GBNF) while keeping SPECIFIC's name
+// narrowing. Follow-up turns use it once the choice's call requirement is met.
 ToolCallGrammar build_tool_call_grammar(const runanywhere::v1::ToolCallingOptions& tool_options,
                                         bool has_tool_choice,
                                         runanywhere::v1::ToolChoiceMode tool_choice,
-                                        const std::string& forced_tool_name, bool parallel);
+                                        const std::string& forced_tool_name, bool parallel,
+                                        bool require_call = true);
 
 // Resolves the tool-call wire format when the caller left it UNSPECIFIED: the
 // loaded model id decides the dialect (LiquidAI/LFM2 → LFM2, everything else →

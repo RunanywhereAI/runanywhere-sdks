@@ -164,7 +164,8 @@ export function toProtoLlmOptions(options?: LlmOptions): LLMGenerationOptions {
     partial.toolCalling = {
       tools: options.tools ?? [],
       replaceSystemPrompt: false,
-      keepToolsAvailable: true,
+      // Match Swift's public tool options, which leave this unset (false).
+      keepToolsAvailable: false,
       toolChoice: toolChoiceMode(options.toolChoice),
       forcedToolName: options.toolChoice?.kind === 'forced' ? options.toolChoice.name : undefined,
       requireJsonArguments: false,

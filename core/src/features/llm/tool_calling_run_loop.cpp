@@ -622,6 +622,7 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         auto step_generation = rac::llm::tool_calling::generation_for_tool_step(
             ctx.generation, iteration, ctx.has_tool_choice, ctx.tool_choice, ctx.format,
             ctx.parallel_tool_calls);
+        const bool call_requirement_met = final_result.tool_calls_size() > 0;
         // Tools are "live" this turn when the model may still call one: not vetoed by
         // tool_choice=NONE and not a pure post-call synthesis turn. Drives BOTH the QHexRT
         // grammar gate and the tool-decision system hint below; the shared predicate keeps
@@ -632,19 +633,34 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         const bool tools_live_this_turn =
             rac::llm::tool_calling::tool_grammar_constrained_this_turn(
                 ctx.has_tool_choice && ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-                final_result.tool_calls_size() > 0, more_tools_allowed);
+                call_requirement_met, more_tools_allowed);
         if (!tools_live_this_turn) {
             step_generation.grammar_gbnf.clear();
             step_generation.grammar_qhexrt.clear();
         } else if (ctx.has_tool_choice &&
                    ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
-                   !ctx.forced_tool_name.empty()) {
+                   !ctx.forced_tool_name.empty() &&
+                   (ctx.format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON ||
+                    ctx.grammar_backend)) {
             // tool_choice=SPECIFIC: rebuild grammars narrowed to the ONE forced
-            // tool so decoding can only emit that call (or free text on
-            // toolcall_opt). Without this the spec still lists every tool.
+            // tool so decoding can only emit that call (or free text once the
+            // call requirement is met and the optional-call form is used).
+            // Without this the spec still lists every tool.
             auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
                 ctx.tool_options, ctx.has_tool_choice, ctx.tool_choice, ctx.forced_tool_name,
-                ctx.parallel_tool_calls);
+                ctx.parallel_tool_calls, /*require_call=*/!call_requirement_met);
+            step_generation.grammar_gbnf =
+                ctx.grammar_backend ? std::string() : std::move(grammar.gbnf);
+            step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
+        } else if (call_requirement_met && ctx.has_tool_choice &&
+                   ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED &&
+                   (ctx.format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON ||
+                    ctx.grammar_backend)) {
+            // REQUIRED is satisfied by the first call; follow-up turns may
+            // answer in plain text or optionally call another tool.
+            auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
+                ctx.tool_options, ctx.has_tool_choice, ctx.tool_choice, std::string(),
+                ctx.parallel_tool_calls, /*require_call=*/false);
             step_generation.grammar_gbnf =
                 ctx.grammar_backend ? std::string() : std::move(grammar.gbnf);
             step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
@@ -652,11 +668,9 @@ static rac_result_t run_loop_impl(const uint8_t* in_request_bytes, size_t in_siz
         // Stop over-calling (RUN-80): on the AUTO decision path add the device-proven
         // "only call when genuinely needed" hint to the system prompt so a small model
         // answers general-knowledge asks directly instead of always emitting a call.
-        // Skipped when the caller forces a call (REQUIRED/SPECIFIC).
-        const bool force_a_call =
-            ctx.has_tool_choice &&
-            (ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED ||
-             ctx.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC);
+        // Skipped while a REQUIRED/SPECIFIC call is still required; once it has been
+        // made, follow-up turns are AUTO-like and may answer in plain text.
+        const bool force_a_call = !call_requirement_met && tool_choice_requires_call(ctx);
         if (rac::llm::tool_calling::tool_decision_hint_this_turn(tools_live_this_turn,
                                                                  force_a_call)) {
             rac::llm::tool_calling::append_tool_decision_hint(&step_generation.system_prompt);

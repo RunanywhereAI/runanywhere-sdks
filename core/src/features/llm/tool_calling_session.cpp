@@ -745,6 +745,7 @@ void run_generate_loop(ToolCallingSession& session) {
     auto step_generation = rac::llm::tool_calling::generation_for_tool_step(
         session.generation, session.iteration, session.has_tool_choice, session.tool_choice,
         session.format, session.parallel_tool_calls);
+    const bool call_requirement_met = !session.all_tool_calls.empty();
     // Tools are "live" this turn when a call is still possible: not vetoed by
     // tool_choice=NONE and not a pure post-call synthesis turn. Drives BOTH the QHexRT
     // grammar gate and the tool-decision system hint below; the shared predicate keeps
@@ -752,27 +753,44 @@ void run_generate_loop(ToolCallingSession& session) {
     const bool more_tools_allowed = can_call_more_tools(session);
     const bool tools_live_this_turn = rac::llm::tool_calling::tool_grammar_constrained_this_turn(
         session.has_tool_choice && session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_NONE,
-        !session.all_tool_calls.empty(), more_tools_allowed);
+        call_requirement_met, more_tools_allowed);
     if (!tools_live_this_turn) {
         step_generation.grammar_gbnf.clear();
         step_generation.grammar_qhexrt.clear();
     } else if (session.has_tool_choice &&
                session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_SPECIFIC &&
-               !session.forced_tool_name.empty()) {
+               !session.forced_tool_name.empty() &&
+               (session.format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON ||
+                session.grammar_backend)) {
         // tool_choice=SPECIFIC: rebuild grammars narrowed to the ONE forced tool
-        // so decoding can only emit that call (see the run-loop path).
+        // so decoding can only emit that call (see the run-loop path). Once the
+        // call requirement is met, use the optional-call form.
         auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
             session.tool_options, session.has_tool_choice, session.tool_choice,
-            session.forced_tool_name, session.parallel_tool_calls);
+            session.forced_tool_name, session.parallel_tool_calls,
+            /*require_call=*/!call_requirement_met);
+        step_generation.grammar_gbnf =
+            session.grammar_backend ? std::string() : std::move(grammar.gbnf);
+        step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
+    } else if (call_requirement_met && session.has_tool_choice &&
+               session.tool_choice == runanywhere::v1::TOOL_CHOICE_MODE_REQUIRED &&
+               (session.format == runanywhere::v1::TOOL_CALL_FORMAT_NAME_JSON ||
+                session.grammar_backend)) {
+        // REQUIRED is satisfied by the first call; follow-up turns may answer
+        // in plain text or optionally call another tool.
+        auto grammar = rac::llm::tool_calling::build_tool_call_grammar(
+            session.tool_options, session.has_tool_choice, session.tool_choice, std::string(),
+            session.parallel_tool_calls, /*require_call=*/false);
         step_generation.grammar_gbnf =
             session.grammar_backend ? std::string() : std::move(grammar.gbnf);
         step_generation.grammar_qhexrt = std::move(grammar.qhexrt);
     }
     // Stop over-calling (RUN-80): on the AUTO decision path add the device-proven
     // "only call when genuinely needed" hint to the system prompt (see the run-loop path).
-    // Skipped when the caller forces a call (REQUIRED/SPECIFIC).
-    if (rac::llm::tool_calling::tool_decision_hint_this_turn(tools_live_this_turn,
-                                                             tool_choice_requires_call(session))) {
+    // Skipped while a REQUIRED/SPECIFIC call is still required; once it has been made,
+    // follow-up turns are AUTO-like and may answer in plain text.
+    const bool force_a_call = !call_requirement_met && tool_choice_requires_call(session);
+    if (rac::llm::tool_calling::tool_decision_hint_this_turn(tools_live_this_turn, force_a_call)) {
         rac::llm::tool_calling::append_tool_decision_hint(&step_generation.system_prompt);
     }
     rac::llm::tool_calling::GenerationCancelBinding cancel_binding{
