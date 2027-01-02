@@ -118,11 +118,10 @@ def _int32_option(name: str, value: Any) -> int:
     checked by commons, the single source of truth for every SDK.
     """
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must be an int, got {_shown(value)}")
+        raise SDKException.invalid_input(f"{name} must be an int, got {_shown(value)}")
     as_int = int(value)
     if not -(2**31) <= as_int < 2**31:
-        # Not named: formatting an int past Python's digit limit raises a bare ValueError.
-        raise SDKException.invalid_input(f"RagRetrievalOptions.{name} must fit int32")
+        raise SDKException.invalid_input(f"{name} must fit int32, got {_shown(value)}")
     return as_int
 
 
@@ -136,8 +135,8 @@ def _vector_store_option(value: Any) -> int:
 
 
 def _float_option(name: str, value: Any) -> float:
-    """Return ``value`` as a float, rejecting bools and non-numbers."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Accept real scalars, including NumPy's, but not booleans."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise SDKException.invalid_input(
             f"RagRetrievalOptions.{name} must be a number, got {type(value).__name__}"
         )
@@ -157,7 +156,7 @@ def build_query(
         retrieval = options.retrieval
         if retrieval is not None:
             if retrieval.top_k is not None:
-                query.retrieval.top_k = _int32_option("top_k", retrieval.top_k)
+                query.retrieval.top_k = _int32_option("RagRetrievalOptions.top_k", retrieval.top_k)
             if retrieval.similarity_threshold is not None:
                 query.retrieval.score_threshold = retrieval.similarity_threshold
             if retrieval.bm25_k1 is not None:
@@ -165,7 +164,7 @@ def build_query(
             if retrieval.bm25_b is not None:
                 query.retrieval.bm25_b = _float_option("bm25_b", retrieval.bm25_b)
             if retrieval.rrf_k is not None:
-                query.retrieval.rrf_k = _int32_option("rrf_k", retrieval.rrf_k)
+                query.retrieval.rrf_k = _int32_option("RagRetrievalOptions.rrf_k", retrieval.rrf_k)
             if retrieval.vector_store is not None:
                 query.retrieval.vector_store = _vector_store_option(retrieval.vector_store)
         generation = options.generation
@@ -203,7 +202,7 @@ def build_search(question: str, *, top_k: Optional[int] = None) -> bytes:
     """Serialize a RAGSearchRequest for the retrieval-only ABI."""
     request = _pb.RAGSearchRequest(query=question)
     if top_k is not None:
-        request.retrieval.top_k = _int32_option("top_k", top_k)
+        request.retrieval.top_k = _int32_option("search.top_k", top_k)
     return request.SerializeToString()
 
 
