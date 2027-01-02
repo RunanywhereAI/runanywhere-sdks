@@ -39,6 +39,7 @@ import {
   getBackendWorkerOwner,
   markModelOwnedByBackendWorker,
 } from '../../../../src/runtime/BackendWorkerModelOwnership';
+import { ModelLifecycleAdapter } from '../../../../src/Adapters/ModelLifecycleAdapter';
 import { ModelRegistryAdapter } from '../../../../src/Adapters/ModelRegistryAdapter';
 import { EmbeddingsProtoAdapter } from '../../../../src/Adapters/EmbeddingsProtoAdapter';
 import {
@@ -1184,6 +1185,106 @@ describe('WebModelLifecycle multi-WASM routing', () => {
     expect(onnx.unloadRequests).toHaveLength(1);
     expect(llama.loadedModelIds()).toEqual([]);
     expect(onnx.loadedModelIds()).toEqual([]);
+  });
+
+  describe('with models in the BackendWorkers', () => {
+    const { MODEL_CATEGORY_LANGUAGE, MODEL_CATEGORY_SPEECH_RECOGNITION, MODEL_CATEGORY_EMBEDDING } = ModelCategory;
+    const { INFERENCE_FRAMEWORK_LLAMA_CPP, INFERENCE_FRAMEWORK_ONNX } = InferenceFramework;
+
+    /** One chat model in the llama.cpp worker; speech and embedding models in the ONNX worker. */
+    function installWorkers(mainModels: readonly LoadedModelSeed[] = []) {
+      const main = fakeLifecycleRuntime(mainModels, { framework: INFERENCE_FRAMEWORK_LLAMA_CPP });
+      const mainOnnx = fakeLifecycleRuntime([], { framework: INFERENCE_FRAMEWORK_ONNX });
+      registerBackends(main.module, mainOnnx.module);
+      installRegistrySnapshots([
+        modelSnapshot('chat', MODEL_CATEGORY_LANGUAGE, INFERENCE_FRAMEWORK_LLAMA_CPP),
+        modelSnapshot('stt', MODEL_CATEGORY_SPEECH_RECOGNITION, INFERENCE_FRAMEWORK_ONNX),
+        modelSnapshot('embed', MODEL_CATEGORY_EMBEDDING, INFERENCE_FRAMEWORK_ONNX),
+      ]);
+      const workers = {
+        llamacpp: fakeLifecycleRuntime([{ id: 'chat', category: MODEL_CATEGORY_LANGUAGE }]),
+        onnx: fakeLifecycleRuntime([
+          { id: 'stt', category: MODEL_CATEGORY_SPEECH_RECOGNITION },
+          { id: 'embed', category: MODEL_CATEGORY_EMBEDDING },
+        ]),
+      };
+      const workerHost = (worker: FakeLifecycleRuntime) => ({
+        unloadModel: vi.fn(async (_modality: string, payload: { requestBytes: Uint8Array }) => {
+          const result = ModelLifecycleAdapter.fromModule(
+            worker.module as unknown as Parameters<typeof ModelLifecycleAdapter.fromModule>[0],
+          ).unload(ModelUnloadRequest.decode(payload.requestBytes));
+          return { resultBytes: ModelUnloadResult.encode(result!).finish() };
+        }),
+      });
+      const hosts = { llamacpp: workerHost(workers.llamacpp), onnx: workerHost(workers.onnx) };
+      vi.mocked(getActiveBackendWorkerHost).mockImplementation((id = 'llamacpp') => (
+        hosts[id] as unknown as BackendWorkerHost
+      ));
+      markModelOwnedByBackendWorker('chat', 'llamacpp');
+      markModelOwnedByBackendWorker('stt', 'onnx');
+      markModelOwnedByBackendWorker('embed', 'onnx');
+      return { main, mainOnnx, workers, hosts };
+    }
+
+    it('unloads every worker and main-thread model with unloadAll', async () => {
+      const { main, workers } = installWorkers([
+        { id: 'main-chat', category: MODEL_CATEGORY_LANGUAGE },
+      ]);
+
+      await expect(WebModelLifecycle.unloadModelAsync({ modelId: '', unloadAll: true }))
+        .resolves.toMatchObject({
+          unloadedModelIds: ['chat', 'embed', 'main-chat', 'stt'],
+          error: undefined,
+        });
+
+      expect(workers.llamacpp.loadedModelIds()).toEqual([]);
+      expect(workers.onnx.loadedModelIds()).toEqual([]);
+      expect(main.loadedModelIds()).toEqual([]);
+    });
+
+    it('resolves models.unloadAll when only the workers hold models', async () => {
+      const { workers } = installWorkers();
+
+      await expect(RunAnywhere.models.unloadAll()).resolves.toBeUndefined();
+
+      expect(workers.llamacpp.loadedModelIds()).toEqual([]);
+      expect(workers.onnx.loadedModelIds()).toEqual([]);
+      expect(['chat', 'stt', 'embed'].map(getBackendWorkerOwner)).toEqual([null, null, null]);
+    });
+
+    it.each([
+      { id: 'chat', llamacpp: [], onnx: ['embed', 'stt'] },
+      { id: 'stt', llamacpp: ['chat'], onnx: ['embed'] },
+    ])('resolves models.unload of $id without asking the main thread', async ({ id, llamacpp, onnx }) => {
+      const { main, mainOnnx, workers } = installWorkers();
+
+      await expect(RunAnywhere.models.unload(id)).resolves.toBeUndefined();
+
+      expect(workers.llamacpp.loadedModelIds()).toEqual(llamacpp);
+      expect(workers.onnx.loadedModelIds()).toEqual(onnx);
+      expect(getBackendWorkerOwner(id)).toBeNull();
+      expect(main.unloadRequests).toEqual([]);
+      expect(mainOnnx.unloadRequests).toEqual([]);
+    });
+
+    it('resolves a category unload of a worker model and keeps the others', async () => {
+      const { workers } = installWorkers();
+
+      await expect(RunAnywhere.models.unloadAll(MODEL_CATEGORY_EMBEDDING)).resolves.toBeUndefined();
+
+      expect(workers.llamacpp.loadedModelIds()).toEqual(['chat']);
+      expect(workers.onnx.loadedModelIds()).toEqual(['stt']);
+      expect(getBackendWorkerOwner('stt')).toBe('onnx');
+    });
+
+    it('still unloads the ONNX worker when the llama.cpp worker fails', async () => {
+      const { workers, hosts } = installWorkers();
+      hosts.llamacpp.unloadModel.mockRejectedValue(new Error('worker crashed'));
+
+      await expect(RunAnywhere.models.unloadAll()).rejects.toThrow('worker crashed');
+
+      expect(workers.onnx.loadedModelIds()).toEqual([]);
+    });
   });
 
   it('unloads embeddings across modules without tearing down other modalities', async () => {
