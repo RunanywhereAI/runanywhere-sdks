@@ -479,97 +479,6 @@ class DartBridgeTTS {
     }
   }
 
-  /// Stream synthesized speech chunks through serialized TTSOutput messages.
-  Stream<TTSOutput> synthesizeStreamProto(String text, TTSOptions options) {
-    if (!isLoaded) {
-      return Stream<TTSOutput>.error(
-        UnsupportedError(
-          'No TTS component handle is loaded. Public TTS streaming remains '
-          'unavailable until a lifecycle-owned stream ABI exists.',
-        ),
-      );
-    }
-    final fn = RacNative.bindings.rac_tts_component_synthesize_stream_proto;
-    if (fn == null) {
-      return Stream<TTSOutput>.error(
-        UnsupportedError(
-          'rac_tts_component_synthesize_stream_proto is unavailable',
-        ),
-      );
-    }
-
-    final controller = StreamController<TTSOutput>(sync: false);
-    NativeCallable<RacTtsProtoChunkCallbackNative>? callback;
-
-    Future<void> run() async {
-      final textPtr = text.toNativeUtf8();
-      final optionBytes = options.writeToBuffer();
-      final optionPtr = DartBridgeProtoUtils.copyBytes(optionBytes);
-
-      try {
-        // Same root cause as
-        // synthesizeStreamLifecycleProto: `isolateLocal` so the callback runs
-        // inline on the synchronous-FFI thread. `rac_tts_component_synthesize_
-        // stream_proto`'s `bridge` (tts_component.cpp) serializes each chunk
-        // into a stack-local buffer and invokes the callback inline; with
-        // `.listener` the deferred callback reads that freed buffer (UAF).
-        callback = NativeCallable<RacTtsProtoChunkCallbackNative>.isolateLocal((
-          Pointer<Uint8> bytesPtr,
-          int bytesLen,
-          Pointer<Void> _,
-        ) {
-          if (controller.isClosed || bytesPtr == nullptr || bytesLen <= 0) {
-            return;
-          }
-          try {
-            final copy = Uint8List.fromList(bytesPtr.asTypedList(bytesLen));
-            controller.add(TTSOutput.fromBuffer(copy));
-          } catch (e, st) {
-            controller.addError(e, st);
-            unawaited(controller.close());
-          }
-        });
-        final rc = fn(
-          getHandle(),
-          textPtr,
-          optionPtr,
-          optionBytes.length,
-          callback!.nativeFunction,
-          nullptr,
-        );
-        if (rc != RAC_SUCCESS && !controller.isClosed) {
-          controller.addError(
-            StateError(
-              'rac_tts_component_synthesize_stream_proto failed: '
-              '${RacResultCodes.message(rc)}',
-            ),
-          );
-        }
-        if (!controller.isClosed) {
-          await controller.close();
-        }
-      } finally {
-        calloc.free(textPtr);
-        calloc.free(optionPtr);
-        // Same quiesce-before-close ordering as the
-        // lifecycle-owned stream wrapper above. See
-        // `synthesizeStreamLifecycleProto`.
-        _quiesce();
-        callback?.close();
-        callback = null;
-      }
-    }
-
-    controller.onCancel = () {
-      _quiesce();
-      callback?.close();
-      callback = null;
-    };
-
-    unawaited(run());
-    return controller.stream;
-  }
-
   // MARK: - Cleanup
 
   /// Destroy the component and release resources.
@@ -593,14 +502,6 @@ class DartBridgeTTS {
       throw ArgumentError(
         'TTSSynthesisRequest.text is required for lifecycle TTS',
       );
-    }
-  }
-
-  void _quiesce() {
-    try {
-      RacNative.bindings.rac_tts_proto_quiesce();
-    } catch (e) {
-      _logger.error('rac_tts_proto_quiesce failed: $e');
     }
   }
 }
