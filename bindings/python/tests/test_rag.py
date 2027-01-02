@@ -270,12 +270,13 @@ def test_query_threads_bm25_rrf_and_vector_store_into_the_proto(rag_core) -> Non
         (RagRetrievalOptions(rrf_k=-0.5), r"rrf_k.*-0\.5"),  # type: ignore[arg-type]
         (RagRetrievalOptions(rrf_k=2.5), r"rrf_k.*2\.5"),  # type: ignore[arg-type]
         (RagRetrievalOptions(rrf_k=float("nan")), r"rrf_k.*nan"),  # type: ignore[arg-type]
-        (RagRetrievalOptions(rrf_k=2**31), r"rrf_k.*int32"),
+        (RagRetrievalOptions(rrf_k=2**31), r"rrf_k.*int32.*2147483648"),
         (RagRetrievalOptions(rrf_k=10**5000), r"rrf_k.*int32"),
         (RagRetrievalOptions(vector_store=7), r"vector_store"),  # type: ignore[arg-type]
         (RagRetrievalOptions(vector_store=True), r"vector_store"),  # type: ignore[arg-type]
         (RagRetrievalOptions(vector_store=1), r"vector_store"),  # type: ignore[arg-type]
         (RagRetrievalOptions(bm25_k1=True), r"bm25_k1"),  # type: ignore[arg-type]
+        (RagRetrievalOptions(bm25_b=1j), r"bm25_b"),  # type: ignore[arg-type]
         (RagRetrievalOptions(bm25_b="0.5"), r"bm25_b"),  # type: ignore[arg-type]
         (RagRetrievalOptions(top_k=2.5), r"top_k"),  # type: ignore[arg-type]
         (RagRetrievalOptions(rrf_k=Fraction(10**5000, 3)), r"rrf_k.*Fraction"),  # type: ignore[arg-type]
@@ -298,6 +299,21 @@ def test_query_accepts_numpy_integer_rrf_k(rag_core) -> None:
     session.ingest(RagDocument("Paris is the capital of France."))
     session.query("Capital?", RagQueryOptions(retrieval=RagRetrievalOptions(rrf_k=np.int64(30))))
     assert rag_core.last_query.retrieval.rrf_k == 30
+
+
+def test_query_accepts_numpy_bm25_scalars(rag_core) -> None:
+    np = pytest.importorskip("numpy")
+    session = _open(rag_core)
+    retrieval = RagRetrievalOptions(bm25_k1=np.float32(1.2), bm25_b=np.float32(0.75))
+    session.query("Capital?", RagQueryOptions(retrieval=retrieval))
+    assert rag_core.last_query.retrieval.bm25_k1 == pytest.approx(1.2)
+    assert rag_core.last_query.retrieval.bm25_b == pytest.approx(0.75)
+
+
+def test_query_leaves_rrf_k_range_validation_to_commons(rag_core) -> None:
+    session = _open(rag_core)
+    session.query("Capital?", RagQueryOptions(retrieval=RagRetrievalOptions(rrf_k=-5)))
+    assert rag_core.last_query.retrieval.rrf_k == -5
 
 
 def test_query_forwards_every_rag_generation_knob(rag_core) -> None:
@@ -360,7 +376,7 @@ def test_search_returns_only_matches(rag_core) -> None:
 @pytest.mark.parametrize("top_k", [2.5, True, float("nan"), 2**31])
 def test_search_rejects_a_malformed_top_k_before_serializing(rag_core, top_k) -> None:
     session = _open(rag_core)
-    with pytest.raises(SDKException, match=r"top_k"):
+    with pytest.raises(SDKException, match=r"search\.top_k"):
         session.search("capital", top_k=top_k)
     assert rag_core.last_search is None
 
