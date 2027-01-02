@@ -13,12 +13,17 @@
  *   - refreshModelRegistry(includeRemoteCatalog, rescanLocal, pruneOrphans)
  *     hand-encodes the three bool fields into a ModelRegistryRefreshRequest
  *     protobuf message (no protobuf runtime is linked in this bridge) and
- *     routes through the canonical `rac_model_registry_refresh_proto`.
+ *     routes through the canonical `rac_model_registry_refresh_proto`; result
+ *     warnings are read from the wire and logged before the buffer is freed.
  */
 #include "HybridRunAnywhereCore+Common.hpp"
+#include "bridges/ProtoWire.hpp"
+#include "rac/core/rac_logger.h"
 #include "rac/foundation/rac_proto_buffer.h"
 #include "rac/infrastructure/model_management/rac_model_registry.h"
 #include "rac/infrastructure/model_management/rac_model_types.h"
+
+#include <new>
 
 namespace margelo::nitro::runanywhere {
 
@@ -453,6 +458,60 @@ void discoverDownloadedModelsPrePass(
   rac_proto_buffer_free(&out);
 }
 
+// Reads ModelRegistryRefreshResult.warnings (field 8, repeated string) from
+// the wire because this bridge links no protobuf runtime, logging each warning
+// in order before the native result buffer is released.
+void logRefreshResultWarnings(const uint8_t *data, size_t size) {
+  if (!data || size == 0) {
+    return;
+  }
+  const uint8_t *cursor = data;
+  const uint8_t *end = data + size;
+  while (cursor < end) {
+    uint64_t tag = 0;
+    if (!proto_wire::readVarint(cursor, end, tag)) {
+      RAC_LOG_WARNING("ModelRegistry",
+                      "refreshModelRegistry: truncated ModelRegistryRefreshResult tag");
+      return;
+    }
+    const uint64_t rawFieldNumber = tag >> 3;
+    const uint32_t wireType = static_cast<uint32_t>(tag & 0x07);
+    if (rawFieldNumber == 0 || rawFieldNumber > 0x1FFFFFFFULL) {
+      RAC_LOG_WARNING("ModelRegistry",
+                      "refreshModelRegistry: malformed ModelRegistryRefreshResult field");
+      return;
+    }
+    const uint32_t fieldNumber = static_cast<uint32_t>(rawFieldNumber);
+    if (wireType == 2) {
+      uint64_t length = 0;
+      if (!proto_wire::readVarint(cursor, end, length)) {
+        RAC_LOG_WARNING("ModelRegistry",
+                        "refreshModelRegistry: truncated ModelRegistryRefreshResult field");
+        return;
+      }
+      if (length > static_cast<uint64_t>(end - cursor)) {
+        RAC_LOG_WARNING(
+            "ModelRegistry",
+            "refreshModelRegistry: ModelRegistryRefreshResult field exceeds payload");
+        return;
+      }
+      if (fieldNumber == 8) { // repeated string warnings
+        const std::string warning(reinterpret_cast<const char *>(cursor),
+                                  static_cast<size_t>(length));
+        RAC_LOG_WARNING("ModelRegistry", "refreshModelRegistry: %s", warning.c_str());
+      }
+      cursor += length;
+      continue;
+    }
+    if (!proto_wire::skipField(wireType, cursor, end)) {
+      RAC_LOG_WARNING("ModelRegistry",
+                      "refreshModelRegistry: malformed ModelRegistryRefreshResult field %u",
+                      fieldNumber);
+      return;
+    }
+  }
+}
+
 } // namespace
 
 std::shared_ptr<Promise<bool>> HybridRunAnywhereCore::refreshModelRegistry(
@@ -483,16 +542,23 @@ std::shared_ptr<Promise<bool>> HybridRunAnywhereCore::refreshModelRegistry(
 
         rac_proto_buffer_t out;
         rac_proto_buffer_init(&out);
+        struct RefreshBufferGuard {
+          rac_proto_buffer_t *buffer;
+          ~RefreshBufferGuard() { rac_proto_buffer_free(buffer); }
+        } outGuard{&out};
         rac_result_t rc = rac_model_registry_refresh_proto(
             registryHandle, requestBytes.data(), requestBytes.size(), &out);
         if (rc != RAC_SUCCESS) {
           LOGE("refreshModelRegistry: rc=%d", rc);
-          rac_proto_buffer_free(&out);
           return false;
         }
-        // The ModelRegistryRefreshResult bytes carry counts/warnings the RN
-        // surface does not consume today; success is signalled by rc.
-        rac_proto_buffer_free(&out);
+        // Process result warnings before releasing the owned native buffer.
+        try {
+          logRefreshResultWarnings(out.data, out.size);
+        } catch (const std::bad_alloc &) {
+          RAC_LOG_WARNING("ModelRegistry",
+                          "refreshModelRegistry: could not process result warnings");
+        }
         return true;
       });
 }

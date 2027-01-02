@@ -472,12 +472,16 @@ extension CppBridge {
             _ request: RAModelRegistryRefreshRequest
         ) -> RAModelRegistryRefreshResult {
             do {
-                return try invokeRegistryProto(
+                let result: RAModelRegistryRefreshResult = try invokeRegistryProto(
                     request,
                     symbol: RegistryProtoABI.refreshProto,
                     symbolName: "rac_model_registry_refresh_proto",
                     responseType: RAModelRegistryRefreshResult.self
                 )
+                for warning in result.warnings {
+                    logger.warning("Model registry refresh warning: \(warning)")
+                }
+                return result
             } catch {
                 logger.warning("Refresh proto failed: \(error)")
                 var result = RAModelRegistryRefreshResult()

@@ -11,6 +11,7 @@
 #include "DeviceBridge.hpp"
 #include "ExternalConfigGuard.hpp"
 #include "PlatformDownloadBridge.h"
+#include "ProtoWire.hpp"
 #include "rac/core/rac_logger.h"
 #include "rac/core/rac_sdk_state.h"
 #include "rac/foundation/rac_proto_buffer.h"
@@ -1089,46 +1090,8 @@ static std::vector<uint8_t> makePhase2RequestBytes(const std::string& buildToken
     return bytes;
 }
 
-static bool readVarint(const uint8_t*& cursor,
-                       const uint8_t* end,
-                       uint64_t& value) {
-    value = 0;
-    uint32_t shift = 0;
-    while (cursor < end && shift <= 63) {
-        uint8_t byte = *cursor++;
-        value |= static_cast<uint64_t>(byte & 0x7F) << shift;
-        if ((byte & 0x80) == 0) {
-            return true;
-        }
-        shift += 7;
-    }
-    return false;
-}
-
-static bool skipProtoField(uint32_t wireType,
-                           const uint8_t*& cursor,
-                           const uint8_t* end) {
-    uint64_t length = 0;
-    switch (wireType) {
-        case 0:
-            return readVarint(cursor, end, length);
-        case 1:
-            if (end - cursor < 8) return false;
-            cursor += 8;
-            return true;
-        case 2:
-            if (!readVarint(cursor, end, length)) return false;
-            if (static_cast<uint64_t>(end - cursor) < length) return false;
-            cursor += length;
-            return true;
-        case 5:
-            if (end - cursor < 4) return false;
-            cursor += 4;
-            return true;
-        default:
-            return false;
-    }
-}
+using proto_wire::readVarint;
+using proto_wire::skipField;
 
 // The error code of an SDKError.
 static rac_result_t parseSdkErrorCode(const uint8_t* cursor, const uint8_t* end) {
@@ -1144,7 +1107,7 @@ static rac_result_t parseSdkErrorCode(const uint8_t* cursor, const uint8_t* end)
             }
             break;
         }
-        if (!skipProtoField(static_cast<uint32_t>(tag & 0x07), cursor, end)) {
+        if (!skipField(static_cast<uint32_t>(tag & 0x07), cursor, end)) {
             break;
         }
     }
@@ -1169,7 +1132,7 @@ static SdkInitResultSummary parseSdkInitResult(const rac_proto_buffer_t& buffer)
         const uint32_t fieldNumber = static_cast<uint32_t>(tag >> 3);
         const uint32_t wireType = static_cast<uint32_t>(tag & 0x07);
         if (wireType != 0 && wireType != 2) {
-            if (!skipProtoField(wireType, cursor, end)) {
+            if (!skipField(wireType, cursor, end)) {
                 break;
             }
             continue;

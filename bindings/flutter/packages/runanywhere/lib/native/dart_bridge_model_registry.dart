@@ -586,6 +586,13 @@ class DartBridgeModelRegistry {
             decode: model_pb.ModelRegistryRefreshResult.fromBuffer,
             symbol: 'rac_model_registry_refresh_proto',
           );
+      for (final warning in result.warnings) {
+        try {
+          _logger.warning('rac_model_registry_refresh_proto: $warning');
+        } catch (_) {
+          // Logging failures must not alter the refresh result.
+        }
+      }
       return !result.hasError();
     } catch (e) {
       _logger.debug('rac_model_registry_refresh_proto error: $e');
