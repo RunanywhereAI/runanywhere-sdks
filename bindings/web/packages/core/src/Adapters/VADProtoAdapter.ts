@@ -25,6 +25,7 @@ import {
   adapterState,
   decodeWorkerInferResult,
   ensureExports,
+  invokeProtoEventHandler,
   missingExports,
   modalityLogger as logger,
   requireExports,
@@ -457,9 +458,14 @@ export class VADProtoAdapter {
     if (!handler) return true;
 
     const callbackPtr = this.module.addFunction((bytesPtr: number, size: number) => {
-      if (!bytesPtr || size <= 0) return;
-      const bytes = this.module.HEAPU8!.slice(bytesPtr, bytesPtr + size);
-      handler(SpeechActivityEvent.decode(bytes));
+      invokeProtoEventHandler(
+        this.module,
+        bytesPtr,
+        size,
+        SpeechActivityEvent,
+        handler,
+        'VAD activity callback failed',
+      );
     }, 'viii');
     const rc = this.module._rac_vad_component_set_activity_proto_callback!(handle, callbackPtr, 0);
     if (rc !== 0) {
