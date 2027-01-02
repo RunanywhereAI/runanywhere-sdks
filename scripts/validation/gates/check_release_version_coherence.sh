@@ -317,6 +317,7 @@ for package_json in \
   # Twice its own version and once the version of the core package next to it.
   expect_count "${package_lock}" "\"version\": \"${VERSION}\"" 3
   expect_literal "${package_lock}" "\"@runanywhere/electron\": \">=${VERSION} <1\""
+  expect_literal "${package_lock}" "\"@runanywhere/proto-ts\": \"^${VERSION}\""
 done
 # Twice its own version and once the version of proto-ts next to it.
 expect_count "bindings/electron/package-lock.json" "\"version\": \"${VERSION}\"" 3
