@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import type { LLMGenerationOptions } from '@runanywhere/proto-ts/llm_options';
-import { RAGQueryOptions, RAGResult } from '@runanywhere/proto-ts/rag';
+import { RAGQueryOptions, RAGResult, VectorStore } from '@runanywhere/proto-ts/rag';
 import { ReasoningMode as ProtoReasoningMode } from '@runanywhere/proto-ts/thinking_tag_pattern';
 
 import type { RaBackend } from '../../dist/api/backend';
@@ -16,7 +16,7 @@ import { createRagNamespace } from '../../dist/api/data';
 import type { RagSession } from '../../dist/api/data';
 import { SdkEventHub } from '../../dist/api/hub';
 import { toProtoOptions } from '../../dist/api/llm-abi';
-import type { LlmOptions } from '../../dist/api/options';
+import type { LlmOptions, RagQueryOptions } from '../../dist/api/options';
 import { ReasoningMode } from '../../dist/api/types';
 
 /**
@@ -68,10 +68,7 @@ function generationSent(sent: Uint8Array[]): LLMGenerationOptions {
 type Route = 'query' | 'queryStream';
 const ROUTES: readonly Route[] = ['query', 'queryStream'];
 
-/** The generation message a query with `options` puts on the wire, via `route`. */
-async function generationFor(route: Route, options: LlmOptions): Promise<LLMGenerationOptions> {
-  const sent: Uint8Array[] = [];
-  const session = await openSession(sent);
+async function runQuery(session: RagSession, route: Route, options: RagQueryOptions): Promise<void> {
   if (route === 'query') {
     await session.query('What is the capital of France?', options);
   } else {
@@ -80,7 +77,49 @@ async function generationFor(route: Route, options: LlmOptions): Promise<LLMGene
       events.push(event);
     }
   }
+}
+
+async function generationFor(route: Route, options: LlmOptions): Promise<LLMGenerationOptions> {
+  const sent: Uint8Array[] = [];
+  await runQuery(await openSession(sent), route, options);
   return generationSent(sent);
+}
+
+for (const route of ROUTES) {
+  test(`${route} forwards retrieval overrides for one query only`, async () => {
+    const sent: Uint8Array[] = [];
+    const session = await openSession(sent);
+    const options = {
+      topK: 20,
+      retrieval: { bm25K1: 1.5, bm25B: 0, rrfK: 42, vectorStore: 'usearch' as const },
+    };
+    await runQuery(session, route, options);
+    await runQuery(session, route, {});
+    assert.equal(sent.length, 2);
+    const [first, second] = sent.map((bytes) => RAGQueryOptions.decode(bytes));
+    assert.ok(first?.retrieval && second?.retrieval);
+    assert.equal(first.generation?.topK, 20);
+    assert.equal(first.retrieval.topK, second.retrieval.topK);
+    assert.equal(first.retrieval.bm25K1, 1.5);
+    assert.equal(first.retrieval.bm25B, 0);
+    assert.equal(first.retrieval.rrfK, 42);
+    assert.equal(first.retrieval.vectorStore, VectorStore.VECTOR_STORE_USEARCH);
+    assert.equal(second.retrieval.bm25K1, undefined);
+    assert.equal(second.retrieval.bm25B, undefined);
+    assert.equal(second.retrieval.rrfK, undefined);
+    assert.equal(second.retrieval.vectorStore, undefined);
+  });
+
+  test(`${route} rejects unsupported vector stores before dispatch`, async () => {
+    const sent: Uint8Array[] = [];
+    const session = await openSession(sent);
+    const options: RagQueryOptions = {
+      // @ts-expect-error JavaScript callers can supply an unsupported store.
+      retrieval: { vectorStore: 'unknown' },
+    };
+    await assert.rejects(runQuery(session, route, options), /usearch/);
+    assert.equal(sent.length, 0);
+  });
 }
 
 // Values are dyadic fractions so the float32 round trip is exact.

@@ -152,6 +152,23 @@ bound in the addon.
 The pre-v3 surface (`RunAnywhere.loadLLM`, `Chat`, `VoiceAgent`, `EventBus`,
 handle objects) has been removed. `createRunAnywhere` is the whole API.
 
+### Per-query RAG retrieval
+
+On an open RAG session, both `query` and `queryStream` accept an optional
+`retrieval` object alongside generation settings:
+
+```ts
+await session.query('Which release added offline mode?', {
+  topK: 20, // token sampling, independent of the session's retrieval depth
+  retrieval: { bm25K1: 1.5, bm25B: 0, rrfK: 42, vectorStore: 'usearch' },
+});
+```
+
+Omitted fields inherit session defaults. BM25 saturation (`bm25K1`) and the
+integer fusion constant (`rrfK`) must be positive. Length normalization
+(`bm25B`) ranges from 0 to 1 inclusive. Only `'usearch'` is supported.
+Overrides do not change subsequent queries.
+
 ## Electron (utility-process isolation)
 
 > **Not LAN Connect.** `RunAnywhereMain.connect(webContents)` wires a **local** `MessagePort` between the renderer and an Electron **utility process** that hosts the native addon. It does **not** advertise or join RunAnywhere’s LAN Connect protocol (`_runanywhere-connect._tcp`). LAN Connect hosting/clients are native Swift/Kotlin only in this release; see the [root README Connect section](../../README.md#connect-trusted-lan).
