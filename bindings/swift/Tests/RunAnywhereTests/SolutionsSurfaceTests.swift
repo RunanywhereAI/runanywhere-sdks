@@ -200,9 +200,12 @@ final class SolutionsSurfaceTests: XCTestCase {
         // live session rather than merely accepting the handle at attach time.
         // The direct search above publishes "rag.search" too, so subscribe only
         // after it: events are delivered synchronously on the publishing thread.
+        // That thread is RetrieveNode's native worker, not the main actor, so
+        // the closure is @Sendable rather than inheriting this test's
+        // @MainActor isolation, which Swift 6 enforces at runtime.
         let searchCompleted = expectation(description: "RAG solution search completed")
         var completionSubscription: AnyCancellable?
-        completionSubscription = RunAnywhere.eventBus.ragEvents.sink { event in
+        completionSubscription = RunAnywhere.eventBus.ragEvents.sink { @Sendable event in
             guard event.operationID == "rag.search",
                   case .capability(let capability)? = event.event,
                   capability.kind == .ragQueryCompleted else { return }
