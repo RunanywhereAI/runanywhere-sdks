@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { getBackendWorkerHost } from '../../../src/runtime/BackendWorkerHostRegistry.js';
+
 import {
   BackendWorkerCrashedError,
   BackendWorkerHost,
@@ -125,5 +127,22 @@ describe('BackendWorkerHost', () => {
     expect(host.diagnostics.executionContext).toBe('worker');
     expect(first.logLevels).toEqual([1]);
     expect(second.logLevels).toEqual([4]);
+  });
+
+  it('disposes a host that is replaced in the registry and keeps the successor registered', async () => {
+    let terminated = 0;
+    const worker = new FakeWorker();
+    worker.terminate = () => { terminated++; };
+    const first = new BackendWorkerHost(() => worker, { backendId: 'onnx' });
+    await first.init();
+    expect(getBackendWorkerHost('onnx')).toBe(first);
+
+    const second = new BackendWorkerHost(() => new FakeWorker(), { backendId: 'onnx' });
+
+    expect(terminated).toBe(1);
+    expect(first.diagnostics.executionContext).toBe('main');
+    expect(getBackendWorkerHost('onnx')).toBe(second);
+    second.dispose();
+    expect(getBackendWorkerHost('onnx')).toBeNull();
   });
 });
