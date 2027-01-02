@@ -66,6 +66,13 @@ const ALL_TABS = [
   'benchmarks',
 ] as const;
 
+// The release harness traces its own worker-scoped context (one chunk per
+// test). Playwright's built-in trace option would also call tracing.start on
+// that same context and fail every run with "Tracing has been already
+// started", so it stays off for this file. It has to be top-level: a
+// describe-level use({ trace }) forces a new worker.
+test.use({ trace: 'off' });
+
 test.describe('RunAnywhere Web example — full Chromium release gate', () => {
   test.describe.configure({ mode: 'serial' });
   test.skip(
