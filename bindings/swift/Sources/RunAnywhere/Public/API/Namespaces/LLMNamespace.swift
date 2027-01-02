@@ -91,7 +91,10 @@ public extension RunAnywhere {
             options: LlmOptions? = nil
         ) async throws -> StructuredResult {
             var effective = options ?? LlmOptions()
-            effective.structuredOutput = StructuredOutput(schema: schema, strict: effective.structuredOutput?.strict ?? true, mode: mode)
+            var output = effective.structuredOutput ?? StructuredOutput(schema: schema)
+            output.schema = schema
+            output.mode = mode
+            effective.structuredOutput = output
             effective.toolChoice = .none
 
             let generation = try await generate(prompt: prompt, history: [], options: effective)

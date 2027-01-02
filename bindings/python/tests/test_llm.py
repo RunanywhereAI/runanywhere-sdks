@@ -215,6 +215,19 @@ def test_generate_structured_constrains_and_parses(sdk, gguf) -> None:
     assert '"type":"object"' in sdk.last_kwargs["structured_schema"]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generate_structured_legacy_rejects_schema_prompt_opt_out(sdk, gguf, asynchronous) -> None:
+    options = _opts(gguf, structured_output=ra.StructuredOutput(schema={}, include_schema_in_prompt=False))
+    schema = {"type": "object"}
+    with pytest.raises(SDKException, match="include_schema_in_prompt") as error:
+        if asynchronous:
+            asyncio.run(ra.llm.agenerate_structured("x", schema, options))
+        else:
+            ra.llm.generate_structured("x", schema, options)
+    assert error.value.code == ErrorCode.NOT_IMPLEMENTED
+    assert sdk.last_kwargs is None
+
+
 @pytest.mark.parametrize(
     "mode", [StructuredOutputMode.VALIDATION_ONLY, StructuredOutputMode.REPAIR]
 )

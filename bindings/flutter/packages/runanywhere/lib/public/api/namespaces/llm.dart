@@ -138,6 +138,8 @@ class LlmApi {
         schema: schema,
         mode: effectiveMode,
         strict: options?.structuredOutput?.strict ?? true,
+        includeSchemaInPrompt:
+            options?.structuredOutput?.includeSchemaInPrompt ?? true,
       ),
       toolChoice: ToolChoice.none,
     );

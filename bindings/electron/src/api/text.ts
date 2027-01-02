@@ -665,7 +665,7 @@ export function createLlmNamespace(deps: LlmDeps): LlmNamespace {
     deps.requireReady();
     const raw = await generateRaw(prompt, {
       ...options,
-      structuredOutput: { schema, strict: options.structuredOutput?.strict ?? true },
+      structuredOutput: { ...options.structuredOutput, schema },
     });
     // Commons extracts the document during generation; the parse call is the
     // fallback for a backend that answered without populating json_output.

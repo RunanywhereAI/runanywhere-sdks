@@ -106,6 +106,7 @@ def llm_kwargs(options: Optional[LlmOptions], *, vlm: bool = False) -> dict:
             )
         # Commons owns schema→GBNF; pass the typed schema arm only.
         kwargs["structured_schema"] = _schema_json(structured.schema)
+        kwargs["include_schema_in_prompt"] = structured.include_schema_in_prompt
     return kwargs
 
 

@@ -75,11 +75,16 @@ class ReasoningOptions:
 
 @dataclass
 class StructuredOutput:
-    """JSON-Schema constraint applied to decoding."""
+    """JSON-Schema constraint applied to decoding.
+
+    Set ``include_schema_in_prompt=False`` when your prompt already describes
+    the expected JSON. Decoding still uses the schema.
+    """
 
     schema: JsonSchema
     strict: bool = True
     mode: "StructuredOutputMode" = None  # type: ignore[assignment]
+    include_schema_in_prompt: bool = True
 
     def __post_init__(self) -> None:
         if self.mode is None:

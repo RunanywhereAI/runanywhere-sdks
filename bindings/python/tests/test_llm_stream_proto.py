@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 from typing import Callable, List, Optional
 
+import pytest
+
+import runanywhere as ra
 from runanywhere._handles import LLMModel
 from runanywhere._llm_stream import build_llm_generate_request
 from runanywhere._proto import finish_reason_pb2 as fr_pb
@@ -82,6 +85,7 @@ class _RecordingProtoCore:
     prefer_legacy_generate = False
 
     def __init__(self) -> None:
+        self.reply = "ok"
         self.last_request: Optional[bytes] = None
         self.cancelled = False
 
@@ -89,12 +93,12 @@ class _RecordingProtoCore:
         self.last_request = bytes(request)
         event = llm_pb.LLMStreamEvent()
         event.event_kind = llm_pb.LLM_STREAM_EVENT_KIND_TOKEN
-        event.token = "ok"
+        event.token = self.reply
         on_event(event.SerializeToString())
         done = llm_pb.LLMStreamEvent()
         done.event_kind = llm_pb.LLM_STREAM_EVENT_KIND_COMPLETED
         done.finish_reason = fr_pb.FINISH_REASON_STOP
-        done.result.text = "ok"
+        done.result.text = self.reply
         done.result.finish_reason = fr_pb.FINISH_REASON_STOP
         on_event(done.SerializeToString())
 
@@ -150,3 +154,56 @@ def test_iter_proto_wires_structured_schema() -> None:
     req = _parse_request(core.last_request or b"")
     assert req.options.structured_output.schema == schema
     assert req.options.structured_output.WhichOneof("constraint") == "schema"
+
+
+@pytest.fixture
+def recording_core(sdk):
+    core = _RecordingProtoCore()
+    sdk.prefer_legacy_generate = False
+    sdk.llm_generate_stream_proto = core.llm_generate_stream_proto
+    return core
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("include", [True, False])
+def test_structured_prompt_choice_reaches_proto(recording_core, gguf, asynchronous, include):
+    options = ra.LlmOptions(model=gguf)
+    if not include:
+        options.structured_output = ra.StructuredOutput(schema={}, include_schema_in_prompt=False)
+    schema = {"type": "object"}
+    recording_core.reply = "{}"
+    if asynchronous:
+        asyncio.run(ra.llm.agenerate_structured("hi", schema, options))
+    else:
+        ra.llm.generate_structured("hi", schema, options)
+    so = _parse_request(recording_core.last_request).options.structured_output
+    assert so.schema == '{"type":"object"}'
+    assert so.HasField("include_schema_in_prompt")
+    assert so.include_schema_in_prompt is include
+
+
+@pytest.mark.parametrize("include", [True, False])
+def test_generate_preserves_schema_prompt_choice(recording_core, gguf, include):
+    structured = ra.StructuredOutput(schema={"type": "object"})
+    if not include:
+        structured.include_schema_in_prompt = False
+    recording_core.reply = "{}"
+    ra.llm.generate("hi", ra.LlmOptions(model=gguf, structured_output=structured))
+    so = _parse_request(recording_core.last_request).options.structured_output
+    assert so.HasField("include_schema_in_prompt")
+    assert so.include_schema_in_prompt is include
+
+
+def test_forced_tool_keeps_constraint_and_schema_guidance(recording_core, gguf):
+    recording_core.reply = '{"name":"weather","arguments":{}}'
+    options = ra.LlmOptions(
+        model=gguf,
+        tools=[ra.ToolDefinition(name="weather", description="Forecast", parameters={"type": "object"})],
+        tool_choice=ra.ToolChoice.forced("weather"),
+    )
+    result = ra.llm.generate("forecast", options)
+    assert result.tool_calls[0].name == "weather"
+    so = _parse_request(recording_core.last_request).options.structured_output
+    assert so.WhichOneof("constraint") == "schema"
+    assert so.HasField("include_schema_in_prompt")
+    assert so.include_schema_in_prompt is True

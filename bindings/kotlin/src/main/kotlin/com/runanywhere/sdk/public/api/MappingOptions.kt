@@ -121,7 +121,7 @@ internal fun ReasoningOptions.toProto(): ProtoReasoningOptions =
 internal fun StructuredOutput.toProto(): StructuredOutputOptions =
     StructuredOutputOptions(
         schema = schema.rawJson,
-        include_schema_in_prompt = true,
+        include_schema_in_prompt = includeSchemaInPrompt,
         mode =
             when (mode) {
                 StructuredOutputMode.CONSTRAINED -> ProtoStructuredOutputMode.STRUCTURED_OUTPUT_MODE_CONSTRAINED

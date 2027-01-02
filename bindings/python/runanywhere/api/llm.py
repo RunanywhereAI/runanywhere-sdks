@@ -248,6 +248,8 @@ class Llm:
         forced = opts.tool_choice.mode in (ToolChoiceMode.REQUIRED, ToolChoiceMode.FORCED)
         probe = LlmOptions(**{**opts.__dict__, "tools": [], "tool_choice": ToolChoice(ToolChoiceMode.NONE)})
         if forced:
+            # Keep schema guidance: tool_call_prompt lists tool names and descriptions,
+            # but does not describe their argument schemas.
             probe.structured_output = StructuredOutput(schema=tool_call_schema(_specs(tools)))
             reply = _generation.collect(self._plain(tool_call_prompt(text, _specs(tools)), probe)).text
             parsed = parse_structured(reply)
@@ -327,10 +329,15 @@ def _require_constrained_mode(mode: StructuredOutputMode) -> None:
 def _constrain(opts: LlmOptions, schema: JsonSchema) -> None:
     """Make ``opts`` decode to ``schema`` with tools off.
 
-    Keeps the caller's ``mode`` and ``strict``, so what ``generate`` refuses is refused here too.
+    Keeps the caller's structured output settings, so what ``generate`` refuses is refused here too.
     """
     wanted = opts.structured_output or StructuredOutput(schema=schema)
-    opts.structured_output = StructuredOutput(schema, strict=wanted.strict, mode=wanted.mode)
+    opts.structured_output = StructuredOutput(
+        schema,
+        strict=wanted.strict,
+        mode=wanted.mode,
+        include_schema_in_prompt=wanted.include_schema_in_prompt,
+    )
     opts.tools = []
     opts.tool_choice = ToolChoice(ToolChoiceMode.NONE)
 

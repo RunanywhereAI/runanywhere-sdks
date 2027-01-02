@@ -137,7 +137,7 @@ function toStructuredOutputOptions(
   }
   return StructuredOutputOptions.fromPartial({
     schema: structured.schema,
-    includeSchemaInPrompt: true,
+    includeSchemaInPrompt: structured.includeSchemaInPrompt ?? true,
     ...(mode !== undefined ? { mode } : {}),
   });
 }

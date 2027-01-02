@@ -168,6 +168,11 @@ class LLMModel:
         elif has_proto and not prefer_legacy:
             source = self._iter_proto(prompt, kwargs)
         else:
+            if needs_proto and kwargs.get("include_schema_in_prompt") is False:
+                raise SDKException.not_implemented(
+                    "include_schema_in_prompt=False requires llm_generate_stream_proto; "
+                    "the legacy generation bridge cannot carry this option"
+                )
             source = self._iter_legacy(prompt, kwargs)
         return _guarded_iter(self._guard, source)
 
@@ -226,6 +231,7 @@ class LLMModel:
             system_prompt=kwargs.get("system_prompt"),
             grammar=kwargs.get("grammar"),
             structured_schema=kwargs.get("structured_schema"),
+            include_schema_in_prompt=kwargs.get("include_schema_in_prompt"),
             disable_thinking=kwargs.get("disable_thinking"),
             include_thoughts=bool(kwargs.get("include_thoughts")),
             stop_sequences=kwargs.get("stop_sequences"),

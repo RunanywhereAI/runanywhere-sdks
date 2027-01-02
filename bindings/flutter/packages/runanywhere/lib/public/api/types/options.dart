@@ -151,6 +151,7 @@ class StructuredOutput {
     required this.schema,
     this.mode = StructuredOutputMode.constrained,
     this.strict = true,
+    this.includeSchemaInPrompt = true,
   });
 
   /// JSON Schema the output must satisfy, as raw JSON Schema text.
@@ -173,11 +174,14 @@ class StructuredOutput {
   /// but currently has no effect on the built proto.
   final bool strict;
 
+  /// Include schema instructions in the prompt. Defaults to true.
+  final bool includeSchemaInPrompt;
+
   /// Build the generated structured-output options.
   StructuredOutputOptions toProto() {
     final proto = StructuredOutputOptions(
       schema: schema,
-      includeSchemaInPrompt: true,
+      includeSchemaInPrompt: includeSchemaInPrompt,
     );
     switch (mode) {
       case StructuredOutputMode.constrained:

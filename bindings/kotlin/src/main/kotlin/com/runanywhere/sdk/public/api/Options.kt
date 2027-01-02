@@ -62,6 +62,8 @@ public data class StructuredOutput
         val schema: JsonSchema,
         val strict: Boolean = true,
         val mode: StructuredOutputMode = StructuredOutputMode.CONSTRAINED,
+        /** Include schema instructions in the prompt. Defaults to true. */
+        val includeSchemaInPrompt: Boolean = true,
     ) {
         /** Backward compatibility constructor for callers passing (schema, mode). */
         public constructor(schema: JsonSchema, mode: StructuredOutputMode) : this(schema, strict = true, mode = mode)
