@@ -65,7 +65,9 @@ rac_result_t load_pipeline_from_yaml(const std::string& yaml,
 /// Parse a YAML document describing a SolutionConfig. The document is
 /// expected to have exactly one of the oneof keys (`voice_agent`,
 /// `rag`, `agent_loop`, `time_series`) as the top-level
-/// key, mirroring the proto oneof.
+/// key, mirroring the proto oneof. Text fields require a scalar. Quote
+/// empty strings and text starting with `{` or `[`, including templates
+/// such as `'{{context}} answer'`.
 rac_result_t load_solution_from_yaml(const std::string& yaml,
                                      runanywhere::v1::SolutionConfig* out_config);
 

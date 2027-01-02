@@ -1450,6 +1450,86 @@ TEST(c_abi_yaml_solution_lifecycle) {
     rac_solution_destroy(h);
 }
 
+TEST(solution_yaml_rejects_non_scalar_text_fields) {
+    const struct {
+        const char* wrapper;
+        const char* field;
+        const char* value;
+    } cases[] = {
+        {"voice_agent", "llm_model_id", " {id: demo}"},
+        {"voice_agent", "stt_model_id", "\n    id: demo"},
+        {"voice_agent", "tts_model_id", "\n    - demo"},
+        {"voice_agent", "vad_model_id", " [demo]"},
+        {"voice_agent", "tts_voice_id", "\n    id: demo"},
+        {"voice_agent", "tts_voice_id", " [demo]"},
+        {"voice_agent", "audio_file_path", " {}"},
+        {"voice_agent", "system_prompt", ""},
+        {"voice_agent", "system_prompt", " {{context}} answer"},
+        {"rag", "embed_model_id", "\n    id: demo"},
+        {"rag", "rerank_model_id", " {id: demo}"},
+        {"rag", "llm_model_id", " []"},
+        {"rag", "vector_store_path", "\n    - path"},
+        {"rag", "prompt_template", ""},
+        {"rag", "prompt_template", " {{context}} answer"},
+    };
+    for (const auto& c : cases) {
+        const auto yaml = std::string(c.wrapper) + ":\n  " + c.field + ":" + c.value + "\n";
+        const auto error = std::string(c.wrapper) + "." + c.field + " must be a scalar";
+        SolutionConfig cfg;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_solution_from_yaml(yaml, &cfg) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error));
+        CHECK(cfg.ByteSizeLong() == 0);
+        if (std::string(c.value).starts_with(" {{"))
+            CHECK(last_error_detail_contains("quote"));
+
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error));
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(solution_yaml_rejects_duplicate_wrappers) {
+    for (const std::string wrapper : {"voice_agent", "rag"}) {
+        const auto yaml =
+            wrapper + ":\n  llm_model_id: demo\n'" + wrapper + "':\n  llm_model_id: [ignored]\n";
+        const auto error = "duplicate solution key: " + wrapper;
+        SolutionConfig cfg;
+        rac_error_clear_details();
+        CHECK(rac::solutions::load_solution_from_yaml(yaml, &cfg) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error));
+        CHECK(cfg.ByteSizeLong() == 0);
+
+        rac_solution_handle_t handle = nullptr;
+        rac_error_clear_details();
+        CHECK(rac_solution_create_from_yaml(yaml.c_str(), &handle) == RAC_ERROR_INVALID_FORMAT);
+        CHECK(last_error_detail_contains(error));
+        CHECK(handle == nullptr);
+    }
+}
+
+TEST(solution_yaml_preserves_quoted_text_fields) {
+    SolutionConfig cfg;
+    const char* voice =
+        "voice_agent:\n  llm_model_id: '{id: demo}'\n  audio_file_path: ''\n"
+        "  tts_voice_id: '[voice]'\n  system_prompt: \"[system] Help\"\n  extra: [ignored]\n";
+    CHECK(rac::solutions::load_solution_from_yaml(voice, &cfg) == RAC_SUCCESS);
+    CHECK(cfg.voice_agent().llm_model_id() == "{id: demo}");
+    CHECK(cfg.voice_agent().audio_file_path().empty());
+    CHECK(cfg.voice_agent().tts_voice_id() == "[voice]");
+    CHECK(cfg.voice_agent().generation().system_prompt() == "[system] Help");
+
+    const char* rag =
+        "rag:\n  embed_model_id: '[demo]'\n  vector_store_path: /tmp/demo\n"
+        "  prompt_template: '{{context}} answer'\n  extra: {id: ignored}\n";
+    CHECK(rac::solutions::load_solution_from_yaml(rag, &cfg) == RAC_SUCCESS);
+    CHECK(cfg.rag().embed_model_id() == "[demo]");
+    CHECK(cfg.rag().vector_store_path() == "/tmp/demo");
+    CHECK(cfg.rag().prompt_template() == "{{context}} answer");
+}
+
 TEST(yaml_apostrophe_does_not_swallow_a_trailing_comment) {
     const struct {
         const char* value;
@@ -2305,6 +2385,9 @@ int main() {
     run_test_voice_agent_barge_in_params_reach_the_vad_operator();
     run_test_yaml_accepts_leading_utf8_bom();
     run_test_c_abi_yaml_solution_lifecycle();
+    run_test_solution_yaml_rejects_non_scalar_text_fields();
+    run_test_solution_yaml_rejects_duplicate_wrappers();
+    run_test_solution_yaml_preserves_quoted_text_fields();
     run_test_yaml_apostrophe_does_not_swallow_a_trailing_comment();
     run_test_c_abi_yaml_pipeline_lifecycle();
     run_test_yaml_pipeline_requires_scalar_string_fields();
