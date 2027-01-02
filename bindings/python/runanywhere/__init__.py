@@ -193,7 +193,10 @@ def initialize(
 
 
 def reset() -> None:
-    """Unload every model, close every session, and shut the native runtime down."""
+    """Unload every model, close every session, and shut the native runtime down.
+
+    The end of the program does it too.
+    """
     _runtime.reset()
 
 

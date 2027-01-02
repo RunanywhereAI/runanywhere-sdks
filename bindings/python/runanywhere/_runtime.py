@@ -8,13 +8,14 @@ clears. Nothing here is public API.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import shutil
 import sys
 import threading
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from functools import partial
 from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Set, Tuple
 
@@ -139,6 +140,9 @@ _FRAMEWORK_FOR_CATEGORY = {
 #: The built-in voice detector is loaded under this id, so no model can have it.
 BUILTIN_VAD_ID = "builtin-energy-vad"
 
+#: How long the end of the program waits for a thread that loads or downloads a model.
+_EXIT_WAIT_S = 5.0
+
 
 def _default_framework(category: ModelCategory, primary: str) -> InferenceFramework:
     """The engine for the file ``primary`` when nobody names one."""
@@ -203,6 +207,23 @@ class _RuntimeLock:
             self._holder = None
         self._lock.release()
 
+    @contextmanager
+    def acquire_within(self, seconds: Optional[float]) -> Iterator[bool]:
+        """Take the lock within ``seconds`` (forever when ``None``); yield whether held."""
+        if seconds is None:
+            with self:
+                yield True
+            return
+        if not self._lock.acquire(timeout=seconds):
+            yield False
+            return
+        self._holder = threading.get_ident()
+        self._depth += 1
+        try:
+            yield True
+        finally:
+            self.__exit__()
+
 
 class _Session(Protocol):
     """What has models of its own: a voice agent or a RAG session."""
@@ -217,6 +238,7 @@ class Runtime:
         self._lock = _RuntimeLock()
         self._core: object | None = None
         self._is_resetting = False
+        self._resets_at_exit = False
         self._environment = Environment.PRODUCTION
         self._device_id: Optional[str] = None
         # category -> (model id, handle wrapper)
@@ -254,6 +276,9 @@ class Runtime:
             base = home_dir()
             core.initialize(os.path.join(base, "secure"), base)
             self._core = core
+            if not self._resets_at_exit:
+                atexit.register(self._reset_at_exit)
+                self._resets_at_exit = True
             # Native extensions from before this check do not have the function.
             self._lock.in_vad_callback = getattr(core, "in_vad_callback", bool)
             self._environment = environment
@@ -352,12 +377,20 @@ class Runtime:
 
     def reset(self) -> None:
         """Unload every model, close the native runtime, and forget all state. Idempotent."""
+        self._reset()
+
+    def _reset(
+        self, wait_s: Optional[float] = None, cancelled: Sequence[object] = ()
+    ) -> None:
         with self._lock.changing_a_detector():
-            with self._lock:
+            with self._lock.acquire_within(wait_s) as acquired:
+                if not acquired:
+                    return
                 core = self._core
                 if core is None:
                     return
                 resident = list(self._resident.values())
+                sessions = list(self._sessions)
                 registered = list(self.registered_ids)
                 self._resident.clear()
                 self._sessions.clear()
@@ -366,6 +399,14 @@ class Runtime:
                 self._core = None
                 self._is_resetting = True
             try:
+                if wait_s is not None:
+                    seen = {id(owner) for owner in cancelled}
+                    extra = [
+                        owner
+                        for owner in [*(handle for _id, handle in resident), *sessions]
+                        if id(owner) not in seen
+                    ]
+                    self._cancel_owners(extra)
                 cleanups = [handle.unload for _id, handle in resident]  # type: ignore[attr-defined]
                 remove = core.remove_model  # type: ignore[attr-defined]
                 cleanups += [partial(remove, model_id) for model_id in registered]
@@ -377,6 +418,24 @@ class Runtime:
                 core.shutdown()  # type: ignore[attr-defined]
             finally:
                 self._is_resetting = False
+
+    @staticmethod
+    def _cancel_owners(owners: Sequence[object]) -> None:
+        for owner in owners:
+            cancel = getattr(owner, "cancel", None)
+            if cancel is not None:
+                with suppress(Exception):
+                    cancel()
+
+    def _reset_at_exit(self) -> None:
+        """Reset for a program that did not: Metal aborts when a model outlives its device.
+
+        Nobody reads a stream any more, so the reset does not wait for the rest of one. A daemon
+        thread can have the lock for a whole download, which must not keep the program alive.
+        """
+        owners = [*(handle for _id, handle in list(self._resident.values())), *self._sessions]
+        self._cancel_owners(owners)
+        self._reset(wait_s=_EXIT_WAIT_S, cancelled=owners)
 
     @property
     def is_ready(self) -> bool:

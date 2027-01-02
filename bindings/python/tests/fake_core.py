@@ -249,13 +249,18 @@ class FakeCore:
     ) -> None:
         self._record("generate_vlm", handle, image_path, prompt)
         self.last_kwargs = kwargs
+        self.stopped = False
         for token in self.tokens:
+            if self.stopped:
+                return
             if on_token(token) is False:
                 self.stopped = True
                 return
+        self._wait_for_a_stop()
 
     def cancel_generate_vlm(self, handle: int) -> None:
         self._record("cancel_generate_vlm", handle)
+        self.stopped = True
 
     def unload_vlm_model(self, handle: int) -> None:
         self._record("unload_vlm_model", handle)

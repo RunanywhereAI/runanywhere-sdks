@@ -31,6 +31,10 @@ that map is what `models.state()` reports and `models.unload()` clears. Generati
 when the id differs. `initialize`/`reset` are idempotent and guarded by one `RLock`; events are
 emitted outside it so a listener cannot deadlock the lifecycle.
 
+The first `initialize` registers a reset with `atexit`, because Metal aborts the process when a
+model is still loaded at its end. That reset cancels the open streams first, and gives up when
+another thread keeps the lock, for example for a download.
+
 Default dirs: base = `~/.runanywhere` (override with `RUNANYWHERE_HOME`), secure =
 `<base>/secure`.
 
