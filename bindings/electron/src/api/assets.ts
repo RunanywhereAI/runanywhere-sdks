@@ -184,7 +184,12 @@ export interface ModelsNamespace {
   list(filter?: ModelFilter): Promise<ModelInfo[]>;
   /** One model by id, or null when it is unknown. */
   get(id: string): Promise<ModelInfo | null>;
-  /** Add a model — a URL, an archive, several files, or a local path. */
+  /**
+   * Add a model — a URL, an archive, several files, or a local path.
+   *
+   * A local `path` is used where it is: nothing is copied, and {@link delete}
+   * refuses to remove it.
+   */
   register(model: ModelRegistration): Promise<ModelInfo>;
   /**
    * Drop a model's registry row, leaving its files alone. The inverse of
@@ -240,6 +245,9 @@ export interface ModelsNamespace {
    * Remove a model's files from the store, keeping its registry row so it goes
    * back to "not downloaded" rather than disappearing from {@link list}.
    * Dropping the row is {@link unregister}'s job.
+   *
+   * @throws SDKException when the model is a local file of the app, outside the
+   *   store. Nothing is changed then.
    */
   delete(id: string): Promise<void>;
   /**
@@ -411,6 +419,11 @@ class DownloadWatcher {
   }
 }
 
+/** Whether commons keeps `localPath` in its own `{root}/Models/` layout. */
+function isInModelStore(localPath: string): boolean {
+  return /(?:^|\/)runanywhere\/models\//i.test(localPath.replace(/\\/g, '/'));
+}
+
 /** Build the `models` namespace over the commons registry. */
 export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
   const abi = new ModelAbi(deps.backend);
@@ -492,8 +505,8 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
   };
 
   const sourceFor = (registration: ModelRegistration): string => {
-    if (registration.path) return registration.path;
-    if (registration.url) return registration.url;
+    if (registration.path?.trim()) return registration.path;
+    if (registration.url?.trim()) return registration.url;
     if (registration.files?.length) return registration.files[0].url;
     throw SDKException.validationFailed({
       fieldPath: 'model',
@@ -536,7 +549,8 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
       }
       const category = categoryToProto(model.category);
       const framework = model.framework ? frameworkToProto(model.framework) : undefined;
-      const id = model.id ?? sourceFor(model);
+      const defaultId = sourceFor(model);
+      const id = model.id ?? defaultId;
 
       // Several files that make up one model go through the multi-file factory so
       // commons owns the descriptor roles the artifact resolver later matches on.
@@ -561,13 +575,34 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
         return toPublicModelInfo(saved);
       }
 
+      // A file on disk has no address to download from. Import is the commons call that
+      // records where it is; as a URL it would read as a model still to be fetched.
+      if (model.path?.trim()) {
+        const imported = await abi.import(
+          ModelImportRequest.fromPartial({
+            model: {
+              id,
+              name: model.name ?? id,
+              framework,
+              category,
+              source: ModelSource.MODEL_SOURCE_LOCAL,
+            },
+            sourcePath: model.path,
+            overwriteExisting: true,
+          })
+        );
+        if (imported.error) throw SDKException.fromProto(imported.error);
+        if (!imported.model) throw SDKException.modelNotFound(id);
+        return toPublicModelInfo(imported.model);
+      }
+
       const saved = await abi.registerFromUrl({
-        url: model.path ?? model.url ?? '',
+        url: model.url ?? '',
         name: model.name ?? id,
         id,
         framework,
         category,
-        source: model.path ? ModelSource.MODEL_SOURCE_LOCAL : ModelSource.MODEL_SOURCE_REMOTE,
+        source: ModelSource.MODEL_SOURCE_REMOTE,
       });
       return toPublicModelInfo(saved);
     },
@@ -817,7 +852,21 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
 
     async delete(id) {
       deps.requireReady();
-      const category = await categoryOf(id).catch(() => null);
+      const row = await rowFor(id);
+      // Refused before anything changes: commons would clear the path of this row, and
+      // when the id is a path itself (none was given to `register`) it has no store folder
+      // to delete for it and deletes the file of the app instead.
+      if (
+        row?.source === ModelSource.MODEL_SOURCE_LOCAL &&
+        row.localPath &&
+        !isInModelStore(row.localPath)
+      ) {
+        throw SDKException.invalidState(
+          `Model '${id}' uses your own files at ${row.localPath}. ` +
+            `Call models.unregister('${id}') to forget it.`
+        );
+      }
+      const category = row ? categoryFromProto(row.category) ?? null : null;
       // Deleting the files under a resident model would leave the engine reading
       // a path that no longer exists, so release it first.
       if (category && LIFECYCLE_CATEGORIES.has(category)) {
@@ -827,7 +876,6 @@ export function createModelsNamespace(deps: AssetDeps): ModelsNamespace {
         const loaded = slot ? await deps.backend.loaded(slot) : null;
         if (slot && loaded && loaded.id === id) await deps.backend.unload(slot);
       }
-      const row = await rowFor(id);
       await deps.backend.deleteModel(id);
       // commons removes `{base}/RunAnywhere/Models/{framework}/{id}/`, which is
       // where it puts everything it downloads. A row whose files predate that —
