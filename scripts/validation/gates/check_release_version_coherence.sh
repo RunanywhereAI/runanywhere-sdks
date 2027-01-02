@@ -149,6 +149,7 @@ expect_count() {
   local expected_count="$3"
   local actual_count
   actual_count="$(grep -Fc -- "${literal}" "${REPO_ROOT}/${file}" || true)"
+  actual_count="${actual_count:-0}" # empty when the file cannot be read
   if [ "${actual_count}" -ne "${expected_count}" ]; then
     echo "[FAIL] ${file}: expected ${expected_count} occurrences of '${literal}', found ${actual_count}" >&2
     FAILURES=$((FAILURES + 1))
@@ -312,11 +313,16 @@ for package_json in \
   bindings/electron/packages/sherpa/package.json; do
   expect_literal "${package_json}" "\"version\": \"${VERSION}\""
   expect_literal "${package_json}" "\"@runanywhere/electron\": \">=${VERSION} <1\""
-  expect_literal "${package_json%package.json}package-lock.json" \
-    "\"@runanywhere/electron\": \">=${VERSION} <1\""
+  package_lock="${package_json%package.json}package-lock.json"
+  # Twice its own version and once the version of the core package next to it.
+  expect_count "${package_lock}" "\"version\": \"${VERSION}\"" 3
+  expect_literal "${package_lock}" "\"@runanywhere/electron\": \">=${VERSION} <1\""
 done
+# Twice its own version and once the version of proto-ts next to it.
+expect_count "bindings/electron/package-lock.json" "\"version\": \"${VERSION}\"" 3
 expect_count "bindings/electron/package-lock.json" \
   "\"@runanywhere/proto-ts\": \"^${VERSION}\"" 1
+expect_count "bindings/electron/native/package-lock.json" "\"version\": \"${VERSION}\"" 2
 
 for package_json in \
   bindings/react-native/package.json \
