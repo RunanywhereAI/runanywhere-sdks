@@ -645,17 +645,20 @@ int test_mocked_tts() {
     // the parent TTSOutput.duration_ms, already checked above.
     rac_proto_buffer_free(&out);
 
-    int chunks = 0;
+    std::vector<runanywhere::v1::TTSOutput> chunks;
     auto chunk_cb = [](const uint8_t* data, size_t size, void* user_data) {
-        auto* count = static_cast<int*>(user_data);
+        auto* received = static_cast<std::vector<runanywhere::v1::TTSOutput>*>(user_data);
         runanywhere::v1::TTSOutput output;
         if (output.ParseFromArray(data, static_cast<int>(size)) && !output.audio_data().empty()) {
-            ++(*count);
+            received->push_back(output);
         }
     };
     rc = rac_tts_component_synthesize_stream_proto(tts, "hello", bytes.data(), bytes.size(),
                                                    chunk_cb, &chunks);
-    CHECK(rc == RAC_SUCCESS && chunks == 1, "TTS stream emits proto chunks");
+    CHECK(rc == RAC_SUCCESS && chunks.size() == 1, "TTS stream emits proto chunks");
+    // The stream callback carries no sample rate, so the duration is unknown.
+    CHECK(!chunks.empty() && chunks[0].duration_ms() == 0,
+          "TTS stream reports unknown duration as 0");
     rac_tts_component_destroy(tts);
     return 0;
 }
