@@ -563,8 +563,11 @@ rac_result_t execute_rag_query(const std::shared_ptr<Session>& s,
     }
     opts.stop_sequences = stop_sequences.empty() ? nullptr : stop_sequences.data();
     opts.num_stop_sequences = stop_sequences.size();
+    // Thoughts count towards max_tokens, so a reasoning model can spend the
+    // whole default on them and leave the answer empty. Without reasoning
+    // options the model does not think; a caller that passes them decides.
     opts.disable_thinking =
-        (gen.has_reasoning() && gen.reasoning().mode() == runanywhere::v1::REASONING_MODE_OFF)
+        (!gen.has_reasoning() || gen.reasoning().mode() == runanywhere::v1::REASONING_MODE_OFF)
             ? RAC_TRUE
             : RAC_FALSE;
     opts.system_prompt = system_prompt.empty() ? nullptr : system_prompt.c_str();

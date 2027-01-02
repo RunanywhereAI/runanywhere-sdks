@@ -137,6 +137,7 @@ float g_dummy_llm_generate_last_frequency_penalty = -1.0f;
 float g_dummy_llm_generate_last_presence_penalty = -1.0f;
 float g_dummy_llm_generate_last_min_p = -1.0f;
 int64_t g_dummy_llm_generate_last_seed = -1;
+rac_bool_t g_dummy_llm_generate_last_disable_thinking = RAC_FALSE;
 std::atomic<bool> g_dummy_capture_rag_text{false};
 std::string g_dummy_llm_generate_last_prompt;
 std::string g_dummy_llm_stream_last_prompt;
@@ -601,6 +602,7 @@ rac_result_t dummy_llm_generate(void*, const char* prompt, const rac_llm_options
         g_dummy_llm_generate_last_presence_penalty = options->presence_penalty;
         g_dummy_llm_generate_last_min_p = options->min_p;
         g_dummy_llm_generate_last_seed = options->seed;
+        g_dummy_llm_generate_last_disable_thinking = options->disable_thinking;
     }
     out_result->text = rac_strdup("mock answer");
     out_result->completion_tokens = 2;
@@ -1898,6 +1900,45 @@ int test_rag_ingest_query_mocked_path() {
               "RAG query never calls the engine with a non-finite top_p");
     }
 
+    // Thoughts count towards the answer's token limit, so a query without
+    // reasoning options does not think. A caller that passes them decides.
+    runanywhere::v1::RAGQueryOptions no_generation;
+    no_generation.set_query("Where does RAG live?");
+    g_dummy_llm_last_disable_thinking = RAC_FALSE;
+    CHECK(run_query(session, no_generation) == RAC_SUCCESS,
+          "RAG query without generation options succeeds");
+    CHECK(g_dummy_llm_last_disable_thinking == RAC_TRUE,
+          "RAG query without generation options does not think");
+    g_dummy_llm_last_disable_thinking = RAC_FALSE;
+    CHECK(run_query(session, unset_knobs) == RAC_SUCCESS,
+          "RAG query without reasoning options succeeds");
+    CHECK(g_dummy_llm_last_disable_thinking == RAC_TRUE,
+          "RAG query without reasoning options does not think");
+    std::vector<uint8_t> no_generation_bytes;
+    CHECK(serialize(no_generation, &no_generation_bytes),
+          "RAGQueryOptions without generation options serializes");
+    g_dummy_llm_last_disable_thinking = RAC_FALSE;
+    CHECK(rac_rag_query_stream_proto(
+              session, no_generation_bytes.data(), no_generation_bytes.size(),
+              [](const uint8_t*, size_t, void*) -> rac_bool_t { return RAC_TRUE; },
+              nullptr) == RAC_SUCCESS,
+          "streamed RAG query without generation options succeeds");
+    CHECK(g_dummy_llm_last_disable_thinking == RAC_TRUE,
+          "streamed RAG query without generation options does not think");
+    rac_sdk_event_clear_queue();
+    for (const auto mode :
+         {runanywhere::v1::REASONING_MODE_ON, runanywhere::v1::REASONING_MODE_UNSPECIFIED}) {
+        runanywhere::v1::RAGQueryOptions reasoning_query;
+        reasoning_query.set_query("Where does RAG live?");
+        reasoning_query.mutable_generation()->mutable_reasoning()->set_mode(mode);
+        reasoning_query.mutable_generation()->mutable_reasoning()->set_include_in_output(true);
+        g_dummy_llm_last_disable_thinking = RAC_TRUE;
+        CHECK(run_query(session, reasoning_query) == RAC_SUCCESS,
+              "RAG query with reasoning options succeeds");
+        CHECK(g_dummy_llm_last_disable_thinking == RAC_FALSE,
+              "RAG query with reasoning options keeps thinking unless the mode is OFF");
+    }
+
     // The reranker's relevance scorer is an internal call that reuses the
     // query's options. It has to keep scoring with its own settings: a stop
     // sequence the caller set for the answer can cut the "<index>: <score>"
@@ -1935,6 +1976,8 @@ int test_rag_ingest_query_mocked_path() {
     rerank_query.mutable_generation()->set_min_p(0.1f);
     rerank_query.mutable_generation()->set_seed(99);
     rerank_query.mutable_generation()->add_stop_sequences("END");
+    rerank_query.mutable_generation()->mutable_reasoning()->set_mode(
+        runanywhere::v1::REASONING_MODE_ON);
     g_dummy_llm_generate_calls = 0;
     g_dummy_llm_generate_last_num_stop_sequences = 99;
     g_dummy_llm_generate_last_repetition_penalty = -1.0f;
@@ -1942,6 +1985,8 @@ int test_rag_ingest_query_mocked_path() {
     g_dummy_llm_generate_last_presence_penalty = -1.0f;
     g_dummy_llm_generate_last_min_p = -1.0f;
     g_dummy_llm_generate_last_seed = -1;
+    g_dummy_llm_generate_last_disable_thinking = RAC_FALSE;
+    g_dummy_llm_last_disable_thinking = RAC_TRUE;
     reset_answer_captures();
     CHECK(run_query(rerank_session, rerank_query) == RAC_SUCCESS, "reranking RAG query succeeds");
     CHECK(g_dummy_llm_generate_calls >= 1,
@@ -1959,9 +2004,33 @@ int test_rag_ingest_query_mocked_path() {
           "the reranker's scorer does not inherit the answer's min_p");
     CHECK(g_dummy_llm_generate_last_seed == RAC_LLM_OPTIONS_DEFAULT.seed,
           "the reranker's scorer does not inherit the answer's seed");
+    CHECK(g_dummy_llm_generate_last_disable_thinking == RAC_TRUE,
+          "the reranker's scorer does not think when the answer does");
+    CHECK(g_dummy_llm_last_disable_thinking == RAC_FALSE,
+          "the answer call still receives the caller's reasoning mode");
     CHECK((g_dummy_llm_last_stop_sequences == std::vector<std::string>{"END"}),
           "the answer call still receives the caller's stop sequences");
     CHECK(g_dummy_llm_last_seed == 99, "the answer call still receives the caller's seed");
+
+    // Retrieval-only search (`rag.search`) passes RAC_LLM_OPTIONS_DEFAULT
+    // (disable_thinking = RAC_FALSE) into the reranker, so the scorer still has
+    // to disable thinking itself there.
+    runanywhere::v1::RAGSearchRequest rerank_search;
+    rerank_search.set_query("Where does RAG live?");
+    std::vector<uint8_t> rerank_search_bytes;
+    CHECK(serialize(rerank_search, &rerank_search_bytes), "reranking RAGSearchRequest serializes");
+    g_dummy_llm_generate_calls = 0;
+    g_dummy_llm_generate_last_disable_thinking = RAC_FALSE;
+    rac_proto_buffer_init(&out);
+    CHECK(rac_rag_search_proto(rerank_session, rerank_search_bytes.data(),
+                               rerank_search_bytes.size(), &out) == RAC_SUCCESS,
+          "reranking RAG search succeeds");
+    rac_proto_buffer_free(&out);
+    rac_sdk_event_clear_queue();
+    CHECK(g_dummy_llm_generate_calls >= 1,
+          "reranking RAG search scores retrieved chunks through the LLM");
+    CHECK(g_dummy_llm_generate_last_disable_thinking == RAC_TRUE,
+          "the reranker's scorer does not think during rag.search");
     rac_rag_session_destroy_proto(rerank_session);
 
     // A token-limited thinking phase may omit its closing tag. The RAG result

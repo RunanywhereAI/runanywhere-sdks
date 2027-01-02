@@ -165,6 +165,8 @@ void rerank_llm_pointwise(rac_handle_t llm_handle, const std::string& question,
     rac_llm_options_t opts = base_options;
     opts.temperature = 0.0f;
     opts.max_tokens = static_cast<int32_t>(n * 8 + 16);
+    // max_tokens has room for the scores only, not for thoughts.
+    opts.disable_thinking = RAC_TRUE;
     opts.system_prompt = nullptr;
     // The scorer is an internal call whose output must stay "<index>: <score>"
     // lines. Knobs the caller set to shape the final answer -- stop sequences,
