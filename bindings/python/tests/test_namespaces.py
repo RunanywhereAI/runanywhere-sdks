@@ -349,9 +349,10 @@ def test_aembed(sdk, sherpa_dir) -> None:
     assert len(vectors) == 1
 
 
-def test_unsupported_embed_options_raise(sdk) -> None:
+@pytest.mark.parametrize("pooling", [PoolingMode.CLS, PoolingMode.LAST])
+def test_unsupported_embed_options_raise(sdk, pooling: PoolingMode) -> None:
     with pytest.raises(SDKException) as error:
-        ra.embeddings.embed(["a"], EmbedOptions(pooling=PoolingMode.CLS))
+        ra.embeddings.embed(["a"], EmbedOptions(pooling=pooling))
     assert error.value.code == ErrorCode.NOT_IMPLEMENTED
     assert "only PoolingMode.MEAN is currently supported" in str(error.value)
 

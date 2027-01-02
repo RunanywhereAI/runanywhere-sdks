@@ -129,6 +129,14 @@ def test_embed_option_defaults() -> None:
     assert options.pooling is None
 
 
+def test_pooling_modes_match_the_c_abi() -> None:
+    assert {name: mode.value for name, mode in PoolingMode.__members__.items()} == {
+        "MEAN": 0,
+        "CLS": 1,
+        "LAST": 2,
+    }
+
+
 def test_image_option_defaults() -> None:
     options = ImageOptions()
     assert options.negative_prompt is None
