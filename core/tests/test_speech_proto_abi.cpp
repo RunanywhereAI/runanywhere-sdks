@@ -608,6 +608,55 @@ int test_mocked_stt() {
     CHECK(rac_stt_component_transcribe_stream_proto(stt, bytes.data(), bytes.size(), stream_cb,
                                                     &events) == RAC_ERROR_INVALID_ARGUMENT,
           "STT stream refuses float audio that ends inside a sample");
+    // One stereo recording: each pair is one frame. Exercise both public
+    // component entry points and ensure the final duration uses mono frames.
+    std::vector<int16_t> interleaved(320);
+    for (size_t i = 0; i < interleaved.size(); i += 2) {
+        interleaved[i] = 1200;
+        interleaved[i + 1] = -400;
+    }
+    const std::vector<int16_t> expected(160, 400);
+    const std::string expected_bytes(reinterpret_cast<const char*>(expected.data()),
+                                     expected.size() * sizeof(int16_t));
+    request.mutable_audio()->set_channels(2);
+    request.mutable_audio()->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE);
+    request.mutable_audio()->set_audio_data(interleaved.data(),
+                                            interleaved.size() * sizeof(int16_t));
+    CHECK(serialize(request, &bytes), "stereo STT request serializes");
+    auto take_stereo = [&]() {
+        std::lock_guard<std::mutex> lock(g_stt_audio_mutex);
+        return std::exchange(g_stt_audio, {}) == expected_bytes;
+    };
+    rac_proto_buffer_init(&out);
+    rc = rac_stt_component_transcribe_proto(stt, bytes.data(), bytes.size(), &out);
+    CHECK(rc == RAC_SUCCESS && take_stereo(), "component STT downmixes stereo PCM16");
+    CHECK(parse_buffer(out, &result) && result.duration_ms() == 10,
+          "component STT stereo duration is 10 ms");
+    rac_proto_buffer_free(&out);
+
+    int64_t duration_ms = -1;
+    auto duration_cb = [](const uint8_t* data, size_t size, void* user_data) {
+        runanywhere::v1::STTStreamEvent event;
+        if (event.ParseFromArray(data, static_cast<int>(size)) && event.has_final_output()) {
+            *static_cast<int64_t*>(user_data) = event.final_output().duration_ms();
+        }
+    };
+    rc = rac_stt_component_transcribe_stream_proto(stt, bytes.data(), bytes.size(), duration_cb,
+                                                   &duration_ms);
+    CHECK(rc == RAC_SUCCESS && take_stereo(), "component STT stream downmixes stereo PCM16");
+    CHECK(duration_ms == 10, "component STT stream stereo duration is 10 ms");
+
+    request.mutable_audio()->set_audio_data(interleaved.data(),
+                                            (interleaved.size() - 1) * sizeof(int16_t));
+    CHECK(serialize(request, &bytes), "partial stereo frame serializes");
+    rac_proto_buffer_init(&out);
+    CHECK(rac_stt_component_transcribe_proto(stt, bytes.data(), bytes.size(), &out) ==
+              RAC_ERROR_INVALID_ARGUMENT,
+          "component STT rejects a partial stereo frame");
+    rac_proto_buffer_free(&out);
+    CHECK(rac_stt_component_transcribe_stream_proto(stt, bytes.data(), bytes.size(), duration_cb,
+                                                    &duration_ms) == RAC_ERROR_INVALID_ARGUMENT,
+          "component STT stream rejects a partial stereo frame");
     rac_stt_component_destroy(stt);
     return 0;
 }

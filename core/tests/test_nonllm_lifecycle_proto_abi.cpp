@@ -557,6 +557,112 @@ int test_lifecycle_proto_operations(rac_model_registry_handle_t registry) {
               "STT streaming refuses float audio that ends inside a sample");
     }
 
+    // The shared normalization must also apply to lifecycle calls. Use
+    // distinct left/right values to test averaging, not just frame counting.
+    {
+        auto check_audio = [&](runanywhere::v1::AudioEncoding encoding, int32_t channels,
+                               const void* samples, size_t size, int16_t expected_sample) {
+            auto* audio = stt_request.mutable_audio();
+            audio->set_encoding(encoding);
+            audio->set_channels(channels);
+            audio->set_audio_data(samples, size);
+            CHECK(serialize(stt_request, &bytes), "interleaved STT request serializes");
+            const std::vector<int16_t> expected(160, expected_sample);
+            const std::string expected_bytes(reinterpret_cast<const char*>(expected.data()),
+                                             expected.size() * sizeof(int16_t));
+            last_stt_audio.clear();
+            rac_proto_buffer_init(&out);
+            rc = rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out);
+            CHECK(rc == RAC_SUCCESS && parse_buffer(out, &stt_output) &&
+                      last_stt_audio == expected_bytes,
+                  "lifecycle STT engine gets expected mono PCM16 samples");
+            CHECK(stt_output.duration_ms() == 10, "lifecycle STT duration is 10 ms");
+            rac_proto_buffer_free(&out);
+            last_stt_audio.clear();
+            int64_t duration_ms = -1;
+            auto cb = [](const uint8_t* data, size_t size, void* user_data) {
+                runanywhere::v1::STTStreamEvent event;
+                if (event.ParseFromArray(data, static_cast<int>(size)) &&
+                    event.has_final_output()) {
+                    *static_cast<int64_t*>(user_data) = event.final_output().duration_ms();
+                }
+            };
+            rc = rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), cb,
+                                                           &duration_ms);
+            CHECK(rc == RAC_SUCCESS && last_stt_audio == expected_bytes,
+                  "lifecycle STT stream engine gets expected mono PCM16 samples");
+            CHECK(duration_ms == 10, "lifecycle STT stream duration is 10 ms");
+        };
+        std::vector<float> stereo_float(320);
+        for (size_t i = 0; i < stereo_float.size(); i += 2) {
+            stereo_float[i] = 0.75f;
+            stereo_float[i + 1] = -0.25f;
+        }
+        check_audio(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE, 2, stereo_float.data(),
+                    stereo_float.size() * sizeof(float), 8192);
+        // Three full-scale channels exercise a sum that cannot fit in int16_t.
+        std::vector<int16_t> three_channels(480, 32767);
+        check_audio(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE, 3, three_channels.data(),
+                    three_channels.size() * sizeof(int16_t), 32767);
+        std::vector<int16_t> mono(160, -1234);
+        for (int32_t channels : {0, 1}) {
+            check_audio(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE, channels, mono.data(),
+                        mono.size() * sizeof(int16_t), -1234);
+        }
+
+        auto* audio = stt_request.mutable_audio();
+        audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_F32_LE);
+        audio->set_channels(2);
+        audio->set_audio_data(stereo_float.data(), (stereo_float.size() - 1) * sizeof(float));
+        CHECK(serialize(stt_request, &bytes), "partial float stereo frame serializes");
+        last_stt_audio.clear();
+        rac_proto_buffer_init(&out);
+        CHECK(rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out) ==
+                      RAC_ERROR_INVALID_ARGUMENT &&
+                  last_stt_audio.empty(),
+              "lifecycle STT rejects partial float stereo frame before dispatch");
+        rac_proto_buffer_free(&out);
+        auto discard = [](const uint8_t*, size_t, void*) {};
+        CHECK(rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), discard,
+                                                        nullptr) == RAC_ERROR_INVALID_ARGUMENT &&
+                  last_stt_audio.empty(),
+              "lifecycle STT stream rejects partial float stereo frame before dispatch");
+
+        audio->set_channels(-1);
+        audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_PCM_S16_LE);
+        audio->set_audio_data(mono.data(), mono.size() * sizeof(int16_t));
+        CHECK(serialize(stt_request, &bytes), "negative channel request serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out) ==
+                      RAC_ERROR_INVALID_ARGUMENT &&
+                  last_stt_audio.empty(),
+              "lifecycle STT rejects negative channel count before dispatch");
+        rac_proto_buffer_free(&out);
+        CHECK(rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), discard,
+                                                        nullptr) == RAC_ERROR_INVALID_ARGUMENT &&
+                  last_stt_audio.empty(),
+              "lifecycle STT stream rejects negative channel count before dispatch");
+
+        // Some SDKs set only CONTAINER and rely on the engine to detect its
+        // format. Odd-sized encoded bytes must not be interpreted as PCM.
+        const std::string container_bytes("ID3\0\0", 5);
+        audio->set_encoding(runanywhere::v1::AUDIO_ENCODING_CONTAINER);
+        audio->set_audio_format(runanywhere::v1::AUDIO_FORMAT_UNSPECIFIED);
+        audio->set_channels(1);
+        audio->set_audio_data(container_bytes);
+        CHECK(serialize(stt_request, &bytes), "encoded STT request serializes");
+        rac_proto_buffer_init(&out);
+        CHECK(rac_stt_transcribe_lifecycle_proto(bytes.data(), bytes.size(), &out) == RAC_SUCCESS &&
+                  last_stt_audio == container_bytes,
+              "lifecycle STT preserves encoded bytes without a format hint");
+        rac_proto_buffer_free(&out);
+        last_stt_audio.clear();
+        CHECK(rac_stt_transcribe_stream_lifecycle_proto(bytes.data(), bytes.size(), discard,
+                                                        nullptr) == RAC_SUCCESS &&
+                  last_stt_audio == container_bytes,
+              "lifecycle STT stream preserves encoded bytes without a format hint");
+    }
+
     runanywhere::v1::TTSSynthesisRequest tts_request;
     tts_request.set_request_id("tts-1");
     tts_request.set_text("hello");
