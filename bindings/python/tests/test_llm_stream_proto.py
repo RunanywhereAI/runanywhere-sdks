@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Callable, List, Optional
 
+import pytest
+
 from runanywhere._handles import LLMModel
 from runanywhere._llm_stream import build_llm_generate_request
+from runanywhere.errors import ErrorCode, SDKException
 from runanywhere._proto import finish_reason_pb2 as fr_pb
 from runanywhere._proto import llm_options_pb2 as opts_pb
 from runanywhere._proto import llm_service_pb2 as llm_pb
@@ -150,3 +153,38 @@ def test_iter_proto_wires_structured_schema() -> None:
     req = _parse_request(core.last_request or b"")
     assert req.options.structured_output.schema == schema
     assert req.options.structured_output.WhichOneof("constraint") == "schema"
+
+
+class _ErrorEventProtoCore(_RecordingProtoCore):
+    """Core whose only stream event is a terminal ERROR carrying an SDKError."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__()
+        self._code = code
+        self._message = message
+
+    def llm_generate_stream_proto(self, request: bytes, on_event: Callable[[bytes], bool]) -> None:
+        self.last_request = bytes(request)
+        event = llm_pb.LLMStreamEvent()
+        event.event_kind = llm_pb.LLM_STREAM_EVENT_KIND_ERROR
+        event.error.code = self._code
+        event.error.message = self._message
+        on_event(event.SerializeToString())
+
+
+def test_iter_proto_raises_terminal_error_message() -> None:
+    schema_message = "structured output schema rejected: unsupported keyword '$ref'"
+    core = _ErrorEventProtoCore(int(ErrorCode.INVALID_ARGUMENT.value), schema_message)
+    model = LLMModel(core, handle=1)
+    with pytest.raises(SDKException) as excinfo:
+        list(model._iter_proto("hello", {"structured_schema": '{"$ref":"#"}'}))
+    assert str(excinfo.value.message) == schema_message
+    assert excinfo.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+def test_iter_proto_engine_error_keeps_error_code() -> None:
+    core = _ErrorEventProtoCore(int(ErrorCode.GENERATION_FAILED.value), "engine failed")
+    model = LLMModel(core, handle=1)
+    with pytest.raises(SDKException) as excinfo:
+        list(model._iter_proto("hello", {}))
+    assert excinfo.value.code == ErrorCode.GENERATION_FAILED

@@ -2680,7 +2680,7 @@ rac_result_t rac_llm_generate_stream_proto(const uint8_t* request_proto_bytes,
                                  ctx.token_count, now_ms() - ctx.started_ms, 0, ref.framework_name);
         rc = RAC_SUCCESS;
     } else if (rc != RAC_SUCCESS) {
-        dispatch_terminal_once(&ctx, "error", rac_error_message(rc));
+        dispatch_terminal_once(&ctx, "error", rac_error_message(rc), rc);
         publish_generation_event(runanywhere::v1::GENERATION_EVENT_KIND_FAILED, prompt.c_str(),
                                  nullptr, ctx.response_text.c_str(), rac_error_message(rc),
                                  ref.model_id, ctx.token_count, now_ms() - ctx.started_ms, 0,

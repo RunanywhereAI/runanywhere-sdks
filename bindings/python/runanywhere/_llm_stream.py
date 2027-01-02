@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Iterator, List, Optional, Tuple
 
 from ._generation import StreamDelta, UsageMetrics
+from .errors import SDKException
 from .results import FinishReason
 
 
@@ -26,7 +27,11 @@ class DecodedStream:
 
 
 def decode_llm_stream_event(raw: bytes) -> Tuple[List[StreamDelta], Optional[StreamTerminal]]:
-    """Map one serialized ``LLMStreamEvent`` to deltas and optional terminal."""
+    """Map one serialized ``LLMStreamEvent`` to deltas and optional terminal.
+
+    A terminal ERROR event raises ``SDKException`` built from its ``SDKError``, so
+    the caller sees the commons message (e.g. the schema compile reason) and code.
+    """
     from ._proto import llm_service_pb2 as llm_pb
     from ._proto import finish_reason_pb2 as fr_pb
 
@@ -40,6 +45,8 @@ def decode_llm_stream_event(raw: bytes) -> Tuple[List[StreamDelta], Optional[Str
         deltas.append(StreamDelta(text=event.token, is_thinking=False))
     elif kind == llm_pb.LLM_STREAM_EVENT_KIND_THINKING and event.token:
         deltas.append(StreamDelta(text=event.token, is_thinking=True))
+    elif kind == llm_pb.LLM_STREAM_EVENT_KIND_ERROR:
+        raise SDKException.from_proto(event.error)
     elif kind == llm_pb.LLM_STREAM_EVENT_KIND_COMPLETED:
         term = StreamTerminal(finish_reason=FinishReason(int(event.finish_reason)))
         if event.HasField("result"):
