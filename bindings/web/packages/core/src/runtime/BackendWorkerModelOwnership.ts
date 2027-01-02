@@ -6,6 +6,7 @@
  */
 
 import type { InferenceFramework } from '@runanywhere/proto-ts/model_types';
+import { deleteRecordedModuleForModel } from './ModelLifecycleRecords.js';
 
 export interface BackendWorkerOwnedModel {
   modelId: string;
@@ -13,6 +14,13 @@ export interface BackendWorkerOwnedModel {
   backendId: 'llamacpp' | 'onnx';
   /** Framework that executed the load, which may differ from catalog metadata. */
   framework?: InferenceFramework;
+  /** Identifies the load that recorded this ownership across async probes. */
+  loadToken?: symbol;
+}
+
+interface LostWorkerModel {
+  backendId: 'llamacpp' | 'onnx';
+  loadToken?: symbol;
 }
 
 const workerOwnedModels = new Map<string, BackendWorkerOwnedModel>();
@@ -26,6 +34,8 @@ let lastLlamaOwnedModelIds: string[] = [];
 let onnxWorkerRequired = false;
 /** Sticky failure after a required ONNX worker crash until a successful re-init. */
 let onnxWorkerDeadReason: string | null = null;
+/** Models whose worker copy was lost in a crash, so placement never falls back to main. */
+const lostWorkerModels = new Map<string, LostWorkerModel>();
 
 export function setLlamaBackendWorkerRequired(required: boolean): void {
   llamaWorkerRequired = required;
@@ -45,23 +55,60 @@ export function isOnnxBackendWorkerRequired(): boolean {
   return onnxWorkerRequired;
 }
 
+function markOwnedModelsLost(backendId: 'llamacpp' | 'onnx'): void {
+  for (const [id, model] of workerOwnedModels) {
+    if (model.backendId !== backendId) continue;
+    deleteRecordedModuleForModel(id);
+    lostWorkerModels.set(id, { backendId, loadToken: model.loadToken });
+    workerOwnedModels.delete(id);
+  }
+}
+
 export function markLlamaBackendWorkerDead(reason: string): void {
   llamaWorkerDeadReason = reason;
-  lastLlamaOwnedModelIds = [...workerOwnedModels.values()]
-    .filter((model) => model.backendId === 'llamacpp')
-    .map((model) => model.modelId);
+  lastLlamaOwnedModelIds = [];
   // Clear only llama ownership; ONNX speech models may still be alive in
   // their own BackendWorker.
   for (const [id, model] of workerOwnedModels) {
-    if (model.backendId === 'llamacpp') workerOwnedModels.delete(id);
+    if (model.backendId !== 'llamacpp') continue;
+    lastLlamaOwnedModelIds.push(model.modelId);
+    deleteRecordedModuleForModel(id);
+    lostWorkerModels.set(id, { backendId: 'llamacpp', loadToken: model.loadToken });
+    workerOwnedModels.delete(id);
   }
 }
 
 export function markOnnxBackendWorkerDead(reason: string): void {
   onnxWorkerDeadReason = reason;
-  for (const [id, model] of workerOwnedModels) {
-    if (model.backendId === 'onnx') workerOwnedModels.delete(id);
-  }
+  markOwnedModelsLost('onnx');
+}
+
+/** A disposed host destroys its heap; treat its models as lost, not unloaded. */
+export function markBackendWorkerDisposed(backendId: 'llamacpp' | 'onnx'): void {
+  markOwnedModelsLost(backendId);
+}
+
+export function markModelLostWithBackendWorker(
+  modelId: string,
+  backendId: 'llamacpp' | 'onnx',
+  loadToken?: symbol,
+): void {
+  if (modelId) lostWorkerModels.set(modelId, { backendId, loadToken });
+}
+
+export function isModelLostWithBackendWorker(
+  modelId: string,
+  backendId: 'llamacpp' | 'onnx',
+): boolean {
+  return lostWorkerModels.get(modelId)?.backendId === backendId;
+}
+
+export function clearLostWorkerModel(modelId: string): void {
+  lostWorkerModels.delete(modelId);
+}
+
+export function clearAllLostWorkerModels(): void {
+  lostWorkerModels.clear();
 }
 
 export function clearOnnxBackendWorkerDead(): void {
@@ -111,20 +158,41 @@ export function markModelOwnedByBackendWorker(
   modelId: string,
   backendId: 'llamacpp' | 'onnx' = 'llamacpp',
   framework?: InferenceFramework,
-): void {
-  if (!modelId) return;
+): symbol | undefined {
+  if (!modelId) return undefined;
   // Only a successful reload of the same backend clears its sticky crash flag.
   if (backendId === 'llamacpp') {
     llamaWorkerDeadReason = null;
   } else if (backendId === 'onnx') {
     onnxWorkerDeadReason = null;
   }
+  const loadToken = Symbol(modelId);
+  lostWorkerModels.delete(modelId);
   workerOwnedModels.set(modelId, {
     modelId,
     loadedAtUnixMs: Date.now(),
     backendId,
     framework,
+    loadToken,
   });
+  return loadToken;
+}
+
+/**
+ * Clear ownership only if it still belongs to `loadToken`. Returns false when
+ * a newer load replaced it (or a crash/dispose already moved it to lost).
+ */
+export function clearModelOwnedByBackendWorkerIfToken(
+  modelId: string,
+  backendId: 'llamacpp' | 'onnx',
+  loadToken: symbol | undefined,
+): boolean {
+  const model = workerOwnedModels.get(modelId);
+  if (!loadToken || model?.backendId !== backendId || model.loadToken !== loadToken) {
+    return false;
+  }
+  workerOwnedModels.delete(modelId);
+  return true;
 }
 
 export function clearModelOwnedByBackendWorker(
@@ -135,11 +203,15 @@ export function clearModelOwnedByBackendWorker(
     for (const [id, model] of workerOwnedModels) {
       if (model.backendId === backendId) workerOwnedModels.delete(id);
     }
+    for (const [id, lost] of lostWorkerModels) {
+      if (lost.backendId === backendId) lostWorkerModels.delete(id);
+    }
     return;
   }
   if (workerOwnedModels.get(modelId)?.backendId === backendId) {
     workerOwnedModels.delete(modelId);
   }
+  if (lostWorkerModels.get(modelId)?.backendId === backendId) lostWorkerModels.delete(modelId);
 }
 
 export function isModelOwnedByBackendWorker(

@@ -51,10 +51,15 @@ import { getActiveBackendWorkerHost } from '../../runtime/BackendWorkerHost.js';
 import { getBackendWorkerHost } from '../../runtime/BackendWorkerHostRegistry.js';
 import type { BackendWorkerModality } from '../../runtime/BackendWorkerProtocol.js';
 import {
+  clearAllLostWorkerModels,
+  clearLostWorkerModel,
   clearModelOwnedByBackendWorker,
+  clearModelOwnedByBackendWorkerIfToken,
   getBackendWorkerOwner,
+  isModelLostWithBackendWorker,
   isModelOwnedByBackendWorker,
   listBackendWorkerOwnedModels,
+  markModelLostWithBackendWorker,
   markModelOwnedByBackendWorker,
 } from '../../runtime/BackendWorkerModelOwnership.js';
 
@@ -382,6 +387,9 @@ export async function resolveLoadedModelPlacement(
   framework: InferenceFramework | null | undefined,
 ): Promise<LoadedModelPlacement> {
   for (const backendId of ['llamacpp', 'onnx'] as const) {
+    if (isModelLostWithBackendWorker(modelId, backendId)) {
+      return { backendId, device: null, executionContext: 'worker' };
+    }
     if (isModelOwnedByBackendWorker(modelId, backendId)) {
       // Worker ownership stays authoritative even when its host or its
       // diagnostics are unavailable: never substitute the main bridge's
@@ -566,15 +574,37 @@ async function loadModelViaBackendWorker(
   const result = ModelLoadResultCodec.decode(response.resultBytes);
   if (!result.error) {
     void releasePreviousModelOwner(request.modelId, backendId);
-    markModelOwnedByBackendWorker(
+    const loadToken = markModelOwnedByBackendWorker(
       request.modelId,
       backendId,
       isConcreteFramework(result.framework) ? result.framework : undefined,
     );
     recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(adapter), true);
-    await publishBackendWorkerAcceleration(backendId, host);
+    try {
+      await publishBackendWorkerAcceleration(backendId, host, request.modelId);
+    } catch (error) {
+      // Only clean up if this load still owns the model; a newer load may
+      // have replaced it while this probe was waiting, and a crash/dispose
+      // already moved the ownership to lost.
+      if (clearModelOwnedByBackendWorkerIfToken(request.modelId, backendId, loadToken)) {
+        recordModelLifecycle(request.modelId, lifecycleModuleAsEmscripten(adapter), false);
+        markModelLostWithBackendWorker(request.modelId, backendId, loadToken);
+      }
+      throw error;
+    }
   }
   return result;
+}
+
+function workerLoadLostError(
+  backendId: 'llamacpp' | 'onnx',
+  modelId: string,
+): SDKException {
+  return SDKException.fromCode(
+    -ProtoErrorCode.ERROR_CODE_MODEL_LOAD_FAILED,
+    `BackendWorker '${backendId}' crashed or was unregistered while loading model '${modelId}'`,
+    'loadModel',
+  );
 }
 
 /**
@@ -588,16 +618,26 @@ async function loadModelViaBackendWorker(
 async function publishBackendWorkerAcceleration(
   backendId: 'llamacpp' | 'onnx',
   host: { health: () => Promise<{ healthy: boolean; details?: unknown }> },
+  modelId: string,
 ): Promise<void> {
-  if (backendId !== 'llamacpp') return;
+  const stillOwned = (): boolean => (
+    getActiveBackendWorkerHost(backendId) === host
+    && isModelOwnedByBackendWorker(modelId, backendId)
+  );
+  if (backendId !== 'llamacpp') {
+    if (!stillOwned()) throw workerLoadLostError(backendId, modelId);
+    return;
+  }
+  let device: 'cpu' | 'webgpu' | null = null;
   try {
     const health = await host.health();
-    const device = health.healthy ? deviceFromHealthDetails(health.details) : null;
-    if (device) setActiveAccelerationMode(device);
+    if (health.healthy) device = deviceFromHealthDetails(health.details);
   } catch {
-    // Keep the last known mode: the load already succeeded, and a crashed
-    // worker clears the published mode through `handleCrash`.
+    // A failed or timed-out probe on a live worker reports an unknown device;
+    // only a lost host or ownership fails the load below.
   }
+  if (!stillOwned()) throw workerLoadLostError(backendId, modelId);
+  if (device) setActiveAccelerationMode(device);
 }
 
 function registeredLifecycleAdapters(): ModelLifecycleAdapter[] {
@@ -1114,7 +1154,12 @@ export const WebModelLifecycle = {
       clearModelOwnedByBackendWorker();
       clearModelOwnedByBackendWorker(undefined, 'onnx');
     }
-    return unloadAcrossAdapters(request);
+    const result = unloadAcrossAdapters(request);
+    if (result && !result.error) {
+      if (request.modelId) clearLostWorkerModel(request.modelId);
+      else if (request.unloadAll) clearAllLostWorkerModels();
+    }
+    return result;
   },
 
   async unloadModelAsync(request: ModelUnloadRequest): Promise<ModelUnloadResult | null> {
@@ -1143,11 +1188,18 @@ export const WebModelLifecycle = {
       // success. Fan the category request out to the owning workers too.
       await unloadCategoryAcrossWorkers(request);
     }
-    return unloadAcrossAdaptersAsync(request);
+    const result = await unloadAcrossAdaptersAsync(request);
+    if (result && !result.error) {
+      if (request.modelId) clearLostWorkerModel(request.modelId);
+      else if (request.unloadAll) clearAllLostWorkerModels();
+    }
+    return result;
   },
 
   unloadAllModels(): ModelUnloadResult | null {
-    return unloadAcrossAdapters({ modelId: '', unloadAll: true });
+    const result = unloadAcrossAdapters({ modelId: '', unloadAll: true });
+    if (result && !result.error) clearAllLostWorkerModels();
+    return result;
   },
 
   currentModel(
