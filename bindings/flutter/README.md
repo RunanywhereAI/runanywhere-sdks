@@ -34,7 +34,7 @@ On-device AI for Flutter — run LLMs, speech-to-text, text-to-speech, and voice
 
 ARM64 devices are recommended. Metal on iOS and NEON on Android provide significant speedups.
 
-> **Platform setup:** iOS requires static CocoaPods linkage and microphone permissions for voice features. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for Podfile and manifest details.
+> **Platform setup:** iOS requires static CocoaPods linkage, an arm64-only simulator build, and microphone permissions for voice features. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the Podfile, xcconfig and manifest details.
 
 ---
 

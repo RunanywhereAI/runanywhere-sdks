@@ -1568,7 +1568,7 @@ Seven files under `Foundation/Bridge/Extensions/` form the type-conversion layer
 
 | Constant | Value / Derivation |
 |---|---|
-| `version` | `"0.21.2"` (line 14) — kept in sync with `core/VERSION` |
+| `version` | `String(cString: rac_sdk_get_version())` (line 14) — the value of `core/VERSION`, read from the native library |
 | `name` | `"RunAnywhere SDK"` (line 17) |
 | `userAgent` | `"\(name)/\(version) (Swift)"` (line 20) |
 | `platform` | Compile-time conditional (lines 23–33): `"ios"`, `"macos"`, `"tvos"`, `"watchos"`, or `"unknown"` |
