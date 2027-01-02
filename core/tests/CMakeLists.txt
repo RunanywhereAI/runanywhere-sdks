@@ -1758,6 +1758,10 @@ if(RAC_BUILD_BACKENDS AND RAC_BACKEND_RAG AND NOT (WIN32 AND RAC_BUILD_SHARED))
     add_executable(rac_simple_tokenizer_test
         simple_tokenizer_test.cpp
     )
+    target_include_directories(rac_simple_tokenizer_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../engines/onnx
+    )
     target_link_libraries(rac_simple_tokenizer_test
         PRIVATE
         rac_commons
