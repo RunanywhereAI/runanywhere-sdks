@@ -54,6 +54,7 @@ struct MockStt {
 
 int g_fallback_transcribe_count = 0;
 size_t g_fallback_last_audio_size = 0;
+int16_t g_fallback_last_first_sample = 0;
 std::string g_fallback_last_model_id;
 
 template <typename T>
@@ -95,6 +96,7 @@ rac_result_t mock_stt_stream(void* impl, const void* audio_data, size_t audio_si
     }
     ++g_fallback_transcribe_count;
     g_fallback_last_audio_size = audio_size;
+    std::memcpy(&g_fallback_last_first_sample, audio_data, sizeof(int16_t));
     g_fallback_last_model_id = static_cast<MockStt*>(impl)->model_id;
     callback("draft", RAC_FALSE, user_data);
     callback("final text", RAC_TRUE, user_data);
@@ -203,8 +205,7 @@ int test_stt_stream_events() {
             rac_stt_component_destroy(context->component);
         }
     };
-    CHECK(rac_stt_component_transcribe_stream_proto(stt, request_bytes.data(),
-                                                    request_bytes.size(),
+    CHECK(rac_stt_component_transcribe_stream_proto(stt, request_bytes.data(), request_bytes.size(),
                                                     reentrant_destroy_callback,
                                                     &reentrant_destroy) == RAC_SUCCESS,
           "reentrant component destroy is refused without deadlocking its active operation");
@@ -405,6 +406,96 @@ int test_stt_one_shot_fallback_endpoint_and_final_flush() {
     (void)rac_stt_unset_stream_proto_callback(stt);
     rac_stt_component_destroy(stt);
     (void)rac_plugin_unregister("cpp-stream-event-stt");
+    return 0;
+}
+
+// Someone who talks from the first frame trains the room estimate on their own
+// voice. The first gaps between their words have to give the phrase back whole.
+int test_stt_fallback_keeps_speech_from_first_frame() {
+    install_mock_stt_plugin();
+    (void)rac_plugin_unregister("cpp-persistent-stream-stt");
+
+    rac_handle_t stt = nullptr;
+    CHECK(rac_stt_component_create(&stt) == RAC_SUCCESS, "speech-first STT component creates");
+    CHECK(rac_stt_component_load_model(stt, "fallback-stt", "fallback-stt", "Fallback STT") ==
+              RAC_SUCCESS,
+          "speech-first STT model loads");
+    CHECK(rac_stt_set_stream_proto_callback(
+              stt, [](const uint8_t*, size_t, void*) {}, nullptr) == RAC_SUCCESS,
+          "speech-first stream callback registers");
+
+    struct Case {
+        const char* name;
+        int32_t end_silence_ms;
+        std::vector<std::pair<int, int16_t>> frames;
+        int utterances;
+        size_t last_utterance_frames;
+        int16_t last_utterance_start;
+    };
+    constexpr int16_t kDipAmplitude = 200;
+    const Case cases[] = {
+        {"a phrase with a gap keeps its beginning",
+         800,
+         {{10, kSpeechAmplitude},
+          {2, kRoomToneAmplitude},
+          {5, kSpeechAmplitude},
+          {8, kRoomToneAmplitude}},
+         1,
+         25,
+         kSpeechAmplitude},
+        {"a single word before a pause is kept",
+         800,
+         {{4, kSpeechAmplitude}, {12, kRoomToneAmplitude}},
+         1,
+         12,
+         kSpeechAmplitude},
+        {"a short end silence still splits the first two phrases",
+         200,
+         {{8, kSpeechAmplitude},
+          {2, kRoomToneAmplitude},
+          {5, kSpeechAmplitude},
+          {2, kRoomToneAmplitude}},
+         2,
+         7,
+         kSpeechAmplitude},
+        {"a dip in the room does not keep the gate open",
+         800,
+         {{8, kRoomToneAmplitude}, {2, kDipAmplitude}, {300, kRoomToneAmplitude}},
+         1,
+         150,
+         kRoomToneAmplitude},
+    };
+    for (const Case& c : cases) {
+        g_fallback_transcribe_count = 0;
+        g_fallback_last_audio_size = 0;
+        runanywhere::v1::STTOptions options;
+        options.set_silence_duration_ms(c.end_silence_ms);
+        std::vector<uint8_t> options_bytes;
+        uint64_t session_id = 0;
+        CHECK(serialize(options, &options_bytes) &&
+                  rac_stt_stream_start_proto(stt, options_bytes.data(), options_bytes.size(),
+                                             &session_id) == RAC_SUCCESS,
+              "speech-first session starts");
+        bool fed = true;
+        for (const auto& [count, amplitude] : c.frames) {
+            const std::vector<int16_t> frame(kFallbackFrameSamples, amplitude);
+            for (int i = 0; i < count; ++i) {
+                fed = fed && rac_stt_stream_feed_audio_proto(
+                                 session_id, reinterpret_cast<const uint8_t*>(frame.data()),
+                                 frame.size() * sizeof(int16_t)) == RAC_SUCCESS;
+            }
+        }
+        CHECK(fed, "speech-first session accepts the audio");
+        CHECK(g_fallback_transcribe_count == c.utterances &&
+                  g_fallback_last_audio_size ==
+                      c.last_utterance_frames * kFallbackFrameSamples * sizeof(int16_t) &&
+                  g_fallback_last_first_sample == c.last_utterance_start,
+              c.name);
+        CHECK(rac_stt_stream_cancel_proto(session_id) == RAC_SUCCESS,
+              "speech-first session closes");
+    }
+
+    rac_stt_component_destroy(stt);
     return 0;
 }
 
@@ -1343,6 +1434,7 @@ int main() {
     try {
         test_stt_stream_events();
         test_stt_one_shot_fallback_endpoint_and_final_flush();
+        test_stt_fallback_keeps_speech_from_first_frame();
         test_stt_fallback_reload_cancels_buffered_session();
         test_stt_persistent_stream_handle();
         test_stt_persistent_stream_termination_races();
