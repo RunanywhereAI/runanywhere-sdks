@@ -127,6 +127,8 @@ export type {
   LlmOptions,
   LoadOptions,
   RagConfig,
+  RagQueryOptions,
+  RagRetrievalOptions,
   ReasoningOptions,
   SegmentationOptions,
   SttOptions,

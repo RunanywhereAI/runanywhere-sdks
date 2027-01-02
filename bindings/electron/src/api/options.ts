@@ -170,6 +170,22 @@ export interface TurnHandlingOptions {
   interruption?: Interruption;
 }
 
+/** Hybrid retrieval overrides for a single query. Omit fields to inherit session defaults. */
+export interface RagRetrievalOptions {
+  /** BM25 term saturation (> 0). */
+  bm25K1?: number;
+  /** BM25 length normalization (0 through 1). */
+  bm25B?: number;
+  /** Reciprocal rank fusion constant (integer > 0). */
+  rrfK?: number;
+  /** Only the in-process USearch index is supported. */
+  vectorStore?: 'usearch';
+}
+
+export interface RagQueryOptions extends LlmOptions {
+  retrieval?: RagRetrievalOptions;
+}
+
 /** Retrieval and chunking controls for a RAG session. */
 export interface RagConfig {
   topK?: number;

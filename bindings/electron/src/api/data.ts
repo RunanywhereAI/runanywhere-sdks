@@ -16,6 +16,7 @@ import {
   RAGStatistics,
   RAGStreamEvent,
   RAGStreamEventKind,
+  VectorStore,
 } from '@runanywhere/proto-ts/rag';
 import type { ReasoningOptions as ProtoReasoningOptions } from '@runanywhere/proto-ts/thinking_tag_pattern';
 import type { RaBackend } from './backend';
@@ -25,7 +26,7 @@ import { DataAbi, toEmbeddingsRequest, toRerankRequest } from './data-abi';
 import { toProtoReasoning, toPublicGenerationMetrics } from './llm-abi';
 import { RAC_CATEGORY, RAC_FRAMEWORK } from './native-backend';
 import { optionDefaults } from './options';
-import type { EmbedOptions, LlmOptions, RagConfig } from './options';
+import type { EmbedOptions, LlmOptions, RagConfig, RagQueryOptions } from './options';
 import { ModelCategory, TokenKind, newRequestId } from './types';
 import type {
   Embedding,
@@ -167,9 +168,9 @@ export interface RagSession {
   /** Retrieve the closest chunks without generating an answer. */
   search(query: string, topK?: number): Promise<Match[]>;
   /** Answer `question` grounded in the corpus. */
-  query(question: string, options?: LlmOptions): Promise<PublicRagResult>;
+  query(question: string, options?: RagQueryOptions): Promise<PublicRagResult>;
   /** Stream the grounded answer as retrieved / token / completed events. */
-  queryStream(question: string, options?: LlmOptions): AsyncIterableIterator<RagEvent>;
+  queryStream(question: string, options?: RagQueryOptions): AsyncIterableIterator<RagEvent>;
   /** Size of the index. */
   stats(): Promise<RagStats>;
   /** Drop every indexed document, keeping the session. */
@@ -350,14 +351,29 @@ export function createRagNamespace(deps: DataDeps): RagNamespace {
       // but the proto field is optional, and an absent field is the signal for
       // commons to apply its own `rac_default` rather than for the SDK to
       // restate the IDL literal here.
-      const queryBytes = (question: string, options: LlmOptions, topK: number | undefined) =>
-        RAGQueryOptions.encode(
+      const queryBytes = (question: string, options: RagQueryOptions, topK: number | undefined) => {
+        const { bm25K1, bm25B, rrfK, vectorStore } = options.retrieval ?? {};
+        if (vectorStore !== undefined && vectorStore !== 'usearch') {
+          throw SDKException.validationFailed({
+            fieldPath: 'retrieval.vectorStore',
+            message: "only 'usearch' is supported",
+          });
+        }
+        return RAGQueryOptions.encode(
           RAGQueryOptions.fromPartial({
             query: question,
             generation: toRagGeneration(options),
-            retrieval: { topK, scoreThreshold: config.similarityThreshold },
+            retrieval: {
+              topK,
+              scoreThreshold: config.similarityThreshold,
+              bm25K1,
+              bm25B,
+              rrfK,
+              vectorStore: vectorStore === undefined ? undefined : VectorStore.VECTOR_STORE_USEARCH,
+            },
           })
         ).finish();
+      };
 
       const session: RagSession = {
         async ingest(document) {
