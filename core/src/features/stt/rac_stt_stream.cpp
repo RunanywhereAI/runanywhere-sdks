@@ -25,8 +25,6 @@
  *     see streaming partials as expected.
  */
 
-#include "rac/features/stt/rac_stt_stream.h"
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -47,6 +45,7 @@
 #include "rac/core/rac_audio_utils.h"
 #include "rac/core/rac_logger.h"
 #include "rac/features/stt/rac_stt_component.h"
+#include "rac/features/stt/rac_stt_stream.h"
 #include "rac/features/stt/rac_stt_types.h"
 #include "rac/foundation/rac_proto_adapters.h"
 
@@ -567,10 +566,9 @@ bool feed_fallback_utterance(StreamSession& session, const uint8_t* audio_bytes,
                              : "duration-cap",
                          session.fallback_speech_ms >= kFallbackMinSpeechMs ? 1 : 0);
             if (session.fallback_speech_ms >= kFallbackMinSpeechMs) {
+                // Audio after the endpoint stays in the accumulator: one feed
+                // may hold several phrases, and the caller asks for the next.
                 take_fallback_utterance(session, out_audio);
-                // Do not retain mic frames captured behind an expensive
-                // one-shot inference; they are stale by the time it returns.
-                session.fallback_frame_accum.clear();
                 return true;
             }
             reset_fallback_utterance(session);
@@ -1571,18 +1569,37 @@ rac_result_t rac_stt_stream_feed_audio_proto(uint64_t session_id, const uint8_t*
     // expensive recognizer only after speech + trailing silence closes an
     // utterance. This keeps unsupported QHexRT/Whisper sessions genuinely
     // usable as Live STT without per-frame inference or queue growth.
-    std::string utterance;
-    {
-        std::lock_guard<std::mutex> lock(g_mu());
-        auto it = g_sessions().find(session_id);
-        if (it == g_sessions().end() || it->second.operations.get() != operation_state.get()) {
-            return RAC_ERROR_INVALID_ARGUMENT;
+    //
+    // One feed can close several utterances when the caller hands over more
+    // than one phrase at once, so keep going until the buffer holds none.
+    for (;;) {
+        std::string utterance;
+        {
+            std::lock_guard<std::mutex> lock(g_mu());
+            auto it = g_sessions().find(session_id);
+            if (it == g_sessions().end() || it->second.operations.get() != operation_state.get()) {
+                return RAC_ERROR_INVALID_ARGUMENT;
+            }
+            if (!feed_fallback_utterance(it->second, audio_bytes, audio_size, false, &utterance)) {
+                return RAC_SUCCESS;
+            }
         }
-        if (!feed_fallback_utterance(it->second, audio_bytes, audio_size, false, &utterance)) {
-            return RAC_SUCCESS;
+        audio_bytes = nullptr;
+        audio_size = 0;
+
+        // A cancel, or a stop from inside the callback, wants nothing more.
+        {
+            std::lock_guard<std::mutex> operation_lock(operation_state->mutex);
+            if (operation_state->drop_events) {
+                return RAC_SUCCESS;
+            }
+        }
+        const rac_result_t rc =
+            transcribe_fallback_utterance(component_handle, session_id, utterance, options);
+        if (rc != RAC_SUCCESS) {
+            return rc;
         }
     }
-    return transcribe_fallback_utterance(component_handle, session_id, utterance, options);
 #endif
 }
 
