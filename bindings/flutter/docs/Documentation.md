@@ -534,7 +534,7 @@ import 'package:runanywhere_onnx/runanywhere_onnx.dart';
 
 ## Versioning
 
-- Canonical SDK version: `RunAnywhere.version` (currently `0.21.0`).
+- Canonical SDK version: `RunAnywhere.version` (currently `0.21.1`).
 - Native commons version: vendored `RACommons` build (`0.1.6`).
 - llama.cpp engine: `runanywhere-v1.2.0.1`.
 - ONNX Runtime: `1.28.0`.

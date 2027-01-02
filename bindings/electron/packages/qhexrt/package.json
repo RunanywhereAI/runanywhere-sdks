@@ -1,6 +1,6 @@
 {
   "name": "@runanywhere/electron-qhexrt",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "RunAnywhere Electron SDK \u2014 QHexRT backend plugin (Qualcomm Hexagon NPU; Snapdragon X / X2 Elite on Windows ARM64)",
   "license": "SEE LICENSE IN LICENSE",
   "type": "commonjs",
@@ -37,7 +37,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "peerDependencies": {
-    "@runanywhere/electron": ">=0.21.0 <1"
+    "@runanywhere/electron": ">=0.21.1 <1"
   },
   "devDependencies": {
     "@runanywhere/electron": "file:../..",
