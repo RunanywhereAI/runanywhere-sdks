@@ -254,8 +254,13 @@ static void validate_json_against_schema(const json& value, const json& schema,
 }
 
 static const char* expected_json_root_name(const char* json_schema) {
-    json schema;
-    if (!json_schema || !parse_json_value(json_schema, &schema) || !schema.is_object()) {
+    json document;
+    if (!json_schema || !parse_json_value(json_schema, &document)) {
+        return "object";
+    }
+    // A root $ref compiles to its target, so the prompt must ask for that shape.
+    const json& schema = rac::llm::json_schema_root(document);
+    if (!schema.is_object()) {
         return "object";
     }
 
