@@ -24,6 +24,7 @@
 #include <string>
 
 #include "features/llm/tool_calling_internal.h"
+#include "features/llm/tool_calling_key_repair_internal.h"
 #include "rac/core/rac_core.h"
 #include "rac/core/rac_error.h"
 #include "rac/features/llm/rac_tool_calling.h"
@@ -122,6 +123,175 @@ int test_parse_default_invalid_utf8() {
     return 0;
 }
 
+// The collision check must follow the parser: it rejects a string-encoded
+// arguments object exactly when the parser would decode it (#1401).
+int test_collision_check_agrees_with_parser() {
+    struct Shape {
+        const char* before;  // text before the encoded arguments
+        const char* after;   // text after them
+        bool decoded;        // the parser decodes this string into an object
+    };
+    const Shape shapes[] = {
+        {R"({"function":{"name":"lookup","arguments":)", "}}", true},
+        {R"({"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":)", "}}]}",
+         true},
+        // Missing value: the parser moves on to the next argument alias.
+        {R"({"function":{"name":"lookup","arguments":,"args":)", "}}", true},
+        // Repeated, empty name in an earlier envelope: the parser skips it.
+        {R"({"tool":{"name":"ignored","name":""},"function":{"name":"lookup","arguments":)", "}}",
+         true},
+        // Escaped keyword next to an unquoted key: the repair path does not
+        // decode the escape, so the parser unwraps the envelope.
+        {R"({extra:1,"n\u0061me":"ignored","function":{"name":"lookup","arguments":)", "}}", true},
+        // Missing ']': the parser counts only braces.
+        {R"({"x":[1,"function":{"name":"lookup","arguments":)", "}}", true},
+        // Strings the parser never decodes are data.
+        {R"({"tool":"lookup","arguments":)", "}", false},
+        {R"({"function":{"name":"lookup","note":)", "}}", false},
+        // An array with an element that is no call is not unwrapped, so nothing in
+        // it is decoded. A later element of an unwrapped array is, and rejects:
+        // see test_default_repaired_key_collisions.
+        {R"({"tool_calls":[{"note":1},{"function":{"name":"b","arguments":)", "}}]}", false},
+    };
+    const std::string clean = R"("{\"x\":1}")";
+    const std::string colliding = "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"";
+
+    for (const Shape& shape : shapes) {
+        for (const std::string* args : {&clean, &colliding}) {
+            const bool reject = shape.decoded && args == &colliding;
+            const std::string input = shape.before + *args + shape.after;
+
+            char* normalized = nullptr;
+            ASSERT_EQ_INT(rac_tool_call_normalize_json(input.c_str(), &normalized),
+                          reject ? RAC_ERROR_INVALID_ARGUMENT : RAC_SUCCESS);
+            rac_free(normalized);
+
+            const std::string call_text = "<tool_call>" + input + "</tool_call>";
+            rac_tool_call_t call{};
+            ASSERT_EQ_INT(rac_tool_call_parse(call_text.c_str(), &call), RAC_SUCCESS);
+            if (reject) {
+                ASSERT_EQ_INT(call.has_tool_call, RAC_FALSE);
+            } else if (shape.decoded) {
+                // The clean twin proves the parser does read this string.
+                ASSERT_EQ_INT(call.has_tool_call, RAC_TRUE);
+                ASSERT_TRUE(std::string(call.arguments_json) == "{\"x\":1}");
+            }
+            rac_tool_call_free(&call);
+        }
+    }
+    return 0;
+}
+
+// Inputs that once hid a collision from the check, or let model text pose as
+// the internal repair tag (#1401).
+int test_collision_check_cannot_be_evaded() {
+    const char* collisions[] = {
+        // Stray and missing ']': the parser counts only braces.
+        "{\"tool\":\"lookup\",\"x\":1],\"a\xFF\":1,\"a\xFE\":2}",
+        "{\"tool\":\"lookup\",\"x\":[1,\"a\xFF\":1,\"a\xFE\":2}",
+        // U+10FFFD from the model, alone, paired and escaped.
+        "{\"tool\":\"t\",\"arguments\":{\"x\U0010FFFD\xFF\":1,\"x\U0010FFFD\xFE\":2}}",
+        "{\"tool\":\"t\",\"arguments\":{\"x\U0010FFFD\U0010FFFD\xFF\":1,"
+        "\"x\U0010FFFD\U0010FFFD\xFE\":2}}",
+        "{\"tool\":\"t\",\"arguments\":{\"x\\udbff\\udffd\xFF\":1,\"x\\uDBFF\\uDFFD\xFE\":2}}",
+        "{\"function\":{\"name\":\"t\",\"arguments\":"
+        "\"{\\\"x\\\\udbff\\\\udffd\xFF\\\":1,\\\"x\\\\udbff\\\\udffd\xFE\\\":2}\"}}",
+        // A collision in an "arguments" value that last-wins would discard.
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
+        "\"arguments\":\"{}\"}}",
+        // The same, with the alias spelled in another case, once or twice.
+        "{\"function\":{\"name\":\"t\",\"Arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
+        "\"Arguments\":\"{}\"}}",
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
+        "\"Arguments\":\"{}\"}}",
+        // Unquoted keys: the parser reads the first "arguments" after repair.
+        "{function:{name:\"t\",arguments:\"{}\",arguments:\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}",
+        // Flat arguments: an escape that is not JSON, and a stray backslash that
+        // hides a brace. The parser accepts both.
+        "{\"tool\":\"t\",\"a\\d\xFF\":1,\"a\\d\xFE\":2}",
+        "{\"a\\d\xFF\":1,\"a\\d\xFE\":2}",
+        // Next to an unquoted key the parser reads \u0061 as u0061.
+        "{extra:1,\"tool\":\"t\",\"\\u0061\xFF\":1,\"u0061\xFE\":2}",
+        "{\"tool\":\"t\",\"arguments\":{\"a\\d\xFF\":1,\"a\\d\xFE\":2}}",
+        "{\"tool\":\"t\",\"arguments\":{\"a\\d\xFF\":1,\"ad\xFE\":2}}",
+        // The same, when only parallel_tool_calls would unwrap the array.
+        "{\"a\\d\xFF\":1,\"a\\d\xFE\":2,"
+        "\"tool_calls\":[{\"name\":\"t\",\"args\":{}},{\"name\":\"t\",\"args\":{}}]}",
+        "{\"tool\":\"t\",\"a\xFF\":1, \\} \"a\xFE\":2}",
+        "{\"x\":\\},\"tool\":\"t\",\"arguments\":{\"a\xFF\":1,\"a\xFE\":2}}",
+        "{\"tool\":\"t\",\"arguments\":{\"a\xFF\":1, \\} \"a\xFE\":2}}",
+        // A repeated "arguments" whose dropped value collides only as the parser
+        // reads it: \d is not JSON, and \u0061 is read as u0061.
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{}\","
+        "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"p\\\":\\\"\\d\\\"}\"}}",
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{}\","
+        "\"arguments\":\"{\\\"\\u0061\xFF\\\":1,\\\"u0061\xFE\\\":2}\"},extra:1}",
+        // The same in valid JSON: \u0008 is written out as \b and read as b, and
+        // \u0061 is written out as a.
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"x\\u0008\xFF\\\":1,"
+        "\\\"xb\xFE\\\":2}\",\"arguments\":\"{}\"}}",
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"\\u0061\xFF\\\":1,"
+        "\\\"a\xFE\\\":2}\",\"arguments\":\"{}\"}}",
+        // An encoded object that is not valid JSON is rejected, not wrapped whole
+        // as {"input": ...}.
+        "{\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\"}}",
+    };
+    for (const char* input : collisions) {
+        char* normalized = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_normalize_json(input, &normalized), RAC_ERROR_INVALID_ARGUMENT);
+        ASSERT_TRUE(normalized == nullptr);
+
+        for (const char* end : {"</tool_call>", ""}) {
+            const std::string call_text = std::string("<tool_call>") + input + end;
+            ASSERT_TRUE(rac::llm::tool_calling::default_call_has_repaired_key_collision(call_text));
+            rac_tool_call_t call{};
+            ASSERT_EQ_INT(rac_tool_call_parse(call_text.c_str(), &call), RAC_SUCCESS);
+            ASSERT_EQ_INT(call.has_tool_call, RAC_FALSE);
+            rac_tool_call_free(&call);
+        }
+    }
+
+    // Text that only looks like a colliding object, and an array that is not
+    // unwrapped whichever element comes first, hold nothing the parser decodes.
+    const char* allowed[] = {
+        "{\"tool\":\"diff\",\"arguments\":{\"input\":\"see {\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
+        "\"Input\":\"ok\"}}",
+        "{\"tool_calls\":[{\"function\":{\"name\":\"b\",\"arguments\":"
+        "\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}},{\"note\":1}]}",
+        // The parser decodes an encoded arguments string once, so what a string
+        // inside it holds does not matter, even under a repeated key.
+        "{\"tool\":\"t\",\"arguments\":\"{\\\"input\\\":\\\"{\\\\\\\"x\xFF\\\\\\\":1,"
+        "\\\\\\\"x\xFE\\\\\\\":2}\\\",\\\"input\\\":\\\"ok\\\"}\"}",
+    };
+    for (const char* input : allowed) {
+        char* kept = nullptr;
+        ASSERT_EQ_INT(rac_tool_call_normalize_json(input, &kept), RAC_SUCCESS);
+        rac_free(kept);
+    }
+
+    // Tags must not change the key order, which decides the tool name here.
+    const std::string ordered =
+        "<tool_call>{\"x\xFF\":{\"first\":1},\"x\uFFFD"
+        "A\":{\"second\":2}}</tool_call>";
+    rac_tool_call_t first{};
+    ASSERT_EQ_INT(rac_tool_call_parse(ordered.c_str(), &first), RAC_SUCCESS);
+    ASSERT_EQ_INT(first.has_tool_call, RAC_TRUE);
+    ASSERT_TRUE(std::string(first.tool_name) == "x\uFFFD");
+    ASSERT_TRUE(std::string(first.arguments_json) == "{\"first\":1}");
+    rac_tool_call_free(&first);
+
+    // Model text that looks like a tag is left exactly as written.
+    char* normalized = nullptr;
+    ASSERT_EQ_INT(
+        rac_tool_call_normalize_json(
+            "{\"note\":\"\U0010FFFD\",\"tool\":\"t\",\"z\":\"\xFF\U0010FFFD\"}", &normalized),
+        RAC_SUCCESS);
+    ASSERT_TRUE(std::string(normalized) ==
+                "{\"note\":\"\U0010FFFD\",\"tool\":\"t\",\"z\":\"\uFFFD\U0010FFFD\"}");
+    rac_free(normalized);
+    return 0;
+}
+
 /** @brief Collisions are rejected at normalization and parse level; valid
  *         duplicates and non-key JSON text stay accepted. */
 int test_default_repaired_key_collisions() {
@@ -145,8 +315,8 @@ int test_default_repaired_key_collisions() {
         "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
         "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
-        // Under-escaped \b fails strict JSON parsing in the scan but passes
-        // extract_json_string, so scan decoded text starting with '{' fail-closed.
+        // Under-escaped \b is not strict JSON once unescaped properly, but passes
+        // extract_json_string, so the collision has to be found in what the parser reads.
         "{\"function\":{\"name\":\"grep\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"pattern\\\":\\\"\\bfoo\\\"}\"}}",
         // A later call of a multi-element tool_calls array.
@@ -164,8 +334,8 @@ int test_default_repaired_key_collisions() {
         // ...and does not decode the escaped direct name.
         "{\"na\\u006de\":\"ignored\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"},extra:0}",
-        // The parser can also find a name the scan does not: here the name sits
-        // in an unclosed array, or its key only reads as `name` once unescaped.
+        // The name sits in an unclosed array, or its key only reads as `name`
+        // once unescaped.
         "{\"function\":{\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
         "\"tags\":[\"a\",\"name\":\"lookup\"}}",
         "{\"function\":{\"na\\me\":\"lookup\","
@@ -185,8 +355,8 @@ int test_default_repaired_key_collisions() {
         "\"\\u007B\\\"x\xFF\\\":1,\\\"x\xFE\\\":2\\u007D\"}}",
         "{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"}}]}",
-        // Under-escaped \b fails strict JSON parsing in the scan but passes
-        // extract_json_string, so scan decoded text starting with '{' fail-closed.
+        // Under-escaped \b is not strict JSON once unescaped properly, but passes
+        // extract_json_string, so the collision has to be found in what the parser reads.
         "{\"function\":{\"name\":\"grep\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2,\\\"pattern\\\":\\\"\\bfoo\\\"}\"}}",
         // A later call of a multi-element tool_calls array.
@@ -204,8 +374,8 @@ int test_default_repaired_key_collisions() {
         // ...and does not decode the escaped direct name.
         "{\"na\\u006de\":\"ignored\",\"function\":{\"name\":\"lookup\","
         "\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\"},extra:0}",
-        // The parser can also find a name the scan does not: here the name sits
-        // in an unclosed array, or its key only reads as `name` once unescaped.
+        // The name sits in an unclosed array, or its key only reads as `name`
+        // once unescaped.
         "{\"function\":{\"arguments\":\"{\\\"x\xFF\\\":1,\\\"x\xFE\\\":2}\","
         "\"tags\":[\"a\",\"name\":\"lookup\"}}",
         "{\"function\":{\"na\\me\":\"lookup\","
@@ -1653,6 +1823,9 @@ int main(int argc, char** argv) {
 
     TestCase cases[] = {
         {.name = "default_repaired_key_collisions", .fn = test_default_repaired_key_collisions},
+        {.name = "collision_check_agrees_with_parser",
+         .fn = test_collision_check_agrees_with_parser},
+        {.name = "collision_check_cannot_be_evaded", .fn = test_collision_check_cannot_be_evaded},
         {.name = "parse_default_structured", .fn = test_parse_default_structured},
         {.name = "parse_default_invalid_utf8", .fn = test_parse_default_invalid_utf8},
         {.name = "normalize_json_utf8_preserves_values",

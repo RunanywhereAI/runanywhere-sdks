@@ -259,7 +259,7 @@ Json responseMessage(const std::string& raw, const Json& request) {
     // Repair turns keys that differ only in invalid bytes into one U+FFFD key;
     // the parser's collision check needs the original bytes to reject them.
     if (rac::llm::tool_calling::default_call_has_repaired_key_collision(raw_content) ||
-        (bare && rac::llm::tool_calling::has_repaired_key_collision(raw_content, true))) {
+        (bare && rac::llm::tool_calling::call_has_repaired_key_collision(raw_content))) {
         throw std::runtime_error("Model generated an incomplete or invalid tool call");
     }
     runanywhere::v1::ToolParseRequest parseRequest;
