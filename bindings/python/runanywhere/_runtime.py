@@ -304,7 +304,7 @@ class Runtime:
         except ImportError:
             _LOG.warning(
                 "runanywhere: telemetry/auth needs protobuf — install the 'rag' extra "
-                "(pip install 'runanywhere[rag]'); continuing without a control plane"
+                "(see the Install section of bindings/python/README.md); continuing without a control plane"
             )
             return
 

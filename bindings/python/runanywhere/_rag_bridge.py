@@ -52,7 +52,8 @@ def require_proto() -> None:
     if _pb is None:
         raise SDKException.of(
             ErrorCode.SERVICE_NOT_AVAILABLE,
-            "RAG needs the protobuf runtime — install it with `pip install runanywhere[rag]`",
+            "RAG needs the protobuf runtime — install the [rag] extra as described in the "
+            "Install section of bindings/python/README.md",
             nested_message=str(_PROTO_IMPORT_ERROR) if _PROTO_IMPORT_ERROR else None,
         )
 

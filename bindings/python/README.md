@@ -160,7 +160,7 @@ with ra.rag.open(ModelRef("minilm"), ModelRef("qwen2.5-0.5b")) as session:
     print(session.query("What is the capital of France?").answer)
 ```
 
-Install `runanywhere[rag]` for RAG support.
+Install the `rag` extra for RAG support (see [Install](#install)).
 
 ## Models
 
@@ -194,7 +194,7 @@ ra.models.register(
 
 `models.refresh()` is best-effort and returns `None`; it is a no-op before initialization.
 An older native extension without `rac_model_registry_refresh_proto` raises
-`SDKException` with `NOT_IMPLEMENTED`. Install `runanywhere[rag]` to enable its
+`SDKException` with `NOT_IMPLEMENTED`. Install the `rag` extra (see [Install](#install)) to enable its
 protobuf-backed native registry bridge. Setting `prune_orphans=True` clears download state
 for models whose recorded path no longer exists, or still exists but holds no finished artifact
 or fails the completeness check; it never deletes files, and warns if the platform adapter lacks

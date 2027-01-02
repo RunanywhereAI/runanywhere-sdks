@@ -593,7 +593,8 @@ def handle_serve(args: argparse.Namespace) -> int:
         from ..server import serve
     except ImportError:
         output.status("The OpenAI-compatible server needs extra dependencies.")
-        output.status("Install them with:\n\n    pip install runanywhere[server]\n")
+        output.status("Install the [server] extra as described in the Install section of "
+                      "bindings/python/README.md.")
         return 1
     try:
         serve(host=args.host, port=args.port, api_key=args.api_key, default_llm=args.default_llm,

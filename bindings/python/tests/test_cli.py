@@ -204,7 +204,10 @@ def test_unknown_command_is_usage_error_2() -> None:
 def test_serve_without_the_extra_prints_the_install_hint(capsys, monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "runanywhere.server", None)  # force ImportError
     assert main(["serve"]) == 1
-    assert "pip install runanywhere[server]" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "[server]" in err
+    assert "Install section of bindings/python/README.md" in err
+    assert "pip install runanywhere" not in err
 
 
 # --------------------------------------------------------------------------- generation
