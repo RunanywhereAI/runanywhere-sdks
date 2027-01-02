@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llamacpp_logging.h"
+#include "llamacpp_stop_helpers.h"
 #include "llamacpp_token_text.h"
 // llama.cpp b9180 puts the model-memory fitting helper + status enum in a
 // dedicated header (common/fit.h). Include it explicitly so callers don't
@@ -127,16 +128,6 @@ const std::vector<std::string> kFallbackFormatStopSequences = {
     "\nassistant:",
     "\nsystem:",
 };
-
-// Longest stop sequence in a list — the rolling stop_window only needs to
-// retain this many trailing bytes to catch any pending match.
-size_t max_stop_len(const std::vector<std::string>& stops) {
-    size_t m = 0;
-    for (const auto& s : stops) {
-        m = std::max(m, s.size());
-    }
-    return m;
-}
 
 // Construct a fresh per-request sampler chain. Identical ordering and parameters
 // to what generate_stream() and generate_from_context() each built inline
@@ -1048,10 +1039,9 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
         // a reply short whenever its reasoning quotes the chat ("\n\nUser: ...").
         stops = &chat_exchange_->stops();
     }
-    const size_t max_stop_length = max_stop_len(*stops);
 
     std::string stop_window;
-    stop_window.reserve(max_stop_length * 2);
+    stop_window.reserve(llamacpp_internal::max_stop_length(*stops) * 2);
 
     std::string partial_utf8_buffer;
     partial_utf8_buffer.reserve(8);
@@ -1089,16 +1079,8 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
             stop_window.append(valid_chunk);
             partial_utf8_buffer.erase(0, valid_upto);
 
-            size_t found_stop_pos = std::string::npos;
-            for (const auto& stop_seq : *stops) {
-                size_t pos = stop_window.find(stop_seq);
-                if (pos != std::string::npos) {
-                    if (found_stop_pos == std::string::npos || pos < found_stop_pos) {
-                        found_stop_pos = pos;
-                    }
-                }
-            }
-
+            const size_t found_stop_pos =
+                llamacpp_internal::find_first_stop_sequence(stop_window, *stops);
             if (found_stop_pos != std::string::npos) {
                 RAC_LOG_INFO("LLM.LlamaCpp", "Stop sequence detected");
                 stop_sequence_hit = true;
@@ -1110,18 +1092,18 @@ int LlamaCppTextGeneration::run_decode_loop(llama_sampler* sampler, llama_batch&
                 break;
             }
 
-            if (stop_window.size() > max_stop_length) {
-                size_t safe_len = stop_window.size() - max_stop_length;
+            const size_t hold = llamacpp_internal::partial_stop_length(stop_window, *stops);
+            size_t safe_len = stop_window.size() - hold;
+            if (hold > 0) {
                 safe_len -= rac::tokens::incomplete_utf8_tail(stop_window.substr(0, safe_len));
-                if (safe_len > 0) {
-                    if (!sink(stop_window.substr(0, safe_len))) {
-                        RAC_LOG_INFO("LLM.LlamaCpp", "Generation cancelled by callback");
-                        cancel_requested_.store(true);
-                        break;
-                    }
-                    // Erase the flushed portion so stop_window doesn't grow unboundedly.
-                    stop_window.erase(0, safe_len);
+            }
+            if (safe_len > 0) {
+                if (!sink(stop_window.substr(0, safe_len))) {
+                    RAC_LOG_INFO("LLM.LlamaCpp", "Generation cancelled by callback");
+                    cancel_requested_.store(true);
+                    break;
                 }
+                stop_window.erase(0, safe_len);
             }
         }
 

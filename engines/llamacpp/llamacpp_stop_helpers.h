@@ -2,18 +2,12 @@
 #define RUNANYWHERE_LLAMACPP_STOP_HELPERS_H
 
 /**
- * Shared caller-stop-sequence helpers for the llama.cpp engine.
- *
- * The inner generation loops (engines/llamacpp/llamacpp_backend.cpp) only honour
- * a built-in static stop list, so caller-supplied stops (passed via
- * rac_llm_options_t / rac_vlm_options_t) are enforced at the C-API boundary in
- * rac_llm_llamacpp.cpp and rac_vlm_llamacpp.cpp. These window-scanning
- * helpers are shared here so the LLM and VLM stop-enforcement paths share one definition.
- *
- * Collecting the stops out of the (differently-typed) option structs stays in
- * each TU — only these option-struct-agnostic string helpers are shared.
+ * Shared stop-sequence helpers for the llama.cpp engine. The text decode loop
+ * handles built-in and chat-template stops. Caller-supplied stops are collected
+ * and enforced separately by the LLM and VLM C APIs.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -22,8 +16,7 @@ namespace runanywhere {
 namespace llamacpp_internal {
 
 /**
- * Find the earliest occurrence of any caller-supplied stop sequence in the
- * decode window. Returns std::string::npos when no stop sequence is matched.
+ * Find the earliest stop in the decode window, or std::string::npos if none matched.
  */
 inline std::size_t find_first_stop_sequence(const std::string& window,
                                             const std::vector<std::string>& stops) {
@@ -38,8 +31,7 @@ inline std::size_t find_first_stop_sequence(const std::string& window,
 }
 
 /**
- * Compute the longest length across all caller-supplied stop sequences so the
- * scan window can be trimmed to that horizon without losing potential matches.
+ * Maximum number of bytes to reserve when looking for a split stop.
  */
 inline std::size_t max_stop_length(const std::vector<std::string>& stops) {
     std::size_t m = 0;
@@ -49,6 +41,28 @@ inline std::size_t max_stop_length(const std::vector<std::string>& stops) {
         }
     }
     return m;
+}
+
+/**
+ * After checking for complete stops, retain the longest suffix that could
+ * still become a stop as more text arrives.
+ */
+inline std::size_t partial_stop_length(const std::string& window,
+                                       const std::vector<std::string>& stops) {
+    std::size_t hold = 0;
+    for (const auto& stop : stops) {
+        if (stop.empty()) {
+            continue;
+        }
+        const auto limit = std::min(window.size(), stop.size() - 1);
+        for (auto len = limit; len > hold; --len) {
+            if (window.compare(window.size() - len, len, stop, 0, len) == 0) {
+                hold = len;
+                break;
+            }
+        }
+    }
+    return hold;
 }
 
 /**

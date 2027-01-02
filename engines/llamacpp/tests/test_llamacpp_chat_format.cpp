@@ -245,6 +245,29 @@ void test_stop_inside_a_long_chunk() {
     expect_equal("cut before the split stop", split, "a");
 }
 
+void test_streaming_stop_prefixes() {
+    using runanywhere::llamacpp_internal::find_first_stop_sequence;
+    using runanywhere::llamacpp_internal::partial_stop_length;
+    const std::vector<std::string> stops = {"<|im_end|>", "<|endoftext|>", "\nuser:", "\n\nUser:"};
+
+    expect("ordinary first piece streams immediately", partial_stop_length("Wind", stops) == 0);
+    expect("empty stop list releases everything", partial_stop_length("<|im_", {}) == 0);
+    expect("longest overlapping prefix wins", partial_stop_length("ok\n\n", stops) == 2);
+    expect("release a mismatched prefix", partial_stop_length("<|im_x", stops) == 0);
+
+    const std::string text = "caf\xC3\xA9";
+    for (const auto& stop : stops) {
+        for (size_t split = 1; split < stop.size(); ++split) {
+            const auto window = text + stop.substr(0, split);
+            const auto held = partial_stop_length(window, stops);
+            expect("hold only the possible stop", held == split);
+            const auto next = window.substr(window.size() - held) + stop.substr(split);
+            expect("split stop is detected before emission",
+                   find_first_stop_sequence(next, stops) == 0);
+        }
+    }
+}
+
 void test_known_templates_keep_their_path() {
     for (const char* name : {"Qwen-Qwen2.5-7B-Instruct.jinja", "LFM2.5-Instruct.jinja"}) {
         expect(name, ChatFormat::for_template(read_template(name)) == nullptr);
@@ -277,6 +300,7 @@ int main() {
                                              "assistant\n<think></think>");
     test_user_text_is_never_a_marker();
     test_stop_inside_a_long_chunk();
+    test_streaming_stop_prefixes();
     test_known_templates_keep_their_path();
 
     if (failures > 0) {
