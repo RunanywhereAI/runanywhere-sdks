@@ -113,11 +113,9 @@ for (const route of ROUTES) {
   test(`${route} rejects unsupported vector stores before dispatch`, async () => {
     const sent: Uint8Array[] = [];
     const session = await openSession(sent);
-    const options: RagQueryOptions = {
-      // @ts-expect-error JavaScript callers can supply an unsupported store.
-      retrieval: { vectorStore: 'unknown' },
-    };
-    await assert.rejects(runQuery(session, route, options), /usearch/);
+    // Model untyped input from a JavaScript caller.
+    const options: unknown = { retrieval: { vectorStore: 'unknown' } };
+    await assert.rejects(runQuery(session, route, options as RagQueryOptions), /usearch/);
     assert.equal(sent.length, 0);
   });
 }
