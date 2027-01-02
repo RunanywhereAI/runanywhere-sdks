@@ -137,7 +137,7 @@ To test private HNPU model bundles:
 3. Download and load an HNPU model from the model UI.
 4. Tap **Clear** to return to public downloads.
 
-The token is passed via `RunAnywhere.setHfToken(...)` at runtime—not stored in source or logs.
+The token is passed via `RunAnywhere.auth.setHuggingFaceToken(...)` at runtime—not stored in source or logs.
 
 ---
 

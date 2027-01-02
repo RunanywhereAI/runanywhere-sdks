@@ -37,12 +37,13 @@ Apple Silicon devices and Android phones with 6 GB+ RAM are recommended for 3B+ 
 Install the core package plus the backends you need. Pin to **0.20.27**:
 
 ```bash
-npm install @runanywhere/core@0.20.27 @runanywhere/llamacpp@0.20.27
+npm install @runanywhere/core@0.20.27 @runanywhere/llamacpp@0.20.27 @runanywhere/proto-ts@0.20.27
 ```
 
 | Package | Purpose |
 |---------|---------|
 | `@runanywhere/core` | Core SDK — required |
+| `@runanywhere/proto-ts` | Shared types and enums, such as `InferenceFramework` |
 | `@runanywhere/llamacpp` | LLM / VLM (GGUF via llama.cpp) |
 | `@runanywhere/onnx` | STT, TTS, VAD (Whisper, Piper, Silero) |
 | `@runanywhere/mlx` | Apple MLX on physical iOS devices |
@@ -59,6 +60,7 @@ npm install @runanywhere/core@0.20.27 @runanywhere/llamacpp@0.20.27
 ```typescript
 import { RunAnywhere, SDKEnvironment } from '@runanywhere/core';
 import { LlamaCPP } from '@runanywhere/llamacpp';
+import { InferenceFramework } from '@runanywhere/proto-ts/model_types';
 
 await RunAnywhere.initialize({
   environment: SDKEnvironment.SDK_ENVIRONMENT_DEVELOPMENT,
@@ -66,10 +68,24 @@ await RunAnywhere.initialize({
 
 await LlamaCPP.register();
 
-await RunAnywhere.downloadModel('smollm2-360m');
-await RunAnywhere.loadModel('smollm2-360m');
+await RunAnywhere.models.register({
+  id: 'smollm2-360m-q8_0',
+  name: 'SmolLM2 360M Q8_0',
+  url: 'https://huggingface.co/prithivMLmods/SmolLM2-360M-GGUF/resolve/main/SmolLM2-360M.Q8_0.gguf',
+  framework: InferenceFramework.INFERENCE_FRAMEWORK_LLAMA_CPP,
+  memoryRequirementBytes: 386_404_416,
+});
 
-const result = await RunAnywhere.generate('What is the capital of France?');
+// Hermes does not support `for await...of` here, so read the events with next().
+const download = RunAnywhere.models.download('smollm2-360m-q8_0')[Symbol.asyncIterator]();
+let step = await download.next();
+while (!step.done) {
+  if (step.value.type === 'failed') throw step.value.error;
+  step = await download.next();
+}
+await RunAnywhere.models.load('smollm2-360m-q8_0');
+
+const result = await RunAnywhere.llm.generate('What is the capital of France?');
 console.log(result.text);
 ```
 
@@ -94,18 +110,18 @@ await RunAnywhere.initialize({
 
 ## Capabilities
 
-The SDK exposes a unified `RunAnywhere` namespace. Register backend modules (`LlamaCPP`, `ONNX`, `MLX`) before downloading or loading models.
+The SDK exposes one `RunAnywhere` object with a namespace per capability. Register backend modules (`LlamaCPP`, `ONNX`, `MLX`) before downloading or loading models.
 
 | Capability | Key APIs | Backend package |
 |------------|----------|-----------------|
-| **LLM** | `generate`, `generateStream` | `@runanywhere/llamacpp`, `@runanywhere/mlx` |
-| **VLM** | `processImage`, `processImageStream` | `@runanywhere/llamacpp`, `@runanywhere/mlx` |
-| **STT** | `transcribe`, `transcribeStream` | `@runanywhere/onnx` |
-| **TTS** | `synthesize`, `synthesizeStream` | `@runanywhere/onnx` |
-| **VAD** | Voice activity detection helpers | `@runanywhere/onnx` |
-| **Voice agent** | `initializeVoiceAgent`, `streamVoiceAgent`, `processVoiceTurn` | Core + ONNX + LLM backend |
-| **Models** | `registerModel`, `downloadModel`, `loadModel`, `listModels` | `@runanywhere/core` |
-| **RAG / tools** | `ragQuery`, `generateWithTools` | `@runanywhere/core` |
+| **LLM** | `llm.generate`, `llm.generateStream` | `@runanywhere/llamacpp`, `@runanywhere/mlx` |
+| **VLM** | `vlm.generate`, `vlm.generateStream` | `@runanywhere/llamacpp`, `@runanywhere/mlx` |
+| **STT** | `stt.transcribe`, `stt.transcribeStream` | `@runanywhere/onnx` |
+| **TTS** | `tts.synthesize`, `tts.synthesizeStream` | `@runanywhere/onnx` |
+| **VAD** | `vad.detect`, `vad.detectStream` | `@runanywhere/onnx` |
+| **Voice agent** | `voice.createSession` | Core + ONNX + LLM backend |
+| **Models** | `models.register`, `models.download`, `models.load`, `models.list` | `@runanywhere/core` |
+| **RAG / tools** | `rag.open`, `llm.tools.register` | `@runanywhere/core` |
 
 ### Supported model formats
 
@@ -116,7 +132,7 @@ The SDK exposes a unified `RunAnywhere` namespace. Register backend modules (`Ll
 | **MLX bundles** | LLM, VLM, speech on Apple silicon | MLX |
 | **QHexRT bundles** | NPU-accelerated models on Snapdragon | QHexRT |
 
-Built-in catalog models (e.g. `smollm2-360m`) are discovered automatically after initialization — no manual `registerModel` call required for catalog entries.
+`models.download` and `models.load` only accept registered models. Register a model with `models.register` first, as in the Quick Start.
 
 ---
 
@@ -128,7 +144,7 @@ Errors throw `SDKException` with a proto `ErrorCode`:
 import { SDKException, ErrorCode, isSDKException } from '@runanywhere/core';
 
 try {
-  await RunAnywhere.generate('Hello!');
+  await RunAnywhere.llm.generate('Hello!');
 } catch (error) {
   if (isSDKException(error)) {
     console.error(error.code, error.message);
@@ -158,7 +174,7 @@ Only to download models and to send usage telemetry. Inference runs entirely on-
 Prompts, responses, audio and images are not: all inference is local. The SDK sends usage telemetry (model names, timings, token counts, error messages and device details). Without an API key it is sent without an account.
 
 **Can I use custom models?**  
-Yes — register any compatible GGUF, ONNX/Sherpa, or MLX bundle via `RunAnywhere.registerModel()`.
+Yes — register any compatible GGUF, ONNX/Sherpa, or MLX bundle via `RunAnywhere.models.register()`.
 
 ---
 
