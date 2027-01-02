@@ -208,11 +208,10 @@ Plus supporting modules:
    isolate-local Dart callback. Heavy model lifecycle calls remain pending the
    commons event-publish fix.
 
-3. **`NativeCallable.listener` for streaming.** LLM streaming, voice agent
-   events, and download progress use `NativeCallable.listener` so C++
-   background threads can post events into a broadcast `StreamController`.
-   Commons SDK event publishing must follow the same cross-isolate-safe rule
-   before heavy load paths can move back to worker isolates.
+3. **Native ports for callbacks.** Log lines, SDK events, download progress,
+   telemetry and the proto streams reach Dart through C functions of the
+   plugin that post to a Dart port, so C++ background threads can call them at
+   any time, also after the isolate has ended (§10.3).
 
 4. **Two-phase SDK init.** Phase 1 (sync, ~15 steps): load lib → register
    `rac_platform_adapter_t` → `rac_sdk_init_phase1_proto` → configure logging
@@ -268,7 +267,7 @@ App → RunAnywhere.llm.generate(prompt, options)
 
 ```
 App → RunAnywhere.llm.generateStream(prompt, options)
-    → registers a NativeCallable.listener for C++ token callbacks
+    → opens a native port for C++ token callbacks (§10.3)
     → tokens land in a broadcast StreamController as LLMStreamEvent protos
     → multiple subscribers share one C-callback registration (fan-out)
 ```
@@ -323,7 +322,7 @@ runtime + format compatibility on inference.
 | `async / await` | All public API methods |
 | `Stream` (broadcast) | Streaming generation, download progress, voice agent events |
 | `Isolate.run` | Blocking FFI ops only after callback/event-publish safety is confirmed |
-| `NativeCallable.listener` | Thread-safe C++ → Dart callbacks for streaming |
+| Native port (`ra_flutter_*_native_port`) | Thread-safe C++ → Dart callbacks and streams (§10.3) |
 | `Completer` | Bridging callbacks to futures |
 
 **Thread safety**: `Pointer.fromFunction` callbacks may only be called from the
@@ -420,6 +419,15 @@ then searches that helper library before RACommons for `ra_flutter_*_native_port
 symbols. The helper links against the packaged `librac_commons.so`; local builds filter
 helper ABIs to the staged RACommons ABI directories, while remote/release mode targets
 the full supported ABI set after `downloadNativeLibs`.
+
+Callbacks that commons keeps for the life of the process (log, SDK events, download
+progress, telemetry) use the same helpers for a second reason: a Dart callback dies with
+its isolate. Android ends the isolate with the activity and keeps the process, and the next
+call into a `NativeCallable` or `Pointer.fromFunction` of that isolate aborts the app.
+`lib/native/native_callback_port.dart` is the Dart end; the C functions are
+`ra_flutter_log_native_port`, `ra_flutter_proto_wakeup_native_port` and
+`ra_flutter_wakeup_native_port` (`CallbackNativePort.mm` on iOS,
+`NativePortHelpers.cpp` on Android).
 
 **To add a new stream callback**: add a small native-port helper at the platform SDK
 layer, copy bytes before returning to commons, expose it as an optional FFI symbol in
