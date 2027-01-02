@@ -138,9 +138,10 @@ jobs:
           if (-not (Test-Path $tar)) { throw "missing $tar" }
           python scripts/ci/verify_cpp_desktop_kit.py $tar --source-root . --windows --forbid-private-engines
           if ($LASTEXITCODE -ne 0) { throw "kit tarball contents check failed" }
+          # LF only: `shasum -c` on macOS reads a CR as part of the file name.
           Get-FileHash $tar -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
-            Set-Content "$tar.sha256"
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" } |
+            Set-Content -NoNewline "$tar.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: cpp-desktop-windows-x64
@@ -266,9 +267,10 @@ jobs:
           }
           python scripts/ci/verify_cpp_desktop_kit.py $tar --source-root . --windows --allow-missing-onnxruntime --forbid-private-engines
           if ($LASTEXITCODE -ne 0) { throw "kit tarball contents check failed" }
+          # LF only: `shasum -c` on macOS reads a CR as part of the file name.
           Get-FileHash $tar -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
-            Set-Content "$tar.sha256"
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" } |
+            Set-Content -NoNewline "$tar.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: cpp-desktop-windows-arm64
